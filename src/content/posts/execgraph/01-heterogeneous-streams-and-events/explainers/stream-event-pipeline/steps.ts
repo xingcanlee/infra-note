@@ -1,6 +1,5 @@
 import type { Step } from 'astro-wisp/explainers';
-import { assertMaxHues, type AnyTone } from '@/explainers/kit/motion';
-import type { TimelineLane } from '@/explainers/kit/SwimlaneTimeline';
+import { assertMaxHues, type AnyTone, type GanttLane } from '@/explainers/kit';
 
 export type StreamPipelineMode = 'single_fifo' | 'dual_event' | 'launch_bubble' | 'host_sync_trap';
 
@@ -23,7 +22,7 @@ export interface StreamModeSpec {
   formulaTex: string;
   caption: string;
   note: string;
-  lanes: readonly TimelineLane[];
+  lanes: readonly GanttLane[];
   arrows: readonly StreamArrowSpec[];
   playhead: number;
   hostCost: string;
@@ -338,7 +337,6 @@ export function buildStreamEventPipelineSteps(): Step<StreamModeSpec>[] {
     const mode = STREAM_PIPELINE_MODES[id];
     return {
       label: mode.label,
-      duration: 4200,
       state: mode,
       caption: mode.caption,
     };

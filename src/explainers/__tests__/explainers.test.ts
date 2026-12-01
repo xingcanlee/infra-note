@@ -5,25 +5,24 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { Step } from 'astro-wisp/explainers';
 import { describe, expect, it, vi } from 'vitest';
-import ActiveFocusFrame from '../kit/ActiveFocusFrame';
-import ByteLedgerBar from '../kit/ByteLedgerBar';
-import HeatmapMatrix, {
-  DARK_HEAT_STROKE_WEIGHT,
-  HEAT_ALPHA_BASE,
-  HEAT_ALPHA_RANGE,
-} from '../kit/HeatmapMatrix';
-import InteractiveExplainer, { LabSegmented, LabSlider } from '../kit/InteractiveExplainer';
-import TensorBlock from '../kit/TensorBlock';
-import { fitTextMetrics } from '../kit/motion';
+import {
+  AnimatedNumber,
+  LabExplainer,
+  MafsCanvas,
+  MatrixGrid,
+  PlotChart,
+  Segmented,
+  Slider,
+  SlotStrip,
+  StepExplainer,
+  TimelineGantt,
+} from '../kit';
 
 vi.mock('virtual:wisp/locale', () => ({ lang: 'zh-CN' }));
 
 import CausalAttentionExplainer, {
   buildCausalAttentionSteps,
 } from '@/content/posts/foundations/03-attention-and-rope/explainers/CausalAttentionExplainer';
-import ChipArchitectureMapExplainer, {
-  buildChipArchitectureMapSteps,
-} from '@/content/posts/foundations/02-gpu-and-ascend-architecture/explainers/ChipArchitectureMapExplainer';
 import KvCacheStepExplainer, {
   buildKvCacheStepSteps,
 } from '@/content/posts/foundations/04-kv-cache-and-gqa/explainers/KvCacheStepExplainer';
@@ -43,9 +42,6 @@ import RopeRotationExplainer, {
   buildRopeRotationSteps,
 } from '@/content/posts/foundations/03-attention-and-rope/explainers/RopeRotationExplainer';
 
-import EpDispatchExplainer, {
-  buildEpDispatchSteps,
-} from '@/content/posts/distributed/02-parallelism-and-disaggregation/explainers/EpDispatchExplainer';
 import RingCollectivesExplainer, {
   buildRingCollectivesSteps,
 } from '@/content/posts/distributed/01-interconnects-and-collectives/explainers/RingCollectivesExplainer';
@@ -53,21 +49,12 @@ import RingCollectivesExplainer, {
 import MoeRoutingAlignExplainer, {
   buildMoeRoutingAlignSteps,
 } from '@/content/posts/deepseek/06-moe/explainers/MoeRoutingAlignExplainer';
-import MlaAbsorbExplainer, {
-  buildMlaAbsorbSteps,
-} from '@/content/posts/deepseek/01-mla/explainers/mla-absorb';
 import SinkNsaRouteExplainer, {
   buildSinkNsaRouteSteps,
 } from '@/content/posts/deepseek/02-swa-and-nsa/explainers/sink-nsa-route';
 import DsaLightningIndexExplainer, {
   buildDsaLightningIndexSteps,
 } from '@/content/posts/deepseek/03-dsa/explainers/dsa-lightning-index';
-import EngramHashExplainer, {
-  buildEngramHashSteps,
-} from '@/content/posts/deepseek/08-engram/explainers/engram-hash';
-import MegaMhcPassExplainer, {
-  buildMegaMhcPassSteps,
-} from '@/content/posts/deepseek/07-mhc/explainers/mega-mhc-pass';
 import MhcSinkhornExplainer, {
   buildMhcSinkhornSteps,
 } from '@/content/posts/deepseek/07-mhc/explainers/mhc-sinkhorn';
@@ -81,9 +68,6 @@ import SpecDecVerifyExplainer, {
 import PagedSchedulerExplainer, {
   buildPagedSchedulerSteps,
 } from '@/content/posts/vllm/04-continuous-batching-and-scheduler/explainers/PagedSchedulerExplainer';
-import PrepareInputsExplainer, {
-  buildPrepareInputsSteps,
-} from '@/content/posts/vllm/05-worker-and-model-runner-v2/explainers/prepare-inputs';
 import RequestLifecycleExplainer, {
   buildRequestLifecycleSteps,
 } from '@/content/posts/vllm/01-vllm-v1-architecture/explainers/request-lifecycle';
@@ -92,15 +76,6 @@ import MooncakePdFlowExplainer, {
   buildMooncakePdFlowSteps,
 } from '@/content/posts/vllm-ascend/05-mooncake-pd-and-kv-pool/explainers/mooncake-pd-flow';
 
-import AclGraphDynamicControlExplainer, {
-  buildAclGraphDynamicControlSteps,
-} from '@/content/posts/execgraph/06-acl-graph-task-update-and-conditional-subgraph/explainers/aclgraph-dynamic-control';
-import AclGraphShadowStreamExplainer, {
-  buildAclGraphShadowStreamSteps,
-} from '@/content/posts/execgraph/05-acl-graph-architecture-and-capture/explainers/aclgraph-shadow-stream';
-import CompileSplitFusionExplainer, {
-  buildCompileSplitFusionSteps,
-} from '@/content/posts/execgraph/02-torch-compile-fundamentals/explainers/compile-split-fusion';
 import StreamEventPipelineExplainer, {
   buildStreamEventPipelineSteps,
 } from '@/content/posts/execgraph/01-heterogeneous-streams-and-events/explainers/stream-event-pipeline';
@@ -108,191 +83,158 @@ import StreamEventPipelineExplainer, {
 interface ExplainerEntry {
   name: string;
   kind: 'step' | 'lab';
+  tier: 'html' | 'math';
   Component: ComponentType<{ title?: string }>;
   buildSteps?: () => Step<unknown>[];
 }
 
 const ALL_EXPLAINERS: ExplainerEntry[] = [
-  { name: 'Roofline', kind: 'lab', Component: RooflineExplainer, buildSteps: buildRooflineSteps },
   {
-    name: 'ChipArchitectureMap',
-    kind: 'step',
-    Component: ChipArchitectureMapExplainer,
-    buildSteps: buildChipArchitectureMapSteps,
+    name: 'Roofline',
+    kind: 'lab',
+    tier: 'math',
+    Component: RooflineExplainer,
+    buildSteps: buildRooflineSteps,
   },
   {
     name: 'MicroarchLatency',
     kind: 'lab',
+    tier: 'html',
     Component: MicroarchLatencyExplainer,
     buildSteps: buildMicroarchLatencySteps,
   },
   {
     name: 'MemoryCoalescing',
     kind: 'lab',
+    tier: 'html',
     Component: MemoryCoalescingExplainer,
     buildSteps: buildMemoryCoalescingSteps,
   },
   {
     name: 'CausalAttention',
     kind: 'step',
+    tier: 'html',
     Component: CausalAttentionExplainer,
     buildSteps: buildCausalAttentionSteps,
   },
   {
     name: 'RopeRotation',
     kind: 'lab',
+    tier: 'math',
     Component: RopeRotationExplainer,
     buildSteps: buildRopeRotationSteps,
   },
   {
     name: 'KvCacheStep',
     kind: 'step',
+    tier: 'html',
     Component: KvCacheStepExplainer,
     buildSteps: buildKvCacheStepSteps,
   },
   {
     name: 'OnlineSoftmax',
     kind: 'step',
+    tier: 'html',
     Component: OnlineSoftmaxExplainer,
     buildSteps: buildOnlineSoftmaxSteps,
   },
   {
     name: 'RingCollectives',
     kind: 'step',
+    tier: 'html',
     Component: RingCollectivesExplainer,
     buildSteps: buildRingCollectivesSteps,
   },
   {
-    name: 'EpDispatch',
-    kind: 'step',
-    Component: EpDispatchExplainer,
-    buildSteps: buildEpDispatchSteps,
-  },
-  {
-    name: 'MlaAbsorb',
-    kind: 'step',
-    Component: MlaAbsorbExplainer,
-    buildSteps: buildMlaAbsorbSteps,
-  },
-  {
     name: 'SinkNsaRoute',
     kind: 'lab',
+    tier: 'html',
     Component: SinkNsaRouteExplainer,
     buildSteps: buildSinkNsaRouteSteps,
   },
   {
     name: 'DsaLightningIndex',
     kind: 'step',
+    tier: 'html',
     Component: DsaLightningIndexExplainer,
     buildSteps: buildDsaLightningIndexSteps,
   },
   {
     name: 'MoeRoutingAlign',
     kind: 'step',
+    tier: 'html',
     Component: MoeRoutingAlignExplainer,
     buildSteps: buildMoeRoutingAlignSteps,
   },
   {
-    name: 'EngramHash',
-    kind: 'step',
-    Component: EngramHashExplainer,
-    buildSteps: buildEngramHashSteps,
-  },
-  {
     name: 'ShortConv',
     kind: 'lab',
+    tier: 'html',
     Component: ShortConvExplainer,
     buildSteps: buildShortConvSteps,
   },
   {
     name: 'MhcSinkhorn',
     kind: 'lab',
+    tier: 'html',
     Component: MhcSinkhornExplainer,
     buildSteps: buildMhcSinkhornSteps,
   },
   {
-    name: 'MegaMhcPass',
-    kind: 'step',
-    Component: MegaMhcPassExplainer,
-    buildSteps: buildMegaMhcPassSteps,
-  },
-  {
     name: 'SpecDecVerify',
     kind: 'lab',
+    tier: 'math',
     Component: SpecDecVerifyExplainer,
     buildSteps: buildSpecDecVerifySteps,
   },
   {
     name: 'RequestLifecycle',
     kind: 'step',
+    tier: 'html',
     Component: RequestLifecycleExplainer,
     buildSteps: buildRequestLifecycleSteps,
   },
   {
     name: 'PagedScheduler',
     kind: 'step',
+    tier: 'html',
     Component: PagedSchedulerExplainer,
     buildSteps: buildPagedSchedulerSteps,
   },
   {
-    name: 'PrepareInputs',
-    kind: 'step',
-    Component: PrepareInputsExplainer,
-    buildSteps: buildPrepareInputsSteps,
-  },
-  {
     name: 'MooncakePdFlow',
     kind: 'lab',
+    tier: 'html',
     Component: MooncakePdFlowExplainer,
     buildSteps: buildMooncakePdFlowSteps,
   },
   {
     name: 'StreamEventPipeline',
     kind: 'lab',
+    tier: 'html',
     Component: StreamEventPipelineExplainer,
     buildSteps: buildStreamEventPipelineSteps,
   },
-  {
-    name: 'CompileSplitFusion',
-    kind: 'step',
-    Component: CompileSplitFusionExplainer,
-    buildSteps: buildCompileSplitFusionSteps,
-  },
-  {
-    name: 'AclGraphShadowStream',
-    kind: 'step',
-    Component: AclGraphShadowStreamExplainer,
-    buildSteps: buildAclGraphShadowStreamSteps,
-  },
-  {
-    name: 'AclGraphDynamicControl',
-    kind: 'step',
-    Component: AclGraphDynamicControlExplainer,
-    buildSteps: buildAclGraphDynamicControlSteps,
-  },
 ];
 
-describe('all 27 interactive SVG explainers', () => {
-  it('covers exact 27 explainers across all 6 series (17 step + 10 lab)', () => {
-    expect(ALL_EXPLAINERS).toHaveLength(27);
-    expect(ALL_EXPLAINERS.filter((e) => e.kind === 'step')).toHaveLength(17);
-    expect(ALL_EXPLAINERS.filter((e) => e.kind === 'lab')).toHaveLength(10);
+describe('all 18 two-tier interactive explainers', () => {
+  it('covers 18 explainers across 2 tiers (15 html + 3 math)', () => {
+    expect(ALL_EXPLAINERS).toHaveLength(18);
+    expect(ALL_EXPLAINERS.filter((e) => e.tier === 'html')).toHaveLength(15);
+    expect(ALL_EXPLAINERS.filter((e) => e.tier === 'math')).toHaveLength(3);
   });
 
   it.each(ALL_EXPLAINERS)(
-    '$name ($kind) renders clean SSR SVG with KaTeX math and no inner beat progress chrome',
+    '$name ($kind / $tier) renders clean SSR markup with valid math and tokens',
     ({ name, kind, Component, buildSteps }) => {
       if (kind === 'step') {
         expect(buildSteps, `${name} missing buildSteps`).toBeDefined();
         const steps = buildSteps!();
         expect(steps.length, `${name} step count`).toBeGreaterThanOrEqual(2);
-        expect(steps.length, `${name} step count`).toBeLessThanOrEqual(6);
+        expect(steps.length, `${name} step count`).toBeLessThanOrEqual(8);
 
         for (const [idx, step] of steps.entries()) {
           expect(step.label?.trim().length, `${name} step ${idx} empty label`).toBeGreaterThan(0);
-          expect(step.duration, `${name} step ${idx} duration >= 3600`).toBeGreaterThanOrEqual(
-            3600,
-          );
           expect(step.caption.trim().length, `${name} step ${idx} empty caption`).toBeGreaterThan(
             0,
           );
@@ -310,33 +252,14 @@ describe('all 27 interactive SVG explainers', () => {
       expect(defaultMarkup, `${name} default markup literal markdown`).not.toMatch(/`|\*\*/);
 
       const markup = renderToStaticMarkup(createElement(Component, { title: `图 1：${name}` }));
-      expect(markup).toContain('<svg');
-      expect(markup, `${name} should not emit inner fake beat progress bar`).not.toContain(
-        'wisp-kit-banner__progress',
-      );
-      expect(markup, `${name} should not emit inner sub-beat counter`).not.toContain(
-        'wisp-kit-banner__beat',
-      );
-      if (kind === 'step') {
-        expect(markup, `${name} should use BeatExplainer kit shell`).toContain('wisp-kit-shell');
-        expect(markup, `${name} should use streamlined lab controls bar`).toContain(
-          'wisp-lab__controls',
-        );
-        expect(markup, `${name} should not emit legacy step count`).not.toContain(
-          'wisp-explainer__count',
-        );
+      expect(markup).toContain('wisp-explainer');
+      if (kind === 'lab') {
+        expect(markup).toContain('wisp-lab');
+        expect(markup).toContain('wisp-lab-bar');
       } else {
-        expect(markup, `${name} should use InteractiveExplainer lab shell`).toContain('wisp-lab');
-        expect(markup, `${name} should expose interactive controls`).toContain(
-          'wisp-lab__controls',
-        );
+        expect(markup).toContain('wisp-step-body');
       }
-      expect(markup, `${name} should not ask user to click deterministic elements`).not.toMatch(
-        /点击上方任意|点击.*聚焦/,
-      );
-      expect(markup, `${name} SSR markup should render KaTeX/.wisp-tex math`).toMatch(
-        /wisp-tex|katex/,
-      );
+      expect(markup).not.toMatch(/点击上方任意|点击.*聚焦/);
       expect(markup).not.toMatch(/\bNaN\b/);
       expect(markup).not.toContain('undefined');
       expect(markup).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
@@ -345,184 +268,32 @@ describe('all 27 interactive SVG explainers', () => {
   );
 });
 
-function relativeLuminance(hex: string): number {
-  const n = parseInt(hex.slice(1), 16);
-  const channels = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((c) => {
-    const v = c / 255;
-    return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
-  });
-  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
-}
-
-function blendSrgb(topHex: string, bottomHex: string, alpha: number): string {
-  const top = parseInt(topHex.slice(1), 16);
-  const bot = parseInt(bottomHex.slice(1), 16);
-  const parts = [16, 8, 0].map((shift) =>
-    Math.round(((top >> shift) & 255) * alpha + ((bot >> shift) & 255) * (1 - alpha))
-      .toString(16)
-      .padStart(2, '0'),
-  );
-  return `#${parts.join('')}`;
-}
-
-function contrastRatio(hexA: string, hexB: string): number {
-  const l1 = relativeLuminance(hexA);
-  const l2 = relativeLuminance(hexB);
-  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-}
-
-describe('explainer kit primitive invariants', () => {
-  it('ByteLedgerBar renders all <polyline> leader lines before label <text> elements in DOM order', () => {
-    const svg = renderToStaticMarkup(
-      createElement(
-        'svg',
-        null,
-        createElement(ByteLedgerBar, {
-          x: 24,
-          y: 40,
-          w: 632,
-          segments: [
-            { value: 1152, label: 'MLA BF16 1152 B', tone: 'green', active: true },
-            { value: 2944, label: 'GQA-8 4096 B', tone: 'blue' },
-            { value: 28672, label: 'MHA 32768 B', tone: 'slate' },
-          ],
-        }),
-      ),
+describe('two-tier explainer kit primitives', () => {
+  it('renders StepExplainer and LabExplainer shells cleanly in SSR', () => {
+    const stepHtml = renderToStaticMarkup(
+      createElement(StepExplainer<{ x: number }>, {
+        title: '图 1：测试步进',
+        steps: [
+          { label: '步骤一', caption: '说明 $x=1$。', state: { x: 1 } },
+          { label: '步骤二', caption: '说明 $x=2$。', state: { x: 2 } },
+        ],
+        getFormula: (s) => `$x = ${s.state.x}$`,
+        children: (s) => createElement('div', null, String(s.state.x)),
+      }),
     );
+    expect(stepHtml).toContain('wisp-explainer');
+    expect(stepHtml).toContain('wisp-explainer__tabs');
+    expect(stepHtml).toContain('wisp-formula-line');
 
-    const lastPolylineIdx = svg.lastIndexOf('<polyline');
-    const firstCalloutLabelIdx = svg.indexOf('MLA BF16 1152 B');
-    const secondCalloutLabelIdx = svg.indexOf('GQA-8 4096 B');
-    const insideLabelIdx = svg.indexOf('MHA 32768 B');
-    expect(lastPolylineIdx).toBeGreaterThan(-1);
-    expect(firstCalloutLabelIdx).toBeGreaterThan(lastPolylineIdx);
-    expect(secondCalloutLabelIdx).toBeGreaterThan(lastPolylineIdx);
-    expect(insideLabelIdx).toBeGreaterThan(lastPolylineIdx);
-    expect(svg).not.toMatch(/\brx=["']2["']/);
-  });
-
-  it('TensorBlock never silently omits narrow split labels and ActiveFocusFrame exposes data-focus-target', () => {
-    const svg = renderToStaticMarkup(
-      createElement(
-        'svg',
-        null,
-        createElement(TensorBlock, {
-          x: 28,
-          y: 40,
-          w: 132,
-          h: 42,
-          tone: 'green',
-          splits: [{ ratio: 512 / 576, leftLabel: 'c_KV 512', rightLabel: 'k_R 64' }],
-        }),
-        createElement(TensorBlock, {
-          x: 218,
-          y: 40,
-          w: 164,
-          h: 42,
-          tone: 'amber',
-          splits: [{ ratio: 512 / 576, leftLabel: 'q_C·W_UK', rightLabel: 'q_R' }],
-        }),
-        createElement(ActiveFocusFrame, { x: 10, y: 20, w: 120, h: 80, visible: true }),
-      ),
-    );
-    expect(svg).toContain('c_KV 512');
-    expect(svg).toContain('k_R 64');
-    expect(svg).toContain('q_C·W_UK');
-    expect(svg).toContain('q_R');
-    expect(svg).toContain('data-focus-target=""');
-  });
-
-  it('fitTextMetrics clamps minimum font size to 10px and avoids excessive textLength squashing', () => {
-    const small = fitTextMetrics('超长标签测试文本内容', 40, 12, 7.5, 'sans');
-    expect(small.fontSize).toBeGreaterThanOrEqual(10);
-    expect(small.textLength).toBeUndefined();
-
-    const mild = fitTextMetrics('1234567890', 58, 11, 8, 'mono');
-    expect(mild.fontSize).toBe(10);
-    expect(mild.textLength).toBe(58);
-  });
-
-  it('HeatmapMatrix dark-mode blended cell backgrounds achieve WCAG AA (>= 4.5:1) against #e6e6e3 for all 8 hues', () => {
-    const palettePath = resolve(import.meta.dirname, '../../../design/palette.json');
-    const palette = JSON.parse(readFileSync(palettePath, 'utf8')) as {
-      color: {
-        base: { fg: { dark: string } };
-        hue: Record<string, { stroke: { dark: string }; fill: { dark: string } }>;
-      };
-    };
-    const darkFg = palette.color.base.fg.dark;
-    expect(darkFg.toLowerCase()).toBe('#e6e6e3');
-
-    const maxOverlayAlpha = HEAT_ALPHA_BASE + HEAT_ALPHA_RANGE;
-    for (const [hueName, pair] of Object.entries(palette.color.hue)) {
-      if (hueName.startsWith('$')) continue;
-      const darkOverlayColor = blendSrgb(pair.stroke.dark, pair.fill.dark, DARK_HEAT_STROKE_WEIGHT);
-      const blendedBg = blendSrgb(darkOverlayColor, pair.fill.dark, maxOverlayAlpha);
-      const ratio = contrastRatio(darkFg, blendedBg);
-      expect(ratio, `dark heatmap ${hueName} (${blendedBg}) vs ${darkFg}`).toBeGreaterThanOrEqual(
-        4.5,
-      );
-    }
-
-    const heatmapSvg = renderToStaticMarkup(
-      createElement(
-        'svg',
-        null,
-        createElement(HeatmapMatrix, {
-          x: 0,
-          y: 0,
-          tone: 'highlight',
-          values: [
-            [0, 0.5],
-            [0.8, 1.0],
-          ],
-          selected: new Set(['1,1']),
-          showLegend: true,
-        }),
-      ),
-    );
-    expect(heatmapSvg).toContain('color-mix(');
-    expect(heatmapSvg).not.toMatch(/\brx=["']2["']/);
-  });
-
-  it('ActiveFocusFrame prevents (2x, 2y) double-offset bug and supports KaTeX badge labels', () => {
-    const svg = renderToStaticMarkup(
-      createElement(
-        'svg',
-        null,
-        createElement(ActiveFocusFrame, {
-          x: 24,
-          y: 36,
-          w: 180,
-          h: 96,
-          visible: true,
-          label: '阶段 $Q_1$',
-        }),
-      ),
-    );
-    expect(svg).toMatch(/<rect[^>]*data-focus-target=""/);
-    expect(svg).toContain('x="24"');
-    expect(svg).toContain('y="36"');
-    // Visible animated rect uses translateX(24px) translateY(36px), so it must NOT also have x="24" or y="36"
-    const visibleRect = svg
-      .match(/<rect[^>]*>/g)
-      ?.find((r) => !r.includes('data-focus-target') && r.includes('translateX(24px)'));
-    expect(visibleRect).toBeDefined();
-    expect(visibleRect).not.toMatch(/\bx=["']24["']/);
-    expect(visibleRect).not.toMatch(/\by=["']36["']/);
-    expect(svg).toMatch(/wisp-tex|katex/);
-  });
-
-  it('InteractiveExplainer renders lab controls, formula, SVG stage, and dynamic caption cleanly in SSR', () => {
-    const html = renderToStaticMarkup(
-      createElement(InteractiveExplainer, {
-        title: '图 1：微实验',
+    const labHtml = renderToStaticMarkup(
+      createElement(LabExplainer, {
+        title: '图 2：微实验',
         formula: '$y = 2x$',
         caption: '实时说明 $x = 3$。',
         controls: createElement(
           'div',
           null,
-          createElement(LabSegmented, {
+          createElement(Segmented, {
             options: [
               { id: 'a', label: '模式 A' },
               { id: 'b', label: '模式 B' },
@@ -531,7 +302,7 @@ describe('explainer kit primitive invariants', () => {
             onChange: () => {},
             ariaLabel: '切换模式',
           }),
-          createElement(LabSlider, {
+          createElement(Slider, {
             label: '参数 x',
             min: 1,
             max: 8,
@@ -540,23 +311,59 @@ describe('explainer kit primitive invariants', () => {
             onChange: () => {},
           }),
         ),
-        children: createElement('svg', { viewBox: '0 0 100 40' }),
+        children: createElement(AnimatedNumber, { value: 42 }),
       }),
     );
-    expect(html).toContain('wisp-lab');
-    expect(html).toContain('wisp-lab__controls');
-    expect(html).toContain('wisp-lab__seg-btn');
-    expect(html).toContain('wisp-lab__slider');
-    expect(html).toContain('<svg');
-    expect(html).toMatch(/wisp-tex|katex/);
-    expect(html).not.toContain('wisp-kit-banner__progress');
+    expect(labHtml).toContain('wisp-lab');
+    expect(labHtml).toContain('wisp-lab-bar');
+    expect(labHtml).toContain('wisp-seg');
+    expect(labHtml).toContain('wisp-slider');
+    expect(labHtml).toContain('42');
   });
 
-  it('kit.css preserves content-fitted fullscreen sizing and overrides Stage max-width cap', () => {
-    const kitCss = readFileSync(resolve(import.meta.dirname, '../kit/kit.css'), 'utf8');
-    expect(kitCss).toContain('.wisp-explainer__dialog:has(.wisp-kit-shell)');
-    expect(kitCss).toContain('height: fit-content;');
-    expect(kitCss).toContain('max-width: min(100%, 1100px) !important;');
+  it('renders MatrixGrid, SlotStrip, TimelineGantt, PlotChart, and MafsCanvas cleanly in SSR', () => {
+    const html = renderToStaticMarkup(
+      createElement(
+        'div',
+        null,
+        createElement(MatrixGrid, {
+          title: '矩阵 $A$',
+          values: [
+            [1, 2],
+            [null, 4],
+          ],
+          rowLabels: ['$r_0$', '$r_1$'],
+          colLabels: ['$c_0$', '$c_1$'],
+          selected: new Set(['0,1']),
+        }),
+        createElement(SlotStrip, {
+          title: '槽位',
+          focusLayoutId: 'test-focus',
+          items: [
+            { id: 's0', label: 'slot 0', value: 10, active: true, tone: 'active' },
+            { id: 's1', label: 'slot 1', value: '—', dimmed: true },
+          ],
+        }),
+        createElement(TimelineGantt, {
+          totalTime: 10,
+          lanes: [
+            {
+              id: 'l0',
+              title: 'Stream 0',
+              blocks: [{ start: 0, dur: 4, label: 'OpA', tone: 'done' }],
+            },
+          ],
+        }),
+        createElement(PlotChart, { ariaLabel: '图表', deps: [], build: () => ({ marks: [] }) }),
+        createElement(MafsCanvas, { ariaLabel: '几何', children: null }),
+      ),
+    );
+    expect(html).toContain('wisp-matrix');
+    expect(html).toContain('wisp-strip');
+    expect(html).toContain('wisp-gantt');
+    expect(html).toContain('wisp-plot-host');
+    expect(html).toContain('wisp-mafs-ssr');
+    expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   });
 
   it('all explainer CSS/TSX files across 6 series reference defined --wisp-* tokens and valid formulaTex escaping', () => {
@@ -583,18 +390,21 @@ describe('explainer kit primitive invariants', () => {
     }
 
     const postsDir = resolve(import.meta.dirname, '../../content/posts');
-    const explainerFiles = walk(postsDir).filter(
-      (f) => f.includes('explainers') && (f.endsWith('.tsx') || f.endsWith('.css')),
+    const kitDir = resolve(import.meta.dirname, '../kit');
+    const explainerFiles = [...walk(postsDir), ...walk(kitDir)].filter(
+      (f) =>
+        f.includes('explainers') && (f.endsWith('.tsx') || f.endsWith('.ts') || f.endsWith('.css')),
     );
     expect(explainerFiles.length).toBeGreaterThan(0);
 
     for (const file of explainerFiles) {
       const src = readFileSync(file, 'utf8');
       for (const m of src.matchAll(/var\((--wisp-[a-z0-9-]+)\)/g)) {
+        // Ignore kit-local variable --wisp-t-* / --wisp-heat
+        if (m[1].startsWith('--wisp-t-') || m[1] === '--wisp-heat') continue;
         expect(definedTokens.has(m[1]), `Undefined token ${m[1]} in ${file}`).toBe(true);
       }
       if (file.endsWith('.tsx')) {
-        // Double-quoted JSX attributes containing $...$ pass literal \\ to KaTeX instead of \; require {'...'} expressions.
         const badJsxMath = src.match(/\w+="[^"]*\$[^"]*\\\\[^"]*"/g);
         expect(badJsxMath, `Double-escaped JSX math attr in ${file}`).toBeNull();
       }

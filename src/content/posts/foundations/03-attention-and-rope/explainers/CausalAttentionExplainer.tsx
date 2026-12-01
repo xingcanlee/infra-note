@@ -1,11 +1,13 @@
 import { useMemo } from 'react';
-import { Stage, type Step, type Tone } from 'astro-wisp/explainers';
-import { BeatExplainer } from '@/explainers/kit';
-import DataFlowArrow from '@/explainers/kit/DataFlowArrow';
-import HeatmapMatrix from '@/explainers/kit/HeatmapMatrix';
-import { MetricRow } from '@/explainers/kit/MetricRow';
-import TensorBlock from '@/explainers/kit/TensorBlock';
-import { STAGE_W, assertMaxHues } from '@/explainers/kit/motion';
+import { type Step, type Tone } from 'astro-wisp/explainers';
+import {
+  MatrixGrid,
+  SlotStrip,
+  StageBlock,
+  StatStrip,
+  StepExplainer,
+  assertMaxHues,
+} from '@/explainers/kit';
 
 export interface CausalAttentionState {
   stepIndex: number;
@@ -70,14 +72,6 @@ const NO_MASKS: boolean[][] = [
   [false, false, false, false],
 ];
 
-function fmtScore(v: number | null): string {
-  return v === null ? '--' : v.toFixed(2);
-}
-
-function fmtProb(v: number | null): string {
-  return v === null ? '--' : v.toFixed(3);
-}
-
 export function buildCausalAttentionSteps(): Step<CausalAttentionState>[] {
   const tones: Tone[] = ['active', 'highlight', 'done'];
   assertMaxHues(tones);
@@ -89,7 +83,6 @@ export function buildCausalAttentionSteps(): Step<CausalAttentionState>[] {
   return [
     {
       label: '点积与尺度缩放',
-      duration: 4600,
       state: {
         stepIndex: 0,
         formulaTex:
@@ -111,7 +104,6 @@ export function buildCausalAttentionSteps(): Step<CausalAttentionState>[] {
     },
     {
       label: '上三角因果掩码',
-      duration: 4600,
       state: {
         stepIndex: 1,
         formulaTex: '$S_{i,j} \\leftarrow -\\infty\\; (j > i),\\quad 6/16\\text{ 未来单元屏蔽}$',
@@ -132,7 +124,6 @@ export function buildCausalAttentionSteps(): Step<CausalAttentionState>[] {
     },
     {
       label: '行内 Softmax 归一',
-      duration: 4600,
       state: {
         stepIndex: 2,
         formulaTex:
@@ -155,7 +146,6 @@ export function buildCausalAttentionSteps(): Step<CausalAttentionState>[] {
     },
     {
       label: '加权聚合输出',
-      duration: 4600,
       state: {
         stepIndex: 3,
         formulaTex: '$O = P \\cdot V \\in \\mathbb{R}^{4 \\times 4},\\quad \\text{复杂度 } O(T^2)$',
@@ -186,183 +176,112 @@ export default function CausalAttentionExplainer({
   const steps = useMemo(() => buildCausalAttentionSteps(), []);
 
   return (
-    <BeatExplainer
+    <StepExplainer
       steps={steps}
       title={title}
       label="因果自注意力逐步交互推导"
-      stageMinHeight={474}
       getFormula={(step) => step.state.formulaTex}
     >
-      {(step, { dotToken }) => {
+      {(step) => {
         const s = step.state;
         const isScoring = s.stepIndex === 0;
         const isOutput = s.stepIndex === 3;
-        const fmt = s.stepIndex >= 2 ? fmtProb : fmtScore;
+        const decimals = s.stepIndex >= 2 ? 3 : 2;
 
         return (
-          <Stage width={STAGE_W} height={378} label="4 个 token 因果自注意力逐步推演">
-            <TensorBlock
-              x={12}
-              y={36}
-              w={56}
-              h={44}
-              tone="active"
-              texName="Q"
-              texWidth={46}
-              shape="[4, 4]"
-              active={isScoring}
-              dimmed={isOutput}
-            />
-            <TensorBlock
-              x={12}
-              y={122}
-              w={56}
-              h={44}
-              tone="highlight"
-              texName={'K^\\top'}
-              texWidth={46}
-              shape="[4, 4]"
-              active={isScoring}
-              dimmed={isOutput}
-            />
-            <TensorBlock
-              x={12}
-              y={208}
-              w={56}
-              h={44}
-              tone="done"
-              texName="V"
-              texWidth={46}
-              shape="[4, 4]"
-              active={isOutput}
-              dimmed={!isOutput}
-            />
-
-            <DataFlowArrow
-              points={[
-                [68, 58],
-                [104, 88],
+          <>
+            <SlotStrip
+              columns={3}
+              compact
+              items={[
+                {
+                  id: 'q',
+                  label: 'Query $Q\\;[4, 4]$',
+                  sublabel: '4 个查询向量行',
+                  tone: 'active',
+                  active: isScoring,
+                  dimmed: isOutput,
+                },
+                {
+                  id: 'k',
+                  label: 'Key $K^\\top\\;[4, 4]$',
+                  sublabel: '构造 $K = 2I_4$ 便于核验',
+                  tone: 'highlight',
+                  active: isScoring,
+                  dimmed: isOutput,
+                },
+                {
+                  id: 'v',
+                  label: 'Value $V\\;[4, 4]$',
+                  sublabel: '待加权聚合的值矩阵',
+                  tone: 'done',
+                  active: isOutput,
+                  dimmed: !isOutput,
+                },
               ]}
-              tone="active"
-              active={isScoring}
-              flow={isScoring}
-              continuous
-              draw={isScoring}
-              dotToken={isScoring ? dotToken : 0}
-            />
-            <DataFlowArrow
-              points={[
-                [68, 144],
-                [104, 144],
-              ]}
-              tone="highlight"
-              active={isScoring}
-              flow={isScoring}
-              continuous
-              draw={isScoring}
-              dotToken={isScoring ? dotToken : 0}
             />
 
-            <HeatmapMatrix
-              x={104}
-              y={24}
-              title={s.centerTitle}
-              tone={s.centerTone}
-              values={s.centerValues}
-              masks={s.centerMasks}
-              maskText="-∞"
-              rowLabels={TOKENS}
-              colLabels={COL_IDX}
-              rowSums={s.centerRowSums?.map((v) => v.toFixed(2))}
-              rowLabelW={32}
-              cellW={42}
-              cellH={38}
-              gap={4}
-              min={0}
-              max={1.0}
-              format={fmt}
-              selected={s.selectedCenter}
-              selectedTone="highlight"
-              showSelected={true}
-              showMasks={true}
-              showSums={true}
-              showLegend={false}
-              fontSize={11}
-            />
+            <div className="wisp-grid-2">
+              <StageBlock
+                title={s.centerTitle}
+                badge={
+                  s.stepIndex === 0
+                    ? '未屏蔽未来词'
+                    : s.stepIndex === 1
+                      ? '6/16 置 -∞'
+                      : '每行和 = 1.00'
+                }
+                tone={s.centerTone}
+              >
+                <MatrixGrid
+                  tone={s.centerTone}
+                  values={s.centerValues}
+                  masks={s.centerMasks}
+                  maskText="-∞"
+                  rowLabels={TOKENS}
+                  colLabels={COL_IDX}
+                  rowSums={s.centerRowSums?.map((v) => v.toFixed(2))}
+                  decimals={decimals}
+                  min={0}
+                  max={1.0}
+                  selected={s.selectedCenter}
+                  selectedTone="highlight"
+                  compact
+                />
+              </StageBlock>
 
-            <DataFlowArrow
-              points={[
-                [364, 152],
-                [420, 152],
-              ]}
-              tone="done"
-              active={isOutput}
-              flow={isOutput}
-              continuous
-              draw={isOutput}
-              dotToken={isOutput ? dotToken : 0}
-              label={'$P \\cdot V$'}
-              labelPos={[396, 137]}
-            />
+              <StageBlock
+                title={'输出向量 $O = P \\cdot V\\;[4, 4]$'}
+                badge={isOutput ? '上下文融合完成' : '待 $P \\cdot V$ 写入'}
+                tone={isOutput ? 'done' : 'neutral'}
+              >
+                <MatrixGrid
+                  tone="done"
+                  values={s.outputValues}
+                  rowLabels={TOKENS}
+                  colLabels={DIM_COLS}
+                  decimals={3}
+                  min={0}
+                  max={1.0}
+                  selected={s.outputSelected}
+                  selectedTone="done"
+                  dimmed={!isOutput}
+                  compact
+                />
+              </StageBlock>
+            </div>
 
-            <DataFlowArrow
-              points={[
-                [68, 240],
-                [84, 240],
-                [84, 282],
-                [392, 282],
-                [392, 174],
-                [420, 174],
-              ]}
-              tone="done"
-              active={isOutput}
-              muted={!isOutput}
-              flow={isOutput}
-              continuous
-              draw={isOutput}
-              dotToken={isOutput ? dotToken : 0}
-              label="加权值 $V$"
-              labelPos={[238, 270]}
-            />
-
-            <HeatmapMatrix
-              x={422}
-              y={24}
-              title={'输出向量 $O = P \\cdot V\\;[4, 4]$'}
-              tone="done"
-              values={s.outputValues}
-              rowLabels={TOKENS}
-              colLabels={DIM_COLS}
-              rowLabelW={32}
-              cellW={46}
-              cellH={38}
-              gap={4}
-              min={0}
-              max={1.0}
-              format={fmtProb}
-              selected={s.outputSelected}
-              selectedTone="done"
-              showSelected={isOutput}
-              dimmed={!isOutput}
-              showLegend={false}
-              fontSize={11}
-            />
-
-            <MetricRow
-              x={16}
-              y={312}
-              w={648}
-              h={42}
-              metrics={[
-                { label: '核心算子', value: s.scaleFormula, tone: 'active', active: true },
-                { label: '方差/分布', value: s.varianceText, tone: 'highlight' },
+            <StatStrip
+              items={[
+                { label: '核心算子', value: s.scaleFormula, tone: 'active' },
+                { label: '方差 / 分布', value: s.varianceText, tone: 'highlight' },
                 { label: '因果约束', value: s.maskCountText, tone: 'neutral' },
                 { label: '焦点观察', value: s.focusRowText, tone: 'done' },
               ]}
             />
-          </Stage>
+          </>
         );
       }}
-    </BeatExplainer>
+    </StepExplainer>
   );
 }

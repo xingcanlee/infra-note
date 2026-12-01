@@ -21,7 +21,6 @@ describe('RequestLifecycleExplainer', () => {
 
     for (const step of steps) {
       expect(step.label?.trim().length).toBeGreaterThan(0);
-      expect(step.duration).toBeGreaterThanOrEqual(3600);
       expect(step.caption.trim().length).toBeGreaterThan(0);
       expect(step.caption).not.toMatch(/`|\*\*|[「」『』!！]/);
       expect(step.caption).not.toMatch(/点击上方任意|点击.*聚焦/);
@@ -31,15 +30,15 @@ describe('RequestLifecycleExplainer', () => {
     }
   });
 
-  it('renders clean SSR markup with persistent 3-column SVG and KaTeX math', () => {
+  it('renders clean SSR markup with SlotStrip + TimelineGantt and KaTeX math', () => {
     const markup = renderToStaticMarkup(
       createElement(RequestLifecycleExplainer, {
         title: '图 1：vLLM V1 请求全生命周期推演',
       }),
     );
-    expect(markup).toContain('<svg');
-    expect(markup).toContain('wisp-kit-shell');
-    expect(markup).toContain('wisp-lab__controls');
+    expect(markup).toContain('wisp-explainer');
+    expect(markup).toContain('wisp-strip');
+    expect(markup).toContain('wisp-gantt');
     expect(markup).toContain('APIServer');
     expect(markup).toContain('EngineCore');
     expect(markup).toContain('Worker');

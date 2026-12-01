@@ -1,13 +1,16 @@
 import { useMemo, useState } from 'react';
-import { RichText, Stage, type Step } from 'astro-wisp/explainers';
-import { BeatExplainer, LabSegmented } from '@/explainers/kit';
-import ActiveFocusFrame from '@/explainers/kit/ActiveFocusFrame';
-import DataFlowArrow from '@/explainers/kit/DataFlowArrow';
-import HeatmapMatrix from '@/explainers/kit/HeatmapMatrix';
-import { MetricRow } from '@/explainers/kit/MetricRow';
-import { SlotStrip, type SlotItem } from '@/explainers/kit/PointerBoard';
-import TensorBlock from '@/explainers/kit/TensorBlock';
-import { STAGE_W, assertMaxHues, type AnyTone } from '@/explainers/kit/motion';
+import { type Step } from 'astro-wisp/explainers';
+import {
+  MatrixGrid,
+  Segmented,
+  SlotStrip,
+  StageBlock,
+  StatStrip,
+  StepExplainer,
+  assertMaxHues,
+  type AnyTone,
+  type SlotItem,
+} from '@/explainers/kit';
 
 export type KvCacheMode = 'cache' | 'nocache';
 
@@ -29,10 +32,6 @@ const PROBS_ROWS: (number | null)[][] = [
   [0.311, 0.189, 0.189, 0.311],
 ];
 
-function fmtProb(v: number): string {
-  return v.toFixed(2);
-}
-
 function makeSlots(prefix: 'k' | 'v', filledCount: number, recomputeAll: boolean): SlotItem[] {
   const activeIdx = filledCount - 1;
   return [0, 1, 2, 3].map((idx) => {
@@ -41,34 +40,35 @@ function makeSlots(prefix: 'k' | 'v', filledCount: number, recomputeAll: boolean
       return {
         id: `${prefix}-${idx}`,
         label: texLbl,
-        sub: '空槽',
-        status: 'empty',
+        sublabel: '空槽',
+        tone: 'neutral',
+        dimmed: true,
+        dashed: true,
       };
     }
     if (recomputeAll) {
       return {
         id: `${prefix}-${idx}`,
         label: texLbl,
-        sub: '重算',
+        sublabel: '重算',
         tone: 'k',
-        status: 'active',
+        active: true,
       };
     }
     if (idx === activeIdx) {
       return {
         id: `${prefix}-${idx}`,
         label: texLbl,
-        sub: '追加',
+        sublabel: '追加',
         tone: prefix,
-        status: 'selected',
+        active: true,
       };
     }
     return {
       id: `${prefix}-${idx}`,
       label: texLbl,
-      sub: '命中',
+      sublabel: '命中',
       tone: 'visited',
-      status: 'normal',
     };
   });
 }
@@ -89,14 +89,6 @@ function rowSet(r: number): ReadonlySet<string> {
   return s;
 }
 
-function priorSet(upToRow: number): ReadonlySet<string> {
-  const s = new Set<string>();
-  for (let r = 0; r < upToRow; r++) {
-    for (let c = 0; c <= r; c++) s.add(`${r},${c}`);
-  }
-  return s;
-}
-
 function lowerTriangleSet(rows: number): ReadonlySet<string> {
   const s = new Set<string>();
   for (let r = 0; r < rows; r++) {
@@ -112,7 +104,6 @@ export function buildKvCacheStepSteps(): Step<KvCacheStepState>[] {
   return [
     {
       label: 't=1 入槽',
-      duration: 4600,
       state: {
         stepIndex: 0,
         t: 1,
@@ -125,7 +116,6 @@ export function buildKvCacheStepSteps(): Step<KvCacheStepState>[] {
     },
     {
       label: 't=2 复用',
-      duration: 4600,
       state: {
         stepIndex: 1,
         t: 2,
@@ -139,7 +129,6 @@ export function buildKvCacheStepSteps(): Step<KvCacheStepState>[] {
     },
     {
       label: 't=3 GEMV',
-      duration: 4600,
       state: {
         stepIndex: 2,
         t: 3,
@@ -153,7 +142,6 @@ export function buildKvCacheStepSteps(): Step<KvCacheStepState>[] {
     },
     {
       label: 't=4 成链',
-      duration: 4600,
       state: {
         stepIndex: 3,
         t: 4,
@@ -174,188 +162,98 @@ export default function KvCacheStepExplainer({
 }) {
   const steps = useMemo(() => buildKvCacheStepSteps(), []);
   const [cacheMode, setCacheMode] = useState<KvCacheMode>('cache');
+  const isNoCache = cacheMode === 'nocache';
 
   return (
-    <BeatExplainer
+    <StepExplainer
       title={title}
       label="Decode 阶段 KV Cache 增量追加交互推导"
       steps={steps}
-      stageMinHeight={486}
-      getFormula={(step) => step.state.formulaTex}
-      replayTrigger={cacheMode}
+      controls={
+        <Segmented
+          ariaLabel="KV Cache 模式切换"
+          value={cacheMode}
+          onChange={setCacheMode}
+          options={[
+            { id: 'cache', label: '启用 KV Cache' },
+            { id: 'nocache', label: '无 Cache 全重算' },
+          ]}
+        />
+      }
+      getFormula={(step) => {
+        const t = step.state.t;
+        const triCells = (t * (t + 1)) / 2;
+        return isNoCache
+          ? `$t=${t}:\\; \\text{无 Cache 本步算 } ${t}\\text{ KV},\\; \\text{累计 } ${triCells}\\text{ 次}$`
+          : step.state.formulaTex;
+      }}
     >
-      {(step, { dotToken }) => {
+      {(step) => {
         const s = step.state;
         const t = s.t;
-        const isNoCache = cacheMode === 'nocache';
         const triCells = (t * (t + 1)) / 2;
-        const savedPct =
-          t === 1 ? '基线 (0%)' : `已省 ${(((triCells - t) / triCells) * 100).toFixed(1)}%`;
-
-        const qTitle = isNoCache ? `$Q_{1:${t}}$` : `$Q_${t}$`;
-        const qShape = isNoCache ? `$[${t}, d]$ 重算` : '$[1, d]$';
-        const kvTitle = isNoCache ? `$K_{1:${t}}, V_{1:${t}}$` : `$k_${t}, v_${t}$`;
-        const kvShape = isNoCache ? '全量重算' : `追加槽 ${t}`;
-        const outTitle = isNoCache ? `$O_{1:${t}}$` : `$O_${t}$`;
-        const outShape = isNoCache
-          ? t > 1
-            ? `$[${t}, d]$ 丢${t - 1}留1`
-            : '$[1, d]$'
-          : `$[1, d] \\cdot t=${t}$`;
-        const outTone: AnyTone = isNoCache ? 'k' : 'v';
+        const savedPct = t === 1 ? 0 : ((triCells - t) / triCells) * 100;
 
         const kSlots = makeSlots('k', t, isNoCache);
         const vSlots = makeSlots('v', t, isNoCache);
         const selectedCells = isNoCache ? lowerTriangleSet(t) : rowSet(t - 1);
-        const softSelectedCells = isNoCache ? new Set<string>() : priorSet(t - 1);
-
-        const qH = isNoCache ? 36 + (t - 1) * 5 : 42;
-        const outH = isNoCache ? 44 + (t - 1) * 6 : 52;
-
-        const focusRect = isNoCache
-          ? {
-              x: 266,
-              y: 20,
-              w: 254,
-              h: 198,
-              label: `全三角重算 ${triCells} 格`,
-              tone: 'k' as AnyTone,
-            }
-          : t === 1
-            ? { x: 16, y: 94, w: 224, h: 144, label: '写入 Slot 1', tone: 'k' as AnyTone }
-            : t < 4
-              ? { x: 266, y: 20, w: 254, h: 198, label: `仅算第 ${t} 行`, tone: 'q' as AnyTone }
-              : { x: 544, y: 84, w: 120, h: 72, label: '$O_4\\;[1, d]$', tone: 'v' as AnyTone };
-
-        const statusEq = isNoCache
-          ? `$t=${t}:\\; \\text{无 Cache 本步算 } ${t}\\text{ KV},\\; \\text{累计 } ${triCells}\\text{ 次}$`
-          : `$t=${t}:\\; \\text{Cache 本步仅算 } 1\\text{ KV},\\; \\text{累计 } ${t}\\text{ vs }${triCells}$`;
 
         return (
           <>
-            <div className="wisp-lab__controls" style={{ marginBottom: '0.35rem' }}>
-              <div className="wisp-lab__controls-main">
-                <LabSegmented
-                  ariaLabel="KV Cache 模式切换"
-                  value={cacheMode}
-                  onChange={setCacheMode}
-                  options={[
-                    { id: 'cache', label: '启用 KV Cache' },
-                    { id: 'nocache', label: '无 Cache 全重算' },
-                  ]}
+            <SlotStrip
+              columns={3}
+              compact
+              items={[
+                {
+                  id: 'io-q',
+                  label: isNoCache ? `重算查询 $Q_{1:${t}}$` : `当前查询 $Q_${t}$`,
+                  value: isNoCache ? `$[${t}, d]$` : '$[1, d]$',
+                  sublabel: isNoCache ? '整段重算' : '单 token GEMV',
+                  tone: 'q',
+                  active: true,
+                },
+                {
+                  id: 'io-kv',
+                  label: isNoCache ? `重算 $K_{1:${t}}, V_{1:${t}}$` : `增量 $k_${t}, v_${t}$`,
+                  value: isNoCache ? `${t} 组全算` : `追加槽 ${t}`,
+                  sublabel: isNoCache ? '每步丢弃历史重算' : `复用前 ${t - 1} 槽`,
+                  tone: 'k',
+                  active: true,
+                },
+                {
+                  id: 'io-out',
+                  label: isNoCache ? `输出 $O_{1:${t}}$` : `输出 $O_${t}$`,
+                  value: isNoCache && t > 1 ? `$[${t}, d]$ 丢${t - 1}留1` : '$[1, d]$',
+                  sublabel: `当前步 $t=${t}$`,
+                  tone: isNoCache ? 'k' : 'v',
+                  active: true,
+                },
+              ]}
+            />
+
+            <div className="wisp-grid-2">
+              <StageBlock
+                title="片外 HBM 键值槽位追加 ($[t, d]$)"
+                badge={isNoCache ? '全量重算覆盖' : `写入槽 ${t}`}
+                tone={isNoCache ? 'k' : 'v'}
+              >
+                <SlotStrip
+                  title="$K$ Cache $[t, d]$"
+                  items={kSlots}
+                  focusLayoutId={isNoCache ? undefined : 'kv-k-slot'}
+                  columns={4}
+                  compact
                 />
-              </div>
-              <div className="wisp-lab__eq">
-                <RichText text={statusEq} />
-              </div>
-            </div>
+                <SlotStrip
+                  title="$V$ Cache $[t, d]$"
+                  items={vSlots}
+                  focusLayoutId={isNoCache ? undefined : 'kv-v-slot'}
+                  columns={4}
+                  compact
+                />
+              </StageBlock>
 
-            <Stage width={STAGE_W} height={336} label="Decode 阶段 KV Cache 增量追加与免重算收益">
-              <TensorBlock
-                x={22}
-                y={24}
-                w={100}
-                h={qH}
-                tone="q"
-                name={qTitle}
-                shape={qShape}
-                labelMode="inside"
-                active
-              />
-              <TensorBlock
-                x={134}
-                y={24}
-                w={100}
-                h={qH}
-                tone="k"
-                name={kvTitle}
-                shape={kvShape}
-                labelMode="inside"
-                active
-              />
-
-              <DataFlowArrow
-                points={[
-                  [72, 24],
-                  [72, 10],
-                  [254, 10],
-                  [254, 76],
-                  [272, 76],
-                ]}
-                tone="q"
-                active
-                flow
-                continuous
-                draw
-                dotToken={dotToken}
-              />
-
-              <DataFlowArrow
-                points={[
-                  [184, 24 + qH],
-                  [184, 98],
-                ]}
-                tone="k"
-                active
-                flow
-                continuous
-                draw
-                dotToken={dotToken}
-              />
-
-              <SlotStrip
-                x={22}
-                y={104}
-                slots={kSlots}
-                slotW={50}
-                slotH={36}
-                gap={4}
-                title="$K$ Cache $[t, d]$"
-              />
-
-              <SlotStrip
-                x={22}
-                y={172}
-                slots={vSlots}
-                slotW={50}
-                slotH={36}
-                gap={4}
-                title="$V$ Cache $[t, d]$"
-              />
-
-              <DataFlowArrow
-                points={[
-                  [236, 138],
-                  [272, 138],
-                ]}
-                tone="k"
-                active
-                flow
-                continuous
-                draw
-                dotToken={dotToken}
-              />
-
-              <HeatmapMatrix
-                x={276}
-                y={28}
-                values={s.matrixValues}
-                tone={isNoCache ? 'k' : 'q'}
-                selectedTone={isNoCache ? 'k' : 'q'}
-                cellW={46}
-                cellH={32}
-                gap={4}
-                min={0}
-                max={1}
-                format={fmtProb}
-                masks={s.matrixMasks}
-                maskText="--"
-                selected={selectedCells}
-                softSelected={softSelectedCells}
-                showSelected={true}
-                rowLabels={ROW_LABELS}
-                colLabels={COL_LABELS}
-                rowLabelW={40}
+              <StageBlock
                 title={
                   isNoCache
                     ? `无 Cache 全三角重算 (${triCells} 格)`
@@ -363,90 +261,91 @@ export default function KvCacheStepExplainer({
                       ? '注意力权重矩阵 (单行增量)'
                       : `注意力权重矩阵 (复用 $k_{1:${t - 1}}$)`
                 }
-                showLegend={false}
-                fontSize={11}
-              />
+                badge={isNoCache ? `重算 ${triCells} 格` : `仅算第 ${t} 行`}
+                tone={isNoCache ? 'k' : 'q'}
+              >
+                <MatrixGrid
+                  values={s.matrixValues}
+                  tone={isNoCache ? 'k' : 'q'}
+                  selectedTone={isNoCache ? 'k' : 'q'}
+                  masks={s.matrixMasks}
+                  maskText="--"
+                  selected={selectedCells}
+                  rowLabels={ROW_LABELS}
+                  colLabels={COL_LABELS}
+                  decimals={2}
+                  min={0}
+                  max={1}
+                  compact
+                />
+              </StageBlock>
+            </div>
 
-              <DataFlowArrow
-                points={[
-                  [518, 120],
-                  [548, 120],
-                ]}
-                tone={outTone}
-                active
-                flow
-                continuous
-                draw
-                dotToken={dotToken}
-              />
-
-              <DataFlowArrow
-                points={[
-                  [126, 226],
-                  [126, 246],
-                  [604, 246],
-                  [604, 94 + outH],
-                ]}
-                tone="v"
-                active={!isNoCache}
-                dashed={isNoCache}
-                flow
-                continuous
-                draw
-                dotToken={dotToken}
-              />
-
-              <TensorBlock
-                x={552}
-                y={94}
-                w={104}
-                h={outH}
-                tone={outTone}
-                name={outTitle}
-                shape={outShape}
-                labelMode="inside"
-                active
-              />
-
-              <ActiveFocusFrame
-                x={focusRect.x}
-                y={focusRect.y}
-                w={focusRect.w}
-                h={focusRect.h}
-                tone={focusRect.tone}
-                label={focusRect.label}
-                visible={true}
-              />
-
-              <MetricRow
-                x={18}
-                y={266}
-                w={644}
-                h={54}
-                metrics={[
-                  { label: '当前上下文', value: `$t = ${t}\\;(${t}/4)$`, tone: 'q' },
+            <StageBlock
+              title={'GQA 头分组共享映射（$n_q=8,\\; n_{kv}=2,\\; g=4$）'}
+              badge="共享 KV 减至 25%"
+              tone="q"
+            >
+              <SlotStrip
+                columns={2}
+                compact
+                items={[
                   {
-                    label: '本步核心计算',
-                    value: isNoCache ? `${t} KV / ${triCells} 格` : `1 KV / ${t} 点积`,
-                    tone: 'k',
-                  },
-                  {
-                    label: '累计 KV 投影',
-                    value: isNoCache ? `累计 ${triCells} 次` : `${t} vs 无Cache ${triCells}`,
+                    id: 'gqa-g0',
+                    label: 'KV 组 0 ($K^{(0)}, V^{(0)}$)',
+                    value: `${t} 槽共享`,
+                    sublabel: '服务查询头 $Q_0, Q_1, Q_2, Q_3$',
                     tone: isNoCache ? 'k' : 'v',
                     active: true,
                   },
                   {
-                    label: '免重算收益',
-                    value: isNoCache ? '无缓存 (重算全前缀)' : savedPct,
-                    tone: isNoCache ? 'neutral' : 'v',
+                    id: 'gqa-g1',
+                    label: 'KV 组 1 ($K^{(1)}, V^{(1)}$)',
+                    value: `${t} 槽共享`,
+                    sublabel: '服务查询头 $Q_4, Q_5, Q_6, Q_7$',
+                    tone: isNoCache ? 'k' : 'v',
+                    active: true,
                   },
                 ]}
               />
-            </Stage>
+            </StageBlock>
+
+            <StatStrip
+              items={[
+                {
+                  label: '当前上下文',
+                  value: t,
+                  prefix: 't = ',
+                  suffix: ' / 4',
+                  decimals: 0,
+                  tone: 'q',
+                },
+                {
+                  label: '本步核心计算',
+                  value: isNoCache ? triCells : t,
+                  suffix: isNoCache ? ' 格全三角' : ' 次点积 (1 KV)',
+                  decimals: 0,
+                  tone: 'k',
+                },
+                {
+                  label: '累计 KV 投影',
+                  value: isNoCache ? triCells : t,
+                  suffix: isNoCache ? ' 次 (无缓存)' : ` 次 (vs ${triCells})`,
+                  decimals: 0,
+                  tone: isNoCache ? 'k' : 'v',
+                },
+                {
+                  label: '免重算节省',
+                  value: isNoCache ? 0 : savedPct,
+                  suffix: '%',
+                  decimals: 1,
+                  tone: isNoCache ? 'neutral' : 'v',
+                },
+              ]}
+            />
           </>
         );
       }}
-    </BeatExplainer>
+    </StepExplainer>
   );
 }

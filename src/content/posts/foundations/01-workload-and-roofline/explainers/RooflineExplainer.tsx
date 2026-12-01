@@ -1,37 +1,26 @@
+import * as Plot from '@observablehq/plot';
 import { useMemo, useState } from 'react';
-import { Stage, type Step } from 'astro-wisp/explainers';
-import { motion } from 'motion/react';
-import { InteractiveExplainer, LabSegmented, LabSlider } from '@/explainers/kit';
-import LogRooflineChart from '@/explainers/kit/LogRooflineChart';
-import { MetricRow } from '@/explainers/kit/MetricRow';
-import SwimlaneTimeline, {
-  type TimelineLane,
-  type TimelineSyncEvent,
-} from '@/explainers/kit/SwimlaneTimeline';
+import { type Step } from 'astro-wisp/explainers';
 import {
-  RADIUS_SM,
-  STAGE_W,
+  LabExplainer,
+  PlotChart,
+  Segmented,
+  Slider,
+  StatStrip,
+  TimelineGantt,
   assertMaxHues,
-  resolveToneFill,
-  resolveToneStroke,
-  useDiagramMotion,
-} from '@/explainers/kit/motion';
+  toneStrokeVar,
+  type GanttLane,
+} from '@/explainers/kit';
 
 const BATCH_STOPS = [1, 4, 16, 64, 128, 256, 512] as const;
 
 const D_MODEL = 4096;
 const D_FF = 11008;
-const H800_BW = 3350; // GB/s (3.35 TB/s)
-const H800_PEAK = 990; // TFLOPS
-const NPU_BW = 1600; // GB/s (1.60 TB/s)
-const NPU_PEAK = 320; // TFLOPS
-
-const CHART_X = 16;
-const CHART_Y = 10;
-const CHART_W = 648;
-const CHART_H = 228;
-const X_RANGE: readonly [number, number] = [0.5, 1024];
-const Y_RANGE: readonly [number, number] = [1, 2048];
+const H800_BW = 3350;
+const H800_PEAK = 990;
+const NPU_BW = 1600;
+const NPU_PEAK = 320;
 
 export type CvScheduleMode = 'serial' | 'overlap';
 
@@ -53,11 +42,7 @@ function computeSwigluMetrics(batch: number): { ai: number; h800Perf: number; np
   return { ai, h800Perf, npuPerf };
 }
 
-function buildCvTimeline(cvMode: CvScheduleMode): {
-  lanes: TimelineLane[];
-  syncEvents: TimelineSyncEvent[];
-  totalTime: number;
-} {
+function buildCvTimeline(cvMode: CvScheduleMode): { lanes: GanttLane[]; totalTime: number } {
   if (cvMode === 'serial') {
     return {
       totalTime: 27,
@@ -68,23 +53,9 @@ function buildCvTimeline(cvMode: CvScheduleMode): {
           subtitle: 'GEMM 矩阵乘',
           blocks: [
             { start: 0, dur: 9, label: 'Tile0 GEMM', tone: 'activation' },
-            {
-              start: 9,
-              dur: 4.5,
-              label: '空等 Vector',
-              tone: 'neutral',
-              kind: 'bubble',
-              dashed: true,
-            },
+            { start: 9, dur: 4.5, label: '空等 Vector', kind: 'bubble' },
             { start: 13.5, dur: 9, label: 'Tile1 GEMM', tone: 'activation' },
-            {
-              start: 22.5,
-              dur: 4.5,
-              label: '空等 Vector',
-              tone: 'neutral',
-              kind: 'bubble',
-              dashed: true,
-            },
+            { start: 22.5, dur: 4.5, label: '空等 Vector', kind: 'bubble' },
           ],
         },
         {
@@ -92,38 +63,12 @@ function buildCvTimeline(cvMode: CvScheduleMode): {
           title: 'Vector Unit',
           subtitle: 'Norm / SiLU',
           blocks: [
-            {
-              start: 0,
-              dur: 9,
-              label: '空等 Cube',
-              tone: 'neutral',
-              kind: 'bubble',
-              dashed: true,
-            },
+            { start: 0, dur: 9, label: '空等 Cube', kind: 'bubble' },
             { start: 9, dur: 4.5, label: 'Tile0 Vec', tone: 'highlight' },
-            {
-              start: 13.5,
-              dur: 9,
-              label: '空等 Cube',
-              tone: 'neutral',
-              kind: 'bubble',
-              dashed: true,
-            },
+            { start: 13.5, dur: 9, label: '空等 Cube', kind: 'bubble' },
             { start: 22.5, dur: 4.5, label: 'Tile1 Vec', tone: 'highlight' },
           ],
         },
-      ],
-      syncEvents: [
-        {
-          fromLane: 0,
-          at: 9,
-          toLane: 1,
-          toAt: 9,
-          label: '串行等待',
-          tone: 'neutral',
-          dashed: true,
-        },
-        { fromLane: 1, at: 13.5, toLane: 0, toAt: 13.5, tone: 'neutral', dashed: true },
       ],
     };
   }
@@ -137,23 +82,7 @@ function buildCvTimeline(cvMode: CvScheduleMode): {
         subtitle: 'GEMM 连续打满',
         blocks: [
           { start: 0, dur: 9, label: 'Tile0 GEMM', tone: 'activation', active: true },
-          {
-            start: 9,
-            dur: 0.01,
-            label: '空等 Vector',
-            tone: 'neutral',
-            kind: 'bubble',
-            visible: false,
-          },
           { start: 9, dur: 9, label: 'Tile1 GEMM', tone: 'activation', active: true },
-          {
-            start: 18,
-            dur: 0.01,
-            label: '空等 Vector',
-            tone: 'neutral',
-            kind: 'bubble',
-            visible: false,
-          },
         ],
       },
       {
@@ -161,29 +90,10 @@ function buildCvTimeline(cvMode: CvScheduleMode): {
         title: 'Vector Unit',
         subtitle: '与下一块重叠',
         blocks: [
-          { start: 0, dur: 9, label: '空等 Cube', tone: 'neutral', dashed: true, visible: false },
           { start: 9, dur: 4.5, label: 'Tile0 Vec', tone: 'highlight', active: true },
-          {
-            start: 13.5,
-            dur: 4.5,
-            label: '空等 Cube',
-            tone: 'neutral',
-            kind: 'bubble',
-            dashed: true,
-          },
+          { start: 13.5, dur: 4.5, label: '空等 Cube', kind: 'bubble' },
           { start: 18, dur: 4.5, label: 'Tile1 Vec', tone: 'highlight', active: true },
         ],
-      },
-    ],
-    syncEvents: [
-      {
-        fromLane: 0,
-        at: 9,
-        toLane: 1,
-        toAt: 9,
-        label: 'CV 并行流水',
-        tone: 'activation',
-        active: true,
       },
     ],
   };
@@ -210,26 +120,22 @@ export function buildRooflineSteps(): Step<RooflineState>[] {
   return [
     {
       label: 'M=1 访存墙',
-      duration: 4600,
       state: buildStateFor(1, 'serial'),
       caption:
         '单请求 Decode ($M=1$) 算术强度 $I=1.0\\;\\text{FLOP/B}$，双平台受限于 HBM 带宽斜坡。',
     },
     {
       label: 'M=64 斜坡攀升',
-      duration: 4600,
       state: buildStateFor(64, 'serial'),
       caption: '批大小增至 $M=64$，权重被 64 个 token 摊分复用，$I=62.9\\;\\text{FLOP/B}$。',
     },
     {
       label: 'M=256 拐点分化',
-      duration: 4600,
       state: buildStateFor(256, 'serial'),
       caption: '$M=256$ 时 $I=238.7$ 落于 $200$ 与 $295.5$ 之间，昇腾 910B 率先触达算力平台。',
     },
     {
       label: 'M=512 算力封顶',
-      duration: 4600,
       state: buildStateFor(512, 'overlap'),
       caption:
         '$M=512$ 时双平台全部跨越拐点进入算力平台，启用异步 CV 流水将总跨度压至 $22.5\\;\\mu\\text{s}$。',
@@ -237,13 +143,14 @@ export function buildRooflineSteps(): Step<RooflineState>[] {
   ];
 }
 
+const AI_SAMPLE_GRID = [0.5, 1, 2, 4, 8, 16, 32, 64, 128, 200, 295.5, 512, 1024];
+
 export default function RooflineExplainer({
   title = '图 4：双硬件对数 Roofline 拐点、Decode/Prefill 状态迁移与 Cube/Vector 重叠',
 }: {
   title?: string;
 }) {
   assertMaxHues(['active', 'activation', 'highlight']);
-  const { stepTransition } = useDiagramMotion();
   const [batchIdx, setBatchIdx] = useState(0);
   const [cvMode, setCvMode] = useState<CvScheduleMode>('serial');
 
@@ -253,12 +160,7 @@ export default function RooflineExplainer({
 
   const h800Bound = ai < 295.5 ? '带宽斜坡' : '算力平台';
   const npuBound = ai < 200.0 ? '带宽斜坡' : '算力平台';
-  const regimeLabel =
-    ai < 200
-      ? `双侧带宽墙 ($M=${batch}$)`
-      : ai < 295.5
-        ? `拐点分化 ($M=${batch}$)`
-        : `双侧算力墙 ($M=${batch}$)`;
+  const regimeLabel = ai < 200 ? '双侧带宽墙' : ai < 295.5 ? '拐点分化区间' : '双侧算力墙';
 
   const formulaTex = `$M=${batch}:\\; I=${ai.toFixed(1)}\\;\\text{FLOP/B}\\;\\Longrightarrow\\;\\text{H800 }${h800Perf.toFixed(1)}\\text{ TF},\\;\\text{910B }${npuPerf.toFixed(1)}\\text{ TF}$`;
 
@@ -269,32 +171,10 @@ export default function RooflineExplainer({
         ? `当前并发 $M=${batch}$，算术强度 $I=${ai.toFixed(2)}\\;\\text{FLOP/B}$ 落入 $200.0$ 与 $295.5$ 两道拐点之间：昇腾 910B 剖面率先跨过 $I^*=200$ 封顶 $320\\;\\text{TF}$，H800 仍在带宽斜坡运行于 ${h800Perf.toFixed(1)}\\;\\text{TF}$。`
         : `当前并发 $M=${batch}$，算术强度 $I=${ai.toFixed(2)}\\;\\text{FLOP/B}$ 超过双平台拐点，H800（$990\\;\\text{TF}$）与昇腾 910B 剖面（$320\\;\\text{TF}$）均稳定进入水平算力平台；${cvMode === 'overlap' ? '异步 CV 双流水把 Vector 归约掩盖在下一块 Cube GEMM 后，重叠区提速 $1.50\\times$。' : '建议切换到流水重叠观察 Cube 与 Vector 如何并行消除气泡。'}`;
 
-  // 与 LogRooflineChart 完全一致的对数坐标映射，驱动工作点平滑滑行
-  const plotLeft = CHART_X + 46;
-  const plotTop = CHART_Y + 14;
-  const plotW = CHART_W - 62;
-  const plotH = CHART_H - 50;
-  const lx0 = Math.log10(X_RANGE[0]);
-  const lx1 = Math.log10(X_RANGE[1]);
-  const ly0 = Math.log10(Y_RANGE[0]);
-  const ly1 = Math.log10(Y_RANGE[1]);
-  const toPx = (v: number) =>
-    plotLeft + ((Math.log10(Math.max(X_RANGE[0], v)) - lx0) / (lx1 - lx0)) * plotW;
-  const toPy = (v: number) =>
-    plotTop +
-    plotH -
-    ((Math.log10(Math.max(Y_RANGE[0], Math.min(Y_RANGE[1], v))) - ly0) / (ly1 - ly0)) * plotH;
-
-  const curX = toPx(ai);
-  const h800Y = toPy(h800Perf);
-  const npuY = toPy(npuPerf);
-  const labelRightSide = curX < plotLeft + plotW - 130;
-
   return (
-    <InteractiveExplainer
+    <LabExplainer
       title={title}
       label="对数 Roofline 曲线与 CV 流水重叠交互"
-      stageMinHeight={520}
       formula={formulaTex}
       caption={caption}
       onReset={() => {
@@ -303,7 +183,7 @@ export default function RooflineExplainer({
       }}
       controls={
         <>
-          <LabSlider
+          <Slider
             label="并发规模 M"
             min={0}
             max={BATCH_STOPS.length - 1}
@@ -312,7 +192,7 @@ export default function RooflineExplainer({
             valueText={`M = ${batch}`}
             onChange={setBatchIdx}
           />
-          <LabSegmented
+          <Segmented
             ariaLabel="昇腾 Cube/Vector 调度模式"
             value={cvMode}
             onChange={setCvMode}
@@ -324,173 +204,150 @@ export default function RooflineExplainer({
         </>
       }
     >
-      <Stage width={STAGE_W} height={466} label="H800 与昇腾 910B 剖面对数 Roofline 及 CV 重叠">
-        <LogRooflineChart
-          x={CHART_X}
-          y={CHART_Y}
-          w={CHART_W}
-          h={CHART_H}
-          xRange={X_RANGE}
-          yRange={Y_RANGE}
-          xTicks={[1, 4, 16, 64, 256, 1024]}
-          yTicks={[1, 4, 16, 64, 256, 1024]}
-          xAxisLabel={'算术强度 $I$ ($\\text{FLOP/Byte}$, 对数刻度)'}
-          yAxisLabel="TFLOPS"
-          drawCeilings={false}
-          showRidges={true}
-          showActivePoints={true}
-          ceilings={[
+      <PlotChart
+        height={240}
+        ariaLabel="H800 与昇腾 910B 剖面对数 Roofline 曲线"
+        deps={[ai, h800Perf, npuPerf]}
+        build={() => {
+          const h800Curve = AI_SAMPLE_GRID.map((x) => ({
+            ai: x,
+            perf: Math.min(H800_PEAK, (x * H800_BW) / 1000),
+          }));
+          const npuCurve = AI_SAMPLE_GRID.map((x) => ({
+            ai: x,
+            perf: Math.min(NPU_PEAK, (x * NPU_BW) / 1000),
+          }));
+          const activePts = [
             {
-              bw: H800_BW,
-              peak: H800_PEAK,
-              label: 'NVIDIA H800 (990 TF, 3.35 TB/s)',
-              tone: 'active',
+              ai,
+              perf: h800Perf,
+              label: `H800 ${h800Perf.toFixed(1)} TF`,
+              tone: 'active' as const,
             },
             {
-              bw: NPU_BW,
-              peak: NPU_PEAK,
-              label: '昇腾 910B 剖面 (320 TF, 1.60 TB/s)',
-              tone: 'activation',
-              dashed: true,
+              ai,
+              perf: npuPerf,
+              label: `910B ${npuPerf.toFixed(1)} TF`,
+              tone: 'activation' as const,
             },
-          ]}
-          ridgeMarkers={[
-            { ai: 200, label: '昇腾 $I^*=200$', tone: 'activation', side: 'left' },
-            { ai: 295.5, label: 'H800 $I^*=295.5$', tone: 'active', side: 'right' },
-          ]}
-          points={[]}
-        />
-
-        {/* 当前 AI 垂线与双硬件平滑滑行工作点 */}
-        <motion.line
-          initial={false}
-          animate={{ x1: curX, x2: curX }}
-          transition={stepTransition}
-          y1={plotTop + 4}
-          y2={plotTop + plotH}
-          stroke="var(--wisp-sem-highlight)"
-          strokeWidth={1.25}
-          strokeDasharray="3 3"
-          strokeOpacity={0.75}
-        />
-
-        <motion.g initial={false} animate={{ x: curX, y: h800Y }} transition={stepTransition}>
-          <circle
-            cx={0}
-            cy={0}
-            r={6}
-            fill={resolveToneFill('active')}
-            stroke={resolveToneStroke('active')}
-            strokeWidth={2}
-          />
-          <rect
-            x={labelRightSide ? 10 : -118}
-            y={-10}
-            width={108}
-            height={18}
-            rx={RADIUS_SM}
-            fill="var(--wisp-bg)"
-            fillOpacity={0.94}
-            stroke={resolveToneStroke('active')}
-            strokeWidth={1}
-          />
-          <text
-            x={labelRightSide ? 16 : -112}
-            y={-1}
-            dominantBaseline="central"
-            style={{
-              fill: resolveToneStroke('active'),
-              fontFamily: 'var(--wisp-font-mono)',
-              fontSize: 10.5,
-              fontWeight: 600,
-              fontVariantNumeric: 'tabular-nums',
-            }}
-          >
-            {`H800 ${h800Perf.toFixed(1)} TF`}
-          </text>
-        </motion.g>
-
-        <motion.g initial={false} animate={{ x: curX, y: npuY }} transition={stepTransition}>
-          <circle
-            cx={0}
-            cy={0}
-            r={6}
-            fill={resolveToneFill('activation')}
-            stroke={resolveToneStroke('activation')}
-            strokeWidth={2}
-          />
-          <rect
-            x={labelRightSide ? 10 : -118}
-            y={Math.abs(h800Y - npuY) < 22 ? 10 : -9}
-            width={108}
-            height={18}
-            rx={RADIUS_SM}
-            fill="var(--wisp-bg)"
-            fillOpacity={0.94}
-            stroke={resolveToneStroke('activation')}
-            strokeWidth={1}
-          />
-          <text
-            x={labelRightSide ? 16 : -112}
-            y={Math.abs(h800Y - npuY) < 22 ? 19 : 0}
-            dominantBaseline="central"
-            style={{
-              fill: resolveToneStroke('activation'),
-              fontFamily: 'var(--wisp-font-mono)',
-              fontSize: 10.5,
-              fontWeight: 600,
-              fontVariantNumeric: 'tabular-nums',
-            }}
-          >
-            {`910B ${npuPerf.toFixed(1)} TF`}
-          </text>
-        </motion.g>
-
-        <SwimlaneTimeline
-          x={16}
-          y={256}
-          w={648}
-          totalTime={27}
-          unit="μs"
-          ticks={[0, 9, 13.5, 18, 22.5, 27]}
-          playhead={timeline.totalTime}
-          title={
-            cvMode === 'overlap'
-              ? '昇腾 Cube + Vector 异步 CV 重叠流水线（重叠区提速 $1.50\\times$，跨度 $22.5\\;\\mu\\text{s}$）'
-              : '昇腾 Cube + Vector 串行等待基线（两块分块共 $27.0\\;\\mu\\text{s}$）'
-          }
-          gutterW={124}
-          laneH={30}
-          laneGap={14}
-          lanes={timeline.lanes}
-          syncEvents={timeline.syncEvents}
-        />
-
-        <MetricRow
-          x={16}
-          y={404}
-          w={648}
-          h={44}
-          metrics={[
-            { label: '当前工况', value: regimeLabel, tone: 'highlight', active: true },
-            {
-              label: '算术强度 $I$',
-              value: `$${ai.toFixed(2)}\\;\\text{FLOP/B}$`,
-              tone: 'neutral',
+          ];
+          return {
+            marginTop: 22,
+            marginRight: 28,
+            marginBottom: 38,
+            marginLeft: 54,
+            x: {
+              type: 'log',
+              domain: [0.5, 1024],
+              ticks: [1, 4, 16, 64, 256, 1024],
+              tickFormat: (d: number) => String(d),
+              label: '算术强度 I (FLOP/Byte, 对数刻度)',
+              grid: true,
             },
-            {
-              label: `H800 (${h800Bound})`,
-              value: `$${h800Perf.toFixed(1)}\\;\\text{TF}$ ($${((h800Perf / H800_PEAK) * 100).toFixed(1)}\\%$)`,
-              tone: 'active',
+            y: {
+              type: 'log',
+              domain: [1, 2048],
+              ticks: [1, 4, 16, 64, 256, 1024],
+              tickFormat: (d: number) => String(d),
+              label: '吞吐 (TFLOPS)',
+              grid: true,
             },
-            {
-              label: `910B (${npuBound})`,
-              value: `$${npuPerf.toFixed(1)}\\;\\text{TF}$ (${cvMode === 'overlap' ? 'CV $1.50\\times$' : '串行'})`,
-              tone: 'activation',
-            },
-          ]}
-        />
-      </Stage>
-    </InteractiveExplainer>
+            marks: [
+              Plot.ruleX([200], {
+                stroke: toneStrokeVar('activation'),
+                strokeDasharray: '3,3',
+                strokeOpacity: 0.6,
+              }),
+              Plot.ruleX([295.5], {
+                stroke: toneStrokeVar('active'),
+                strokeDasharray: '3,3',
+                strokeOpacity: 0.6,
+              }),
+              Plot.ruleX([ai], {
+                stroke: toneStrokeVar('highlight'),
+                strokeWidth: 1.5,
+                strokeDasharray: '4,2',
+              }),
+              Plot.line(h800Curve, {
+                x: 'ai',
+                y: 'perf',
+                stroke: toneStrokeVar('active'),
+                strokeWidth: 2,
+              }),
+              Plot.line(npuCurve, {
+                x: 'ai',
+                y: 'perf',
+                stroke: toneStrokeVar('activation'),
+                strokeWidth: 2,
+                strokeDasharray: '5,3',
+              }),
+              Plot.dot(activePts, {
+                x: 'ai',
+                y: 'perf',
+                r: 5,
+                fill: 'var(--wisp-bg)',
+                stroke: (d: (typeof activePts)[number]) => toneStrokeVar(d.tone),
+                strokeWidth: 2.5,
+              }),
+              Plot.text([activePts[0]], {
+                x: 'ai',
+                y: 'perf',
+                text: 'label',
+                dx: ai < 200 ? 10 : -10,
+                dy: -12,
+                textAnchor: ai < 200 ? 'start' : 'end',
+                fill: toneStrokeVar('active'),
+                fontWeight: 600,
+              }),
+              Plot.text([activePts[1]], {
+                x: 'ai',
+                y: 'perf',
+                text: 'label',
+                dx: ai < 200 ? 10 : -10,
+                dy: 14,
+                textAnchor: ai < 200 ? 'start' : 'end',
+                fill: toneStrokeVar('activation'),
+                fontWeight: 600,
+              }),
+            ],
+          };
+        }}
+      />
+
+      <TimelineGantt
+        title={
+          cvMode === 'overlap'
+            ? '昇腾 Cube + Vector 异步 CV 重叠流水线（重叠区提速 $1.50\\times$，跨度 $22.5\\;\\mu\\text{s}$）'
+            : '昇腾 Cube + Vector 串行等待基线（两块分块共 $27.0\\;\\mu\\text{s}$）'
+        }
+        lanes={timeline.lanes}
+        totalTime={27}
+        unit="μs"
+        ticks={[0, 9, 13.5, 18, 22.5, 27]}
+        markerAt={timeline.totalTime}
+        markerLabel={`跨度 ${timeline.totalTime} μs`}
+      />
+
+      <StatStrip
+        items={[
+          { label: '当前工况', value: regimeLabel, tone: 'highlight' },
+          { label: '算术强度 $I$', value: ai, suffix: ' FLOP/B', decimals: 2, tone: 'neutral' },
+          {
+            label: `H800 (${h800Bound})`,
+            value: h800Perf,
+            suffix: ' TF',
+            decimals: 1,
+            tone: 'active',
+          },
+          {
+            label: `910B (${npuBound})`,
+            value: npuPerf,
+            suffix: ' TF',
+            decimals: 1,
+            tone: 'activation',
+          },
+        ]}
+      />
+    </LabExplainer>
   );
 }

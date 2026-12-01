@@ -1,12 +1,16 @@
 import { useMemo } from 'react';
-import { Stage, type Step } from 'astro-wisp/explainers';
-import { BeatExplainer } from '@/explainers/kit';
-import ActiveFocusFrame from '@/explainers/kit/ActiveFocusFrame';
-import DataFlowArrow from '@/explainers/kit/DataFlowArrow';
-import HeatmapMatrix from '@/explainers/kit/HeatmapMatrix';
-import { MetricRow, SectionBox } from '@/explainers/kit/MetricRow';
-import TensorBlock from '@/explainers/kit/TensorBlock';
-import { STAGE_W, assertMaxHues, type AnyTone } from '@/explainers/kit/motion';
+import { type Step } from 'astro-wisp/explainers';
+import { motion } from 'motion/react';
+import {
+  MatrixGrid,
+  SlotStrip,
+  StageBlock,
+  StatStrip,
+  StepExplainer,
+  SPRING,
+  assertMaxHues,
+  type AnyTone,
+} from '@/explainers/kit';
 
 export interface OnlineSoftmaxState {
   stepIndex: number;
@@ -26,7 +30,8 @@ export interface OnlineSoftmaxState {
   accTone: AnyTone;
   accValues: (number | null)[][];
   accSelected: ReadonlySet<string>;
-  focusFrame: { x: number; y: number; w: number; h: number; label: string; tone: AnyTone };
+  focusTarget: 'tile' | 'stats' | 'acc';
+  focusLabel: string;
   phaseText: string;
   peakSramText: string;
   rescaleText: string;
@@ -76,12 +81,6 @@ const O_FINAL: (number | null)[][] = [
   [0.833, 0.653],
 ];
 
-function fmtVal(v: number): string {
-  if (Math.abs(v) >= 10) return v.toFixed(1);
-  if (Number.isInteger(v)) return v.toFixed(1);
-  return v.toFixed(3);
-}
-
 const ALL_2X2 = new Set(['0,0', '0,1', '1,0', '1,1']);
 const ROW0_2X2 = new Set(['0,0', '0,1']);
 const STAT_M_ALPHA = new Set(['0,0', '0,1', '1,0', '1,1']);
@@ -95,7 +94,6 @@ export function buildOnlineSoftmaxSteps(): Step<OnlineSoftmaxState>[] {
   return [
     {
       label: '载入 Tile 1 与统计',
-      duration: 4600,
       state: {
         stepIndex: 0,
         formulaTex:
@@ -115,7 +113,8 @@ export function buildOnlineSoftmaxSteps(): Step<OnlineSoftmaxState>[] {
         accTone: 'v',
         accValues: O_T1,
         accSelected: ALL_2X2,
-        focusFrame: { x: 26, y: 176, w: 152, h: 136, label: 'Tile 1 入片上', tone: 'q' },
+        focusTarget: 'tile',
+        focusLabel: 'Tile 1 入片上',
         phaseText: '1/4 Tile 1 统计累加',
         peakSramText: '$2\\times 2$ 分块驻留',
         rescaleText: '$m^{(1)}=[3.0, 4.0]$',
@@ -126,7 +125,6 @@ export function buildOnlineSoftmaxSteps(): Step<OnlineSoftmaxState>[] {
     },
     {
       label: '换入 Tile 2 更新最大值',
-      duration: 4600,
       state: {
         stepIndex: 1,
         formulaTex:
@@ -146,14 +144,8 @@ export function buildOnlineSoftmaxSteps(): Step<OnlineSoftmaxState>[] {
         accTone: 'neutral',
         accValues: O_T1,
         accSelected: new Set(),
-        focusFrame: {
-          x: 213,
-          y: 176,
-          w: 208,
-          h: 136,
-          label: '$\\alpha = e^{m^{(1)}-m^{(2)}}$',
-          tone: 'k',
-        },
+        focusTarget: 'stats',
+        focusLabel: '$\\alpha = e^{m^{(1)}-m^{(2)}}$',
         phaseText: '2/4 换入 Tile 2',
         peakSramText: '原地覆盖 Tile 缓冲',
         rescaleText: '$\\alpha=[0.135, 1.0]$',
@@ -164,7 +156,6 @@ export function buildOnlineSoftmaxSteps(): Step<OnlineSoftmaxState>[] {
     },
     {
       label: '重缩放 α 就地累加',
-      duration: 4600,
       state: {
         stepIndex: 2,
         formulaTex:
@@ -184,7 +175,8 @@ export function buildOnlineSoftmaxSteps(): Step<OnlineSoftmaxState>[] {
         accTone: 'v',
         accValues: O_T2,
         accSelected: ALL_2X2,
-        focusFrame: { x: 451, y: 176, w: 164, h: 136, label: '就地覆盖 $\\tilde{O}$', tone: 'v' },
+        focusTarget: 'acc',
+        focusLabel: '就地覆盖 $\\tilde{O}$',
         phaseText: '3/4 就地重缩放',
         peakSramText: '无额外 $\\tilde{O}$ 副本',
         rescaleText: '$l=[1.203, 1.320]$',
@@ -195,7 +187,6 @@ export function buildOnlineSoftmaxSteps(): Step<OnlineSoftmaxState>[] {
     },
     {
       label: '尾声归一写回 HBM',
-      duration: 4600,
       state: {
         stepIndex: 3,
         formulaTex:
@@ -215,7 +206,8 @@ export function buildOnlineSoftmaxSteps(): Step<OnlineSoftmaxState>[] {
         accTone: 'v',
         accValues: O_FINAL,
         accSelected: ALL_2X2,
-        focusFrame: { x: 554, y: 44, w: 102, h: 58, label: '1 次写回 HBM', tone: 'v' },
+        focusTarget: 'acc',
+        focusLabel: '1 次写回 HBM',
         phaseText: '4/4 尾声归一化',
         peakSramText: 'HBM 读写 $O(Nd)$',
         rescaleText: '$O = \\tilde{O} / l$',
@@ -235,254 +227,192 @@ export default function OnlineSoftmaxExplainer({
   const steps = useMemo(() => buildOnlineSoftmaxSteps(), []);
 
   return (
-    <BeatExplainer
+    <StepExplainer
       title={title}
       label="Online Softmax 片上就地重缩放交互推演"
       steps={steps}
-      stageMinHeight={508}
       getFormula={(step) => step.state.formulaTex}
     >
-      {(step, { dotToken }) => {
+      {(step) => {
         const s = step.state;
         const isTile1 = s.stepIndex === 0;
         const isTile2 = s.stepIndex === 1 || s.stepIndex === 2;
         const isFinal = s.stepIndex === 3;
 
+        const sramPanels = [
+          {
+            id: 'tile' as const,
+            tone: s.tileTone,
+            content: (
+              <MatrixGrid
+                title={s.tileTitle}
+                values={s.tileValues}
+                tone={s.tileTone}
+                selectedTone={s.tileTone}
+                selected={s.tileSelected}
+                dimmed={isFinal}
+                rowLabels={ROW_LABELS}
+                colLabels={s.tileColLabels}
+                decimals={s.stepIndex === 2 ? 3 : 1}
+                min={0}
+                max={5}
+                compact
+              />
+            ),
+          },
+          {
+            id: 'stats' as const,
+            tone: s.statsTone,
+            content: (
+              <MatrixGrid
+                title={'在位状态 $(m, \\alpha, l)$'}
+                values={s.statsValues}
+                tone={s.statsTone}
+                selectedTone="k"
+                selected={s.statsSelected}
+                rowLabels={ROW_LABELS}
+                colLabels={STAT_COLS}
+                decimals={3}
+                min={0}
+                max={5}
+                compact
+              />
+            ),
+          },
+          {
+            id: 'acc' as const,
+            tone: s.accTone,
+            content: (
+              <MatrixGrid
+                title={s.accTitle}
+                values={s.accValues}
+                tone={s.accTone}
+                selectedTone="v"
+                selected={s.accSelected}
+                rowLabels={ROW_LABELS}
+                colLabels={OUT_COLS}
+                decimals={3}
+                min={0}
+                max={2.2}
+                compact
+              />
+            ),
+          },
+        ];
+
         return (
-          <Stage width={STAGE_W} height={412} label="Online Softmax 片上单一累加器就地重缩放流程">
-            <SectionBox
-              x={16}
-              y={10}
-              w={648}
-              h={106}
+          <>
+            <StageBlock
               title="HBM 全局显存 (分块按需流式读取，不写回 $[N, N]$ 矩阵)"
-              tone="neutral"
-            />
+              badge={isFinal ? '仅 1 次写回 O' : isTile1 ? '流式读取 Tile 1' : '流式读取 Tile 2'}
+              tone={isFinal ? 'v' : 'neutral'}
+            >
+              <SlotStrip
+                columns={6}
+                compact
+                items={[
+                  {
+                    id: 'q',
+                    label: '$Q_{0:2}$',
+                    value: '$[2, d]$',
+                    sublabel: '常驻片上',
+                    tone: 'q',
+                    active: true,
+                  },
+                  {
+                    id: 'k0',
+                    label: '$K_{0:2}$',
+                    value: 'Tile 1',
+                    tone: s.k0Tone,
+                    active: isTile1,
+                    dimmed: !isTile1,
+                  },
+                  {
+                    id: 'v0',
+                    label: '$V_{0:2}$',
+                    value: 'Tile 1',
+                    tone: s.k0Tone,
+                    active: isTile1,
+                    dimmed: !isTile1,
+                  },
+                  {
+                    id: 'k1',
+                    label: '$K_{2:4}$',
+                    value: 'Tile 2',
+                    tone: s.k1Tone,
+                    active: isTile2,
+                    dimmed: !isTile2,
+                    dashed: isTile1,
+                  },
+                  {
+                    id: 'v1',
+                    label: '$V_{2:4}$',
+                    value: 'Tile 2',
+                    tone: s.k1Tone,
+                    active: isTile2,
+                    dimmed: !isTile2,
+                    dashed: isTile1,
+                  },
+                  {
+                    id: 'out',
+                    label: '$O_{0:2}$',
+                    value: '最终输出',
+                    tone: s.outHbmTone,
+                    active: isFinal,
+                    dashed: !isFinal,
+                  },
+                ]}
+              />
+            </StageBlock>
 
-            <TensorBlock
-              x={28}
-              y={56}
-              w={88}
-              h={36}
-              tone="q"
-              texName="Q_{0:2}"
-              texWidth={56}
-              shape="$[2, d]$"
-              active
-            />
-            <TensorBlock
-              x={132}
-              y={56}
-              w={88}
-              h={36}
-              tone={s.k0Tone}
-              texName="K_{0:2}"
-              texWidth={56}
-              shape="Tile 1"
-              active={isTile1}
-              muted={!isTile1}
-            />
-            <TensorBlock
-              x={228}
-              y={56}
-              w={88}
-              h={36}
-              tone={s.k0Tone}
-              texName="V_{0:2}"
-              texWidth={56}
-              shape="Tile 1"
-              active={isTile1}
-              muted={!isTile1}
-            />
-            <TensorBlock
-              x={336}
-              y={56}
-              w={88}
-              h={36}
-              tone={s.k1Tone}
-              texName="K_{2:4}"
-              texWidth={56}
-              shape="Tile 2"
-              active={isTile2}
-              muted={!isTile2}
-              dashed={isTile1}
-            />
-            <TensorBlock
-              x={432}
-              y={56}
-              w={88}
-              h={36}
-              tone={s.k1Tone}
-              texName="V_{2:4}"
-              texWidth={56}
-              shape="Tile 2"
-              active={isTile2}
-              muted={!isTile2}
-              dashed={isTile1}
-            />
-            <TensorBlock
-              x={562}
-              y={54}
-              w={86}
-              h={40}
-              tone={s.outHbmTone}
-              name="$O_{0:2}$"
-              shape="最终输出"
-              labelMode="inside"
-              active={isFinal}
-              dashed={!isFinal}
-            />
-
-            <SectionBox x={16} y={140} w={648} h={190} title="片上 SRAM / UB" tone="v" />
-
-            <DataFlowArrow
-              points={[
-                [isTile1 ? 176 : 380, 96],
-                [isTile1 ? 176 : 380, 122],
-                [164, 122],
-                [164, 174],
-              ]}
-              tone="k"
-              active={!isFinal}
-              muted={isFinal}
-              flow={!isFinal}
-              continuous
-              draw={!isFinal}
-              dotToken={!isFinal ? dotToken : 0}
-            />
-
-            <DataFlowArrow
-              points={[
-                [605, 174],
-                [605, 104],
-              ]}
+            <StageBlock
+              title="片上 SRAM / UB（单一累加器就地重缩放）"
+              badge={s.focusLabel}
               tone="v"
-              active={isFinal}
-              dashed={!isFinal}
-              flow={isFinal}
-              continuous
-              draw={isFinal}
-              dotToken={isFinal ? dotToken : 0}
-            />
+            >
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(12rem, 1fr))',
+                  gap: '0.625rem',
+                }}
+              >
+                {sramPanels.map((panel) => {
+                  const focused = s.focusTarget === panel.id;
+                  return (
+                    <div
+                      key={panel.id}
+                      className="wisp-slot"
+                      data-tone={panel.tone}
+                      data-active={focused ? 'true' : undefined}
+                      style={{ padding: '0.5rem', alignItems: 'stretch', textAlign: 'start' }}
+                    >
+                      {focused && (
+                        <motion.span
+                          layoutId="online-softmax-sram-focus"
+                          className="wisp-slot__focus"
+                          transition={SPRING}
+                          aria-hidden="true"
+                        />
+                      )}
+                      {panel.content}
+                    </div>
+                  );
+                })}
+              </div>
+            </StageBlock>
 
-            <HeatmapMatrix
-              x={32}
-              y={188}
-              values={s.tileValues}
-              tone={s.tileTone}
-              selectedTone={s.tileTone}
-              cellW={54}
-              cellH={34}
-              gap={4}
-              min={0}
-              max={5}
-              format={fmtVal}
-              selected={s.tileSelected}
-              showSelected={true}
-              dimmed={isFinal}
-              rowLabels={ROW_LABELS}
-              colLabels={s.tileColLabels}
-              rowLabelW={28}
-              title={s.tileTitle}
-              showLegend={false}
-              fontSize={11}
-            />
-
-            <DataFlowArrow
-              points={[
-                [182, 262],
-                [210, 262],
-              ]}
-              tone="k"
-              active={s.stepIndex <= 2}
-              flow={s.stepIndex <= 1}
-              continuous
-              draw={s.stepIndex <= 1}
-              dotToken={s.stepIndex <= 1 ? dotToken : 0}
-            />
-
-            <HeatmapMatrix
-              x={218}
-              y={188}
-              values={s.statsValues}
-              tone={s.statsTone}
-              selectedTone="k"
-              cellW={54}
-              cellH={34}
-              gap={4}
-              min={0}
-              max={5}
-              format={fmtVal}
-              selected={s.statsSelected}
-              showSelected={true}
-              rowLabels={ROW_LABELS}
-              colLabels={STAT_COLS}
-              rowLabelW={28}
-              title={'在位状态 $(m, \\alpha, l)$'}
-              showLegend={false}
-              fontSize={11}
-            />
-
-            <DataFlowArrow
-              points={[
-                [425, 262],
-                [448, 262],
-              ]}
-              tone="v"
-              active={s.stepIndex === 0 || s.stepIndex >= 2}
-              flow={s.stepIndex === 0 || s.stepIndex >= 2}
-              continuous
-              draw={s.stepIndex === 0 || s.stepIndex >= 2}
-              dotToken={s.stepIndex === 0 || s.stepIndex >= 2 ? dotToken : 0}
-            />
-
-            <HeatmapMatrix
-              x={456}
-              y={188}
-              values={s.accValues}
-              tone={s.accTone}
-              selectedTone="v"
-              cellW={60}
-              cellH={34}
-              gap={4}
-              min={0}
-              max={2.2}
-              format={fmtVal}
-              selected={s.accSelected}
-              showSelected={true}
-              rowLabels={ROW_LABELS}
-              colLabels={OUT_COLS}
-              rowLabelW={28}
-              title={s.accTitle}
-              showLegend={false}
-              fontSize={11}
-            />
-
-            <ActiveFocusFrame
-              x={s.focusFrame.x}
-              y={s.focusFrame.y}
-              w={s.focusFrame.w}
-              h={s.focusFrame.h}
-              tone={s.focusFrame.tone}
-              label={s.focusFrame.label}
-              visible={true}
-            />
-
-            <MetricRow
-              x={16}
-              y={342}
-              w={648}
-              h={54}
-              metrics={[
+            <StatStrip
+              items={[
                 { label: '执行阶段', value: s.phaseText, tone: 'q' },
-                { label: '片上内存模型', value: s.peakSramText, tone: 'v', active: true },
+                { label: '片上内存模型', value: s.peakSramText, tone: 'v' },
                 { label: '重缩放系数/状态', value: s.rescaleText, tone: 'k' },
                 { label: '与全量对齐误差', value: s.accuracyText, tone: 'v' },
               ]}
             />
-          </Stage>
+          </>
         );
       }}
-    </BeatExplainer>
+    </StepExplainer>
   );
 }

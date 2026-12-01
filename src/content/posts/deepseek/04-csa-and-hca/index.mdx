@@ -1,6 +1,6 @@
 ---
 title: '04 序列压缩注意力（上）：V4 CSA 与 HCA'
-description: 'DSA 省下主注意力算力却仍保留全长 KV 缓存；本文拆解 DeepSeek-V4 的 CSA 重叠折叠、HCA 128 倍压缩与输出逆 RoPE，并对照 GPU 与昇腾实现。'
+description: 'DSA 省下主注意力算力却仍保留全长 KV 缓存；本文按数据流逐算子拆解 DeepSeek-V4 CSA 与 HCA 的重叠压缩、Partial RoPE、Shared K=V MQA 与输出逆旋转。'
 series: { id: deepseek, order: 5 }
 pubDate: 2026-11-07
 tags: [DeepSeek, Sparse Attention, CSA, MLA, KV Cache, vLLM, Ascend]
@@ -18,23 +18,21 @@ import paperFig6KvCache from './images/paper-fig6-kv-cache.svg';
 
 既然 MLA 已经把单条潜向量的宽度压缩到极限，继续打破长文本显存墙的下一步就是直接压缩**序列长度 $L$**。
 
-DeepSeek-V4 交错部署两类互补的序列压缩层。第一类是 **CSA（Compressed Sparse Attention，门控序列压缩稀疏注意力）**，第二类是 **HCA（Heavily Compressed Attention，重度压缩注意力）**。配合 584 B 混合精度缓存，DeepSeek-V4-Flash 在 1M 上下文下的 KV 占用降至 V3.2 的 7%，单 token 推理计算量降至 10%[^dsv4-paper]。
+DeepSeek-V4 交错部署两类互补的序列压缩层。第一类是 **CSA（Compressed Sparse Attention，压缩稀疏注意力）**，第二类是 **HCA（Heavily Compressed Attention，重度压缩注意力）**。配合 584 B 混合精度缓存，DeepSeek-V4-Flash 在 1M 上下文下的 KV 占用降至 V3.2 的 7%，单 token 推理计算量降至 10%[^dsv4-paper]。
 
-全篇符号沿用[01 MLA 多头潜在注意力](../01-mla/)记法并扩展至 V4 序列压缩维度：
+下文统一使用列向量，整体缓存矩阵按行堆叠，并全部采用 0-based 位置索引 $t \in \{0, 1, \dots, L-1\}$，核心符号约定如下：
 
-| 符号                               | 含义                                             | 典型维度 / 取值域                                                        |
-| :--------------------------------- | :----------------------------------------------- | :----------------------------------------------------------------------- |
-| $h_t,\; H$                         | 单步输入隐状态与序列隐状态矩阵                   | $h_t \in \mathbb{R}^d,\; H \in \mathbb{R}^{n \times d}$                  |
-| $c_j^{KV},\; c,\; d_h^R$           | V3 历史潜向量、V4 单头压缩潜在维度与末尾 RoPE 维 | $c_j^{KV} \in \mathbb{R}^{d_c},\; c=512,\; d_h^R=64$                     |
-| $m,\; m'$                          | CSA 重叠折叠净步长、HCA 非重叠重度压缩步长       | CSA 取 $m=4$（窗宽 $2m=8$），HCA 取 $m'=128$                             |
-| $n_{\text{win}}$                   | 局部滑动窗口注意力（SWA）窗口长度                | $n_{\text{win}}=128$，保留逐 token 近邻精度                              |
-| $C_j^a,\; C_j^b,\; Z_j^a,\; Z_j^b$ | CSA 前后半窗内容投影与门控打分向量               | 均属于 $\mathbb{R}^c$，对应投影 $W^{a/b KV}$ 与 $W^{a/b Z}$              |
-| $B^a,\; B^b,\; S_j^a,\; S_j^b$     | 块内可学习位置偏置与逐通道 Softmax 折叠权重      | $B^a,B^b \in \mathbb{R}^{m\times c},\; S_j^{a/b} \in (0,1)^c$            |
-| $C_i^{\text{Comp}}$                | 第 $i$ 块闭合折叠潜向量（兼作 Key 与 Value）     | $\mathbb{R}^c$（前 448 维 NoPE + 末 64 维 RoPE，584 B）                  |
-| $n_h^I,\; c^I,\; k$                | Lightning Indexer 头数、单头维与 Top-$k$ 预算    | $n_h^I=64,\; c^I=128$；Flash 取 512，Pro 取 1024                         |
-| $R_{k_{\text{pos}}(j)},\; R_{-t}$  | 历史块绝对 RoPE 旋转与输出端当前查询逆向旋转     | 仅作用末 64 维，$R_{-t} R_{k_{\text{pos}}(j)} = R_{k_{\text{pos}}(j)-t}$ |
+| 符号                                                                 | 含义                                                  | 典型维度 / 取值域                                                       |
+| :------------------------------------------------------------------- | :---------------------------------------------------- | :---------------------------------------------------------------------- |
+| $L,\; D,\; n_h$                                                      | 序列长度、模型隐藏维度、主注意力查询头数              | V4 生产 $d_c=512,\; d_r=64$                                             |
+| $m,\; m',\; W$                                                       | CSA 压缩步长、HCA 非重叠步长、SWA 滑窗宽度            | CSA $m=4$（窗宽 $2m=8$）、HCA $m'=128$、$W=128$                         |
+| $N,\; p_s$                                                           | 压缩块总数、第 $s$ 块在原序列上的固定锚点坐标         | $N = L/m$，$p_s = ms + \delta$                                          |
+| $d_q,\; d_I,\; d_r^I,\; n_h^I$                                       | 共享 Q 瓶颈维、索引键维、索引 RoPE 维、索引头数       | $n_h^I=64,\; d_I=128,\; d_r^I=64$；Flash $k=512$                        |
+| $\mathbf{C}^{\text{Comp}},\; \hat{\mathbf{C}}^{\text{Comp}}$         | 压缩器原始输出、施加 RMSNorm 与 Partial RoPE 后主缓存 | $\mathbb{R}^{N\times d_c}$（584 B/条，既当 Key 又当 Value）             |
+| $\hat{\mathbf{K}}^{\text{IComp}},\; \hat{\mathbf{C}}_t^{\text{SWA}}$ | 索引器 Key 缓存、近期未压缩 SWA KV 缓存               | $\mathbb{R}^{N\times d_I}$、$\mathbb{R}^{W\times d_c}$                  |
+| $\mathbf{R}(p),\; \mathbf{R}(-t)$                                    | 位置 $p$ 的平面旋转块、输出端消除绝对位置的逆旋转     | 仅作用末 $d_r=64$ 维，$\mathbf{R}(-t)\mathbf{R}(p_u)=\mathbf{R}(p_u-t)$ |
 
-图 1 展示了 DeepSeek-V4 的总体框架：残差流升级为 mHC，主干交替堆叠 CSA 与 HCA，FFN 沿用 DeepSeekMoE 并在前序层采用 Hash 路由[^dsv4-paper]。
+图 1 展示了 DeepSeek-V4 的总体框架：残差流升级为 mHC，主干交替堆叠 CSA 与 HCA，FFN 沿用 DeepSeekMoE 并在前序层采用 Hash 路由[^dsv4-paper]。下面我们沿数据流顺序，先把主力的 CSA 彻底拆透，再看它如何与 HCA 协同工作。
 
 <Figure
   src={paperFig2V4Arch}
@@ -42,224 +40,518 @@ DeepSeek-V4 交错部署两类互补的序列压缩层。第一类是 **CSA（Co
   caption="图 1：DeepSeek-V4 总体架构：mHC 残差连接、CSA/HCA 混合注意力与 DeepSeekMoE（DeepSeek-V4 论文图 2）"
 />
 
-## 分组序列压缩与环形尾缓冲
+## CSA 第一阶段：沿序列维把 KV 压缩 4 倍
 
-沿序列维度压缩时，最朴素的做法是每隔 $m$ 个 token 做等权平均池化，但周围平淡上下文会把罕见却关键的符号特征（例如代码里的精确变量名）稀释成 $1/m$。DeepSeek-V4 改用**带位置偏置的逐通道 Softmax 门控折叠**。对输入隐状态 $H \in \mathbb{R}^{n \times d}$，模型同时投影出内容特征与同维度门控打分 $Z$，沿时间步维度逐通道做 Softmax 竞争，让高信息量 token 在关键通道上占主导权重。
+### 从非重叠分块的边界问题说起
 
-以 8 位置窗口为例：假设通道 $c$ 上重要符号 $t_1$ 获得 0.45 的门控权重，而其余 7 个平淡上下文仅分得 0.04–0.15 不等的剩余比重，关键信号就不会被均匀稀释。
+假设有一段 12 个 token 的临床文本（步长 $m = 4$，共 3 组）。第 0 组是 `0:The 1:patient 2:was 3:born`，第 1 组是 `4:in 5:New 6:York 7:in`。第 2 组是 `8:1974 9:with 10:severe 11:asthma`。直接按非重叠分块做平均池化，会立刻暴露两个问题：
 
-同时，$[t_0 \dots t_3]$、$[t_4 \dots t_7]$ 这类非重叠窗口会在块边界处切断跨越边界的短语或逻辑依赖。
+- **关键特征被稀释**：把 4 个词等权相加除 4，会让 "1974"、"asthma" 这类稀疏关键词信息量缩成 1/4。
+- **跨界短语被割裂**：`"born | in"` 横跨 `3:born` 与 `4:in`，按固定边界切分会让相邻两块各只看到半截。
 
-为了消除块边界割裂并保持净压缩率为 $1/m$（CSA 取 $m = 4$），CSA 设置两套独立的内容与打分投影 $(W^{aKV}, W^{bKV})$ 与 $(W^{aZ}, W^{bZ})$。叠加可学习的块内位置偏置 $B^a, B^b \in \mathbb{R}^{m \times c}$ 后，网络把宽度为 $2m = 8$ 的重叠窗口折叠为单条压缩条目 $C_i^{\text{Comp}} \in \mathbb{R}^c$[^dsv4-paper]：
+为保住关键信息，DeepSeek-V4 改用**逐通道可学习 Softmax 加权压缩**（图 2）。为保住跨界短语，CSA（步长 $m=4$）改为每次同时覆盖相邻两段共 $2m = 8$ 个词，即当前 4 词配上紧邻的前驱 4 词，在保持 4 倍压缩率的同时消除块边界割裂[^dsv4-paper]。
+
+![DeepSeek-V4 CSA 非重叠 4 词压缩导致跨界短语 born 与 in 被固定边界切分进不同压缩条目](./diagrams/04-csa-nonoverlap-problem.drawio '图 2：非重叠 4 词分组的边界割裂问题（12 词独立拆块与逐通道加权压缩）')
+
+### 四组投影区分当前与前驱角色
+
+进入窗口加权之前，Token 级压缩器先对原始输入隐藏状态 $\mathbf{H} \in \mathbb{R}^{L \times D}$（第 $j$ 行对应词向量 $\mathbf{h}_j^\top$）做四次独立的线性投影，分别算出**内容矩阵** $\mathbf{C}^a, \mathbf{C}^b$ 与**门控打分矩阵** $\mathbf{Z}^a, \mathbf{Z}^b$[^dsv4-paper]：
 
 $$
 \begin{aligned}
-[S_{mi:m(i+1)-1}^a;\, S_{m(i-1):mi-1}^b]
-&= \operatorname{Softmax}_{\text{row}}\!\bigl([Z_{mi:m(i+1)-1}^a + B^a;\; Z_{m(i-1):mi-1}^b + B^b]\bigr)
+\mathbf{C}^a &= \mathbf{H}\mathbf{W}^{aKV} \in \mathbb{R}^{L \times d_c}, & \mathbf{C}^b &= \mathbf{H}\mathbf{W}^{bKV} \in \mathbb{R}^{L \times d_c} \\
+\mathbf{Z}^a &= \mathbf{H}\mathbf{W}^{aZ} \in \mathbb{R}^{L \times d_c}, & \mathbf{Z}^b &= \mathbf{H}\mathbf{W}^{bZ} \in \mathbb{R}^{L \times d_c}
 \end{aligned}
 $$
 
+如图 3 所示，四个投影矩阵 $\mathbf{W}^{aKV}, \mathbf{W}^{bKV}, \mathbf{W}^{aZ}, \mathbf{W}^{bZ}$ 均属于 $\mathbb{R}^{D \times d_c}$。当 `[4..7]` 作为块 1 的当前窗口时走 $a$ 分支权重，当它作为块 2 的前驱窗口时改走 $b$ 分支权重，让同一批词在不同局部角色下拥有独立的特征表达与门控权重[^dsv4-paper]。
+
+![DeepSeek-V4 CSA 四组独立投影分别将前驱 4 词与当前 4 词映射为 4×dc 内容矩阵 C 与打分矩阵 Z](./diagrams/04-csa-proj-cz.drawio '图 3：从 Prev 4 与 Curr 4 生成双角色内容矩阵 C 与打分矩阵 Z')
+
+### 重叠窗口的逐通道 Softmax 压缩
+
+拿到 $\mathbf{C}^a, \mathbf{C}^b, \mathbf{Z}^a, \mathbf{Z}^b$ 后，给第 $s$ 个压缩块（$s \in \{0, \dots, N-1\}$，$N = L/m$）切出当前段 $[ms, m(s+1)-1]$ 的 $a$ 切片与前驱段 $[m(s-1), ms-1]$ 的 $b$ 切片。随后叠加块内可学习相对位置偏置 $\mathbf{B}^a, \mathbf{B}^b \in \mathbb{R}^{m \times d_c}$，沿 $2m$ 行维度对所有 $d_c$ 个通道分别做 Softmax 归一并按元素加权求和[^dsv4-paper]：
+
 $$
-C_i^{\text{Comp}} = \sum_{j=mi}^{m(i+1)-1} S_j^a \odot C_j^a + \sum_{j=m(i-1)}^{mi-1} S_j^b \odot C_j^b
+[\mathbf{S}_{ms:m(s+1)-1}^a;\; \mathbf{S}_{m(s-1):ms-1}^b] = \operatorname{Softmax}_{\text{row}}\!\big([\mathbf{Z}_{ms:m(s+1)-1}^a + \mathbf{B}^a;\; \mathbf{Z}_{m(s-1):ms-1}^b + \mathbf{B}^b]\big)
 $$
 
-拿连续到达的 10 个 token 下标 $t_0 \dots t_9$ 走一遍。当 $t_0 \dots t_7$ 就位后，第 1 号压缩块 $C_1^{\text{Comp}}$ 会合入当前段 $[t_4 \dots t_7]$（$a$ 分支）与前一段 $[t_0 \dots t_3]$（$b$ 分支），对这 $2m = 8$ 个位置做逐通道 Softmax 加权。第 0 号块的负下标部分则以 $-\infty$ 与零填充。
+$$
+\mathbf{c}_s^{\text{Comp}} = \sum_{j=ms}^{m(s+1)-1} \mathbf{S}_j^a \odot \mathbf{C}_j^a + \sum_{j=m(s-1)}^{ms-1} \mathbf{S}_j^b \odot \mathbf{C}_j^b \in \mathbb{R}^{d_c}
+$$
 
-等到 $[t_8 \dots t_{11}]$ 凑齐生成 $C_2^{\text{Comp}}$ 时，它的 $b$ 分支又会重新跨读 $[t_4 \dots t_7]$。相邻压缩块共享了 $m = 4$ 个边界 token，而每隔 $m = 4$ 步才写出一份条目，净序列长度缩减为 $1/4$。
+当 $s = 0$ 时，前驱负下标处的打分填入 $-\infty$、内容填入 $\mathbf{0}$。回到 12 词示例追踪一遍（图 4）：琥珀前驱段与浅蓝当前段各自把 4 个独立词块投影为 $4\times d_c$ 网格，再与门控逐元素相乘并沿行汇入 $\Sigma$。两路求和结果经 $\oplus$ 合并为 $\mathbf{c}_1^{\text{Comp}}\;(0\to 7)$，完整保住跨界短语 `"born in"`。
 
-然而在流式解码生成 $t_9$ 的瞬间，新到达的 $t_8$ 与 $t_9$ 所在的分组 $[t_8 \dots t_{11}]$ 尚未凑满 4 个位置（$t_{10}, t_{11}$ 尚未生成），不可提前折叠固化。同时出于因果性限制，查询只能关注早于自身所在压缩块的已完成条目（$s < \lfloor t/m \rfloor$），从而对未闭合尾块及块内近邻存在盲区。
+![DeepSeek-V4 CSA 12 词独立分块重叠窗口压缩与 4×4 逐通道门控求和](./diagrams/04-csa-ring-fold.drawio '图 4：DeepSeek-V4 CSA 重叠窗口压缩（Prev 4 与 Curr 4 各分四块经 4×4 网格聚合）')
 
-为此，DeepSeek-V4 在定长 FP32 环形状态槽位（`StateCache`）里暂存未闭合的尾部状态。同时为每层配对局部 **SWA（Sliding Window Attention，滑动窗口注意力，$n_{\text{win}} = 128$）**，保住逐 token 精细依赖[^dsv4-paper]。
-
-CSA 的全局稀疏与局部滑动窗口协同机制见图 2，而图 3 进一步汇总了新 token 进入环形尾槽、凑满 $m=4$ 后双窗折叠写回以及输出端逆旋转的细节流程。
+由于前一块的当前段正是后一块的前驱段，全序列 12 个 token 以步长 $m=4$ 滑动后仅输出 3 条压缩条目 $\mathbf{C}^{\text{Comp}} \in \mathbb{R}^{N \times d_c}$。图 5 概览了这些压缩条目在进入核心注意力前的完整路径：接下来需要先对齐全序列位置，再由 Lightning Indexer 挑选出 Top-$k$ 相关块，最后拼接近邻滑动窗口完成计算。
 
 <Figure
   src={paperFig3Csa}
   alt="论文图 3：CSA 核心架构，序列压缩至 1/m 后经 Lightning Indexer 挑选 Top-k 并与 SWA 局部窗口协同"
-  caption="图 2：CSA 核心架构：序列压缩 1/m 后经 Lightning Indexer 稀疏筛选并结合局部 SWA（DeepSeek-V4 论文图 3）"
+  caption="图 5：CSA 核心架构：序列压缩 1/m 后经 Lightning Indexer 稀疏筛选并结合局部 SWA（DeepSeek-V4 论文图 3）"
 />
 
-![DeepSeek-V4 CSA 重叠双窗折叠（m=4, 2m=8）、FP32 环形尾缓冲 StateCache、HCA 128 倍压缩、输出逆 RoPE 与 584 B 混合缓存开销](./diagrams/04-csa-ring-fold.drawio '图 3：DeepSeek-V4 CSA 重叠门控折叠、环形尾缓存与输出逆 RoPE 原理')
+## CSA 第二阶段：位置对齐与稀疏检索
 
-## CSA 与 HCA 混合架构及输出逆旋转
+### Partial RoPE 与三份缓存的坐标对齐
 
-在 DeepSeek-V4 技术报告中[^dsv4-paper]，CSA 与 HCA 共同构成同一全局压缩注意力族中的两类互补层。CSA 以 $m = 4$ 重叠折叠序列后，继续复用一层 FP4 的 Lightning Indexer（$n_h^I = 64$ 头、$c^I = 128$ 维）。它从历史压缩块中筛选 Top-$k$ 条目（V4-Flash 取 512，V4-Pro 取 1024）。
+压缩器输出的 $\mathbf{C}^{\text{Comp}} \in \mathbb{R}^{N \times d_c}$ 只叠加了块内偏置，**尚未携带全序列的位置编码**。而当前查询在原位置 $t$，近邻滑动窗口又保存着未压缩的原始 token。为了在注意力打分时直接算出三者之间的准确相对距离，必须先打开旋转矩阵 $\mathbf{R}(p)$ 与 **Partial RoPE（部分旋转位置编码）**的细节。
 
-另一类层 **HCA（Heavily Compressed Attention，重度压缩注意力）**同样只在单层内沿序列维度折叠（跨层复用属于下一篇 V4.1 CSA2 的设计）[^dsv4-paper]。如图 4 所示，它将步长拉大到 $m' = 128$ 并取消重叠窗口，使百万上下文经 128 倍压缩后仅剩约 7,812 条单头 KV，省去索引器直接做全块稠密注意力。
+对任意偶数维列向量 $\mathbf{x}_{\text{rope}} \in \mathbb{R}^{d_r}$，按相邻下标两两分组（即 GPT-J 交错布局），拆成 $d_r / 2$ 个二维向量 $(x_{2i},\; x_{2i+1})^\top$。位置 $p$ 上的旋转矩阵 $\mathbf{R}(p) \in \mathbb{R}^{d_r \times d_r}$，就是对每对二维坐标各自做平面旋转（第 $i$ 对角速度为 $\theta_i$）：
+
+$$
+\begin{bmatrix} x'_{2i} \\ x'_{2i+1} \end{bmatrix} = \begin{bmatrix} \cos(p\theta_i) & -\sin(p\theta_i) \\ \sin(p\theta_i) & \cos(p\theta_i) \end{bmatrix} \begin{bmatrix} x_{2i} \\ x_{2i+1} \end{bmatrix}, \qquad i = 0, 1, \dots, \frac{d_r}{2} - 1
+$$
+
+由三角恒等式立刻得到两条后续化简依赖的代数性质：
+
+$$
+\mathbf{R}(a)^\top = \mathbf{R}(-a), \qquad \mathbf{R}(a)\,\mathbf{R}(b) = \mathbf{R}(a + b)
+$$
+
+把任意 $d_c$ 维列向量 $\mathbf{x} \in \mathbb{R}^{d_c}$ 沿特征维切两段：前 $d_c - d_r = 448$ 维记作 $\mathbf{x}_{\text{nope}}$ 保持不变，只把后 $d_r = 64$ 维记作 $\mathbf{x}_{\text{rope}}$，左乘 $\mathbf{R}(p)$ 后拼回原向量（对应 `vLLM` 中 `rope_dim_offset = 448`）：
+
+$$
+\mathbf{x} = \begin{bmatrix} \mathbf{x}_{\text{nope}} \\ \mathbf{x}_{\text{rope}} \end{bmatrix} \xrightarrow{\text{PartialRoPE}(\mathbf{x},\; p)} \begin{bmatrix} \mathbf{x}_{\text{nope}} \\ \mathbf{R}(p)\,\mathbf{x}_{\text{rope}} \end{bmatrix} \in \mathbb{R}^{d_c}
+$$
+
+借助这个算子，CSA 构造 3 份共享**原始位置坐标 $\{0, 1, \dots, L-1\}$** 的缓存（图 6）：
+
+#### 主压缩 KV 缓存
+
+先对第 $s$ 条压缩向量 $\mathbf{c}_s^{\text{Comp}}$ 做 **RMSNorm（Root Mean Square Normalization，均方根归一化）**并乘可学习缩放向量 $\boldsymbol{\gamma}^{\text{KV}} \in \mathbb{R}^{d_c}$：
+
+$$
+\bar{\mathbf{c}}_s^{\text{Comp}} = \frac{\mathbf{c}_s^{\text{Comp}}}{\sqrt{\frac{1}{d_c}\|\mathbf{c}_s^{\text{Comp}}\|_2^2 + \epsilon}} \odot \boldsymbol{\gamma}^{\text{KV}} \in \mathbb{R}^{d_c}
+$$
+
+随后为第 $s$ 块指定**原始位置坐标下的固定锚点** $p_s = ms + \delta$（$\delta \in [0, m-1]$ 为块内偏移常数；`vLLM` 取块首 $\delta = 0$，即 `compressed_pos = (pos // m) * m`[^vllm-comp41]）。这里 $p_s$ 不是压缩下标 $s$，而是原序列位置，相邻压缩条目的位置步长为 $p_{s+1} - p_s = m$。接着对后 64 维左乘 $\mathbf{R}(p_s)$：
+
+$$
+\hat{\mathbf{c}}_s^{\text{Comp}} = \begin{bmatrix} \bar{\mathbf{c}}_{s,\text{nope}}^{\text{Comp}} \\ \mathbf{R}(p_s)\,\bar{\mathbf{c}}_{s,\text{rope}}^{\text{Comp}} \end{bmatrix} \in \mathbb{R}^{d_c}
+$$
+
+按行堆叠后，前 448 维以 FP8 存储（配 7 字节块缩放与 1 字节填充），后 64 维以 BF16 存储，形成 584 B/条的主缓存 $\hat{\mathbf{C}}^{\text{Comp}} \in \mathbb{R}^{N \times d_c}$（后续既当 Key 又当 Value）。
+
+#### 索引器 Key 缓存
+
+针对原始隐藏状态 $\mathbf{H} \in \mathbb{R}^{L \times D}$，索引器用独立参数跑一遍同构的重叠压缩器（输出维降至 $d_I = 128$）得到 $\mathbf{K}^{\text{IComp}} \in \mathbb{R}^{N \times d_I}$。逐条做 RMSNorm 后，对后 $d_r^I = 64$ 维施加与主缓存**完全相同的锚点 $p_s$** 旋转：
+
+$$
+\hat{\mathbf{k}}_s^{\text{IComp}} = \begin{bmatrix} \bar{\mathbf{k}}_{s,\text{nope}}^{\text{IComp}} \\ \mathbf{R}(p_s)\,\bar{\mathbf{k}}_{s,\text{rope}}^{\text{IComp}} \end{bmatrix} \in \mathbb{R}^{d_I}
+$$
+
+堆叠后以 FP4（或 FP8）存入索引缓存矩阵 $\hat{\mathbf{K}}^{\text{IComp}} \in \mathbb{R}^{N \times d_I}$。
+
+#### 近期滑动窗口 SWA 缓存
+
+严格因果下，位置 $t$ 无法看到尚未闭合的当前压缩块内部。因此需要局部 **SWA（Sliding Window Attention，滑动窗口注意力）**保留近期原词的精确关系[^dsv4-paper]。对每个位置的 $\mathbf{h}_j \in \mathbb{R}^D$ 直接做单路线性投影 $\mathbf{c}_j^{\text{Raw}} = \mathbf{W}^{\text{Raw}}\mathbf{h}_j \in \mathbb{R}^{d_c}$，过 RMSNorm（`kv_norm`）后按**精确原位置 $j$** 对后 64 维施 Partial RoPE：
+
+$$
+\hat{\mathbf{c}}_j^{\text{Raw}} = \begin{bmatrix} \bar{\mathbf{c}}_{j,\text{nope}}^{\text{Raw}} \\ \mathbf{R}(j)\,\bar{\mathbf{c}}_{j,\text{rope}}^{\text{Raw}} \end{bmatrix} \in \mathbb{R}^{d_c}
+$$
+
+推理时仅保留最近 $W = 128$ 个位置（$j \in \{\max(0, t-W+1), \dots, t\}$），组成定长矩阵 $\hat{\mathbf{C}}_t^{\text{SWA}} \in \mathbb{R}^{W \times d_c}$。
+
+![DeepSeek-V4 CSA 共享原始位置坐标、远距块锚点与近邻 SWA 位置对齐及 584 B 缓存布局](./diagrams/04-csa-coord-ruler.drawio '图 6：DeepSeek-V4 CSA 共享原始位置坐标与 584 B 混合缓存布局')
+
+### Query 共享瓶颈与索引器 Top-k 筛选
+
+轮到位置 $t$ 的 token（隐状态 $\mathbf{h}_t \in \mathbb{R}^D$）发起查询时，首先由 $\mathbf{W}^{DQ} \in \mathbb{R}^{d_q \times D}$ 做共享低秩降维并过 RMSNorm（`q_norm`），得到共享瓶颈向量 $\mathbf{c}_t^Q = \operatorname{RMSNorm}(\mathbf{W}^{DQ}\mathbf{h}_t) \in \mathbb{R}^{d_q}$。随后分出三路：
+
+- **主注意力多头 Query**：$\mathbf{W}^{UQ}\mathbf{c}_t^Q$ 拆为 $n_h$ 头，经逐头 RMSNorm 与原位 $t$ 旋转得 $\hat{\mathbf{Q}}_t \in \mathbb{R}^{n_h \times d_c}$[^vllm-comp41]。
+- **闪电索引器 Query**：从同一个 $\mathbf{c}_t^Q$ 上投影 $\mathbf{W}^{IUQ}\mathbf{c}_t^Q$ 拆成 $n_h^I$ 个 $d_I$ 维头，按**同一个原位置 $t$** 对后 64 维施 Partial RoPE 得 $\hat{\mathbf{Q}}_t^I \in \mathbb{R}^{n_h^I \times d_I}$。
+- **索引器动态头权重**：直接从 $\mathbf{h}_t$ 线性投影生成每头标量权重 $\mathbf{w}_t^I = \mathbf{W}^{Iw}\mathbf{h}_t \in \mathbb{R}^{n_h^I}$（`vLLM` FP8 核内将 Q 量化缩放一并合入该权重）。
+
+接着，Lightning Indexer 按 4 个原子步骤从历史压缩块里选出最相关的 $k$ 条下标（图 7）：
+
+1. **确定因果合法范围**：第 $s$ 条块最晚融合到 $m(s+1) - 1$。位置 $t$ 的合法集合为 $\mathcal{S}_{\text{valid}}(t) = \{s \mid m(s+1)-1 \le t\}$（共 $N_{\text{valid}}$ 块，其余置 $-\infty$）。
+2. **多头点积与相对位置消元**：对每个头 $h$ 与合法块 $s$ 做内积，利用 $\mathbf{R}(t)^\top\mathbf{R}(p_s) = \mathbf{R}(p_s - t)$ 把绝对坐标消成相对距离：
+
+$$
+r_{t,h,s} = \big(\hat{\mathbf{q}}_{t,h}^I\big)^\top \hat{\mathbf{k}}_s^{\text{IComp}} = \big(\mathbf{q}_{t,h,\text{nope}}^I\big)^\top \bar{\mathbf{k}}_{s,\text{nope}}^{\text{IComp}} + \big(\mathbf{q}_{t,h,\text{rope}}^I\big)^\top \mathbf{R}(p_s - t)\,\bar{\mathbf{k}}_{s,\text{rope}}^{\text{IComp}}
+$$
+
+3. **逐元素 ReLU 与按头加权求和**：对得分矩阵 $\mathbf{R}_t \in \mathbb{R}^{n_h^I \times N_{\text{valid}}}$ 先做 $\operatorname{ReLU}(x) = \max(0, x)$ 丢弃负相关，再用动态头权重 $\mathbf{w}_t^I$ 压掉头维：
+
+$$
+I_{t,s} = \sum_{h=1}^{n_h^I} w_{t,h}^I \cdot \max(0,\; r_{t,h,s}), \qquad \mathbf{I}_t = (\mathbf{w}_t^I)^\top \operatorname{ReLU}(\mathbf{R}_t) \in \mathbb{R}^{1 \times N_{\text{valid}}}
+$$
+
+4. **Top-$k$ Gather**：从 $\mathbf{I}_t$ 选出得分最高的 $k$ 个下标 $\mathcal{I}_t$（Flash 取 512、Pro 取 1024），按索引从主压缩缓存中抽出 $\hat{\mathbf{C}}_t^{\text{SprsComp}} \in \mathbb{R}^{k \times d_c}$。
+
+![DeepSeek-V4 CSA Lightning Indexer 复用共享瓶颈查询、动态权重求和与柱状 Top-K 筛选](./diagrams/04-csa-indexer-gating.drawio '图 7：Lightning Indexer 查询门控加权与 Top-k 柱状筛选机制')
+
+## CSA 第三阶段：注意力聚合与输出修正
+
+### 远近拼接与 Shared K=V 聚合
+
+把抽出的 $k$ 条远距压缩 KV 与最近 $W$ 条未压缩 SWA KV 沿序列维拼接，得到联合缓存 $\hat{\mathbf{C}}_t^{\text{Total}} \in \mathbb{R}^{(k+W)\times d_c}$。把这 $k+W$ 行的下标统一记为 $u \in \mathcal{U}_t$，它携带的原始 RoPE 位置统一记为 $p_u$（来自前 $k$ 行时 $p_u = p_s$，来自后 $W$ 行时 $p_u = j$）。
+
+所有 $n_h$ 个查询头共享同一份 $\hat{\mathbf{C}}_t^{\text{Total}}$ 先充当 Key 做缩放点积 $\mathbf{E}_t = \hat{\mathbf{Q}}_t (\hat{\mathbf{C}}_t^{\text{Total}})^\top / \sqrt{d_c}$。展开第 $h$ 个头对第 $u$ 条 KV 的单个元素 $e_{t,h,u}$：
+
+$$
+e_{t,h,u} = \frac{1}{\sqrt{d_c}}\Big(\bar{\mathbf{q}}_{t,h,\text{nope}}^\top \bar{\mathbf{c}}_{u,\text{nope}} + \bar{\mathbf{q}}_{t,h,\text{rope}}^\top \mathbf{R}(p_u - t)\,\bar{\mathbf{c}}_{u,\text{rope}}\Big)
+$$
+
+无论来自远距压缩块还是近邻原词，都在同一相对位置 $(p_u - t)$ 下竞争。随后沿 $\mathcal{U}_t$ 维做带可学习 Attention Sink 偏置 $z'_h$（式 (27)）的 Softmax，分母额外加上 $\exp(z'_h)$，使头总权重可以按需低于 1，从而在无需关注任何历史时安全收拢权重[^dsv4-paper]：
+
+$$
+\alpha_{t,h,u} = \frac{\exp(e_{t,h,u})}{\displaystyle\sum_{u' \in \mathcal{U}_t} \exp(e_{t,h,u'}) + \exp(z'_h)}, \qquad \mathbf{O}_t^{\text{rot}} = \mathbf{A}_t\,\hat{\mathbf{C}}_t^{\text{Total}} \in \mathbb{R}^{n_h \times d_c}
+$$
+
+把同一份 $\hat{\mathbf{C}}_t^{\text{Total}}$ 直接复用为 Value 加权求和，展开第 $h$ 个头输出的上下两截：
+
+$$
+\mathbf{o}_{t,h}^{\text{rot}} = \sum_{u \in \mathcal{U}_t} \alpha_{t,h,u}\,\hat{\mathbf{c}}_u = \begin{bmatrix} \mathbf{o}_{t,h,\text{nope}} \\[4pt] \mathbf{o}_{t,h,\text{rope}}^{\text{rot}} \end{bmatrix} = \begin{bmatrix} \displaystyle\sum_{u \in \mathcal{U}_t} \alpha_{t,h,u}\,\bar{\mathbf{c}}_{u,\text{nope}} \\[12pt] \displaystyle\sum_{u \in \mathcal{U}_t} \alpha_{t,h,u}\,\mathbf{R}(p_u)\,\bar{\mathbf{c}}_{u,\text{rope}} \end{bmatrix}
+$$
+
+到这里出现了一个关键副作用（图 8）。计算 Key 点积时，Query 的 $\mathbf{R}(t)$ 已将绝对位置消成相对位置。直接复用已旋转过 $\mathbf{R}(p_u)$ 的 $\hat{\mathbf{c}}_u$ 当 Value 时，输出末 64 维却残留了**绝对位置旋转矩阵 $\mathbf{R}(p_u)$**。
+
+![DeepSeek-V4 CSA 远近 KV 拼接与 Shared K=V 双路复用结构](./diagrams/04-csa-concat-shared-kv.drawio '图 8：DeepSeek-V4 CSA 远近 KV 拼接与 Shared K=V 复用链路')
+
+### 输出端逆向 RoPE 恢复平移不变性
+
+看一个具体反例就能明白残留 $\mathbf{R}(p_u)$ 为何会破坏长文本外推。假设两个位置都在回看 4 步之前的历史：Token 12 看到位置 8 的压缩块（携带 $\mathbf{R}(8)$），Token 20 看到位置 16 的压缩块（携带 $\mathbf{R}(16)$）。尽管相对距离同为 $-4$，因为 $8 \neq 16$，未经消元时两者输出的末 64 维完全不同。
+
+为了把残留的绝对位置 $\mathbf{R}(p_u)$ 消回相对位置，对每个头输出 $\mathbf{o}_{t,h}^{\text{rot}} \in \mathbb{R}^{d_c}$ 保持前 448 维 $\mathbf{o}_{t,h,\text{nope}}$ 不动，仅对后 64 维左乘逆旋转矩阵 $\mathbf{R}(-t) \in \mathbb{R}^{64 \times 64}$（即把每个 $2\times 2$ 旋转块的正弦项全部取反为 $-\sin(t\theta_i)$）：
+
+$$
+\begin{aligned}
+\mathbf{o}_{t,h,\text{rope}} &= \mathbf{R}(-t)\,\mathbf{o}_{t,h,\text{rope}}^{\text{rot}} \\
+&= \mathbf{R}(-t)\left(\sum_{u \in \mathcal{U}_t} \alpha_{t,h,u}\,\mathbf{R}(p_u)\,\bar{\mathbf{c}}_{u,\text{rope}}\right) \\
+&= \sum_{u \in \mathcal{U}_t} \alpha_{t,h,u}\,\big(\mathbf{R}(-t)\,\mathbf{R}(p_u)\big)\,\bar{\mathbf{c}}_{u,\text{rope}} \\
+&= \sum_{u \in \mathcal{U}_t} \alpha_{t,h,u}\,\mathbf{R}(p_u - t)\,\bar{\mathbf{c}}_{u,\text{rope}}
+\end{aligned}
+$$
+
+再与前 448 维拼回，得到相对化单头输出 $\mathbf{o}_{t,h} = [\mathbf{o}_{t,h,\text{nope}};\; \mathbf{o}_{t,h,\text{rope}}] \in \mathbb{R}^{d_c}$。检验平移不变性：若整段文本位置整体后移 $+C$ 格（$t \to t + C$，所有 $p_u \to p_u + C$），那么 $(p_u + C) - (t + C) = p_u - t$ 保持完全不变。反例中两个位置都会统一恢复为 $\mathbf{R}(-4)$（图 9）。
+
+![DeepSeek-V4 CSA Partial RoPE 向量切片、长文本外推反例与输出端逆旋转消元双车道几何](./diagrams/04-csa-partial-rope-inv-rope.drawio '图 9：DeepSeek-V4 CSA 长文本反例、Partial RoPE 切片与输出端逆旋转')
+
+### 分组输出投影缓解大维度开销
+
+拿到所有头的输出 $\mathbf{O}_t \in \mathbb{R}^{n_h \times d_c}$ 后，还剩最后一道瓶颈。在单头高维配置下，$n_h = 128$ 个 512 维输出头直接拼接出 $65{,}536$ 维长向量。如果直接乘以稠密投影矩阵 $\mathbf{W}^O \in \mathbb{R}^{65{,}536 \times 7{,}168}$，单层仅输出投影就吞下 $469.8\text{M}$ 参数。
+
+为此 DeepSeek-V4 设计了**分组输出投影 `GroupedWoA`**（图 10），将 $n_h$ 个头均分为 $g$ 组（V4-Flash 取 $g=8$）。每组经独立矩阵 $\mathbf{W}_{O_a}^{(r)}$ 先压至中间宽度 $d_g = 1024$ 后拼接，再乘窄矩阵 $\mathbf{W}_{O_b} \in \mathbb{R}^{D \times g d_g}$ 映回隐藏维度 $D$，从而大幅压低输出投影参数与访存开销[^dsv4-paper][^vllm-fused]。
+
+![DeepSeek-V4 CSA 469.8M 稠密输出瓶颈与 GroupedWoA 分组低秩投影对照](./diagrams/04-csa-grouped-woa.drawio '图 10：469.8M 稠密输出瓶颈与 GroupedWoA 分组低秩解法')
+
+### CSA 全流程维度检查单
+
+| 阶段       | 输入形状                                  | 核心算子                                                     | 输出形状                                                             | RoPE 位置参数                 |
+| :--------- | :---------------------------------------- | :----------------------------------------------------------- | :------------------------------------------------------------------- | :---------------------------- |
+| 重叠压缩器 | $\mathbf{H}: (L, D)$                      | 步长 $m$、窗宽 $2m$ 逐通道加权求和                           | $\mathbf{C}^{\text{Comp}}: (N, d_c)$                                 | 无（仅块内偏置 $\mathbf{B}$） |
+| 主压缩 KV  | $(N, d_c)$                                | RMSNorm + Partial RoPE                                       | $\hat{\mathbf{C}}^{\text{Comp}}: (N, d_c)$                           | 锚点 $p_s$（步长 $m$）        |
+| 索引器 Key | $\mathbf{H}: (L, D)$                      | 同构压缩 + RMSNorm + Partial RoPE                            | $\hat{\mathbf{K}}^{\text{IComp}}: (N, d_I)$                          | 锚点 $p_s$（步长 $m$）        |
+| 近邻 SWA   | $\mathbf{h}_j: (D,)$                      | $\mathbf{W}^{\text{Raw}}$ + RMSNorm + Partial RoPE           | $\hat{\mathbf{C}}_t^{\text{SWA}}: (W, d_c)$                          | 原位置 $j$                    |
+| 当前 Query | $\mathbf{h}_t: (D,)$                      | 低秩 $d_q \to$ 主 Q & 索引 $Q^I$                             | $\hat{\mathbf{Q}}_t: (n_h,d_c)$，$\hat{\mathbf{Q}}_t^I: (n_h^I,d_I)$ | 原位置 $t$                    |
+| 索引器筛选 | $(n_h^I,d_I)\times(d_I,N_{\text{valid}})$ | ReLU + $\mathbf{w}_t^I$ 求和 + Top-$k$ Gather                | $\hat{\mathbf{C}}_t^{\text{SprsComp}}: (k,d_c)$                      | 相对位置 $p_s - t$            |
+| Shared MQA | $\hat{\mathbf{Q}}_t$ 与 $(k+W, d_c)$      | 带 Sink Softmax 加权聚合 $\hat{\mathbf{C}}_t^{\text{Total}}$ | $\mathbf{O}_t^{\text{rot}}: (n_h, d_c)$                              | 残余绝对位置 $p_u$            |
+| 逆向 RoPE  | $\mathbf{O}_t^{\text{rot}}: (n_h, d_c)$   | 仅对末 $d_r$ 维左乘 $\mathbf{R}(-t)$                         | $\mathbf{O}_t: (n_h, d_c)$                                           | 消成相对位置 $p_u - t$        |
+| 分组输出   | $\mathbf{O}_t: (n_h, d_c)$                | 分组 $\mathbf{W}_{O_a} \to \mathbf{W}_{O_b}$                 | $\mathbf{y}_t: (D,)$                                                 | 无                            |
+
+## HCA 与混合交错：把全局压到 128 倍
+
+跑完一条完整的 CSA 层后，再来看与它交替堆叠的 **HCA（Heavily Compressed Attention，重度压缩注意力）**。两者共享同一套下游底座，包含 RMSNorm、Partial RoPE、近邻 SWA、Shared K=V MQA、输出逆旋转与 `GroupedWoA`。同时两者都仅在单层内压缩序列（跨层复用属于下一篇 V4.1 CSA2）[^dsv4-paper]。
+
+区别只在前端压缩与稀疏策略上（图 11 与图 12）：HCA 取消了重叠窗口与双分支权重，仅由两枚投影矩阵生成单路内容与打分 $\mathbf{C} = \mathbf{H}\mathbf{W}^{KV},\; \mathbf{Z} = \mathbf{H}\mathbf{W}^Z \in \mathbb{R}^{L \times d_c}$，配合单块偏置 $\mathbf{B} \in \mathbb{R}^{m' \times d_c}$ 将压缩步长拉大到非重叠的 $m' = 128$：
+
+$$
+\mathbf{S}_{m's:m'(s+1)-1} = \operatorname{Softmax}_{\text{row}}\!\big(\mathbf{Z}_{m's:m'(s+1)-1} + \mathbf{B}\big), \qquad \mathbf{c}_s^{\text{Comp}} = \sum_{j=m's}^{m'(s+1)-1} \mathbf{S}_j \odot \mathbf{C}_j
+$$
+
+经过 128 倍压缩后，1M 上下文历史只剩约 7,812 条 KV，单步稠密扫描的计算与访存代价已经足够低。因此 HCA 直接省去 Lightning Indexer，把全部合法压缩块 $\hat{\mathbf{C}}_{\le t}^{\text{Comp}}$ 与近期 SWA 拼接做全块稠密注意力。
 
 <Figure
   src={paperFig4Hca}
   alt="论文图 4：HCA 核心架构，以非重叠大步长 m'=128 极重压缩全局 KV 并省去稀疏索引器，搭配 SWA 保持局部细粒度依赖"
-  caption="图 4：HCA 核心架构：非重叠 m'=128 重度压缩省去索引器，并配对 SWA 保留近邻细节（DeepSeek-V4 论文图 4）"
+  caption="图 11：HCA 核心架构：非重叠 m'=128 重度压缩省去索引器，并配对 SWA 保留近邻细节（DeepSeek-V4 论文图 4）"
 />
 
-### 为什么输出端需要逆向 RoPE
+![DeepSeek-V4 CSA 与 HCA 混合注意力结构对比：4 倍压缩稀疏筛选配对 128 倍重度压缩](./diagrams/04-csa-vs-hca-hybrid.drawio '图 12：CSA（4 倍压缩 + 稀疏筛选）与 HCA（128 倍重度压缩）双模式对照')
 
-把 V4 与[01 MLA 多头潜在注意力](../01-mla/)对照，就能看清为什么 V4 的压缩注意力必须在输出端补上逆向旋转。在 V3 MLA 中，Key 与 Value 在位置通道上解耦，64 维 $k_s^R$ 携带绝对 RoPE 旋转 $R_s$ 且只参与 $Q \cdot K$ 点积。充当 Value 的 512 维潜向量 $c_s^{KV}$ 不含位置编码，加权输出也就没有绝对旋转残余。
+DeepSeek-V4-Flash 采用 43 层交错配置（前 2 层纯 SWA 配后 41 层 CSA/HCA）。这把 1M 上下文推理计算量降至 V3.2 的 10%、KV 显存降至 7%。DeepSeek-V4-Pro（61 层）则分别降至 27% 与 10%，仅为 BF16 GQA-8 基线的约 2%[^dsv4-paper]。
 
-DeepSeek-V4 为了压低存储并统一压缩条目格式，让每条 512 维压缩潜向量 $C_j^{\text{Comp}}$（前 448 维 NoPE + 末 64 维绝对 RoPE 旋转 $R_{k_{\text{pos}}(j)}$）**同时充当 Key 与 Value**。它运行在单头 MQA 模式下，采用 584 B 混合存储格式（448 B FP8 NoPE + 8 B 缩放因子 + 128 B BF16 RoPE）[^dsv4-paper]。
+## 工程落地：流式状态缓存与双端实现
 
-由于兼任 Value 的条目末尾 64 维已经乘过各自的历史绝对位置旋转 $R_{k_{\text{pos}}(j)}$，核心注意力输出 $\mathbf{o}_{t,h}^{[-64:]}$ 是不同历史绝对旋转态的线性叠加。借助旋转矩阵的正交可加性 $R_{-t} R_{k_{\text{pos}}(j)} = R_{k_{\text{pos}}(j) - t}$，V4 在输出端紧接着对末 64 维乘上当前位置 $-t$ 的**逆向 RoPE**[^dsv4-paper]：
+### 流式解码与环形状态缓存
 
-$$
-R_{-t}\, \mathbf{o}_{t,h}^{[-64:]} = \sum_j a_{t,h,j}\, \bigl(R_{k_{\text{pos}}(j) - t}\, \mathbf{v}_j^{[-64:]}\bigr)
-$$
+把上述公式落到逐 token 流式解码时，会立刻遇到窗口对齐难题：当新生成的 token 刚走到 $t_{13}$（$p \bmod 4 = 1$）时，当前 4 词窗口尚未凑满，不能提前压缩写进主缓存。而且如果把未凑满的中间特征提前量化成 FP8，跨步加权累加时量化误差会被放大。
 
-这一步把输出向量末尾 64 维统一拉回以当前查询位置 $t$ 为原点的相对坐标偏移 $k_{\text{pos}}(j) - t$。除此之外，全局压缩分支与局部 SWA 分支拆开了两组 RoPE 频谱（`deepseek_yarn` 长文本外推与局部 `factor = 1.0` 对齐）。进入核心注意力前，Query 与 KV 会先经 `RMSNorm` 防止 `Attention Logits` 过大，分母则加入可学习 `Sink` 偏置项 $\exp(z'_h)$ 稳住数值尺度。
+为此，DeepSeek-V4 引入请求级定长 FP32 环形缓冲区 `CompressorStateCache`（图 13）。未凑满 $m=4$ 的尾部 token 先以 FP32 精度暂存其中，当前隐状态直接进入 SWA 滑窗保障近邻计算。只有跨过边界 $p \bmod m = m - 1$ 时，引擎才合并前驱与当前窗口做加权压缩，写回主缓存并复用槽位[^dsv4-paper][^vllm-comp41]。
 
-输出端同样做了算子裁剪。在矩阵吸收模式的 MLA 里，完整输出投影矩阵 $W^{OA} \in \mathbb{R}^{n_h c \times d}$ 需要把全部 $n_h$ 个 512 维头直接升维到模型隐维度，参数与乘加都正比于 $n_h c d$。为此 V4 设计了分组输出投影 `GroupedWoA`：先将多头均分为 $g$ 组（V4-Flash 取 $g = 8$）分别投影到中间宽度 $d_g = 1024$ 并拼合，再汇总映射回主干宽度 $d$，兼顾跨头交互与参数预算。
+![DeepSeek-V4 CSA 流式环形状态缓存 StateCache 在未凑满 4 词时保留 FP32 暂存，跨过周期边界后触发 8 词压缩写入](./diagrams/04-csa-state-cache.drawio '图 13：流式环形状态缓存 StateCache 暂存未闭合尾部与跨边界压缩写入')
 
-DeepSeek-V4-Flash 采用 43 层交错配置（前 2 层纯 SWA 配后 41 层 CSA/HCA）。这把 1M 上下文推理 FLOPs 降至 V3.2 的 10%、KV 降至 7%。DeepSeek-V4-Pro（61 层）则分别降至 27% 与 10%，仅为 BF16 GQA-8 基线的约 2%[^dsv4-paper]。
-
-## 流式环形调度、上下文并行与双端实现
-
-在流式生成和分布式训练中，序列压缩对上下游调度提出了两项额外要求。首先在长上下文训练的 **CP（Context Parallelism，上下文并行）**下，每张卡分摊连续的 $s$ 个 token。由于宽度为 $m$ 或 $m'$ 的压缩窗口经常横跨相邻两卡的边界，拼接样本末尾不足 $m$ 个 token 的残块也需按样本丢弃。
-
-为此 DeepSeek-V4 设计了二阶段 CP 通信[^dsv4-paper]：第一阶段各卡把尾部最后的 $m$ 个未压缩条目发往下一张卡，让相邻卡无缝折叠跨界块。第二阶段再全网收集各卡压缩条目并做掩码重排，使整体序列对齐至整倍压缩长度。
-
-同时为了在 PagedAttention 框架下统一管理异构层，V4 将显存拆为经典 KV 缓存与请求级定长状态缓存两部分（图 5）。经典 KV 缓存按 $\mathrm{lcm}(m, m')$ 对齐物理块粒度，状态缓存则托管近期 SWA 窗口及尚未凑满压缩步长的尾部状态[^dsv4-paper]。
+在 PagedAttention 中混布 CSA（$m=4$）与 HCA（$m'=128$）时，页块管理器须按最小公倍数 $\mathrm{lcm}(m, m')$ 对齐经典缓存粒度。同时由请求级 State Cache 托管近期 SWA 与未闭合尾部状态（图 14 与图 15）[^dsv4-paper]。
 
 <Figure
   src={paperFig6KvCache}
   alt="论文图 6：DeepSeek-V4 异构 KV 缓存布局，分为按 lcm(m,m') 分块的经典 KV 缓存与托管 SWA 及未闭合尾部状态的 State Cache"
-  caption="图 5：DeepSeek-V4 异构 KV 缓存布局：经典分页缓存按 lcm(m,m') 对齐，State Cache 托管 SWA 与未闭合尾部（DeepSeek-V4 论文图 6）"
+  caption="图 14：DeepSeek-V4 异构 KV 缓存布局：经典分页缓存按 lcm(m,m') 对齐，State Cache 托管 SWA 与未闭合尾部（DeepSeek-V4 论文图 6）"
 />
 
-在流式推理阶段，压缩状态机需要跨步维护未闭合尾部 token 与周期边界触发，整体控制流如图 6 所示。
-
-```mermaid caption="图 6：流式环形状态缓存与双端 Kernel 调度链路"
+```mermaid caption="图 15：流式环形状态缓存与双端 Kernel 调度链路"
 flowchart TD
     TOK["新到达 token 隐状态 $$H$$"] -->|"投影 KV 与门控分 $$Z$$"| RING["FP32 环形 StateCache"]
-    RING -->|"到达周期边界 $$p \bmod m = m - 1$$"| NORM["跨环 Softmax 折叠 + RMSNorm"]
+    RING -->|"到达周期边界 $$p \bmod m = m - 1$$"| NORM["8 词加权压缩 + RMSNorm"]
     NORM -->|"块坐标 RoPE + 混合量化"| MAIN["Paged Main KV 分页主缓存"]
     MAIN -->|"MQA 核心注意力 + Sink"| INV["输出端末 64 维施加 $$R_{-t}$$ 逆旋转"]
 ```
 
-未闭合的尾部状态必须保留在独立的 FP32 环形缓冲区（`CompressorStateCache`）里：折块前的特征如果提前量化成低比特，跨步累加的数值误差会成倍放大。只有当序列新增位置跨过周期边界 $p \bmod m = m - 1$ 时，引擎才触发折叠、归一、部分 RoPE 并写回 HBM。
+### 双端入口与调用位置
 
-在 `vLLM` GPU 栈[^vllm-comp41][^vllm-fused]中，`DeepseekCompressor` 把折叠、归一化与写回 HBM 合并成单遍显存访问（512 维路线调用 CuTe-DSL 核）。同时，引擎配套运行双轨 RoPE 构建与融合逆 RoPE 量化核。后续 V4.1 取消了双倍重叠并聚焦压缩率 1 或 2，而 V4 的 4 与 128 兼容路径仍独立保留。
+一句话说，双端压缩器就像流式分拣站：没攒够整块的尾部 token 先放 FP32 环形暂存区，凑满边界再一次性加权压缩落主缓存[^dsv4-paper]。
 
-在 `vllm-ascend` 昇腾 NPU 栈[^ascend-comp4][^ascend-comp41][^ascend-triton]上，V4 原生逻辑直接调度 CANN `compressor` 算子。到了 `DeepseekV41Compressor` 演化路径，设备侧在 `AscendCircularBufferSpec` 中预先算出环形索引。随后针对达芬奇向量与矩阵单元的分块习惯，Triton 压缩过程拆为三阶段顺序执行。
+长上下文训练的 **CP（Context Parallelism，上下文并行）**下，宽度 $m$ 或 $m'$ 的窗口常横跨两卡，所以每卡先发末尾 $m$ 个未压缩条目到下一卡，再全网同步重排掩码[^dsv4-paper]。
 
-具体而言，第一段核函数以分块重排顺序完成 BF16 到 FP32 的投影矩阵乘。第二段在片上 **UB（Unified Buffer，片上统一缓存）**约束内从环形缓存读回前导残差，并完成两遍式分组 Softmax 折叠。
+推理侧上游入口在 GPU 是 `DeepseekV4Attention`。
 
-第三段才将尾部仍未闭合的新状态写回环形缓存。第二段必须先于第三段完成，以免并发写回覆盖尚未被读出的前导残差。核心注意力计算完成后，再由 `AscendDSAV41Impl` 对末 64 维执行逆向旋转。
+它挂着 `DeepseekCompressor`、`DeepseekV4ScalingRotaryEmbedding` 与 `DeepseekV4GroupedWoA`[^vllm-comp41]。
 
-| 核心阶段         | `vLLM` GPU[^vllm-comp41][^vllm-fused]     | `vllm-ascend` NPU[^ascend-comp4][^ascend-comp41] |
-| :--------------- | :---------------------------------------- | :----------------------------------------------- |
-| 环形尾缓存元数据 | `CompressorStateCache` 托管 FP32 尾部状态 | `AscendCircularBufferSpec` 构造环形索引          |
-| 折叠与写回       | 融合折叠归一写回（512 维 CuTe-DSL）       | V4 CANN 算子；V4.1 三段 Triton 算子              |
-| 双轨 RoPE 逆旋转 | `build_deepseek_v4_rope` 配合逆向 RoPE    | 双频复指数 RoPE 与 `inverse=True`                |
+昇腾 V4 原生路径用 `AscendCompressor` 调 CANN 算子；V4.1 则由 `DeepseekV41Compressor` 配三段 Triton 接手（图 16）[^ascend-comp4][^ascend-comp41][^ascend-triton]。
+
+```mermaid caption="图 16：vLLM GPU 与 vllm-ascend NPU 的 CSA/HCA 压缩器、正逆 RoPE 与分组输出类关系"
+classDiagram
+    direction TB
+    class DeepseekV4Attention {
+        +DeepseekCompressor compressor
+        +DeepseekV4Indexer indexer
+        +DeepseekV4ScalingRotaryEmbedding rotary_emb
+        +DeepseekV4GroupedWoA wo_a
+    }
+    class DeepseekCompressor {
+        +CompressorStateCache state_cache
+        +fused_wkv_wgate
+        +forward()
+    }
+    class DeepseekV4ScalingRotaryEmbedding {
+        +rope_dim_offset
+        +forward(inverse)
+    }
+    class DeepseekV4GroupedWoA {
+        +grouped_input()
+        +grouped_forward()
+    }
+    class AscendCompressor {
+        +AscendCompressorStateCache state_cache
+        +forward()
+    }
+    class DeepseekV41Compressor {
+        +AscendCircularBufferSpec state_cache
+        +pool_projected()
+    }
+    DeepseekV4Attention *-- DeepseekCompressor
+    DeepseekV4Attention *-- DeepseekV4ScalingRotaryEmbedding
+    DeepseekV4Attention *-- DeepseekV4GroupedWoA
+    DeepseekV4Attention ..> AscendCompressor : 昇腾 V4 融合压缩
+    DeepseekCompressor ..> DeepseekV41Compressor : 昇腾 V4.1 环形池化
+```
+
+### 跟着第 15 个 Token 走一遍
+
+挑一个具体输入：压缩步长 `m=4`，当前解码走到第 15 个 token（位置索引 14，余数 2，再进 1 个就跨界）。
+
+在 GPU 侧，`DeepseekV4Attention` 先并发算完 QKV、门控和索引，将第 15 个 token 存进 `CompressorStateCache`[^vllm-comp41]。
+
+一旦下一个 token 跨界，`DeepseekCompressor` 调 CuTe-DSL 或 Triton 融合算子。
+
+它一趟做完 Softmax 池化、RMSNorm、锚点 RoPE 和 584 B 落缓存（图 17）[^vllm-comp41]。
+
+`DeepseekV4FlashMLAAttention` 聚合完远近 KV 后，注意力输出不能直接进线性层，因为 KV 只剩每块锚点位置，末 64 维还带着位置差。
+
+于是 `DeepseekV4GroupedWoA` 调 `fused_inv_rope_fp8_quant` 在寄存器里施加 $R(-t)$ 逆旋转再转 FP8，随后分 8 组送进 `grouped_forward`[^vllm-fused]。
+
+下面这段 `fused_inv_rope_fp8_quant.py:85-93` 看起来平淡，其实是防大批量 Prefill 地址算术溢出的关键保命代码[^vllm-fused]。
+
+```python
+# vllm/models/deepseek_v4/common/ops/fused_inv_rope_fp8_quant.py:85-93 (vllm@99b0b0b0)
+pid_token = tl.program_id(0).to(tl.int64)
+pid_hb = tl.program_id(1).to(tl.int64)
+o_stride_token = o_stride_token.to(tl.int64)
+o_stride_head = o_stride_head.to(tl.int64)
+cache_stride_pos = cache_stride_pos.to(tl.int64)
+out_stride_group = out_stride_group.to(tl.int64)
+```
+
+CuTe-DSL 512 维融合压缩核心与 `DeepseekV4FlashMLAAttention` 的底层 CUDA 实现我没逐行读，只核对了 Python 调度与 Triton 算子[^vllm-comp41][^vllm-flash4]。
+
+换到华为昇腾栈，`DeepseekV41Compressor` 先把环形索引和完结掩码放进 `AscendCircularBufferSpec`[^ascend-comp41]。
+
+前向时，同一条 NPU 流顺序发射 K1、K2、K3 三段 Triton 算子，K1 先转成 FP32。
+
+K2 在片上 **UB（Unified Buffer，片上统一缓存）**读残差池化，K3 最后覆写当前尾部槽位（图 17）[^ascend-triton]。
+
+注意力算完后，由 `AscendDSAV41Impl` 调用带 `inverse=True` 的旋转层恢复末 64 维平移不变性[^ascend-v4model]。
+
+V4 原生路线调用的 CANN `compressor` 算子属于闭源二进制，算子内部没确认，只核对了 Python 传参和 V4.1 Triton 压缩链[^ascend-comp4]。
+
+下面这几行 K2 池化代码专门防负偏移越界读：哪怕掩码已屏蔽，计算基址时仍要先用 `tl.maximum(seg_off, 0)` 把负偏移夹成 0[^ascend-triton]。
+
+```python
+# vllm_ascend/ops/triton/compressor/compressor_triton.py:131-137 (vllm-ascend@b776261e)
+seg_off = token_pos - start_pos
+in_seg = seg_off >= 0
+score_seg = tl.load(
+    score_ptr + (seg_row_base + tl.maximum(seg_off, 0))[:, None] * HEAD_DIM + offs_h[None, :],
+    mask=(row_valid & in_seg)[:, None],
+    other=0.0,
+)
+```
+
+```mermaid caption="图 17：DeepSeek-V4/V4.1 双端流式压缩、先读后写环形同步与逆向 RoPE 调用时序"
+sequenceDiagram
+    participant ATTN as 注意力层
+    participant RING as 环形状态缓存
+    participant COMP as 压缩算子
+    participant MQA as 稀疏 MQA 核
+    participant OUT as 输出逆旋转
+    ATTN->>RING: vLLM 三流投影并存尾部状态
+    RING->>COMP: 跨边界单遍融合压缩与 584 B 落缓存
+    COMP-->>MQA: FlashMLAAttention 聚合远近缓存
+    MQA->>OUT: DeepseekV4GroupedWoA 融逆 RoPE 与量化
+    ATTN->>COMP: 昇腾 C2 先跑 K1 投影与元数据构建
+    COMP->>RING: K2 读前导残差做两遍 Softmax 池化
+    RING-->>COMP: K2 结束后 K3 同流写回尾部槽位
+```
+
+### 几个关键细节与改法
+
+第一，GPU `fused_inv_rope_fp8_quant.py:85-93` 必须把 `pid_token` 和步长显式转 `int64`。
+
+否则 Triton 默认按 `int32` 算偏移，大批量 Prefill 地址超过 $2^{31}$ 会直接踩内存崩溃[^vllm-fused]。
+
+第二，GPU 压缩器设了 `launch_pdl=False`，且加了 `not torch.cuda.is_current_stream_capturing()` 保护。
+
+因为在 CUDA Graph 捕获期，硬件禁止流内临时状态切换[^vllm-comp41]。
+
+第三，昇腾 `compressor_triton.py` 为什么拆成三段且硬塞在同一条流上？
+
+因为 K2 必须先把环形槽里上一轮的残差读干净，K3 才能覆写新尾部，拆到两条流就需要额外事件同步；同流顺序发射省掉一次硬件屏障。
+
+第四，昇腾 `dsa_v1.py:2319-2485` 为 OTP 分组输出预留了静态输出缓冲。
+
+配合环形元数据上传环，就能防止动态申请显存破坏静态图地址。
+
+想改 GPU 侧行为：改环形压缩开关、逆 RoPE 或分组数，动 `deepseek_v4/compressor.py` 与 `fused_inv_rope_fp8_quant.py`。
+
+想改昇腾侧行为：改三段 Triton 池化顺序或环形槽尺寸，动 `deepseek_v41/compressor.py` 与 `compressor_triton.py`。
+
+| 核心阶段           | `vLLM` GPU（`99b0b0b0`）[^vllm-comp41][^vllm-fused] | `vllm-ascend` NPU（`b776261e`）[^ascend-comp4][^ascend-comp41] |
+| :----------------- | :-------------------------------------------------- | :------------------------------------------------------------- |
+| 环形状态缓存元数据 | `CompressorStateCache` 托管 FP32 尾部状态           | `AscendCircularBufferSpec` 构造环形索引                        |
+| 压缩与写回         | 融合压缩归一写回（512 维 CuTe-DSL）                 | V4 CANN 算子；V4.1 同流先读后写三段 Triton                     |
+| 稀疏 MQA 聚合      | `DeepseekV4FlashMLAAttention`                       | `AscendDeepseekSparseAttention` / `AscendDSAV41Impl`           |
+| 正逆向 RoPE 与输出 | `fused_inv_rope_fp8_quant` + `DeepseekV4GroupedWoA` | 双频复指数 RoPE 与 `inverse=True` 逆向旋转                     |
+
+留一个问题：为什么 `compressor_triton.py` 已传入 `mask=(row_valid & in_seg)`，算指针时却还要写 `tl.maximum(seg_off, 0)`？
 
 ## PyTorch 参考实现与数值核验
 
-下面这段自包含 PyTorch 实现对照前文的重叠双窗折叠与输出逆旋转恒等式。`OverlapCSACompressor` 落地 $2m = 8$ 重叠双窗的逐通道 Softmax 门控折叠。`gptj_partial_rope` 则验证前 48 维零漂移，以及位置 $-50$ 的逆旋转如何把位置 17 还原为相对位移 $-33$：
+下面这段自包含 PyTorch 实现串联了完整微型 CSA 流水线。它依次跑通重叠压缩、RMSNorm、锚点 Partial RoPE、Indexer 筛选、SWA 拼接、带 Sink 的 Shared MQA 与输出逆旋转，并核验位置整体平移 $+20$ 后的不变性：
 
 ```python
+import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-
-def gptj_partial_rope(
-    x: torch.Tensor,
-    pos: int,
-    rope_dim: int = 16,
-    theta: float = 10000.0,
-    inverse: bool = False,
-) -> torch.Tensor:
-    """仅对末尾 rope_dim 维施加 GPT-J 交错旋转；inverse=True 实现 R_{-pos}。"""
+def gptj_partial_rope(x: torch.Tensor, pos: torch.Tensor, rope_dim: int = 8, theta: float = 10000.0, inverse: bool = False) -> torch.Tensor:
     idx = torch.arange(0, rope_dim, 2, dtype=x.dtype, device=x.device)
-    inv_freq = 1.0 / (theta ** (idx / rope_dim))
-    ang = pos * inv_freq
-    # R_{-t} = R_t^T：仅需把正弦项取反即可在注意力输出端消去绝对位置偏置
+    ang = pos.to(x.dtype).unsqueeze(-1) * (1.0 / (theta ** (idx / rope_dim)))
     c, s = ang.cos(), (-ang.sin() if inverse else ang.sin())
+    if x.ndim == 3:
+        c, s = c.unsqueeze(1), s.unsqueeze(1)
     out = x.clone()
-    seg = out[..., -rope_dim:]  # 对应 DeepseekV4ScalingRotaryEmbedding 的尾切片 rope_dim_offset
+    seg = out[..., -rope_dim:]
     ev, od = seg[..., 0::2].clone(), seg[..., 1::2].clone()
-    seg[..., 0::2] = ev * c - od * s
-    seg[..., 1::2] = od * c + ev * s
+    seg[..., 0::2], seg[..., 1::2] = ev * c - od * s, od * c + ev * s
     return out
 
-
-class OverlapCSACompressor(nn.Module):
-    """DeepSeek-V4 重叠双窗序列压缩器（净步长 m=4，窗口宽 2m=8）。
-
-    输入：
-        h_prev_block: [m, d_model],  h_curr_block: [m, d_model]
-    输出：
-        compressed_kv: [1, d_c]（单条闭合块潜向量，兼作 Key 与 Value）
-    """
-
-    def __init__(self, m: int = 4, d_model: int = 32, d_c: int = 64):
+class MiniCSA(nn.Module):
+    def __init__(self, m=4, d_model=16, d_c=24, d_i=12, n_h=4, n_hi=2, rope_dim=8, k_top=2, w_swa=4):
         super().__init__()
-        # 前后半窗采用两套独立的内容投影 (W^{aKV}, W^{bKV}) 与门控打分投影 (W^{aZ}, W^{bZ})
-        self.w_kv_a = nn.Linear(d_model, d_c, bias=False)
-        self.w_kv_b = nn.Linear(d_model, d_c, bias=False)
-        self.w_z_a = nn.Linear(d_model, d_c, bias=False)
-        self.w_z_b = nn.Linear(d_model, d_c, bias=False)
-        # 可学习的块内相对位置偏置 B^a, B^b，形状均为 [m, d_c]
-        self.b_a = nn.Parameter(torch.zeros(m, d_c))
-        self.b_b = nn.Parameter(torch.zeros(m, d_c))
+        self.m, self.d_c, self.d_i, self.n_h, self.n_hi, self.rope_dim, self.k_top, self.w_swa = m, d_c, d_i, n_h, n_hi, rope_dim, k_top, w_swa
+        self.w_kv_a, self.w_kv_b = nn.Linear(d_model, d_c, bias=False), nn.Linear(d_model, d_c, bias=False)
+        self.w_z_a, self.w_z_b = nn.Linear(d_model, d_c, bias=False), nn.Linear(d_model, d_c, bias=False)
+        self.b_a, self.b_b = nn.Parameter(torch.zeros(m, d_c)), nn.Parameter(torch.zeros(m, d_c))
+        self.w_ikv_a, self.w_ikv_b = nn.Linear(d_model, d_i, bias=False), nn.Linear(d_model, d_i, bias=False)
+        self.w_iz_a, self.w_iz_b = nn.Linear(d_model, d_i, bias=False), nn.Linear(d_model, d_i, bias=False)
+        self.w_raw, self.w_dq = nn.Linear(d_model, d_c, bias=False), nn.Linear(d_model, d_c, bias=False)
+        self.w_uq, self.w_iuq, self.w_iw = nn.Linear(d_c, n_h * d_c, bias=False), nn.Linear(d_c, n_hi * d_i, bias=False), nn.Linear(d_model, n_hi, bias=False)
+        self.kv_gamma, self.ik_gamma, self.swa_gamma, self.sink = nn.Parameter(torch.ones(d_c)), nn.Parameter(torch.ones(d_i)), nn.Parameter(torch.ones(d_c)), nn.Parameter(torch.zeros(n_h))
+        self.w_o = nn.Linear(n_h * d_c, d_model, bias=False)
 
-    def forward(
-        self, h_prev_block: torch.Tensor, h_curr_block: torch.Tensor
-    ) -> torch.Tensor:
-        kv_prev = self.w_kv_b(h_prev_block)
-        kv_curr = self.w_kv_a(h_curr_block)
-        c_win = torch.cat([kv_prev, kv_curr], dim=0)  # [2m, d_c]
-        z_prev = self.w_z_b(h_prev_block) + self.b_b
-        z_curr = self.w_z_a(h_curr_block) + self.b_a
-        z_win = torch.cat([z_prev, z_curr], dim=0)    # [2m, d_c]
-        # 沿时间行做逐通道 Softmax 竞争（dim=0），让关键信号独享高权重而免遭平均稀释
-        scores = F.softmax(z_win, dim=0)
-        return (scores * c_win).sum(dim=0, keepdim=True)  # [1, d_c]
+    def _compress(self, h, w_a, w_b, wz_a, wz_b, b_a, b_b):
+        L, m = h.shape[0], self.m
+        n_blk = L // m
+        ca, cb, za, zb = w_a(h), w_b(h), wz_a(h), wz_b(h)
+        out = []
+        for s in range(n_blk):
+            ca_s, za_s = ca[s * m : (s + 1) * m], za[s * m : (s + 1) * m] + b_a
+            cb_s = torch.zeros_like(ca_s) if s == 0 else cb[(s - 1) * m : s * m]
+            zb_s = torch.full_like(za_s, -1e9) if s == 0 else zb[(s - 1) * m : s * m] + b_b
+            w = F.softmax(torch.cat([za_s, zb_s], dim=0), dim=0)
+            out.append((w * torch.cat([ca_s, cb_s], dim=0)).sum(dim=0))
+        return torch.stack(out, dim=0)
 
+    def forward_at(self, h: torch.Tensor, pos: torch.Tensor, t_idx: int) -> torch.Tensor:
+        c_raw = self._compress(h, self.w_kv_a, self.w_kv_b, self.w_z_a, self.w_z_b, self.b_a, self.b_b)
+        k_raw = self._compress(h, self.w_ikv_a, self.w_ikv_b, self.w_iz_a, self.w_iz_b, 0.0, 0.0)
+        p_s = pos[0 :: self.m][: c_raw.shape[0]]
+        c_comp = gptj_partial_rope(F.rms_norm(c_raw, (self.d_c,), self.kv_gamma, 1e-6), p_s, self.rope_dim)
+        k_icomp = gptj_partial_rope(F.rms_norm(k_raw, (self.d_i,), self.ik_gamma, 1e-6), p_s, self.rope_dim)
+        j0 = max(0, t_idx - self.w_swa + 1)
+        c_swa = gptj_partial_rope(F.rms_norm(self.w_raw(h[j0 : t_idx + 1]), (self.d_c,), self.swa_gamma, 1e-6), pos[j0 : t_idx + 1], self.rope_dim)
+        c_q = F.rms_norm(self.w_dq(h[t_idx]), (self.d_c,), eps=1e-6)
+        q_main = gptj_partial_rope(F.rms_norm(self.w_uq(c_q).view(self.n_h, self.d_c), (self.d_c,), eps=1e-6), pos[t_idx].expand(self.n_h), self.rope_dim)
+        q_idx = gptj_partial_rope(self.w_iuq(c_q).view(self.n_hi, self.d_i), pos[t_idx].expand(self.n_hi), self.rope_dim)
+        n_valid = (t_idx + 1) // self.m
+        idx_sc = (self.w_iw(h[t_idx]).unsqueeze(-1) * F.relu(q_idx @ k_icomp[:n_valid].T)).sum(dim=0)
+        kv_tot = torch.cat([c_comp[torch.topk(idx_sc, self.k_top).indices], c_swa], dim=0)
+        logits = (q_main @ kv_tot.T) / math.sqrt(self.d_c)
+        denom = torch.exp(logits).sum(dim=-1, keepdim=True) + torch.exp(self.sink).unsqueeze(-1)
+        o_rot = (torch.exp(logits) / denom) @ kv_tot
+        o_rel = gptj_partial_rope(o_rot, pos[t_idx].expand(self.n_h), self.rope_dim, inverse=True)
+        return self.w_o(o_rel.reshape(-1))
 
 if __name__ == "__main__":
     torch.manual_seed(42)
-    m, d_model, d_c = 4, 32, 64
-    comp = OverlapCSACompressor(m=m, d_model=d_model, d_c=d_c).to(torch.float64)
+    csa = MiniCSA().to(torch.float64)
+    h = torch.randn(16, 16, dtype=torch.float64)
     with torch.no_grad():
-        h_prev = torch.randn(m, d_model, dtype=torch.float64)
-        h_curr = torch.randn(m, d_model, dtype=torch.float64)
-        compressed_kv = comp(h_prev, h_curr)
-        assert compressed_kv.shape == (1, d_c)
-
-        # 验证输出逆 RoPE 恒等式：R_{-50}(R_{17} x) == R_{17 - 50} x == R_{-33} x，且前 48 维零漂移
-        x_test = torch.randn(1, 64, dtype=torch.float64)
-        k_rot = gptj_partial_rope(x_test, 17)
-        inv_rel = gptj_partial_rope(k_rot, 50, inverse=True)
-        direct_rel = gptj_partial_rope(x_test, -33)
-        nope_drift = (k_rot[..., :-16] - x_test[..., :-16]).abs().max().item()
-        rel_pos_err = (inv_rel - direct_rel).abs().max().item()
-        assert nope_drift == 0.0 and rel_pos_err < 1e-12
-        print(
-            f"compressed_kv={tuple(compressed_kv.shape)} "
-            f"nope_drift={nope_drift:.1e} rel_pos_err={rel_pos_err:.2e}"
-        )
+        out_base = csa.forward_at(h, torch.arange(16), t_idx=15)
+        out_shift = csa.forward_at(h, torch.arange(16) + 20, t_idx=15)
+        shift_err = (out_base - out_shift).abs().max().item()
+        assert shift_err < 1e-12
+        print(f"out_shape={tuple(out_base.shape)} shift_invariance_err={shift_err:.2e}")
 ```
 
-在双精度下运行上述验证脚本，前 48 维保持零漂移，输出端逆 RoPE 误差在双精度舍入极限内：
+在双精度下运行上述验证脚本，整段坐标平移 $+20$ 格后的输出误差落在双精度浮点舍入极限内：
 
 ```text
-compressed_kv=(1, 64) nope_drift=0.0e+00 rel_pos_err=4.44e-16
+out_shape=(16,) shift_invariance_err=2.22e-16
 ```
 
-混合部署 CSA（$m = 4$）、HCA（$m' = 128$）与 SWA 时，页块管理器须按最小公倍数 $\mathrm{lcm}(m, m')$ 对齐物理槽位粒度[^dsv4-paper]，流式环更新与折叠核也必须串行隔离读写边界[^ascend-triton]。同时，$m' = 128$ 的极重压缩层单独使用时难以保住细粒度事实细节，只能与 CSA 及 SWA 交错互补。
+部署这套架构时，$m' = 128$ 的重度压缩层难以单独保住细粒度事实细节，必须与 CSA 和 SWA 交错互补。同时，环形缓存与压缩核也必须保持先读后写的串行隔离[^ascend-triton]。
 
-更重要的是，DeepSeek-V4 只压缩了“条目宽度 × 序列长度”两个维度，网络每一层依然各自独立写存与扫描索引。同时在 SSD 前缀缓存持久化上，单层不压缩 SWA 的体积约为压缩全局缓存的 8 倍，系统需要在全量持久化 SWA、按检查点周期落盘与完全不落盘 SWA 三种策略间权衡。
+更重要的是，DeepSeek-V4 只压缩了“条目宽度 × 序列长度”两个维度，网络每一层依然各自独立写入并扫描索引。同时在 SSD 前缀持久化上，单层不压缩 SWA 体积约为压缩全局缓存的 8 倍。一旦放弃持久化 SWA（Zero SWA Caching），每次命中仍需跨全部 $L$ 层重放末尾 $L \times W$ 个 token（在 V4-Flash 中达 $43 \times 128 = 5{,}504$）[^dsv4-paper]。
 
-一旦为了节省 SSD 容量选择不持久化 SWA（Zero SWA Caching），每次命中仍需跨全部 $L$ 层重放末尾 $L \times n_{\text{win}}$（在 V4-Flash 中达 $43 \times 128 = 5{,}504$ 个 token）[^dsv4-paper]。怎样沿着**网络层数维度**继续复用缓存与索引，并把跨层 SWA 重放压低到有界常数，就是下一篇[05 序列压缩注意力（下）：V4.1 CSA2 与 CED](../05-csa2-and-ced/)的主线。
+怎样沿着**网络层数维度**继续复用缓存与索引，并把跨层 SWA 重放压低到有界常数，就是下一篇 [05 序列压缩注意力（下）：V4.1 CSA2 与 CED](../05-csa2-and-ced/)的主线。
 
 [^dsv4-paper]: DeepSeek-AI，“DeepSeek-V4 Technical Report”，2026。[arXiv:2606.19348](https://arxiv.org/abs/2606.19348)，§2.3（式 (9)–(27)）与 §3.5。
 
-[^vllm-comp41]: `vLLM` 项目，`vllm/models/deepseek_v4/compressor.py`（`CompressorStateCache` L138–195、`DeepseekCompressor` L209–300）、`vllm/models/deepseek_v41/compressor.py`（`CircularBufferManager` L32/L270、`CompressorStateCache` L237–275、`DeepseekCompressor` L278）、`vllm/models/deepseek_v41/common/rope.py`（`build_deepseek_v4_rope` L9–53）与 `vllm/model_executor/layers/rotary_embedding/deepseek_scaling_rope.py`（`DeepseekV4ScalingRotaryEmbedding` L224–337），commit `99b0b0b0`。[GitHub](https://github.com/vllm-project/vllm/tree/99b0b0b0f34adf48122e54396448950d72efb0fe)。
+[^vllm-comp41]: `vLLM` 项目，`vllm/models/deepseek_v4/compressor.py`（`CompressorStateCache` L138–198、`DeepseekCompressor` L209–541，`compressed_pos = (position // COMPRESS_RATIO) * COMPRESS_RATIO`）、`vllm/models/deepseek_v4/attention.py`（`L134-842` `DeepseekV4Attention` 无参数逐头 Q RMSNorm 与 GPT-J RoPE 融合）、`vllm/models/deepseek_v41/common/rope.py`（`build_deepseek_v4_rope` L9–53）与 `vllm/model_executor/layers/rotary_embedding/deepseek_scaling_rope.py`（`DeepseekV4ScalingRotaryEmbedding` L224–337 `rope_dim_offset` 与 `inverse=True`），commit `99b0b0b0`。[GitHub](https://github.com/vllm-project/vllm/tree/99b0b0b0f34adf48122e54396448950d72efb0fe)。
 
-[^vllm-fused]: `vLLM` 项目，`vllm/models/deepseek_v41/common/ops/fused_compress_quant_cache.py`（`fused_save_compress_norm` L22/L126/L163、`rope_quant_insert` L483）、`vllm/models/deepseek_v4/common/ops/fused_inv_rope_fp8_quant.py`（`fused_inv_rope_fp8_quant` L385–466）与 `vllm/models/deepseek_v4/common/grouped_wo_a.py`（`DeepseekV4GroupedWoA` L15–84），commit `99b0b0b0`。
+[^vllm-fused]: `vLLM` 项目，`vllm/models/deepseek_v4/common/ops/fused_compress_quant_cache.py`（`compress_norm_rope_store_triton` L169–382）、`vllm/models/deepseek_v4/common/ops/fused_inv_rope_fp8_quant.py`（`L151-165` 寄存器内逆 RoPE 与 `L56-221` `fused_inv_rope_fp8_quant`）、`vllm/models/deepseek_v4/common/ops/fused_indexer_q.py`（`L79-546` 索引器 Q RoPE 与缩放系数合并）与 `vllm/models/deepseek_v4/common/grouped_wo_a.py`（`DeepseekV4GroupedWoA` L15–84），commit `99b0b0b0`。
 
-[^ascend-comp4]: `vllm-ascend` 项目，`vllm_ascend/models/deepseek_v4/compressor.py`（调用 `torch.ops._C_ascend.compressor` L205–224）与 `vllm_ascend/attention/dsa_v41.py`（`AscendDSAV41Impl._apply_rotary(..., inverse=inverse)` L390–393），commit `b776261e`。[GitHub](https://github.com/vllm-project/vllm-ascend/tree/b776261e32d347095327b77228c6727e001509e8)。
+[^vllm-flash4]: `vLLM` 项目，`vllm/models/deepseek_v4/nvidia/flashmla.py`（`L48-394` `DeepseekV4FlashMLAAttention`）与 `vllm/models/deepseek_v4/common/ops/save_partial_states.py`（`L19-193` `SavePartialStatesKernel`），commit `99b0b0b0`。
 
-[^ascend-comp41]: `vllm-ascend` 项目，`vllm_ascend/models/deepseek_v41/compressor.py`（`DeepseekV41Compressor` L17–78、`AscendCircularBufferSpec` L13/L38）与 `vllm_ascend/ops/triton/c2_ring_metadata.py`（`_build_c2_ring_metadata_kernel` L20、`build_c2_ring_metadata` L143），commit `b776261e`。
+[^ascend-comp4]: `vllm-ascend` 项目，`vllm_ascend/models/deepseek_v4/compressor.py`（`AscendCompressorStateCache` L46–87、`Compressor` 调用 `torch.ops._C_ascend.compressor` L98–225）与 `vllm_ascend/attention/dsa_v41.py`（`AscendDSAV41Impl._apply_rotary(..., inverse=inverse)` L390–393），commit `b776261e`。[GitHub](https://github.com/vllm-project/vllm-ascend/tree/b776261e32d347095327b77228c6727e001509e8)。
 
-[^ascend-triton]: `vllm-ascend` 项目，`vllm_ascend/ops/triton/compressor/compressor_triton.py`（`compress_triton` L550–603 的 K1 `_proj_kernel` L43、K2 `_pool_kernel` L218、K3 `_cache_update_kernel` L359，以及 `compressor_from_projected` L785–827 的读先于写顺序约束），commit `b776261e`。
+[^ascend-v4model]: `vllm-ascend` 项目，`vllm_ascend/models/deepseek_v4/model.py`（`L477-678` `DeepseekV4Attention` 与 `AscendDeepseekSparseAttention`），commit `b776261e`。
+
+[^ascend-comp41]: `vllm-ascend` 项目，`vllm_ascend/models/deepseek_v41/compressor.py`（`DeepseekV41Compressor` L17–78）、`vllm_ascend/core/kv_cache_interface.py`（`AscendCircularBufferSpec` L548–553）与 `vllm_ascend/ops/triton/compressor/c2_ring_metadata.py`（实为 `vllm_ascend/ops/triton/c2_ring_metadata.py` `L143-221` `build_c2_ring_metadata`），commit `b776261e`。
+
+[^ascend-triton]: `vllm-ascend` 项目，`vllm_ascend/ops/triton/compressor/compressor_triton.py`（`compress_triton` L550–603 的 K1 `_proj_kernel` L43–80、K2 `_pool_kernel` L218–350、K3 `_cache_update_kernel` L359–395，以及 `compressor_from_projected` L783–827 的读先于写顺序约束），commit `b776261e`。

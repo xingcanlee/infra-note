@@ -1,17 +1,14 @@
-import { useMemo } from 'react';
-import { Stage, toneFill, toneStroke, type Step } from 'astro-wisp/explainers';
+import { useId, useMemo } from 'react';
+import { RichText, type Step } from 'astro-wisp/explainers';
 import { motion } from 'motion/react';
-import { BeatExplainer, RADIUS_SM } from '@/explainers/kit';
-import ActiveFocusFrame from '@/explainers/kit/ActiveFocusFrame';
-import { MetricRow, SectionBox, type MetricItem } from '@/explainers/kit/MetricRow';
 import {
-  PointerArcs,
-  SlotStrip,
-  type PointerArc,
-  type SlotItem,
-} from '@/explainers/kit/PointerBoard';
-import SvgRichLabel from '@/explainers/kit/SvgRichLabel';
-import { MORPH_SPRING, STAGE_W, assertMaxHues } from '@/explainers/kit/motion';
+  SPRING,
+  StageBlock,
+  StatStrip,
+  StepExplainer,
+  assertMaxHues,
+  type AnyTone,
+} from '@/explainers/kit';
 
 export type ReqStatus = 'waiting' | 'running' | 'preempted' | 'pad';
 
@@ -25,6 +22,15 @@ export interface SchedulerReq {
   cacheTag?: string;
 }
 
+export interface PoolBlockItem {
+  id: string;
+  label: string;
+  sub?: string;
+  topTag?: string;
+  tone?: AnyTone;
+  status?: 'empty' | 'active' | 'selected' | 'masked' | 'error' | 'normal';
+}
+
 export interface PagedSchedulerState {
   stepTag: string;
   formulaTex: string;
@@ -32,7 +38,7 @@ export interface PagedSchedulerState {
   usedBudget: number;
   freeBlocks: number;
   sharedPrefixHits: number;
-  blocks: SlotItem[];
+  blocks: PoolBlockItem[];
   reqs: SchedulerReq[];
   focusArea: 'prefix' | 'hit' | 'preempt' | 'null';
   focusLabel: string;
@@ -41,8 +47,8 @@ export interface PagedSchedulerState {
 
 const BLK_COUNT = 16;
 
-function makePool(overrides: Record<number, Partial<SlotItem>>): SlotItem[] {
-  const base: SlotItem[] = Array.from({ length: BLK_COUNT }, (_, idx) => ({
+function makePool(overrides: Record<number, Partial<PoolBlockItem>>): PoolBlockItem[] {
+  const base: PoolBlockItem[] = Array.from({ length: BLK_COUNT }, (_, idx) => ({
     id: `blk-${idx}`,
     label: `$B_{${idx}}$`,
     sub: idx === 0 ? 'null' : 'free',
@@ -61,7 +67,6 @@ export function buildPagedSchedulerSteps(): Step<PagedSchedulerState>[] {
   const steps: Step<PagedSchedulerState>[] = [
     {
       label: '前缀入池映射',
-      duration: 4800,
       state: {
         stepTag: 'Prefill + Cache',
         formulaTex:
@@ -112,7 +117,6 @@ export function buildPagedSchedulerSteps(): Step<PagedSchedulerState>[] {
     },
     {
       label: 'Prefix 共享命中',
-      duration: 4800,
       state: {
         stepTag: 'Prefix Hit',
         formulaTex:
@@ -164,7 +168,6 @@ export function buildPagedSchedulerSteps(): Step<PagedSchedulerState>[] {
     },
     {
       label: '混批打满与抢占',
-      duration: 4800,
       state: {
         stepTag: 'Mix + Preempt',
         formulaTex:
@@ -227,7 +230,6 @@ export function buildPagedSchedulerSteps(): Step<PagedSchedulerState>[] {
     },
     {
       label: '零号空块防护',
-      duration: 4800,
       state: {
         stepTag: 'Null Guard',
         formulaTex: '$\\text{Dummy / PAD} \\to B_0\\;(\\text{slot\\_mapping} = -1)$',
@@ -292,58 +294,17 @@ export function buildPagedSchedulerSteps(): Step<PagedSchedulerState>[] {
   return steps;
 }
 
-const POOL_X = 24;
-const POOL_SLOT_W = 72;
-const POOL_GAP = 8;
-const POOL_ROW0_Y = 48;
-const POOL_ROW1_Y = 264;
-const POOL_SLOT_H = 38;
-
-const REQ_BOX_X = 24;
-const REQ_BOX_W = 180;
-const REQ_BOX_GAP = 44;
-const REQ_BOX_Y = 152;
-const REQ_BOX_H = 52;
-
-function blkCenterX(blkIdx: number): number {
-  const col = blkIdx % 8;
-  return POOL_X + col * (POOL_SLOT_W + POOL_GAP) + POOL_SLOT_W / 2;
+function reqTone(req: SchedulerReq, idx: number): AnyTone {
+  if (req.status === 'preempted') return 'error';
+  if (req.status === 'pad') return 'mask';
+  if (req.status === 'running') return idx === 1 && req.cacheTag ? 'highlight' : 'active';
+  return 'neutral';
 }
 
-function blkTargetY(blkIdx: number): number {
-  return blkIdx < 8 ? POOL_ROW0_Y + POOL_SLOT_H + 4 : POOL_ROW1_Y - 4;
-}
-
-function reqCenterX(reqIdx: number): number {
-  return REQ_BOX_X + reqIdx * (REQ_BOX_W + REQ_BOX_GAP) + REQ_BOX_W / 2;
-}
-
-function focusRect(area: PagedSchedulerState['focusArea']) {
-  if (area === 'null') {
-    return {
-      x: POOL_X - 6,
-      y: POOL_ROW0_Y - 14,
-      w: POOL_SLOT_W + 12,
-      h: POOL_SLOT_H + 20,
-      tone: 'mask' as const,
-    };
-  }
-  if (area === 'prefix' || area === 'hit') {
-    return {
-      x: POOL_X + (POOL_SLOT_W + POOL_GAP) - 6,
-      y: POOL_ROW0_Y - 14,
-      w: POOL_SLOT_W + 12,
-      h: POOL_SLOT_H + 20,
-      tone: 'highlight' as const,
-    };
-  }
-  return {
-    x: POOL_X + 5 * (POOL_SLOT_W + POOL_GAP) - 6,
-    y: POOL_ROW0_Y - 14,
-    w: 4 * POOL_SLOT_W + 3 * POOL_GAP + 12,
-    h: POOL_SLOT_H + 20,
-    tone: 'error' as const,
-  };
+function focusToneOf(area: PagedSchedulerState['focusArea']): AnyTone {
+  if (area === 'null') return 'mask';
+  if (area === 'preempt') return 'error';
+  return 'highlight';
 }
 
 export default function PagedSchedulerExplainer({
@@ -352,257 +313,213 @@ export default function PagedSchedulerExplainer({
   title?: string;
 }) {
   const steps = useMemo(() => buildPagedSchedulerSteps(), []);
+  const uid = useId();
 
   return (
-    <BeatExplainer
+    <StepExplainer
       steps={steps}
       title={title}
       label="vLLM V1 PagedAttention 调度器交互图"
       wide
-      stageMinHeight={516}
       getFormula={(step) => step.state.formulaTex}
     >
-      {(step, { dotToken }) => {
+      {(step) => {
         const s = step.state;
-        const row0Blocks = s.blocks.slice(0, 8).map((blk, i) => {
-          const coveredByFrame =
-            (i === 0 && s.focusArea === 'null') ||
-            (i === 1 && (s.focusArea === 'prefix' || s.focusArea === 'hit')) ||
-            (i >= 5 && i <= 8 && s.focusArea === 'preempt');
-          return coveredByFrame ? { ...blk, topTag: undefined } : blk;
-        });
-        const row1Blocks = s.blocks.slice(8, 16);
+        const focusSet = new Set(step.focus ?? []);
+        const runningReqs = s.reqs.filter((r) => r.status === 'running');
+        const standbyReqs = s.reqs.filter((r) => r.status !== 'running');
+        const focusTone = focusToneOf(s.focusArea);
+        const budgetPct = Math.round((s.usedBudget / s.tokenBudget) * 100);
+        const budgetTone: AnyTone =
+          s.usedBudget === s.tokenBudget
+            ? 'highlight'
+            : s.focusArea === 'preempt'
+              ? 'error'
+              : 'active';
 
-        const arcs: PointerArc[] = s.reqs.flatMap((req, rIdx) => {
-          const baseFromX = reqCenterX(rIdx);
-          const total = req.blockIds.length;
-          return req.blockIds.map((blkIdx, aIdx) => {
-            const isUpper = blkIdx < 8;
-            const isShared = blkIdx === 1;
-            const isNull = blkIdx === 0;
-            const spread = total > 1 ? (aIdx - (total - 1) / 2) * 24 : 0;
-            const fromY = isUpper ? REQ_BOX_Y - 2 : REQ_BOX_Y + REQ_BOX_H + 2;
-            const arcOffset = !isUpper
-              ? 12
-              : isNull
-                ? -24
-                : rIdx === 0
-                  ? aIdx === 0
-                    ? -12
-                    : 8 * aIdx
-                  : rIdx === 1
-                    ? isShared
-                      ? 12
-                      : 8
-                    : -12 + aIdx * 8;
-            return {
-              id: `${req.id}-b${blkIdx}`,
-              fromX: baseFromX + spread,
-              fromY,
-              toX: blkCenterX(blkIdx),
-              toY: blkTargetY(blkIdx),
-              tone: isNull ? 'mask' : isShared ? 'highlight' : rIdx === 2 ? 'highlight' : 'active',
-              active: req.status === 'running' || req.status === 'pad',
-              dashed: isNull || isShared,
-              flow: req.status === 'running' || req.status === 'pad',
-              visible: true,
-              draw: true,
-              arcOffset,
-              label: isNull ? 'slot=-1' : isShared && rIdx === 1 ? 'shared' : undefined,
-            };
-          });
-        });
-
-        const metrics: MetricItem[] = [
-          {
-            label: 'token 预算占用',
-            value: `${s.usedBudget} / ${s.tokenBudget}`,
-            tone: s.usedBudget === s.tokenBudget ? 'highlight' : 'active',
-            active: true,
-          },
-          {
-            label: '空闲物理块 (15 可用)',
-            value: `${s.freeBlocks} blocks`,
-            tone: s.freeBlocks <= 4 ? 'error' : 'neutral',
-            active: s.freeBlocks <= 4,
-          },
-          {
-            label: 'Prefix Cache 命中',
-            value: `${s.sharedPrefixHits} block`,
-            tone: s.sharedPrefixHits > 0 ? 'highlight' : 'neutral',
-            active: s.sharedPrefixHits > 0,
-          },
-          {
-            label: '当前阶段',
-            value: s.stepTag,
-            tone: s.focusArea === 'preempt' ? 'error' : 'active',
-          },
-        ];
-
-        const frame = focusRect(s.focusArea);
-        const budgetTrackW = STAGE_W - 24;
-        const usedW = Math.round((s.usedBudget / s.tokenBudget) * (budgetTrackW - 4));
+        const renderReqCard = (req: SchedulerReq, idx: number) => {
+          const tone = reqTone(req, idx);
+          return (
+            <motion.div
+              key={req.id}
+              layout
+              layoutId={`${uid}-req-${req.id}`}
+              transition={SPRING}
+              className="wisp-slot"
+              data-tone={tone}
+              data-active={req.status === 'running' ? 'true' : undefined}
+              data-dashed={req.status === 'waiting' || req.status === 'pad' ? 'true' : undefined}
+              style={{ alignItems: 'stretch', textAlign: 'start', padding: '0.5rem 0.625rem' }}
+            >
+              <div className="wisp-block__head">
+                <span className="wisp-slot__label">
+                  {req.label} · {req.phase}
+                </span>
+                <span className="wisp-pill" data-tone={tone}>
+                  {req.cacheTag ?? `sched=${req.scheduledTokens} tok`}
+                </span>
+              </div>
+              <div className="wisp-slot__sub" style={{ fontFamily: 'var(--wisp-font-mono)' }}>
+                {req.blockIds.length > 0
+                  ? `页表映射：${req.blockIds.map((b) => `B${b}`).join(' -> ')}`
+                  : req.status === 'preempted'
+                    ? '页表已清空（等待重入队列）'
+                    : '尚未分配物理块'}
+              </div>
+            </motion.div>
+          );
+        };
 
         return (
-          <Stage width={STAGE_W} height={422} label="V1 Scheduler 与 BlockPool 映射视图">
-            {/* 上半区：B0..B7 物理块池 */}
-            <SectionBox
-              x={12}
-              y={8}
-              w={STAGE_W - 24}
-              h={86}
-              title={
-                'Physical KV Block Pool · 上半区 B0–B7 (4 tok/块，$B_0 = \\text{null\\_block}$)'
-              }
-              tone="neutral"
-              dashed
-            />
-            <SlotStrip
-              x={POOL_X}
-              y={POOL_ROW0_Y}
-              slots={row0Blocks}
-              slotW={POOL_SLOT_W}
-              slotH={POOL_SLOT_H}
-              gap={POOL_GAP}
-              fontSize={10.5}
-            />
-            <ActiveFocusFrame
-              x={frame.x}
-              y={frame.y}
-              w={frame.w}
-              h={frame.h}
-              tone={frame.tone}
-              label={s.focusBadge}
-              visible={true}
-              dashed={s.focusArea === 'null'}
-            />
-
-            {/* 中间区：Request Block Tables */}
-            <SectionBox
-              x={12}
-              y={144}
-              w={STAGE_W - 24}
-              h={68}
-              tone={s.focusArea === 'preempt' ? 'error' : 'neutral'}
-              dashed
-            />
-            {s.reqs.map((req, idx) => {
-              const rx = REQ_BOX_X + idx * (REQ_BOX_W + REQ_BOX_GAP);
-              const boxTone =
-                req.status === 'preempted'
-                  ? 'error'
-                  : req.status === 'running'
-                    ? idx === 2
-                      ? 'highlight'
-                      : 'active'
-                    : req.status === 'pad'
-                      ? 'mask'
-                      : 'neutral';
-              const boxSlots: SlotItem[] = [
-                {
-                  id: `${req.id}-slot`,
-                  label: `${req.label} (${req.phase})`,
-                  sub: req.cacheTag ?? `sched=${req.scheduledTokens} tok`,
-                  tone: boxTone,
-                  status:
-                    req.status === 'preempted'
-                      ? 'error'
-                      : req.status === 'running'
-                        ? 'active'
-                        : req.status === 'pad'
-                          ? 'masked'
-                          : 'empty',
-                },
-              ];
-              return (
-                <SlotStrip
-                  key={req.id}
-                  x={rx}
-                  y={REQ_BOX_Y}
-                  slots={boxSlots}
-                  slotW={REQ_BOX_W}
-                  slotH={REQ_BOX_H}
-                  gap={0}
-                  fontSize={11}
-                />
-              );
-            })}
-
-            {/* 下半区：B8..B15 物理块池 */}
-            <SectionBox x={12} y={254} w={STAGE_W - 24} h={56} tone="neutral" dashed />
-            <SlotStrip
-              x={POOL_X}
-              y={POOL_ROW1_Y}
-              slots={row1Blocks}
-              slotW={POOL_SLOT_W}
-              slotH={POOL_SLOT_H}
-              gap={POOL_GAP}
-              fontSize={10.5}
-            />
-
-            {/* 页表映射弧线 */}
-            <PointerArcs arcs={arcs} dotToken={dotToken} />
-
-            {/* 动态 token_budget 配额条 */}
-            <g>
-              <SvgRichLabel
-                x={14}
-                y={324}
-                width={STAGE_W - 28}
-                anchor="start"
-                fontSize={10.5}
-                color="var(--wisp-muted)"
-                text={`Request Block Tables · ${s.focusLabel}`}
-              />
-              <rect
-                x={12}
-                y={336}
-                width={budgetTrackW}
-                height={20}
-                rx={RADIUS_SM}
-                fill="var(--wisp-surface)"
-                stroke="var(--wisp-border)"
-              />
-              <motion.rect
-                initial={false}
-                animate={{ width: Math.max(0, usedW) }}
-                transition={MORPH_SPRING}
-                x={14}
-                y={338}
-                height={16}
-                rx={RADIUS_SM}
-                fill={
-                  s.usedBudget === s.tokenBudget
-                    ? toneFill('highlight')
-                    : s.focusArea === 'preempt'
-                      ? toneFill('error')
-                      : toneFill('active')
-                }
-                stroke={
-                  s.usedBudget === s.tokenBudget
-                    ? toneStroke('highlight')
-                    : s.focusArea === 'preempt'
-                      ? toneStroke('error')
-                      : toneStroke('active')
-                }
-              />
-              <text
-                x={STAGE_W / 2}
-                y={349.5}
-                textAnchor="middle"
-                fontSize={10}
-                fontWeight={600}
-                fontFamily="var(--wisp-font-mono)"
-                fill="var(--wisp-fg)"
+          <>
+            {/* 上半区：Running vs Waiting / Preempted 双队列 */}
+            <div className="wisp-grid-2">
+              <StageBlock
+                title="Running 队列（活跃批与页表）"
+                badge={`${runningReqs.length} req`}
+                tone="active"
               >
-                {`token_budget 占用：${s.usedBudget} / ${s.tokenBudget} tok`}
-              </text>
-            </g>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                  {runningReqs.map((r, i) => renderReqCard(r, i))}
+                </div>
+              </StageBlock>
 
-            <MetricRow x={12} y={368} w={STAGE_W - 24} h={42} metrics={metrics} />
-          </Stage>
+              <StageBlock
+                title="Waiting / Preempted / Pad 队列"
+                badge={`${standbyReqs.length} req`}
+                tone={
+                  s.focusArea === 'preempt' ? 'error' : s.focusArea === 'null' ? 'mask' : 'neutral'
+                }
+              >
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                  {standbyReqs.map((r, i) => renderReqCard(r, i))}
+                </div>
+              </StageBlock>
+            </div>
+
+            {/* 中间区：16 块物理 KV Pool (CSS Grid) */}
+            <StageBlock
+              title={
+                'Physical KV Block Pool · 16 块物理池 (4 tok/块，$B_0 = \\text{null\\_block}$)'
+              }
+              badge={s.focusBadge}
+              tone={focusTone}
+            >
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(8, minmax(0, 1fr))',
+                  gap: '0.3125rem',
+                }}
+              >
+                {s.blocks.map((blk) => {
+                  const isFocus = focusSet.has(blk.id);
+                  const tone = blk.tone ?? 'neutral';
+                  return (
+                    <motion.div
+                      key={blk.id}
+                      layout
+                      transition={SPRING}
+                      className="wisp-slot"
+                      data-tone={tone}
+                      data-active={isFocus ? 'true' : undefined}
+                      data-dimmed={blk.status === 'empty' ? 'true' : undefined}
+                      data-dashed={
+                        blk.status === 'masked' || blk.status === 'empty' ? 'true' : undefined
+                      }
+                    >
+                      {blk.topTag && (
+                        <motion.span
+                          layoutId={`${uid}-tag-${blk.id}`}
+                          transition={SPRING}
+                          className="wisp-pill"
+                          data-tone={tone}
+                          style={{ fontSize: '0.625rem', padding: '0 0.3rem' }}
+                        >
+                          {blk.topTag}
+                        </motion.span>
+                      )}
+                      <div className="wisp-slot__label">
+                        <RichText text={blk.label} />
+                      </div>
+                      {blk.sub && <div className="wisp-slot__sub">{blk.sub}</div>}
+                    </motion.div>
+                  );
+                })}
+              </div>
+
+              {/* token_budget 进度条 */}
+              <div
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '0.25rem',
+                  marginTop: '0.25rem',
+                }}
+              >
+                <div className="wisp-block__head">
+                  <span className="wisp-slot__sub">
+                    <RichText text={s.focusLabel} />
+                  </span>
+                  <span className="wisp-pill" data-tone={budgetTone}>
+                    {`token_budget: ${s.usedBudget} / ${s.tokenBudget} tok`}
+                  </span>
+                </div>
+                <div
+                  style={{
+                    height: '0.625rem',
+                    borderRadius: '3px',
+                    border: '1px solid var(--wisp-border)',
+                    background: 'var(--wisp-bg)',
+                    overflow: 'hidden',
+                  }}
+                >
+                  <motion.div
+                    initial={false}
+                    animate={{ width: `${budgetPct}%` }}
+                    transition={SPRING}
+                    data-tone={budgetTone}
+                    style={{
+                      height: '100%',
+                      background: 'var(--wisp-t-stroke, var(--wisp-accent))',
+                    }}
+                  />
+                </div>
+              </div>
+            </StageBlock>
+
+            {/* 底栏细线指标条 */}
+            <StatStrip
+              items={[
+                {
+                  label: 'token 预算占用',
+                  value: `${s.usedBudget} / ${s.tokenBudget}`,
+                  tone: s.usedBudget === s.tokenBudget ? 'highlight' : 'active',
+                },
+                {
+                  label: '空闲物理块 (15 可用)',
+                  value: s.freeBlocks,
+                  suffix: ' blocks',
+                  decimals: 0,
+                  tone: s.freeBlocks <= 4 ? 'error' : 'neutral',
+                },
+                {
+                  label: 'Prefix Cache 命中',
+                  value: s.sharedPrefixHits,
+                  suffix: ' block',
+                  decimals: 0,
+                  tone: s.sharedPrefixHits > 0 ? 'highlight' : 'neutral',
+                },
+                {
+                  label: '当前阶段',
+                  value: s.stepTag,
+                  tone: s.focusArea === 'preempt' ? 'error' : 'active',
+                },
+              ]}
+            />
+          </>
         );
       }}
-    </BeatExplainer>
+    </StepExplainer>
   );
 }

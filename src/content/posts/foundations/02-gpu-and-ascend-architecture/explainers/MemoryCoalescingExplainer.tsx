@@ -1,20 +1,17 @@
 import { useMemo, useState } from 'react';
-import { Stage, type Step } from 'astro-wisp/explainers';
+import { type Step } from 'astro-wisp/explainers';
 import { motion } from 'motion/react';
-import { InteractiveExplainer, LabSegmented } from '@/explainers/kit';
-import ByteLedgerBar from '@/explainers/kit/ByteLedgerBar';
-import DataFlowArrow from '@/explainers/kit/DataFlowArrow';
-import { MetricRow, SectionBox } from '@/explainers/kit/MetricRow';
 import {
-  RADIUS,
-  RADIUS_SM,
-  STAGE_W,
+  LabExplainer,
+  Segmented,
+  SlotStrip,
+  StageBlock,
+  StatStrip,
+  SPRING,
   assertMaxHues,
-  resolveToneFill,
-  resolveToneStroke,
-  useDiagramMotion,
   type AnyTone,
-} from '@/explainers/kit/motion';
+  type SlotItem,
+} from '@/explainers/kit';
 
 export type CoalescingMode = 'stride1' | 'misaligned' | 'stride2' | 'stride4' | 'ascend_biu';
 
@@ -130,46 +127,45 @@ export function buildMemoryCoalescingSteps(): Step<MemoryCoalescingState>[] {
   return [
     {
       label: '步长 1 连续',
-      duration: 4600,
       state: buildStateFor('stride1'),
       caption: 'Warp 内 32 个相邻线程读取连续元素，合并为 4 个 32 B Sector，有效带宽达 100%。',
     },
     {
       label: '错位 +1',
-      duration: 4600,
       state: buildStateFor('misaligned'),
       caption: '起始偏移 4 B 导致第 31 号线程跨入第 5 个 Sector，有效带宽降至 80%。',
     },
     {
       label: '步长 2',
-      duration: 4600,
       state: buildStateFor('stride2'),
       caption: '步长为 2 时每 Sector 仅命中半数槽位，需搬运 256 B，有效带宽腰斩至 50%。',
     },
     {
       label: '步长 4 离散',
-      duration: 4600,
       state: buildStateFor('stride4'),
       caption: '步长为 4 时跨满 4 条 128 B 缓存行（16 个 Sector），有效带宽跌至 25%。',
     },
     {
       label: '昇腾 BIU 块搬',
-      duration: 4600,
       state: buildStateFor('ascend_biu'),
       caption: '昇腾 BIU 要求源与目的双端连续，需经 MTE2 连续搬入 192 KB UB 完成 ND2NZ 再送 L1。',
     },
   ];
 }
 
-// 16 个 32B Sector 分成 4 组 128B Cache Line，固定坐标便于连线与槽位平滑形变
-function sectorX(si: number): number {
-  const leftX = 21;
-  const secW = 35;
-  const intraGap = 4;
-  const lineGap = 10;
-  const lineIdx = Math.floor(si / 4);
-  return leftX + si * (secW + intraGap) + lineIdx * (lineGap - intraGap);
-}
+const GPU_PYRAMID = [
+  { id: 'reg', label: 'Registers · 256 KB/SM · ~1 拍', activeOnGpu: false },
+  { id: 'smem', label: 'SMEM / L1 · 256 KB · 32-Bank · ~25 拍', activeOnGpu: false },
+  { id: 'l2', label: 'L2 Cache · 50 MB · ~200 拍', activeOnGpu: false },
+  { id: 'hbm', label: 'HBM3 · 80 GB · 3.35 TB/s · ~400+ 拍', activeOnGpu: true },
+] as const;
+
+const ASCEND_PYRAMID = [
+  { id: 'l0', label: 'L0A/L0B & L0C (256 KB) · Cube 累加', activeOnAscend: false },
+  { id: 'ub', label: 'L1 & Vector UB (192 KB/AIV) · 显式调度', activeOnAscend: true },
+  { id: 'l2', label: '共享 L2 Cache · ~5 TB/s · BIU 合并', activeOnAscend: true },
+  { id: 'hbm', label: 'HBM · ND / FRACTAL_NZ · MTE2/3', activeOnAscend: false },
+] as const;
 
 export default function MemoryCoalescingExplainer({
   title = '图 4：GPU 32 字节 Sector 访存合并、昇腾 BIU 双端连续约束与双硬件存储金字塔',
@@ -177,16 +173,44 @@ export default function MemoryCoalescingExplainer({
   title?: string;
 }) {
   assertMaxHues(['active', 'highlight', 'activation']);
-  const { stepTransition } = useDiagramMotion();
   const [mode, setMode] = useState<CoalescingMode>('stride1');
 
   const s = useMemo(() => buildStateFor(mode), [mode]);
   const isAscend = mode === 'ascend_biu';
-  const leftX = 21;
-  const laneW = 18;
-  const laneGap = 2;
-  const laneStride = laneW + laneGap;
-  const secW = 35;
+  const wasteBytes = Math.max(0, s.fetchedBytes - s.usefulBytes);
+
+  const activeHits = useMemo(() => {
+    const map = new Map<number, Set<number>>();
+    for (let tid = 0; tid < NUM_THREADS; tid++) {
+      const addr = addressForThread(tid, mode);
+      const secIdx = Math.floor(addr / 32);
+      const slotIdx = Math.floor((addr % 32) / 4);
+      if (!map.has(secIdx)) map.set(secIdx, new Set());
+      map.get(secIdx)!.add(slotIdx);
+    }
+    return map;
+  }, [mode]);
+
+  const sectorItems: SlotItem[] = useMemo(
+    () =>
+      Array.from({ length: NUM_SECTORS }, (_, si) => {
+        const hits = activeHits.get(si)?.size ?? 0;
+        const hit = hits > 0;
+        const hasOverflow = mode === 'misaligned' && si === 4;
+        const tone: AnyTone = !hit ? 'neutral' : hasOverflow ? 'highlight' : 'active';
+        return {
+          id: `sec-${si}`,
+          label: `$S_{${si}}$`,
+          value: hit ? `${hits * 4} B` : '0 B',
+          sublabel: `L${Math.floor(si / 4)} · ${hits}/8 槽`,
+          tone,
+          active: hit,
+          dimmed: !hit,
+          dashed: !hit,
+        };
+      }),
+    [activeHits, mode],
+  );
 
   const caption = useMemo(() => {
     switch (mode) {
@@ -204,30 +228,15 @@ export default function MemoryCoalescingExplainer({
     }
   }, [mode]);
 
-  const activeHits = useMemo(() => {
-    const map = new Map<number, Set<number>>();
-    for (let tid = 0; tid < NUM_THREADS; tid++) {
-      const addr = addressForThread(tid, mode);
-      const secIdx = Math.floor(addr / 32);
-      const slotIdx = Math.floor((addr % 32) / 4);
-      if (!map.has(secIdx)) map.set(secIdx, new Set());
-      map.get(secIdx)!.add(slotIdx);
-    }
-    return map;
-  }, [mode]);
-
-  const wasteBytes = Math.max(0, s.fetchedBytes - s.usefulBytes);
-
   return (
-    <InteractiveExplainer
+    <LabExplainer
       title={title}
       label="访存合并事务扇出与双硬件存储层级交互"
-      stageMinHeight={520}
       formula={s.formulaTex}
       caption={caption}
       onReset={() => setMode('stride1')}
       controls={
-        <LabSegmented
+        <Segmented
           ariaLabel="访存地址模式"
           value={mode}
           onChange={setMode}
@@ -241,511 +250,222 @@ export default function MemoryCoalescingExplainer({
         />
       }
     >
-      <Stage width={STAGE_W} height={476} label="GPU 32B Sector 访存合并与存储金字塔">
-        {!isAscend ? (
-          <g>
-            <SectionBox
-              x={12}
-              y={10}
-              w={656}
-              h={186}
-              title="32 线程 Warp × 128 B 缓存行视图（4 × 128 B 缓存行 = 16 × 32 B Sector）"
-              tone="active"
+      {!isAscend ? (
+        <StageBlock
+          title="32 线程 Warp × 16 个 32 B Sector（4 条 128 B 缓存行）"
+          badge={`${s.sectorsUsed} / 16 Sector 触发 · ${s.fetchedBytes} B`}
+          tone={wasteBytes > 0 ? 'highlight' : 'active'}
+        >
+          <SlotStrip items={sectorItems} columns={8} compact />
+          <div className="wisp-slot__sub">
+            有效载荷共 128 B（32 线程 × 4 B）；灰格为随 32 B 事务空拉回的冗余字节（{wasteBytes}{' '}
+            B）。
+          </div>
+        </StageBlock>
+      ) : (
+        <StageBlock
+          title="华为昇腾 BIU 块搬约束与片上 ND2NZ 中转通路"
+          badge="双端连续突发"
+          tone="activation"
+        >
+          <div className="wisp-step-body">
+            <SlotStrip
+              title="反例：跨步直写 L1 触发 BIU 降档"
+              columns={3}
+              compact
+              items={[
+                {
+                  id: 'bad-hbm',
+                  label: 'HBM 稀疏 Token 读取',
+                  sublabel: '源端每行 512 B 连续',
+                  tone: 'neutral',
+                },
+                {
+                  id: 'bad-mte2',
+                  label: 'MTE2 跨步直写 L1',
+                  sublabel: '目的步长 B_TOPK × 32 B 断开',
+                  tone: 'highlight',
+                  dashed: true,
+                },
+                {
+                  id: 'bad-biu',
+                  label: 'BIU 拒绝合并事务',
+                  sublabel: 'L2 实测吞吐大幅下降',
+                  tone: 'highlight',
+                  active: true,
+                },
+              ]}
             />
+            <SlotStrip
+              title="正解：先 UB 转置再送 L1（两段均满足双端连续）"
+              columns={3}
+              compact
+              items={[
+                {
+                  id: 'ok-ub',
+                  label: 'HBM 连续突发读入',
+                  sublabel: 'MTE2 写入 192 KB UB',
+                  tone: 'activation',
+                  active: true,
+                },
+                {
+                  id: 'ok-biu',
+                  label: '源与目的双端连续',
+                  sublabel: 'BIU 触发满突发访存合并',
+                  tone: 'activation',
+                  active: true,
+                },
+                {
+                  id: 'ok-nz',
+                  label: 'Vector SIMD 转 FRACTAL_NZ',
+                  sublabel: '再经 MTE3 连续送 L1 喂 Cube',
+                  tone: 'active',
+                  active: true,
+                },
+              ]}
+            />
+          </div>
+        </StageBlock>
+      )}
 
-            {Array.from({ length: NUM_THREADS }, (_, tid) => {
-              const tx = leftX + tid * laneStride;
-              const showIndex = tid === 0 || tid === 8 || tid === 16 || tid === 24 || tid === 31;
-              return (
-                <g key={tid}>
-                  {showIndex && (
-                    <text
-                      x={tx + laneW / 2}
-                      y={36}
-                      textAnchor="middle"
-                      dominantBaseline="central"
-                      style={{
-                        fill: 'var(--wisp-muted)',
-                        fontFamily: 'var(--wisp-font-mono)',
-                        fontSize: 10,
-                      }}
-                    >
-                      {`T${tid}`}
-                    </text>
-                  )}
-                  <rect
-                    x={tx}
-                    y={44}
-                    width={laneW}
-                    height={16}
-                    rx={RADIUS_SM}
-                    fill={resolveToneFill('active')}
-                    stroke={resolveToneStroke('active')}
-                    strokeWidth={1.1}
-                  />
-                </g>
-              );
-            })}
-
-            {/* 32 根连线平滑摆动到目标 32B Sector 槽位 */}
-            {Array.from({ length: NUM_THREADS }, (_, tid) => {
-              const addr = addressForThread(tid, mode);
-              const secIdx = Math.floor(addr / 32);
-              const slotIdx = Math.floor((addr % 32) / 4);
-              const sx1 = leftX + tid * laneStride + laneW / 2;
-              const sx2 = sectorX(secIdx) + ((slotIdx + 0.5) / 8) * secW;
-              const overflow = mode === 'misaligned' && secIdx >= 4;
-              return (
-                <motion.line
-                  key={tid}
-                  x1={sx1}
-                  y1={60}
-                  initial={false}
-                  animate={{ x2: sx2 }}
-                  y2={122}
-                  transition={stepTransition}
-                  stroke={resolveToneStroke(overflow ? 'highlight' : 'active')}
-                  strokeWidth={1.25}
-                  strokeOpacity={0.76}
-                />
-              );
-            })}
-
-            {/* 4 条 128B Cache Line 括号标注 */}
-            {[0, 1, 2, 3].map((lineIdx) => {
-              const lx0 = sectorX(lineIdx * 4);
-              const lx1 = sectorX(lineIdx * 4 + 3) + secW;
-              const lineActive = Array.from({ length: 4 }, (_, k) =>
-                activeHits.has(lineIdx * 4 + k),
-              ).some(Boolean);
-              return (
-                <g key={lineIdx}>
-                  <line
-                    x1={lx0}
-                    y1={116}
-                    x2={lx1}
-                    y2={116}
-                    stroke={
-                      lineActive
-                        ? resolveToneStroke(
-                            mode === 'misaligned' && lineIdx === 1 ? 'highlight' : 'active',
-                          )
-                        : 'var(--wisp-border)'
-                    }
-                    strokeWidth={1.2}
-                  />
-                  <text
-                    x={(lx0 + lx1) / 2}
-                    y={107}
-                    textAnchor="middle"
-                    dominantBaseline="central"
-                    style={{
-                      fill: lineActive ? 'var(--wisp-fg)' : 'var(--wisp-muted)',
-                      fontFamily: 'var(--wisp-font-mono)',
-                      fontSize: 10,
-                      fontWeight: lineActive ? 600 : 500,
-                    }}
-                  >
-                    {`Line ${lineIdx} (128B)`}
-                  </text>
-                </g>
-              );
-            })}
-
-            {/* 16 个固定位置的 32B Sector，状态与高亮槽位平滑过渡 */}
-            {Array.from({ length: NUM_SECTORS }, (_, si) => {
-              const bx = sectorX(si);
-              const slotW = secW / 8;
-              const slotsHit = activeHits.get(si);
-              const hit = Boolean(slotsHit && slotsHit.size > 0);
-              const hasOverflow = mode === 'misaligned' && si === 4;
-              const tone: AnyTone = !hit ? 'neutral' : hasOverflow ? 'highlight' : 'active';
-              return (
-                <motion.g
-                  key={si}
-                  initial={false}
-                  animate={{ opacity: hit ? 1 : 0.34 }}
-                  transition={stepTransition}
-                >
-                  <rect
-                    x={bx}
-                    y={122}
-                    width={secW}
-                    height={26}
-                    rx={RADIUS_SM}
-                    fill="var(--wisp-surface)"
-                    stroke={resolveToneStroke(tone)}
-                    strokeWidth={hit ? 1.4 : 1}
-                  />
-                  {Array.from({ length: 8 }, (_, subIdx) => {
-                    const used = slotsHit?.has(subIdx) ?? false;
-                    return (
-                      <motion.rect
-                        key={subIdx}
-                        x={bx + subIdx * slotW + 0.5}
-                        y={123}
-                        width={Math.max(2, slotW - 1)}
-                        height={24}
-                        rx={0}
-                        initial={false}
-                        animate={{
-                          fillOpacity: used ? 0.96 : hit ? 0.25 : 0.1,
-                        }}
-                        transition={stepTransition}
-                        fill={used ? resolveToneFill(tone) : 'var(--wisp-surface-2)'}
-                        stroke={used ? resolveToneStroke(tone) : 'none'}
-                        strokeWidth={used ? 0.8 : 0}
-                      />
-                    );
-                  })}
-                  <text
-                    x={bx + secW / 2}
-                    y={160}
-                    textAnchor="middle"
-                    dominantBaseline="central"
-                    style={{
-                      fill: hit ? 'var(--wisp-fg)' : 'var(--wisp-muted)',
-                      fontFamily: 'var(--wisp-font-mono)',
-                      fontSize: 10,
-                      fontWeight: hit ? 600 : 500,
-                    }}
-                  >
-                    {`S${si}`}
-                  </text>
-                </motion.g>
-              );
-            })}
-
-            <text
-              x={22}
-              y={180}
-              dominantBaseline="central"
+      <StageBlock
+        title={
+          isAscend
+            ? '昇腾 BIU 合并带宽利用率（双端连续突发 100%）'
+            : `有效带宽占比：${s.efficiencyPct}%（实搬 ${s.fetchedBytes} B = 128 B 有效 + ${wasteBytes} B 冗余）`
+        }
+        badge={`${s.fetchedBytes} B 总事务`}
+        tone={isAscend ? 'activation' : wasteBytes > 0 ? 'highlight' : 'active'}
+      >
+        <div
+          style={{
+            display: 'flex',
+            height: '1.75rem',
+            borderRadius: '3px',
+            overflow: 'hidden',
+            border: '1px solid var(--wisp-border)',
+          }}
+        >
+          <motion.div
+            initial={false}
+            animate={{ width: `${s.efficiencyPct}%` }}
+            transition={SPRING}
+            data-tone={isAscend ? 'activation' : 'active'}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              background: 'var(--wisp-t-fill)',
+              borderRight: wasteBytes > 0 ? '1px solid var(--wisp-t-stroke)' : undefined,
+              fontSize: '0.75rem',
+              fontWeight: 600,
+              color: 'var(--wisp-fg)',
+              whiteSpace: 'nowrap',
+              overflow: 'hidden',
+            }}
+          >
+            {isAscend ? '双端连续突发 100%' : `有效 ${s.usefulBytes} B (${s.efficiencyPct}%)`}
+          </motion.div>
+          {wasteBytes > 0 && (
+            <motion.div
+              initial={false}
+              animate={{ width: `${100 - s.efficiencyPct}%` }}
+              transition={SPRING}
+              data-tone="highlight"
               style={{
-                fill: 'var(--wisp-muted)',
-                fontFamily: 'var(--wisp-font-sans)',
-                fontSize: 10.5,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                background: 'var(--wisp-t-fill)',
+                fontSize: '0.75rem',
+                color: 'var(--wisp-muted)',
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
               }}
             >
-              实色格为线程有效读取（共 128 B）；同 Sector 内灰格为随 32 B 事务空拉回的冗余字节。
-            </text>
-          </g>
-        ) : (
-          <g>
-            <SectionBox
-              x={12}
-              y={10}
-              w={656}
-              h={186}
-              title="华为昇腾 BIU 块搬约束与片上 ND2NZ 中转通路"
-              tone="activation"
-            />
-            {[
-              {
-                x: 28,
-                y: 38,
-                w: 168,
-                h: 46,
-                tone: 'neutral' as AnyTone,
-                dashed: false,
-                line1: 'HBM 稀疏 Token 读取',
-                line2: '源端每行 512 B 连续',
-                bold: false,
-              },
-              {
-                x: 228,
-                y: 38,
-                w: 196,
-                h: 46,
-                tone: 'highlight' as AnyTone,
-                dashed: true,
-                line1: 'MTE2 跨步直写 L1',
-                line2: '目的步长 B_TOPK × 32 B 断开',
-                bold: false,
-              },
-              {
-                x: 456,
-                y: 38,
-                w: 196,
-                h: 46,
-                tone: 'highlight' as AnyTone,
-                dashed: false,
-                line1: 'BIU 拒绝合并事务',
-                line2: 'L2 实测吞吐大幅下降',
-                bold: true,
-              },
-              {
-                x: 28,
-                y: 112,
-                w: 168,
-                h: 48,
-                tone: 'activation' as AnyTone,
-                dashed: false,
-                line1: 'HBM 连续突发读入',
-                line2: 'MTE2 写入 192 KB UB',
-                bold: true,
-              },
-              {
-                x: 228,
-                y: 112,
-                w: 196,
-                h: 48,
-                tone: 'activation' as AnyTone,
-                dashed: false,
-                line1: '源与目的双端连续',
-                line2: 'BIU 触发满突发访存合并',
-                bold: true,
-              },
-              {
-                x: 456,
-                y: 112,
-                w: 196,
-                h: 48,
-                tone: 'active' as AnyTone,
-                dashed: false,
-                line1: 'Vector SIMD 转 FRACTAL_NZ',
-                line2: '再经 MTE3 连续送 L1 喂 Cube',
-                bold: true,
-              },
-            ].map((box, idx) => (
-              <g key={idx}>
-                <rect
-                  x={box.x}
-                  y={box.y}
-                  width={box.w}
-                  height={box.h}
-                  rx={RADIUS}
-                  fill={resolveToneFill(box.tone)}
-                  stroke={resolveToneStroke(box.tone)}
-                  strokeWidth={box.bold ? 1.6 : 1.2}
-                  strokeDasharray={box.dashed ? '4 3' : undefined}
-                />
-                <text
-                  x={box.x + box.w / 2}
-                  y={box.y + box.h * 0.34}
-                  textAnchor="middle"
-                  dominantBaseline="central"
+              冗余 {wasteBytes} B
+            </motion.div>
+          )}
+        </div>
+      </StageBlock>
+
+      <StageBlock title="双硬件存储金字塔（片内寄存器/UB → 共享 L2 → 片外 HBM）" tone="neutral">
+        <div className="wisp-grid-2">
+          <div className="wisp-step-body" style={{ gap: '0.25rem' }}>
+            <div className="wisp-slot__label" style={{ textAlign: 'start' }}>
+              NVIDIA GPU (H100 示例)
+            </div>
+            {GPU_PYRAMID.map((tier) => {
+              const active = !isAscend && tier.activeOnGpu;
+              return (
+                <div
+                  key={tier.id}
+                  className="wisp-slot"
+                  data-tone={active ? 'highlight' : 'neutral'}
+                  data-active={active ? 'true' : undefined}
                   style={{
-                    fill: 'var(--wisp-fg)',
-                    fontFamily: 'var(--wisp-font-sans)',
-                    fontSize: 11,
-                    fontWeight: box.bold ? 700 : 600,
+                    alignItems: 'flex-start',
+                    textAlign: 'start',
+                    padding: '0.2rem 0.5rem',
                   }}
                 >
-                  {box.line1}
-                </text>
-                <text
-                  x={box.x + box.w / 2}
-                  y={box.y + box.h * 0.72}
-                  textAnchor="middle"
-                  dominantBaseline="central"
-                  style={{
-                    fill: 'var(--wisp-muted)',
-                    fontFamily: 'var(--wisp-font-sans)',
-                    fontSize: 10,
-                  }}
-                >
-                  {box.line2}
-                </text>
-              </g>
-            ))}
-
-            <DataFlowArrow
-              points={[
-                [196, 61],
-                [228, 61],
-              ]}
-              tone="highlight"
-              dashed
-              arrowEnd
-            />
-            <DataFlowArrow
-              points={[
-                [424, 61],
-                [456, 61],
-              ]}
-              tone="highlight"
-              dashed
-              arrowEnd
-            />
-            <DataFlowArrow
-              points={[
-                [196, 136],
-                [228, 136],
-              ]}
-              tone="activation"
-              active
-              flow
-              continuous
-              draw
-              arrowEnd
-            />
-            <DataFlowArrow
-              points={[
-                [424, 136],
-                [456, 136],
-              ]}
-              tone="active"
-              active
-              flow
-              continuous
-              draw
-              arrowEnd
-            />
-
-            <text
-              x={28}
-              y={180}
-              dominantBaseline="central"
-              style={{
-                fill: 'var(--wisp-muted)',
-                fontFamily: 'var(--wisp-font-sans)',
-                fontSize: 10.5,
-              }}
-            >
-              关键：借 UB 完成片上转置，让 GM-to-UB 与 UB-to-L1 两段搬运各自满足双端连续。
-            </text>
-          </g>
-        )}
-
-        {/* 平滑形变的有效带宽对比长条 */}
-        <ByteLedgerBar
-          x={16}
-          y={222}
-          w={648}
-          h={24}
-          title={
-            isAscend
-              ? '昇腾 BIU 合并带宽利用率（双端连续突发）'
-              : `有效带宽占比：${s.efficiencyPct}%（实搬 ${s.fetchedBytes} B = 128 B 有效 + ${wasteBytes} B 冗余）`
-          }
-          totalLabel={`${s.fetchedBytes} B 总事务`}
-          segments={
-            wasteBytes > 0
-              ? [
-                  {
-                    value: s.usefulBytes,
-                    label: `有效载荷 ${s.usefulBytes} B (${s.efficiencyPct}%)`,
-                    tone: isAscend ? 'activation' : 'active',
-                    active: true,
-                  },
-                  {
-                    value: wasteBytes,
-                    label: `冗余空拉 ${wasteBytes} B`,
-                    tone: 'highlight',
-                  },
-                ]
-              : [
-                  {
-                    value: s.usefulBytes,
-                    label: isAscend ? '双端连续突发 100% 合并' : '128 B 全有效利用 (100%)',
-                    tone: isAscend ? 'activation' : 'active',
-                    active: true,
-                  },
-                ]
-          }
-        />
-
-        {/* 存储金字塔 */}
-        <SectionBox
-          x={12}
-          y={260}
-          w={656}
-          h={150}
-          title="双硬件存储金字塔（片内寄存器/UB -> 共享 L2 -> 片外 HBM）"
-          tone="neutral"
-        />
-
-        {[
-          {
-            colTitle: 'NVIDIA GPU (H100 示例)',
-            baseX: 24,
-            tiers: [
-              { id: 'reg', label: 'Registers · 256 KB/SM · ~1 拍', active: false },
-              { id: 'smem', label: 'SMEM / L1 · 256 KB · 32-Bank · ~25 拍', active: false },
-              { id: 'l2', label: 'L2 Cache · 50 MB · ~200 拍', active: false },
-              { id: 'hbm', label: 'HBM3 · 80 GB · 3.35 TB/s · ~400+ 拍', active: !isAscend },
-            ],
-          },
-          {
-            colTitle: '华为昇腾 AI Core (1C2V 示例)',
-            baseX: 348,
-            tiers: [
-              { id: 'l0', label: 'L0A/L0B & L0C (256 KB) · Cube 累加', active: false },
-              { id: 'ub', label: 'L1 & Vector UB (192 KB/AIV) · 显式调度', active: isAscend },
-              { id: 'l2', label: '共享 L2 Cache · ~5 TB/s · BIU 合并', active: isAscend },
-              { id: 'hbm', label: 'HBM · ND / FRACTAL_NZ · MTE2/3', active: false },
-            ],
-          },
-        ].map((col) => (
-          <g key={col.colTitle}>
-            <text
-              x={col.baseX + 4}
-              y={290}
-              dominantBaseline="central"
-              style={{
-                fill: 'var(--wisp-fg)',
-                fontFamily: 'var(--wisp-font-sans)',
-                fontSize: 11,
-                fontWeight: 700,
-              }}
-            >
-              {col.colTitle}
-            </text>
-            {col.tiers.map((tier, ti) => {
-              const ty = 302 + ti * 25;
-              const tone: AnyTone = tier.active
-                ? isAscend
-                  ? 'activation'
-                  : 'highlight'
-                : 'neutral';
-              return (
-                <g key={tier.id}>
-                  <rect
-                    x={col.baseX}
-                    y={ty}
-                    width={308}
-                    height={21}
-                    rx={RADIUS_SM}
-                    fill={tier.active ? resolveToneFill(tone) : 'var(--wisp-surface)'}
-                    stroke={tier.active ? resolveToneStroke(tone) : 'var(--wisp-border)'}
-                    strokeWidth={tier.active ? 1.8 : 1}
-                  />
-                  <text
-                    x={col.baseX + 10}
-                    y={ty + 10.5}
-                    dominantBaseline="central"
-                    style={{
-                      fill: tier.active ? 'var(--wisp-fg)' : 'var(--wisp-muted)',
-                      fontFamily: 'var(--wisp-font-sans)',
-                      fontSize: 10.5,
-                      fontWeight: tier.active ? 700 : 500,
-                    }}
-                  >
-                    {tier.label}
-                  </text>
-                </g>
+                  <span className="wisp-slot__label">{tier.label}</span>
+                </div>
               );
             })}
-          </g>
-        ))}
+          </div>
+          <div className="wisp-step-body" style={{ gap: '0.25rem' }}>
+            <div className="wisp-slot__label" style={{ textAlign: 'start' }}>
+              华为昇腾 AI Core (1C2V 示例)
+            </div>
+            {ASCEND_PYRAMID.map((tier) => {
+              const active = isAscend && tier.activeOnAscend;
+              return (
+                <div
+                  key={tier.id}
+                  className="wisp-slot"
+                  data-tone={active ? 'activation' : 'neutral'}
+                  data-active={active ? 'true' : undefined}
+                  style={{
+                    alignItems: 'flex-start',
+                    textAlign: 'start',
+                    padding: '0.2rem 0.5rem',
+                  }}
+                >
+                  <span className="wisp-slot__label">{tier.label}</span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </StageBlock>
 
-        <MetricRow
-          x={12}
-          y={420}
-          w={656}
-          h={46}
-          metrics={[
-            { label: '访存模式', value: s.metricPattern, tone: 'active', active: true },
-            { label: '物理事务', value: s.metricTx, tone: 'neutral' },
-            { label: '实搬 / 有效', value: s.metricPayload, tone: 'highlight', active: true },
-            {
-              label: '带宽结论',
-              value: s.metricEfficiency,
-              tone: isAscend ? 'activation' : 'neutral',
-            },
-          ]}
-        />
-      </Stage>
-    </InteractiveExplainer>
+      <StatStrip
+        items={[
+          { label: '访存模式', value: s.metricPattern, tone: 'active' },
+          {
+            label: '物理事务',
+            value: isAscend ? s.metricTx : s.sectorsUsed,
+            suffix: isAscend ? undefined : ' × 32 B Sector',
+            decimals: 0,
+            tone: 'neutral',
+          },
+          {
+            label: '实搬 / 有效',
+            value: isAscend ? s.metricPayload : s.fetchedBytes,
+            suffix: isAscend ? undefined : ' B / 128 B',
+            decimals: 0,
+            tone: 'highlight',
+          },
+          {
+            label: '带宽效率',
+            value: isAscend ? s.metricEfficiency : s.efficiencyPct,
+            suffix: isAscend ? undefined : '% 有效带宽',
+            decimals: 1,
+            tone: isAscend ? 'activation' : wasteBytes > 0 ? 'highlight' : 'active',
+          },
+        ]}
+      />
+    </LabExplainer>
   );
 }

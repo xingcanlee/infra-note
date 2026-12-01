@@ -1,5 +1,3 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
@@ -25,28 +23,30 @@ describe('MooncakePdFlowExplainer', () => {
     }
   });
 
-  it('renders SSR markup with InteractiveExplainer LabSegmented, SwimlaneTimeline, and KaTeX math', () => {
+  it('renders SSR markup with LabExplainer, Segmented, SlotStrip, TimelineGantt, and KaTeX math', () => {
     const html = renderToStaticMarkup(
       createElement(MooncakePdFlowExplainer, {
         title: '图 1：Mooncake PD 分离四模式时序交互实验',
       }),
     );
-    expect(html).toContain('wisp-lab__seg');
+    expect(markupHasControls(html)).toBe(true);
     expect(html).toContain('Pull 算完拉取');
     expect(html).toContain('Push 逐层重叠');
     expect(html).toContain('D2RH 驻留 Host');
     expect(html).toContain('Host 前缀命中');
-    expect(html).toContain('<svg');
+    expect(html).toContain('wisp-gantt');
     expect(html).toMatch(/wisp-tex|katex/);
     expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
-    expect(html).not.toMatch(/\brx=["']2["']/);
+    expect(markupHasNoRx2(html)).toBe(true);
     expect(html).not.toMatch(/\bNaN\b/);
     expect(html).not.toContain('undefined');
   });
-
-  it('uses @layer utilities and zero hardcoded hex colors in style.css', () => {
-    const css = readFileSync(resolve(import.meta.dirname, 'style.css'), 'utf8');
-    expect(css).toContain('@layer utilities');
-    expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
-  });
 });
+
+function markupHasControls(html: string) {
+  return html.includes('wisp-seg') && html.includes('wisp-strip');
+}
+
+function markupHasNoRx2(html: string) {
+  return !/\brx=["']2["']/.test(html);
+}

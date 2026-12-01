@@ -29,7 +29,7 @@
 
 - `src/content/posts/<series>/<slug>/`：单篇文章独立所有权单元（`index.mdx`、`diagrams/`、`images/`、`explainers/`）；多篇并行或 `/swarm` 时按篇隔离，严禁跨篇越界改动。
 - `src/content/pages/`：独立站点页面（如 `about.md`）。
-- `src/explainers/kit/`：全站共享讲解原语（`BeatExplainer` 等）；影响多篇文章，多轨道模式下修改须经 `@coordinator` / `@verifier` 确认。
+- `src/explainers/kit/`：全站共享两层讲解原语（`StepExplainer` / `LabExplainer`、`HtmlPrimitives`、`PlotChart`、`MafsCanvas`）；影响多篇文章，多轨道模式下修改须经 `@coordinator` / `@verifier` 确认。
 - `astro.config.ts`、`design/palette.json`、`design/*.md`、`src/content.test.ts`、`src/style.test.ts`、`src/explainers/__tests__/explainers.test.ts`：站点配置、设计规范与质量门禁；未经明确任务要求或 `@verifier` 确认不得改动或放宽检查。
 - `diagrams.manifest.json`：由 `pnpm diagram build` 自动维护，禁止手改。
 - `node_modules/astro-wisp/` 与 `../.tmp-research/`：**只读**外部依赖与上游源码/论文调研库（主题升级使用 `pnpm up astro-wisp`）。
@@ -39,7 +39,7 @@
 - **Frontmatter 与标题**：`series` 必须使用单行 flow YAML（`series: { id: ..., order: N }`）；正文章节标题以两位数字开头（如 `05 MLA 的两个技巧`），主题会自动排成章节号，导览 `index.mdx` 置 `order: 1` 且不加编号前缀。
 - **视觉与样式**：颜色覆盖使用 `design/palette.json`（经 `wisp({ palette })` 生成 `--wisp-*` / `--wd-*` 令牌）；覆盖样式或写讲解组件遵守 `DESIGN.md`：颜色只用令牌，图标只用 Lucide，圆角仅 3px / 4px，CSS 包在 `@layer utilities` 内。
 - **静态图表**：按正文栏宽画（自然宽度 `640–700px`，`.drawio` 上限 `<= 704px`，优先纵向流程），遵循 `design/diagram-workflow.md` 四选一路由。
-- **交互讲解组件**：文章私有 `<Explainer>` 放在文章目录 `explainers/` 下，复用 `src/explainers/kit/` 与 `astro-wisp/explainers`。
+- **交互讲解组件**：文章私有 `<Explainer>` 放在文章目录 `explainers/` 下，复用 `src/explainers/kit/` 两层原语（HTML Grid + `motion/react` + `@number-flow/react`、`mafs` + `@observablehq/plot`）与 `astro-wisp/explainers`，遵循 `design/diagram-workflow.md` §5 规范，架构流与多步路径统一用单源 `.drawio` 或 Mermaid。
 - **双端源码与论文核验**：涉及 NVIDIA CUDA（`vLLM` / `FlashMLA` / `DeepEP`）与华为昇腾（`vllm-ascend` / `cann-runtime` / `torch_npu`）源码对照时，须先到 `../.tmp-research/repos/` 核实精确路径、符号与行为差异。
 - **自动质量门禁**：文风、术语、标题/句段长度、全站中文弯引号 `“”`、链接可达性与组件 SSR 规范均由 `src/style.test.ts`、`src/content.test.ts`、`src/explainers/__tests__/explainers.test.ts` 与 `check_post.py` 自动检验。
 

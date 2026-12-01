@@ -12,7 +12,7 @@
 
 ## 可复用组件与单源图表（文章就近 `explainers/` + `astro-wisp` + 单源 `.drawio`/`.excalidraw`）
 
-- **交互式讲解架构**：`27` 枚文章专属 `<Explainer>` 组件已随文章就近存放在各自 `src/content/posts/<series>/<slug>/explainers/` 下，复用 `astro-wisp/explainers` 的新版外壳（顶部阶段标签、重播、自动演示与原生 `<dialog>` 全屏推演），其中 `07-mhc`、`08-engram`、`vllm` 与 `vllm-ascend`、`execgraph` 均采用模块化目录结构、`BeatExplainer` 节拍推演、`motion/react` 渐进推导及逻辑单测；存量共享原语保留在 `src/explainers/kit/` 供其余组件使用，全站 `<= 3` 非 slate 色调，全部基于 `var(--wisp-*)` 语义令牌。
+- **交互式讲解架构**：`27` 枚文章专属 `<Explainer>` 组件随文章就近存放在各自 `src/content/posts/<series>/<slug>/explainers/` 下，复用 `src/explainers/kit/` 三层原语与 `astro-wisp/explainers` 外壳（顶部阶段标签 / 齐平控件栏、重播与原生 `<dialog>` 全屏推演）：70% 矩阵/槽位/甘特时序使用 HTML Grid + `motion/react` + `@number-flow/react`（`StepExplainer` / `LabExplainer`），20% 架构流图使用 `@xyflow/react` + `elkjs`（`FlowDiagram`），10% 几何向量与科研图表使用 `mafs` + `@observablehq/plot`（`MafsCanvas` / `PlotChart`）；全站 `<= 3` 非 slate 色调，全部基于 `var(--wisp-*)` 语义令牌。
 - **静态图表工作流（`design/diagram-workflow.md`）**：流程、分层、双端对照与状态转换优先采用 Pele（Mermaid）；LLM 论文结构图、矩阵网格与等比时间线直接以未压缩 `.drawio` / `.excalidraw` 为唯一真相源，配合 `wisp diagram lint --fix`、`pnpm diagram build` 与明暗 PNG 目视验收交付。
 
 ---

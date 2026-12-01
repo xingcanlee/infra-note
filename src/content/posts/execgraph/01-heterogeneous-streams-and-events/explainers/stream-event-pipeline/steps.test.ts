@@ -1,5 +1,11 @@
-import { describe, expect, it } from 'vitest';
-import { STREAM_MODE_ORDER, STREAM_PIPELINE_MODES, buildStreamEventPipelineSteps } from './steps';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('virtual:wisp/locale', () => ({ lang: 'zh-CN' }));
+
+import StreamEventPipelineExplainer, { buildStreamEventPipelineSteps } from './index';
+import { STREAM_MODE_ORDER, STREAM_PIPELINE_MODES } from './steps';
 
 describe('stream-event-pipeline modes model', () => {
   it('models all 4 stream scheduling modes with persistent lanes', () => {
@@ -31,8 +37,22 @@ describe('stream-event-pipeline modes model', () => {
     expect(steps).toHaveLength(4);
     for (const step of steps) {
       expect(step.label?.trim().length).toBeGreaterThan(0);
-      expect(step.duration).toBeGreaterThanOrEqual(3600);
       expect(step.caption).not.toMatch(/`|\*\*|[「」『』!！]/);
     }
+  });
+
+  it('renders SSR markup with LabExplainer, Segmented, TimelineGantt, StatStrip, and KaTeX', () => {
+    const html = renderToStaticMarkup(
+      createElement(StreamEventPipelineExplainer, {
+        title: '图 1：异构流调度模式对比',
+      }),
+    );
+    expect(html).toContain('wisp-lab');
+    expect(html).toContain('wisp-seg');
+    expect(html).toContain('wisp-gantt');
+    expect(html).toContain('wisp-stats');
+    expect(html).toMatch(/wisp-tex|katex/);
+    expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+    expect(html).not.toMatch(/\brx=["']2["']/);
   });
 });

@@ -1,10 +1,17 @@
-import { useState } from 'react';
-import { toneFill, toneStroke } from 'astro-wisp/explainers';
+import { useMemo, useState, type CSSProperties } from 'react';
+import { RichText } from 'astro-wisp/explainers';
 import { motion } from 'motion/react';
-import { BeatExplainer, LabSegmented, SvgRichLabel } from '@/explainers/kit';
-import DataFlowArrow from '@/explainers/kit/DataFlowArrow';
-import TensorBlock from '@/explainers/kit/TensorBlock';
-import { useDiagramMotion } from '@/explainers/kit/motion';
+import {
+  AnimatedNumber,
+  SPRING,
+  Segmented,
+  StageBlock,
+  StatStrip,
+  StepExplainer,
+  toneFillVar,
+  toneStrokeVar,
+  type AnyTone,
+} from '@/explainers/kit';
 import {
   GATHER_MODE_SPECS,
   HEAD0_DOT,
@@ -14,9 +21,7 @@ import {
   RELU_HEAD1,
   buildDsaLightningIndexSteps,
   type DsaGatherMode,
-  type DsaIndexState,
 } from './steps';
-import './style.css';
 
 export { buildDsaLightningIndexSteps };
 
@@ -30,133 +35,136 @@ const GATHER_OPTIONS = [
   { id: 'all' as const, label: '全量' },
 ] as const;
 
-export default function DsaLightningIndexExplainer({ title }: DsaLightningIndexExplainerProps) {
-  const steps = buildDsaLightningIndexSteps();
-  const [gatherMode, setGatherMode] = useState<DsaGatherMode>('top3');
-  const { stepTransition } = useDiagramMotion();
-  const gatherSpec = GATHER_MODE_SPECS[gatherMode];
+const COL_8: CSSProperties = {
+  display: 'grid',
+  gridTemplateColumns: 'repeat(8, minmax(0, 1fr))',
+  gap: '0.35rem',
+};
+const COL_STACK: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  alignItems: 'center',
+  gap: '0.2rem',
+};
+const MONO_SM: CSSProperties = {
+  fontFamily: 'var(--wisp-font-mono)',
+  fontSize: '0.6875rem',
+  fontWeight: 600,
+};
 
-  const renderHeadPlot = (
-    boxX: number,
-    titleText: string,
-    rawVals: readonly number[],
-    reluVals: readonly number[],
-    isRaw: boolean,
-    dimmed: boolean,
-  ) => {
-    const zeroY = 104;
-    const scalePos = 13.5;
-    const scaleNeg = 15;
-    const vals = isRaw ? rawVals : reluVals;
-
-    return (
-      <motion.g
-        initial={false}
-        animate={{ opacity: dimmed ? 0.48 : 1 }}
-        transition={stepTransition}
-      >
-        <rect
-          x={boxX}
-          y={14}
-          width={318}
-          height={138}
-          rx={4}
-          fill="var(--wisp-surface)"
-          stroke="var(--wisp-border)"
-          strokeWidth={1}
-        />
-        <SvgRichLabel
-          x={boxX + 12}
-          y={28}
-          anchor="start"
-          fontSize={11}
-          fontWeight={700}
-          color="var(--wisp-fg)"
-          text={titleText}
-        />
-        <line
-          x1={boxX + 12}
-          y1={zeroY}
-          x2={boxX + 306}
-          y2={zeroY}
-          stroke="var(--wisp-border)"
-          strokeWidth={1}
-        />
-        <text x={boxX + 306} y={zeroY - 4} textAnchor="end" fontSize={9.5} fill="var(--wisp-muted)">
-          0.0
-        </text>
-
-        {vals.map((val, idx) => {
-          const bx = boxX + 16 + idx * 36;
-          const bw = 24;
-          const rawNeg = rawVals[idx] < 0;
-          const isNegNow = val < 0;
-          const barH = isNegNow
-            ? Math.max(4, Math.round(Math.abs(val) * scaleNeg))
-            : val > 0
-              ? Math.max(4, Math.round(val * scalePos))
-              : 0;
-          const barY = isNegNow ? zeroY : zeroY - barH;
-          const tone = isNegNow ? 'highlight' : val > 0 ? 'active' : 'neutral';
-
-          return (
-            <g key={`h-${boxX}-${idx}`}>
-              <motion.rect
-                x={bx}
-                width={bw}
-                rx={3}
-                initial={false}
-                animate={{
-                  y: barH === 0 ? zeroY - 2 : barY,
-                  height: barH === 0 ? 2 : barH,
-                }}
-                transition={stepTransition}
-                fill={tone === 'neutral' ? 'var(--wisp-bg)' : toneFill(tone)}
-                stroke={tone === 'neutral' ? 'var(--wisp-border)' : toneStroke(tone)}
-                strokeWidth={1.2}
-                strokeDasharray={barH === 0 && rawNeg ? '3 2' : undefined}
-              />
-              <text
-                x={bx + bw / 2}
-                y={isNegNow ? barY + barH + 10 : barY - 5}
-                textAnchor="middle"
-                fontSize={9.5}
-                fontWeight={600}
-                fill={
-                  isNegNow
-                    ? toneStroke('highlight')
-                    : val === 0
-                      ? 'var(--wisp-muted)'
-                      : 'var(--wisp-fg)'
-                }
-              >
-                {val.toFixed(1)}
-              </text>
-              <SvgRichLabel
-                x={bx + bw / 2}
-                y={138}
-                fontSize={10}
-                color="var(--wisp-muted)"
-                text={`$s_${idx}$`}
-              />
-            </g>
-          );
-        })}
-      </motion.g>
-    );
-  };
+function HeadScorePlot({
+  titleText,
+  weightBadge,
+  rawVals,
+  reluVals,
+  isRaw,
+  dimmed,
+}: {
+  titleText: string;
+  weightBadge: string;
+  rawVals: readonly number[];
+  reluVals: readonly number[];
+  isRaw: boolean;
+  dimmed: boolean;
+}) {
+  const vals = isRaw ? rawVals : reluVals;
 
   return (
-    <BeatExplainer
+    <StageBlock title={titleText} badge={weightBadge} tone={dimmed ? 'neutral' : 'active'}>
+      <div style={{ ...COL_8, opacity: dimmed ? 0.5 : 1, transition: 'opacity 180ms' }}>
+        {vals.map((val, idx) => {
+          const rawNeg = rawVals[idx] < 0;
+          const isNegNow = val < 0;
+          const posPct = val > 0 ? Math.max(12, Math.min(100, (val / 4.2) * 100)) : 0;
+          const negPct = isNegNow ? Math.max(18, Math.min(100, (Math.abs(val) / 1.6) * 100)) : 0;
+
+          return (
+            <div key={`head-col-${idx}`} style={COL_STACK}>
+              <span
+                style={{
+                  ...MONO_SM,
+                  color: isNegNow
+                    ? toneStrokeVar('highlight')
+                    : val === 0
+                      ? 'var(--wisp-muted)'
+                      : 'var(--wisp-fg)',
+                }}
+              >
+                {val.toFixed(1)}
+              </span>
+              <div
+                style={{
+                  width: '100%',
+                  height: '2.25rem',
+                  display: 'flex',
+                  alignItems: 'flex-end',
+                  justifyContent: 'center',
+                  borderBottom: '1px solid var(--wisp-border)',
+                }}
+              >
+                <motion.div
+                  initial={false}
+                  animate={{ height: posPct > 0 ? `${posPct}%` : '2px' }}
+                  transition={SPRING}
+                  style={{
+                    width: '74%',
+                    borderRadius: '3px 3px 0 0',
+                    background: posPct > 0 ? toneFillVar('active') : 'transparent',
+                    border:
+                      posPct > 0
+                        ? `1.25px solid ${toneStrokeVar('active')}`
+                        : rawNeg && !isRaw
+                          ? '1px dashed var(--wisp-muted)'
+                          : '1px solid transparent',
+                  }}
+                />
+              </div>
+              <div
+                style={{
+                  width: '100%',
+                  height: '1.1rem',
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  justifyContent: 'center',
+                }}
+              >
+                <motion.div
+                  initial={false}
+                  animate={{ height: negPct > 0 ? `${negPct}%` : '0%' }}
+                  transition={SPRING}
+                  style={{
+                    width: '74%',
+                    borderRadius: '0 0 3px 3px',
+                    background: negPct > 0 ? toneFillVar('highlight') : 'transparent',
+                    border: negPct > 0 ? `1.25px solid ${toneStrokeVar('highlight')}` : 'none',
+                  }}
+                />
+              </div>
+              <span style={{ fontSize: '0.6875rem', color: 'var(--wisp-muted)' }}>
+                <RichText text={`$s_${idx}$`} />
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    </StageBlock>
+  );
+}
+
+export default function DsaLightningIndexExplainer({ title }: DsaLightningIndexExplainerProps) {
+  const steps = useMemo(() => buildDsaLightningIndexSteps(), []);
+  const [gatherMode, setGatherMode] = useState<DsaGatherMode>('top3');
+  const gatherSpec = GATHER_MODE_SPECS[gatherMode];
+
+  return (
+    <StepExplainer
       steps={steps}
       title={title}
       label="DSA 闪电索引打分与稀疏 Gather 流程"
-      stageMinHeight={390}
       getFormula={(s) => s.state.formulaTex}
-      replayTrigger={gatherMode}
     >
-      {(step, ctx) => {
-        const st: DsaIndexState = step.state;
+      {(step) => {
+        const st = step.state;
         const isRaw = st.phase === 'raw_dot';
         const isRelu = st.phase === 'relu_zero';
         const isSum = st.phase === 'weighted_sum';
@@ -164,199 +172,224 @@ export default function DsaLightningIndexExplainer({ title }: DsaLightningIndexE
 
         const activeSlots = isGather ? gatherSpec.slots : [];
         const showIndexBars = isSum || isGather;
+        const readPct = isGather ? Number(((activeSlots.length / 8) * 100).toFixed(1)) : 100;
 
         return (
-          <div className="dsa-exp-stage-stack">
+          <>
             {isGather && (
-              <div className="dsa-exp-toolbar">
-                <LabSegmented
+              <div className="wisp-step-meta">
+                <Segmented
                   options={GATHER_OPTIONS}
                   value={gatherMode}
                   onChange={setGatherMode}
                   ariaLabel="切换稀疏 Gather 选槽规模"
                 />
-                <span className="dsa-exp-mode-hint">{gatherSpec.summary}</span>
+                <span className="wisp-pill" data-tone="done">
+                  <RichText text={gatherSpec.summary} />
+                </span>
               </div>
             )}
 
-            <div className="wisp-kit-svg-frame">
-              <svg
-                viewBox="0 0 680 332"
-                role="img"
-                aria-label="DSA 双头 ReLU 索引打分与稀疏 Gather 图"
-              >
-                {/* 顶部双头：Head 0 (w=1.0) 与 Head 1 (w=0.5) */}
-                {renderHeadPlot(
-                  14,
-                  '索引头 0：$q_{7,0}^I \\cdot k_s^I$（权重 $w_0 = 1.0$）',
-                  HEAD0_DOT,
-                  RELU_HEAD0,
-                  isRaw,
-                  isGather,
-                )}
-                {renderHeadPlot(
-                  348,
-                  '索引头 1：$q_{7,1}^I \\cdot k_s^I$（权重 $w_1 = 0.5$）',
-                  HEAD1_DOT,
-                  RELU_HEAD1,
-                  isRaw,
-                  isGather,
-                )}
-
-                {/* 从双头向下流向索引总分的汇总箭头 */}
-                <DataFlowArrow
-                  points={[
-                    [173, 152],
-                    [173, 174],
-                  ]}
-                  active={isSum}
-                  visible={showIndexBars}
-                  flow={isSum}
-                  dotToken={ctx.dotToken}
-                  tone="active"
-                  label={'$\\times 1.0$'}
-                />
-                <DataFlowArrow
-                  points={[
-                    [507, 152],
-                    [507, 174],
-                  ]}
-                  active={isSum}
-                  visible={showIndexBars}
-                  flow={isSum}
-                  dotToken={ctx.dotToken}
-                  tone="active"
-                  label={'$\\times 0.5$'}
-                />
-
-                {/* 底部：8 槽加权索引分与稀疏 Gather 管道（Step 1/2 淡出占位，Step 3/4 清晰浮现） */}
-                <motion.g
-                  initial={false}
-                  animate={{ opacity: showIndexBars ? 1 : 0.16, y: showIndexBars ? 0 : 6 }}
-                  transition={stepTransition}
-                >
-                  <rect
-                    x={14}
-                    y={174}
-                    width={652}
-                    height={146}
-                    rx={4}
-                    fill="var(--wisp-surface)"
-                    stroke={isGather ? toneStroke('done') : 'var(--wisp-border)'}
-                    strokeWidth={isGather ? 1.4 : 1}
-                  />
-                  <SvgRichLabel
-                    x={26}
-                    y={190}
-                    anchor="start"
-                    fontSize={11}
-                    fontWeight={700}
-                    color="var(--wisp-fg)"
-                    text={
-                      isGather
-                        ? `Step 4 · 稀疏 Gather（${gatherSpec.label}：读 ${activeSlots.length}/8 槽位）`
-                        : isSum
-                          ? 'Step 3 · 双头 ReLU 加权求和索引分 $I_{7,s}$'
-                          : isRelu
-                            ? 'Step 2 · 负分已归零，待加权求和得 $I_{7,s}$'
-                            : 'Step 1 · 原始点积计算中（$H^I=2,\\; w=[1.0, 0.5]$）'
-                    }
-                  />
-
-                  {/* 8 槽汇总柱 + 向下的 Gather 数据流箭头 */}
-                  {INDEX_SCORES.map((score, idx) => {
-                    const sx = 32 + idx * 78;
-                    const sw = 54;
-                    const maxH = 54;
-                    const baseY = 258;
-                    const bh = showIndexBars ? Math.max(4, Math.round((score / 5.4) * maxH)) : 0;
-                    const by = baseY - bh;
-                    const isSelected = activeSlots.includes(idx);
-                    const isSkipped = isGather && !isSelected;
-
-                    const tone = isGather
-                      ? isSelected
-                        ? 'done'
-                        : 'neutral'
-                      : showIndexBars && score > 0
-                        ? 'active'
-                        : 'neutral';
-
-                    return (
-                      <g key={`sum-slot-${idx}`}>
-                        <motion.g
-                          initial={false}
-                          animate={{ opacity: showIndexBars ? (isSkipped ? 0.3 : 1) : 0.35 }}
-                          transition={stepTransition}
-                        >
-                          <motion.rect
-                            x={sx + 11}
-                            width={32}
-                            rx={3}
-                            initial={false}
-                            animate={{ y: bh === 0 ? baseY - 2 : by, height: bh === 0 ? 2 : bh }}
-                            transition={stepTransition}
-                            fill={tone === 'neutral' ? 'var(--wisp-bg)' : toneFill(tone)}
-                            stroke={tone === 'neutral' ? 'var(--wisp-border)' : toneStroke(tone)}
-                            strokeWidth={isSelected && isGather ? 1.8 : 1.2}
-                          />
-                          <text
-                            x={sx + sw / 2}
-                            y={bh === 0 ? baseY - 8 : by - 5}
-                            textAnchor="middle"
-                            fontSize={10}
-                            fontWeight={600}
-                            fill={score === 0 || isSkipped ? 'var(--wisp-muted)' : 'var(--wisp-fg)'}
-                          >
-                            {showIndexBars ? score.toFixed(1) : '—'}
-                          </text>
-                          <SvgRichLabel
-                            x={sx + sw / 2}
-                            y={268}
-                            fontSize={10}
-                            fontWeight={isSelected ? 700 : 500}
-                            color={isSelected ? toneStroke('done') : 'var(--wisp-muted)'}
-                            text={`$s_${idx}$`}
-                          />
-                        </motion.g>
-
-                        {/* 第 4 步：仅选中的槽位激活流光 Gather 箭头 */}
-                        <DataFlowArrow
-                          points={[
-                            [sx + sw / 2, 274],
-                            [sx + sw / 2, 294],
-                          ]}
-                          active={isGather && isSelected}
-                          muted={!isGather || !isSelected}
-                          dashed={!isGather || !isSelected}
-                          flow={isGather && isSelected}
-                          dotToken={ctx.dotToken}
-                          tone="done"
-                        />
-                      </g>
-                    );
-                  })}
-
-                  <TensorBlock
-                    x={26}
-                    y={294}
-                    w={628}
-                    h={20}
-                    tone={isGather ? 'done' : 'neutral'}
-                    name={
-                      isGather
-                        ? `主注意力稀疏 Gather：仅拉取 ${activeSlots.map((i) => `s_${i}`).join(', ')}（${((activeSlots.length / 8) * 100).toFixed(1)}%）`
-                        : '主注意力槽位汇聚区'
-                    }
-                    labelMode="inside"
-                    dimmed={!isGather}
-                  />
-                </motion.g>
-              </svg>
+            <div className="wisp-grid-2">
+              <HeadScorePlot
+                titleText={'索引头 0：$q_{7,0}^I \\cdot k_s^I$'}
+                weightBadge={'$w_0 = 1.0$'}
+                rawVals={HEAD0_DOT}
+                reluVals={RELU_HEAD0}
+                isRaw={isRaw}
+                dimmed={isGather}
+              />
+              <HeadScorePlot
+                titleText={'索引头 1：$q_{7,1}^I \\cdot k_s^I$'}
+                weightBadge={'$w_1 = 0.5$'}
+                rawVals={HEAD1_DOT}
+                reluVals={RELU_HEAD1}
+                isRaw={isRaw}
+                dimmed={isGather}
+              />
             </div>
-          </div>
+
+            <StageBlock
+              title={
+                isGather
+                  ? `Step 4 · 稀疏 Gather（${gatherSpec.label}：读 ${activeSlots.length}/8 槽位）`
+                  : isSum
+                    ? 'Step 3 · 双头 ReLU 加权求和索引分 $I_{7,s}$'
+                    : isRelu
+                      ? 'Step 2 · 负分已归零，待加权求和得 $I_{7,s}$'
+                      : 'Step 1 · 原始点积计算中（$H^I=2,\\; w=[1.0, 0.5]$）'
+              }
+              badge={showIndexBars ? '$I_{7,s} = 1.0\\,h_0^+ + 0.5\\,h_1^+$' : '等待两路聚合'}
+              tone={isGather ? 'done' : showIndexBars ? 'active' : 'neutral'}
+            >
+              <div
+                style={{
+                  ...COL_8,
+                  alignItems: 'end',
+                  opacity: showIndexBars ? 1 : 0.4,
+                  transition: 'opacity 180ms',
+                }}
+              >
+                {INDEX_SCORES.map((score, idx) => {
+                  const isSelected = activeSlots.includes(idx);
+                  const isSkipped = isGather && !isSelected;
+                  const barTone: AnyTone = isGather
+                    ? isSelected
+                      ? 'done'
+                      : 'mask'
+                    : showIndexBars && score > 0
+                      ? 'active'
+                      : 'neutral';
+                  const barPct =
+                    showIndexBars && score > 0 ? Math.max(8, Math.round((score / 5.4) * 100)) : 4;
+
+                  return (
+                    <div
+                      key={`sum-bar-${idx}`}
+                      style={{ ...COL_STACK, opacity: isSkipped ? 0.35 : 1 }}
+                    >
+                      <span
+                        style={{
+                          ...MONO_SM,
+                          color: score === 0 || isSkipped ? 'var(--wisp-muted)' : 'var(--wisp-fg)',
+                        }}
+                      >
+                        {showIndexBars ? (
+                          <AnimatedNumber
+                            value={score}
+                            format={{ minimumFractionDigits: 1, maximumFractionDigits: 1 }}
+                          />
+                        ) : (
+                          '—'
+                        )}
+                      </span>
+                      <div
+                        style={{
+                          width: '100%',
+                          height: '2.5rem',
+                          display: 'flex',
+                          alignItems: 'flex-end',
+                          justifyContent: 'center',
+                          padding: '2px',
+                          borderRadius: '3px',
+                          background: 'var(--wisp-bg)',
+                          border: '1px solid var(--wisp-border)',
+                        }}
+                      >
+                        <motion.div
+                          initial={false}
+                          animate={{ height: `${barPct}%` }}
+                          transition={SPRING}
+                          style={{
+                            width: '72%',
+                            borderRadius: '3px',
+                            background:
+                              barTone === 'neutral' || barTone === 'mask'
+                                ? 'var(--wisp-surface)'
+                                : toneFillVar(barTone),
+                            border: `1.5px ${isSkipped ? 'dashed' : 'solid'} ${
+                              barTone === 'neutral' || barTone === 'mask'
+                                ? 'var(--wisp-border)'
+                                : toneStrokeVar(barTone)
+                            }`,
+                          }}
+                        />
+                      </div>
+                      {!(isGather && isSelected) ? (
+                        <motion.div
+                          layout
+                          layoutId={`dsa-kv-tok-${idx}`}
+                          transition={SPRING}
+                          className="wisp-pill"
+                          data-tone={score > 0 ? 'active' : 'neutral'}
+                          style={{ fontSize: '0.6875rem', padding: '0.1rem 0.3rem' }}
+                        >
+                          <RichText text={`$k_${idx}$`} />
+                        </motion.div>
+                      ) : (
+                        <span
+                          className="wisp-pill"
+                          data-tone="done"
+                          style={{
+                            fontSize: '0.6875rem',
+                            padding: '0.1rem 0.3rem',
+                            borderStyle: 'dashed',
+                            opacity: 0.65,
+                          }}
+                        >
+                          已拉取
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </StageBlock>
+
+            <StageBlock
+              title={
+                isGather
+                  ? `主注意力稀疏 Gather：仅拉取 $${activeSlots.map((i) => `s_${i}`).join(', ')}$（${readPct}%）`
+                  : '主注意力槽位汇聚区（等待 Top-k 稀疏选槽）'
+              }
+              badge={isGather ? `${activeSlots.length} / 8 槽` : '待选槽'}
+              tone={isGather ? 'done' : 'neutral'}
+            >
+              {isGather ? (
+                <div
+                  style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', alignItems: 'center' }}
+                >
+                  {activeSlots.map((slotIdx) => (
+                    <motion.div
+                      key={`gathered-${slotIdx}`}
+                      layout
+                      layoutId={`dsa-kv-tok-${slotIdx}`}
+                      transition={SPRING}
+                      className="wisp-pill"
+                      data-tone="done"
+                      style={{ padding: '0.3rem 0.6rem', fontWeight: 600, gap: '0.35rem' }}
+                    >
+                      <RichText text={`$s_${slotIdx}$ ($k_${slotIdx}, v_${slotIdx}$)`} />
+                      <span style={{ fontFamily: 'var(--wisp-font-mono)', opacity: 0.85 }}>
+                        {INDEX_SCORES[slotIdx].toFixed(1)}
+                      </span>
+                    </motion.div>
+                  ))}
+                </div>
+              ) : (
+                <div style={{ fontSize: '0.75rem', color: 'var(--wisp-muted)' }}>
+                  <RichText
+                    text={
+                      '将在第 4 步按排序后的索引分 $I_{7,s}$ 仅拉取前 $k$ 个历史槽位参与主注意力计算。'
+                    }
+                  />
+                </div>
+              )}
+            </StageBlock>
+
+            <StatStrip
+              items={[
+                { label: '索引头数 $H^I$', value: '2 头 ($w=[1.0, 0.5]$)', tone: 'active' },
+                {
+                  label: '激活历史槽位',
+                  value: isGather ? activeSlots.length : 8,
+                  suffix: ' / 8 槽',
+                  decimals: 0,
+                  tone: isGather ? 'done' : 'active',
+                },
+                {
+                  label: 'KV 读取占比',
+                  value: readPct,
+                  suffix: '%',
+                  decimals: 1,
+                  tone: isGather && activeSlots.length < 8 ? 'done' : 'highlight',
+                },
+                { label: '峰值索引分 ($s_3$)', value: 5.1, decimals: 1, tone: 'done' },
+              ]}
+            />
+          </>
         );
       }}
-    </BeatExplainer>
+    </StepExplainer>
   );
 }

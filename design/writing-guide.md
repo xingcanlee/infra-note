@@ -28,15 +28,15 @@
 
 下表对应全站自动化测试的硬性校验边界，供作者自查与 `@verifier` 逐项复核：
 
-| 检查维度               | 硬阈值 / 规则                                                                                                                                                                                                                          | 校验来源                                                              |
-| :--------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------- |
-| 文章 `title`           | 正文章 `<= 32` 字（导览与 `about.md` `<= 34` 字）；禁纯文本 `O(...)`、`snake_case` 与直译黑词                                                                                                                                          | `src/style.test.ts`                                                   |
-| `h2`–`h4` 小标题       | 可见字符 `<= 24` 字；禁反引号 `` `...` ``、纯文本 `O(...)`、`snake_case`（`$...$` 外）与黑词                                                                                                                                           | `src/style.test.ts`                                                   |
-| 散文句段与密度         | 单句 `<= 98` 字、最多 `1` 个 `；`；段落 `<= 255` 字、行内代码 `<= 6` 个、括号 `<= 3` 对；禁 `` `_private` `` 私有符号                                                                                                                  | `src/style.test.ts`                                                   |
-| 列表条目               | 普通列表项 `<= 110` 字（导览与 `about.md` `<= 140` 字）；`- **黑话词头**：...` PPT 腔条 `<= 75` 字                                                                                                                                     | `src/style.test.ts`                                                   |
-| 标点、用词与代码块     | 全站禁 `「」『』`、禁 `!`/`！`、禁纯数字反引号 `` `1024` ``、禁黑词（含 `防踩踏`，仅 OS 上下文允许 `内核`）；`python` 块 `<= 90` 行                                                                                                    | `src/style.test.ts` / `check_post.py`                                 |
-| 图表与文件规范         | 每篇 `>= 1` 张图、每章 `>= 1` 段 `python` 代码或 `text` 目录树；静态图题注须匹配 `/^图\s*\d+：/`；Mermaid 禁裸 `_{...}`/`^{...}`；`diagrams/` 零孤儿文件；禁 `toy.py`                                                                  | `src/content.test.ts` / `src/style.test.ts`                           |
-| 交互组件 `<Explainer>` | `4–24` 步、非空 `label`/`caption`、`duration >= 3600`、成对 `$`、无字面 Markdown（`` ` ``/`**`）、含 `.wisp-kit-banner` 与 `.wisp-kit-banner__progress`、禁“点击上方任意/聚焦”提示、零 `#hex`/渐变/阴影；新增须注册进 `ALL_EXPLAINERS` | `src/explainers/__tests__/explainers.test.ts` / `src/content.test.ts` |
+| 检查维度               | 硬阈值 / 规则                                                                                                                                                                                                         | 校验来源                                                              |
+| :--------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------- |
+| 文章 `title`           | 正文章 `<= 32` 字（导览与 `about.md` `<= 34` 字）；禁纯文本 `O(...)`、`snake_case` 与直译黑词                                                                                                                         | `src/style.test.ts`                                                   |
+| `h2`–`h4` 小标题       | 可见字符 `<= 24` 字；禁反引号 `` `...` ``、纯文本 `O(...)`、`snake_case`（`$...$` 外）与黑词                                                                                                                          | `src/style.test.ts`                                                   |
+| 散文句段与密度         | 单句 `<= 98` 字、最多 `1` 个 `；`；段落 `<= 255` 字、行内代码 `<= 6` 个、括号 `<= 3` 对；禁 `` `_private` `` 私有符号                                                                                                 | `src/style.test.ts`                                                   |
+| 列表条目               | 普通列表项 `<= 110` 字（导览与 `about.md` `<= 140` 字）；`- **黑话词头**：...` PPT 腔条 `<= 75` 字                                                                                                                    | `src/style.test.ts`                                                   |
+| 标点、用词与代码块     | 全站禁 `「」『』`、禁 `!`/`！`、禁纯数字反引号 `` `1024` ``、禁黑词（含 `防踩踏`，仅 OS 上下文允许 `内核`）；`python` 块 `<= 90` 行                                                                                   | `src/style.test.ts` / `check_post.py`                                 |
+| 图表与文件规范         | 每篇 `>= 1` 张图、每章 `>= 1` 段 `python` 代码或 `text` 目录树；静态图题注须匹配 `/^图\s*\d+：/`；Mermaid 禁裸 `_{...}`/`^{...}`；`diagrams/` 零孤儿文件；禁 `toy.py`                                                 | `src/content.test.ts` / `src/style.test.ts`                           |
+| 交互组件 `<Explainer>` | `2–8` 步（`StepExplainer`）或 `LabExplainer`；非空 `label`/`caption`、成对 `$`、无字面 Markdown（`` ` ``/`**`）、禁“点击上方任意/聚焦”提示、零 `#hex`/渐变/阴影/未定义 `--wisp-*` 令牌；新增须注册进 `ALL_EXPLAINERS` | `src/explainers/__tests__/explainers.test.ts` / `src/content.test.ts` |
 
 ### 2.1 十条文风与可读性硬规范
 
@@ -105,10 +105,10 @@
 3. **局部直觉对比 / `<= 3` 跳指针映射 / 位宽字段对照 → 单源 `Excalidraw`（`.excalidraw`）**
    - 写法：通过 `wisp_diagram.py new` 由骨架 JSON 转换并编译 `.excalidraw` + `.wisp.svg`，之后以 `.excalidraw` 为准。
    - 约束：公式用 Unicode（`×`、`√d`、`α`），节点数 `<= 12`，单图 `<= 3` 种非 slate 色调。
-4. **矩阵变换、注意力/稀疏掩码、数值热力分布、离群值、`> 3` 次指针寻址或时间步演化 → 交互讲解 `<Explainer>`**
-   - 就近目录结构与公共套件：文章私有交互讲解统一放置在文章目录 `src/content/posts/<series>/<slug>/explainers/` 下（单文件组件 `FooExplainer.tsx` 或模块化子目录 `<name>/{index.tsx,steps.ts,*Stage.tsx,style.css}`），在 `index.mdx` 中直接 `./explainers/...` 导入并挂载 `<FooExplainer client:visible title="图 N：..." />`；新增组件须同步注册到 `src/explainers/__tests__/explainers.test.ts` 的 `ALL_EXPLAINERS`。所有讲解统一组合 `src/explainers/kit/` 的 `<BeatExplainer>`（提供 `.wisp-kit-banner`、`.wisp-kit-banner__progress` 与 4–24 拍自动时序推进）、`SvgBeatGroup` 及 `motion/react` 原生编排（`initial={false}`、`pathLength`、`layoutId`，不自建动画 hook 封装）。每个步进阶段必须声明非空 `label`、`duration >= 3600`（末拍后留 `>= 1500ms` 停顿）与 `stageMinHeight` 防止切步跳高。
-   - **引导节拍聚光 vs 反事实交互边界**：确定性因果推演（如多头查找逐头落位、流水线接力、矩阵分块过程）必须由 `BeatExplainer` 的因果节拍自动聚光逐一推进，禁止提示读者“点击某个格子或表头才能看到结论”；交互控件只用于有明确教学意义的**反事实对照**（例如切换输入样本对比是否发生槽位碰撞与门控抑制）。
-   - 硬性视觉约束：颜色只能使用 `var(--wisp-*)` / `--wisp-sem-*` 语义令牌（单图非 slate 色调 `<= 3` 种），禁止硬编码 `#hex`、渐变、阴影、毛玻璃、超过 `4px` 圆角、`rx="2"` 与 emoji/Unicode 图标；CSS 包在 `@layer utilities` 内；SSR 与首帧对齐终态防闪烁，进入视口、翻页或点“重播”时从第 0 拍顺畅推演。
+4. **矩阵变换、注意力/稀疏掩码、数值热力分布与参数微实验 → 交互讲解 `<Explainer>`**
+   - 就近目录结构与两层公共套件：文章私有交互讲解统一放置在文章目录 `src/content/posts/<series>/<slug>/explainers/` 下（单文件组件 `FooExplainer.tsx` 或模块化子目录 `<name>/{index.tsx,steps.ts,steps.test.ts}`），在 `index.mdx` 中直接 `./explainers/...` 导入并挂载 `<FooExplainer client:visible title="图 N：..." />`；新增组件须同步注册到 `src/explainers/__tests__/explainers.test.ts` 的 `ALL_EXPLAINERS`。
+   - **两层开源选型（详见 `diagram-workflow.md` §5）**：约 85% 矩阵/KV 块表/调度/卷积/甘特时序使用 `StepExplainer` / `LabExplainer` + HTML Grid + `motion/react`（`layout` / `layoutId`）+ `AnimatedNumber`（`@number-flow/react`）；约 15% 几何向量与科研图表使用 `MafsCanvas`（`mafs`）与 `PlotChart`（`@observablehq/plot`）；所有架构拓扑与多步静态路径一律使用单源 `.drawio` 或 Mermaid。
+   - **交互与美学约束**：`StepExplainer` 复归 `astro-wisp` 原生顶栏下划线阶段标签，无滚动自动轮播与无限循环闪烁动画；交互控件只用于有明确教学意义的反事实对照或连续参数微实验，禁止提示读者“点击某个格子或表头才能看到结论”；颜色只能使用 `var(--wisp-*)` / `--wisp-sem-*` 语义令牌（单图非 slate 色调 `<= 3` 种），禁止硬编码 `#hex`、渐变、阴影、毛玻璃、超过 `4px` 圆角、`rx="2"` 与 emoji/Unicode 图标；自定义 CSS 包在 `@layer utilities` 内。
 5. **第三方论文图与视觉检查**：
    - 仅保留验证为 CC BY 4.0 或 Apache-2.0 的一手论文图至文章 `images/` 目录并完整署名；新图或改图后须渲染明暗双主题并实测验证无文字重叠、无裁切与高对比度。
 

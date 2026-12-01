@@ -1,6 +1,5 @@
 import type { Step } from 'astro-wisp/explainers';
-import type { TimelineLane, TimelineSyncEvent } from '@/explainers/kit/SwimlaneTimeline';
-import { assertMaxHues, type AnyTone } from '@/explainers/kit/motion';
+import { assertMaxHues, type AnyTone, type GanttLane } from '@/explainers/kit';
 
 export type PdModeId = 'pull' | 'push' | 'd2rh' | 'host-hit';
 
@@ -8,14 +7,12 @@ export interface PdModeSpec {
   id: PdModeId;
   tabLabel: string;
   modeName: string;
-  vramLock: string;
-  ttft: string;
+  vramLockMs: number;
   ttftMs: number;
   releaseRule: string;
   formulaTex: string;
   caption: string;
-  lanes: readonly TimelineLane[];
-  syncEvents: readonly TimelineSyncEvent[];
+  lanes: readonly GanttLane[];
   pathActive: { pNode: boolean; rdma: boolean; host: boolean; dNode: boolean };
   pathLabel: string;
   pathTone: AnyTone;
@@ -29,8 +26,7 @@ export const PD_MODES: readonly PdModeSpec[] = [
     id: 'pull',
     tabLabel: 'Pull 算完拉取',
     modeName: 'MooncakeConnector (Pull)',
-    vramLock: '14.5 ms（持续锁定）',
-    ttft: '15.5 ms',
+    vramLockMs: 14.5,
     ttftMs: 15.5,
     releaseRule: '收到 DONE_RECVING_MSG 后释放',
     formulaTex:
@@ -50,14 +46,7 @@ export const PD_MODES: readonly PdModeSpec[] = [
           { start: 2, dur: 2, label: 'P:L1', tone: 'active', active: true },
           { start: 4, dur: 2, label: 'P:L2', tone: 'active', active: true },
           { start: 6, dur: 2, label: 'P:L3', tone: 'active', active: true },
-          {
-            start: 8,
-            dur: 6.5,
-            label: 'HBM 锁等 D 拉',
-            tone: 'highlight',
-            kind: 'bubble',
-            active: true,
-          },
+          { start: 8, dur: 6.5, label: 'HBM 锁等 D 拉', kind: 'bubble', active: true },
         ],
       },
       {
@@ -75,34 +64,24 @@ export const PD_MODES: readonly PdModeSpec[] = [
         id: 'host-dram',
         title: 'D Host DRAM',
         subtitle: '2 MiB 大页缓存',
-        blocks: [
-          { start: 0, dur: 0.5, label: 'DRAM 驻留', tone: 'mask', visible: false },
-          { start: 0, dur: 0.5, label: 'H2D:L0..3', tone: 'mask', visible: false },
-        ],
+        blocks: [],
       },
       {
         id: 'd-hbm',
         title: 'D 节点 HBM',
         subtitle: '目标槽位与解码',
         blocks: [
-          { start: 0, dur: 0.5, label: 'D 排队拥堵', tone: 'mask', kind: 'bubble', visible: false },
           { start: 8.5, dur: 6.0, label: '拉入 D HBM', tone: 'active', active: true },
           { start: 14.5, dur: 1.0, label: '首字解码', tone: 'done', active: true },
         ],
       },
-    ],
-    syncEvents: [
-      { fromLane: 0, at: 8.5, toLane: 1, label: '拉取', tone: 'active', active: true },
-      { fromLane: 1, at: 14.5, toLane: 0, label: 'DONE', tone: 'done', active: true },
-      { fromLane: 1, at: 14.5, toLane: 3, toAt: 14.5, tone: 'done', active: true },
     ],
   },
   {
     id: 'push',
     tabLabel: 'Push 逐层重叠',
     modeName: 'MooncakeConnectorV2 (Layerwise Push)',
-    vramLock: '9.5 ms（算完即释）',
-    ttft: '11.5 ms',
+    vramLockMs: 9.5,
     ttftMs: 11.5,
     releaseRule: 'wait_for_save 排空后即刻释放',
     formulaTex:
@@ -122,14 +101,7 @@ export const PD_MODES: readonly PdModeSpec[] = [
           { start: 3.0, dur: 2, label: 'P:L1', tone: 'active', active: true },
           { start: 5.0, dur: 2, label: 'P:L2', tone: 'active', active: true },
           { start: 7.0, dur: 2, label: 'P:L3', tone: 'active', active: true },
-          {
-            start: 9.0,
-            dur: 1.5,
-            label: 'HBM 锁等 D 拉',
-            tone: 'highlight',
-            active: true,
-            dashed: true,
-          },
+          { start: 9.0, dur: 1.5, label: '尾层排空', tone: 'highlight', active: true },
         ],
       },
       {
@@ -147,34 +119,24 @@ export const PD_MODES: readonly PdModeSpec[] = [
         id: 'host-dram',
         title: 'D Host DRAM',
         subtitle: '2 MiB 大页缓存',
-        blocks: [
-          { start: 0, dur: 0.5, label: 'DRAM 驻留', tone: 'mask', visible: false },
-          { start: 0, dur: 0.5, label: 'H2D:L0..3', tone: 'mask', visible: false },
-        ],
+        blocks: [],
       },
       {
         id: 'd-hbm',
         title: 'D 节点 HBM',
         subtitle: '目标槽位与解码',
         blocks: [
-          { start: 0, dur: 0.5, label: 'D 排队拥堵', tone: 'mask', kind: 'bubble', visible: false },
-          { start: 0, dur: 1.0, label: '拉入 D HBM', tone: 'done', active: true, dashed: true },
+          { start: 0, dur: 1.0, label: '快照预分配', tone: 'done', active: true },
           { start: 10.5, dur: 1.0, label: '首字解码', tone: 'done', active: true },
         ],
       },
-    ],
-    syncEvents: [
-      { fromLane: 3, at: 1.0, toLane: 0, label: '快照', tone: 'done', active: true },
-      { fromLane: 0, at: 3.0, toLane: 1, label: 'L0推', tone: 'highlight', active: true },
-      { fromLane: 1, at: 10.5, toLane: 3, label: '排空', tone: 'done', active: true },
     ],
   },
   {
     id: 'd2rh',
     tabLabel: 'D2RH 驻留 Host',
     modeName: 'MooncakeD2RHConnectorV1 (冷未命中)',
-    vramLock: '14.5 ms（隔离 3 ms 排队）',
-    ttft: '22.5 ms',
+    vramLockMs: 14.5,
     ttftMs: 22.5,
     releaseRule: '第一跳入驻 D DRAM 后即刻释放 P',
     formulaTex:
@@ -194,14 +156,7 @@ export const PD_MODES: readonly PdModeSpec[] = [
           { start: 2, dur: 2, label: 'P:L1', tone: 'active', active: true },
           { start: 4, dur: 2, label: 'P:L2', tone: 'active', active: true },
           { start: 6, dur: 2, label: 'P:L3', tone: 'active', active: true },
-          {
-            start: 8,
-            dur: 6.5,
-            label: 'HBM 锁等 D 拉',
-            tone: 'highlight',
-            kind: 'bubble',
-            active: true,
-          },
+          { start: 8, dur: 6.5, label: 'HBM 锁等 D 拉', kind: 'bubble', active: true },
         ],
       },
       {
@@ -220,14 +175,7 @@ export const PD_MODES: readonly PdModeSpec[] = [
         title: 'D Host DRAM',
         subtitle: '2 MiB 大页缓存',
         blocks: [
-          {
-            start: 8.5,
-            dur: 9.0,
-            label: 'DRAM 驻留',
-            tone: 'highlight',
-            active: true,
-            dashed: true,
-          },
+          { start: 8.5, dur: 9.0, label: 'DRAM 驻留', tone: 'highlight', active: true },
           { start: 17.5, dur: 4.0, label: 'H2D:L0..3', tone: 'active', active: true },
         ],
       },
@@ -236,31 +184,18 @@ export const PD_MODES: readonly PdModeSpec[] = [
         title: 'D 节点 HBM',
         subtitle: '目标槽位与解码',
         blocks: [
-          {
-            start: 14.5,
-            dur: 3.0,
-            label: 'D 排队拥堵',
-            tone: 'highlight',
-            kind: 'bubble',
-            active: true,
-          },
+          { start: 14.5, dur: 3.0, label: 'D 排队拥堵', kind: 'bubble', active: true },
           { start: 17.5, dur: 4.0, label: '拉入 D HBM', tone: 'active', active: true },
           { start: 21.5, dur: 1.0, label: '首字解码', tone: 'done', active: true },
         ],
       },
-    ],
-    syncEvents: [
-      { fromLane: 1, at: 14.5, toLane: 0, label: 'DONE', tone: 'done', active: true },
-      { fromLane: 1, at: 14.5, toLane: 2, tone: 'active', active: true },
-      { fromLane: 2, at: 17.5, toLane: 3, label: 'H2D', tone: 'active', active: true },
     ],
   },
   {
     id: 'host-hit',
     tabLabel: 'Host 前缀命中',
     modeName: 'MooncakeD2RHConnectorV1 (Host 命中)',
-    vramLock: '0.0 ms（跳过 P 节点）',
-    ttft: '5.5 ms',
+    vramLockMs: 0,
     ttftMs: 5.5,
     releaseRule: 'Host 块锁定至本地 H2D 读完后解锁',
     formulaTex:
@@ -271,35 +206,14 @@ export const PD_MODES: readonly PdModeSpec[] = [
     pathLabel: 'HostCacheKey 命中短路 P 节点与 RDMA',
     pathTone: 'done',
     lanes: [
-      {
-        id: 'p-hbm',
-        title: 'P 节点 HBM',
-        subtitle: 'L0–L3 与显存锁',
-        blocks: [
-          { start: 0, dur: 2, label: 'P:L0', tone: 'mask', visible: false },
-          { start: 2, dur: 2, label: 'P:L1', tone: 'mask', visible: false },
-          { start: 4, dur: 2, label: 'P:L2', tone: 'mask', visible: false },
-          { start: 6, dur: 2, label: 'P:L3', tone: 'mask', visible: false },
-          { start: 8, dur: 2, label: 'HBM 锁等 D 拉', tone: 'mask', visible: false },
-        ],
-      },
-      {
-        id: 'rdma',
-        title: 'RDMA 跨机传输',
-        subtitle: '1.5 ms / 层',
-        blocks: [
-          { start: 0, dur: 1.5, label: 'R:L0', tone: 'mask', visible: false },
-          { start: 1.5, dur: 1.5, label: 'R:L1', tone: 'mask', visible: false },
-          { start: 3.0, dur: 1.5, label: 'R:L2', tone: 'mask', visible: false },
-          { start: 4.5, dur: 1.5, label: 'R:L3', tone: 'mask', visible: false },
-        ],
-      },
+      { id: 'p-hbm', title: 'P 节点 HBM', subtitle: '跳过预填充', blocks: [] },
+      { id: 'rdma', title: 'RDMA 跨机传输', subtitle: '零网络拉取', blocks: [] },
       {
         id: 'host-dram',
         title: 'D Host DRAM',
         subtitle: '2 MiB 大页缓存',
         blocks: [
-          { start: 0.5, dur: 1.5, label: 'DRAM 驻留', tone: 'done', active: true },
+          { start: 0.5, dur: 1.5, label: 'DRAM 命中', tone: 'done', active: true },
           { start: 2.0, dur: 2.5, label: 'H2D:L0..3', tone: 'active', active: true },
         ],
       },
@@ -308,13 +222,11 @@ export const PD_MODES: readonly PdModeSpec[] = [
         title: 'D 节点 HBM',
         subtitle: '目标槽位与解码',
         blocks: [
-          { start: 0, dur: 0.5, label: 'D 排队拥堵', tone: 'mask', kind: 'bubble', visible: false },
           { start: 0.5, dur: 4.0, label: '拉入 D HBM', tone: 'active', active: true },
           { start: 4.5, dur: 1.0, label: '首字解码', tone: 'done', active: true },
         ],
       },
     ],
-    syncEvents: [{ fromLane: 2, at: 2.5, toLane: 3, label: 'H2D', tone: 'done', active: true }],
   },
 ];
 
@@ -323,11 +235,9 @@ assertMaxHues(
   3,
 );
 
-/** Compatible step builder for shared test harness inventory. */
 export function buildMooncakePdFlowSteps(): Step<PdModeSpec>[] {
   return PD_MODES.map((m) => ({
     label: m.tabLabel,
-    duration: 4600,
     caption: m.caption,
     state: m,
   }));
