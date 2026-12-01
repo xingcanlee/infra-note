@@ -1,6 +1,9 @@
 import { defineConfig } from 'astro/config';
 import react from '@astrojs/react';
 import wisp from 'astro-wisp';
+import { getVisualCounts } from './src/lib/visual-count';
+
+const { svgDiagramCount, mermaidCount, explainerCount } = getVisualCounts();
 
 export default defineConfig({
   site: 'https://xingcanlee.github.io/infra-note/',
@@ -10,7 +13,7 @@ export default defineConfig({
       site: {
         title: 'infra-note',
         description:
-          '从零推导的 LLM 推理系统笔记：异构硬件与量化、分布式并行通信、DeepSeek 架构演进、vLLM 推理引擎、vLLM-Ascend 昇腾拓展、推理执行图（CUDA Graph 与 ACL Graph）。',
+          '从零推导的 LLM 推理系统笔记：从公式、硬件约束与双端源码出发，配可交互图解与数值验证，对照 NVIDIA GPU 与华为昇腾 NPU。',
         author: 'xingcanlee',
         authorGithub: 'https://github.com/xingcanlee',
         lang: 'zh-CN',
@@ -21,7 +24,14 @@ export default defineConfig({
         { label: '关于', href: '/about/' },
       ],
       social: [{ kind: 'rss', href: '/rss.xml' }],
-      home: { featuredCount: 6, pageSize: 10 },
+      home: {
+        featuredCount: 6,
+        pageSize: 10,
+        colophonExtra: [
+          { value: String(svgDiagramCount + mermaidCount), label: ' 幅图解' },
+          { value: String(explainerCount), label: ' 个交互讲解' },
+        ],
+      },
       features: {
         codeCopy: true,
         lineNumbers: true,
@@ -34,6 +44,12 @@ export default defineConfig({
       mermaid: { strict: false },
       rss: { fullText: true },
       taxonomy: { slugMap: {} },
+      routes: { about: false },
+      components: {
+        Base: './src/components/Base.astro',
+        BrandMark: './src/components/BrandMark.astro',
+      },
+      customCss: ['./src/styles/brand.css'],
       palette: './design/palette.json',
     }),
     react(),

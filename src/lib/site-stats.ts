@@ -1,0 +1,42 @@
+import { getPosts, summarizeSeries } from 'astro-wisp/utils';
+import { getVisualCounts } from './visual-count';
+
+export interface SiteStats {
+  seriesCount: number;
+  postCount: number;
+  guideCount: number;
+  chapterCount: number;
+  svgDiagramCount: number;
+  mermaidCount: number;
+  explainerCount: number;
+  visualCount: number;
+}
+
+let cached: Promise<SiteStats> | undefined;
+
+/**
+ * 构建期汇总站点内容与图解统计（全部源自 content collection 与文章目录真实文件）。
+ */
+export function getSiteStats(): Promise<SiteStats> {
+  if (!cached) {
+    cached = (async () => {
+      const posts = await getPosts();
+      const series = summarizeSeries(posts);
+      const guideCount = posts.filter((p) => p.data.series?.order === 1).length;
+      const chapterCount = posts.length - guideCount;
+      const { svgDiagramCount, mermaidCount, explainerCount } = getVisualCounts();
+
+      return {
+        seriesCount: series.length,
+        postCount: posts.length,
+        guideCount,
+        chapterCount,
+        svgDiagramCount,
+        mermaidCount,
+        explainerCount,
+        visualCount: svgDiagramCount + mermaidCount + explainerCount,
+      };
+    })();
+  }
+  return cached;
+}
