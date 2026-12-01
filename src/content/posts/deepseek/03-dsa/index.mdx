@@ -1,6 +1,6 @@
 ---
 title: '03 DSA：Lightning Indexer 与稀疏筛选'
-description: '单头 MLA 无法套用 GQA 组共享块稀疏，全量扫描仍受限于平方复杂度。本文通过原理拆解、交互演示与论文成本曲线分析 V3.2 Lightning Indexer 与双端实现。'
+description: '单头 MLA 无法套用 GQA 组共享块稀疏，全量扫描仍受限于平方复杂度。本文按数据流拆解 DeepSeek-V3.2 DSA 的双缓存切片、ReLU 缩放折叠、非对称稀疏 MQA 与双端实现。'
 series: { id: deepseek, order: 4 }
 pubDate: 2026-11-06
 tags: [DeepSeek, Sparse Attention, DSA, MLA, Quantization, vLLM, Ascend]
@@ -16,17 +16,16 @@ import paperFig3b from './images/paper-fig3b-cost-decode.svg';
 
 在[02 NSA 原生稀疏注意力](../02-swa-and-nsa/)中，NSA 依托 GQA 多组共享把 64K 访存压低一个量级。但 DeepSeek-V3.1-Terminus 底座已通过 MLA 将 128K 上下文写进单头共享的 576 维潜空间，拆回多组 KV 会直接毁掉 MLA 的显存压缩收益。
 
-要在单头 MLA 上把主注意力复杂度从 $O(L^2)$ 压到 $O(Lk)$，DeepSeek-V3.2 提出 **DSA（DeepSeek Sparse Attention，DeepSeek 稀疏注意力）**[^ds32]。如图 1 所示，它将“粗筛谁重要”与“精算怎么聚合”拆给预算悬殊的两个模块。**Lightning Indexer（轻量级索引器）**先挑出 Top-$k$ 历史位置（$k=2048$），主干 128 头矩阵吸收模式 MLA 随后仅稀疏 Gather 这些条目。进入推导前，先统一核心符号与张量形状：
+要在单头 MLA 上把主注意力复杂度从 $O(L^2)$ 压到 $O(Lk)$，DeepSeek-V3.2 提出 **DSA（DeepSeek Sparse Attention，DeepSeek 稀疏注意力）**[^ds32]。如图 1 所示，它将“粗筛谁重要”与“精算怎么聚合”拆给预算悬殊的两个模块。下文统一用列向量与 0-based 位置下标 $t \in \{0, \dots, L-1\}$，核心符号如下：
 
-| 符号                                   | 含义                                      | 张量形状 / V3.2 生产取值                                      |
-| :------------------------------------- | :---------------------------------------- | :------------------------------------------------------------ |
-| $L,\; k$                               | 历史上下文长度、稀疏选取位置数            | $L \le 131{,}072$，生产 $k = 2048$                            |
-| $H^I,\; d^I$                           | Lightning Indexer 查询头数、索引键维度    | $H^I = 64,\; d^I = 128$（前 64 维带 RoPE）                    |
-| $\mathbf{q}_{t,j}^I,\; \mathbf{k}_s^I$ | 索引查询头（复用 $c_t^Q$）、共享索引键    | $[H^I, d^I]$、$[128]$（132 B/tok）                            |
-| $w_{t,j}^I,\; I_{t,s}$                 | 第 $j$ 索引头动态标量、总索引分           | $\mathbb{R}$、$\mathcal{S}_t = \operatorname{Top-}k(I_{t,:})$ |
-| $\mathbf{c}_s^{KV},\; \mathbf{u}_t$    | `fp8_ds_mla` 压缩 KV 缓存、稀疏注意力输出 | 656 B/tok、$\mathbb{R}^d$                                     |
-
-（符号说明：为与 DeepSeek-V3.2 原论文公式 (1) 对齐，本章以 $s$ 索引历史 token、以 $j \in \{1,\dots,H^I\}$ 索引索引器查询头；其 $\mathbf{c}_s^{KV}$ 与 $\mathbf{u}_t$ 与[第 01 篇](../01-mla/)定义一致。）
+| 符号                                              | 含义                                        | 张量形状 / V3.2 生产取值                              |
+| :------------------------------------------------ | :------------------------------------------ | :---------------------------------------------------- |
+| $L,\; k$                                          | 历史上下文长度、稀疏选取位置数              | $L \le 131{,}072$，生产 $k = 2048$                    |
+| $n_h,\; d_c,\; d_r$                               | 主干头数、KV 潜空间维、解耦 RoPE 维         | $n_h = 128,\; d_c = 512,\; d_r = 64$                  |
+| $H^I,\; d^I,\; d_r^I$                             | 索引器头数、索引维、索引 RoPE 维            | $H^I = 64,\; d^I = 128,\; d_r^I = 64$                 |
+| $\mathbf{q}_{t,j}^I,\; \mathbf{k}_s^I$            | 索引查询头（复用 $\mathbf{c}_t^Q$）、索引键 | $\mathbb{R}^{d^I}$、$\mathbb{R}^{d^I}$（132 B/token） |
+| $w_{t,j}^I,\; \tilde{w}_{t,j}^I,\; I_{t,s}$       | 原始头权重、折叠缩放头权重、总索引分        | 标量、$\mathcal{S}_t = \operatorname{Top-}k(I_{t,:})$ |
+| $\bar{\mathbf{c}}_s^{KV},\; \hat{\mathbf{k}}_s^R$ | 主干潜向量（无 RoPE）、位置键（带 RoPE）    | 合存 656 B/token（`fp8_ds_mla` 格式）                 |
 
 <Figure
   src={paperFig2}
@@ -34,41 +33,115 @@ import paperFig3b from './images/paper-fig3b-cost-decode.svg';
   caption="图 1：DeepSeek-V3.2 在单头 MLA 底座上实例化 DSA 的结构（DeepSeek-V3.2 论文图 2）"
 />
 
-## 索引器原理与打分机制
+## DSA 第一阶段：双路缓存构造与两套旋转切片
 
-给定当前位置 $t$ 的隐状态 $\mathbf{h}_t \in \mathbb{R}^d$ 与历史位置 $s$ 的隐状态 $\mathbf{h}_s \in \mathbb{R}^d$，Lightning Indexer 先计算非负索引分 $I_{t,s}$，主模型随后只在 Top-$k$ 索引集合 $\mathcal{S}_t$ 上执行高精度注意力[^ds32]：
+### 融合投影与两套归一化
 
-$$
-I_{t,s} = \sum_{j=1}^{H^I} w_{t,j}^I \cdot \operatorname{ReLU}\!\bigl(\mathbf{q}_{t,j}^I \cdot \mathbf{k}_s^I\bigr), \qquad
-\mathbf{u}_t = \operatorname{Attn}\!\bigl(\mathbf{h}_t,\; \{\mathbf{c}_s^{KV} \mid I_{t,s} \in \operatorname{Top-}k(I_{t,:})\}\bigr)
-$$
+DeepSeek-V3.2 是在已预训练完成的 671B V3.1 MLA 底座上外挂 Lightning Indexer 演进而来的[^ds32][^vllm-v32]。因此主干必须严格延续原有的 `RMSNorm` 与 GPT-J RoPE 布局，而新增索引器则选用更适合 FP8 量化稳定的 FP32 LayerNorm 与前 64 维 NeoX RoPE。
 
-为什么要把索引器设计成“$H^I = 64$ 个头共享 1 份 FP8 索引键 $\mathbf{k}_s^I$ 且用 $\operatorname{ReLU}$ 激活”？这背后有存储、算术与矩阵核三侧的精确耦合[^ds32]：
-
-- **免同步与 FP8 累加**：$\operatorname{ReLU}$ 将负分归零，省去全序列指数和归约，非负可加性直接对接 FP8 乘加。
-- **132 B 极简目录键**：全头共享 1 份 128 维 FP8 键与 4 B `UE8M0` 块缩放，每 token 仅增 132 B 目录缓存。
-- **凑足 $M = 64$ 矩阵高度**：单步解码哪怕 1 个 token，64 头也能排成 $64\times 128$ 块填满 Hopper `wgmma` 与昇腾 Cube。
-
-在 128K 长度下，稠密 128 头矩阵吸收模式 MLA 每对缓存向量需 $128\times(576+512) = 139{,}264$ 次 BF16 乘加，而索引器仅需 $64\times 128 = 8{,}192$ 次 FP8 乘加（算术次数降 17 倍，叠乘 FP8 算力峰值降超 30 倍）[^ds32]。
-
-以 8 个历史位置为例拆解一次打分计算：设 $H^I = 2$ 个索引头、头权重 $w = [1.0, 0.5]$，两头对 $s_0\dots s_7$ 的原始点积分别为 $[-1.2, 3.2, 0.4, 4.1, -0.8, 2.0, -0.5, 3.8]$ 与 $[-0.4, 1.2, -0.6, 2.0, -1.5, 1.2, 0.4, 1.0]$。经 $\operatorname{ReLU}$ 截断负值后按头加权求和，得到 8 个历史位置的总分：
+在层入口，两个线性算子先把当前隐状态 $\mathbf{h}_t \in \mathbb{R}^{7168}$ 映射并切分成五段原始向量[^vllm-v32]：
 
 $$
-I_{7,:} = [0.0,\; 3.8,\; 0.4,\; 5.1,\; 0.0,\; 2.6,\; 0.2,\; 4.3]
+[\mathbf{z}_t^Q;\; \mathbf{z}_t^{KV};\; \mathbf{k}_t^{R,\text{raw}}] = W^{QKV_a}\mathbf{h}_t \in \mathbb{R}^{2112}, \qquad [\mathbf{k}_t^{I,\text{raw}};\; \mathbf{w}_t^{I,\text{raw}}] = W^{I,kw}\mathbf{h}_t \in \mathbb{R}^{192}
 $$
 
-取 $k=3$ 时仅选中 $\{s_1, s_3, s_7\}$ 送入主注意力；放大到生产尺寸（$L=131{,}072,\; k=2048$），128 个主头每步只读 **1.56%** 的历史位置。图 2 分 4 步展示上述 8 个位置的索引打分与稀疏 Gather 流程。
+左式 `fused_qkv_a_proj` 切出 $\mathbf{z}_t^Q \in \mathbb{R}^{1536}$、$\mathbf{z}_t^{KV} \in \mathbb{R}^{512}$ 与 $\mathbf{k}_t^{R,\text{raw}} \in \mathbb{R}^{64}$；右式 `wk_weights_proj` 切出 $\mathbf{k}_t^{I,\text{raw}} \in \mathbb{R}^{128}$ 与索引头权重 $\mathbf{w}_t^{I,\text{raw}} \in \mathbb{R}^{64}$。两路分别采用不同归一化。主干 $\mathbf{z}_t^{KV}$ 过不减均值的 **RMSNorm（均方根归一化）**得 $\bar{\mathbf{c}}_t^{KV}$，索引键 $\mathbf{k}_t^{I,\text{raw}}$ 则由 `k_norm` 执行先减均值 $\mu_k$ 再除标准差的 **FP32 LayerNorm**：
+
+$$
+\operatorname{RMSNorm}(\mathbf{x}) = \frac{\mathbf{x}}{\sqrt{\frac{1}{D_x}\|\mathbf{x}\|_2^2 + \epsilon}} \odot \boldsymbol{\gamma}, \qquad \operatorname{LayerNorm}(\mathbf{x}) = \frac{\mathbf{x} - \mu_k}{\sqrt{\sigma_k^2 + \epsilon}} \odot \boldsymbol{\gamma}^I + \boldsymbol{\beta}^I
+$$
+
+### GPT-J 与前 64 维 NeoX 缓存量化
+
+给定位置 $p$ 与角速度 $\theta_i$，二维平面旋转块都遵循正交可加律 $\mathbf{R}(a)^\top = \mathbf{R}(-a)$ 与 $\mathbf{R}(a)\mathbf{R}(b) = \mathbf{R}(a+b)$，但两路选择的坐标配对下标和切片位置相反[^vllm-v32]：
+
+1. **主干缓存（656 B）**：$\bar{\mathbf{c}}_t^{KV}$ 分 4 块做 `UE8M0` 量化得 512 B，尾 64 维施 $\mathbf{R}_{\text{GPT-J}}(t)$ 得 128 B BF16，加 16 B 缩放。
+2. **索引键（132 B）**：128 维 `LayerNorm` 输出保留后 64 维，前 64 维跨半区配对施 $\mathbf{R}_{\text{NeoX}}(t)$，整条按单块 `UE8M0` 量化：
+
+$$
+\bar{\mathbf{k}}_t^I = \begin{bmatrix} \mathbf{R}_{\text{NeoX}}(t)\,\big(\operatorname{LayerNorm}(\mathbf{k}_t^{I,\text{raw}})\big)_{0:64} \\ \big(\operatorname{LayerNorm}(\mathbf{k}_t^{I,\text{raw}})\big)_{64:128} \end{bmatrix} \in \mathbb{R}^{128}
+$$
+
+其中 `UE8M0` 缩放指数按 $e_b = \lceil \log_2(\max(\|\mathbf{x}_b\|_\infty, 10^{-4}) / 448)\rceil$ 求取。图 2 对照了这两路缓存的维度切片、量化粒度与旋转配对。
+
+![DeepSeek-V3.2 MLA 576 维（656 B，GPT-J）与索引器 128 维（132 B，前 64 维 NeoX）向量切片对照](./diagrams/03-dsa-dual-rope-slices.drawio '图 2：DeepSeek-V3.2 双缓存向量切片、量化与旋转配对对照')
+
+## DSA 第二阶段：ReLU 折叠与筛选
+
+### Query 吸收与 ReLU 正齐次折叠
+
+两路查询共同从 $\mathbf{c}_t^Q = \operatorname{RMSNorm}(\mathbf{z}_t^Q) \in \mathbb{R}^{1536}$ 出发：
+
+- **主干吸收查询**：经 `q_b_proj` 拆出内容段与位置段，右乘 $(W_h^{UK})^\top$ 并施 $\mathbf{R}_{\text{GPT-J}}(t)$ 拼成 $\mathbf{q}_{t,h}^{\text{MQA}} \in \mathbb{R}^{576}$。
+- **索引器查询**：经 `wq_b` 映为 64 个 128 维头，前 64 维施 $\mathbf{R}_{\text{NeoX}}(t)$，再除以缩放 $s_{t,j}^Q > 0$ 得 FP8 向量 $\bar{\mathbf{q}}_{t,j}^I$。
+
+由于 FP8 索引查询写入缓冲时不再附带伴随缩放张量，融合核利用 $\operatorname{ReLU}(c \cdot x) = c \cdot \operatorname{ReLU}(x)$（$c > 0$）的正齐次性，把 $s_{t,j}^Q$、维度缩放 $(d^I)^{-1/2}$ 与头数缩放 $(H^I)^{-1/2}$ 直接折进头权重[^vllm-v32]：
+
+$$
+\tilde{w}_{t,j}^I = w_{t,j}^{I,\text{raw}} \cdot s_{t,j}^Q \cdot (d^I)^{-\frac{1}{2}} \cdot (H^I)^{-\frac{1}{2}}
+$$
+
+这一步替换后，索引器点积只面对纯 FP8 张量，却在代数上等价于带完整浮点缩放的打分。
+
+### 因果打分与 Top-k 筛选示例
+
+只允许当前位置 $t$ 关注满足因果约束的历史下标 $s \in \{0, \dots, t\}$（其余位置置 $-\infty$）。展开第 $j$ 个索引头对位置 $s$ 的内积，前 64 维旋转矩阵利用正交可加律消成相对距离 $s - t$；随后逐元素过 $\operatorname{ReLU}$ 舍弃负相关，再按折入缩放的权重 $\tilde{w}_{t,j}^I$ 对 $H^I = 64$ 个头求和，取分值最高的 $k = 2048$ 个下标[^ds32]：
+
+$$
+r_{t,j,s} = (\bar{\mathbf{q}}_{t,j,\text{rope}}^I)^\top \mathbf{R}_{\text{NeoX}}(s - t)\,\bar{\mathbf{k}}_{s,\text{rope}}^{I,\text{pre}} + (\bar{\mathbf{q}}_{t,j,\text{nope}}^I)^\top \bar{\mathbf{k}}_{s,\text{nope}}^I, \qquad I_{t,s} = \sum_{j=1}^{H^I} \tilde{w}_{t,j}^I \cdot \operatorname{ReLU}(r_{t,j,s})
+$$
+
+把索引器设计成“$H^I = 64$ 头共享 1 份 FP8 索引键且用 $\operatorname{ReLU}$ 激活”，有存储、算术与矩阵核三侧的耦合[^ds32]。$\operatorname{ReLU}$ 省去全序列指数和归约，单份目录键仅增 132 B/token。单步解码时 64 头也能凑足 $64 \times 128$ 块填满 Hopper `wgmma` 与昇腾 Cube。在 128K 长度下，算术次数从 128 头吸收 MLA 的 139,264 次降至 8,192 次 FP8 乘加（算术次数降 17 倍，叠乘 FP8 算力峰值降超 30 倍）。
+
+以 8 个历史位置（`"The secret key was locked inside the vault"`）为例核验一次打分。设 $H^I = 2$ 个索引头、折算头权重 $\tilde{w} = [1.0, 0.5]$，两头对 $s_0\dots s_7$ 的原始点积如下：
+
+- **索引头 0**：`[-1.2, 3.2, 0.4, 4.1, -0.8, 2.0, -0.5, 3.8]`（截断负值后保留 $s_1,s_2,s_3,s_5,s_7$）。
+- **索引头 1**：`[-0.4, 1.2, -0.6, 2.0, -1.5, 1.2, 0.4, 1.0]`（截断负值后保留 $s_1,s_3,s_5,s_6,s_7$）。
+
+经 $\operatorname{ReLU}$ 截负并按头加权求和，得到总分 $I_{7,:} = [0.0,\; 3.8,\; 0.4,\; 5.1,\; 0.0,\; 2.6,\; 0.2,\; 4.3]$。取 $k=3$ 时仅选中 $\{s_1, s_3, s_7\}$ 送入主注意力；放大到生产尺寸（$L=131{,}072,\; k=2048$），128 个主头每步只读 **1.56%** 的历史位置（图 3）。图 4 逐帧演示了上述 8 个位置的打分与 Gather 过程。
+
+![DeepSeek-V3.2 Lightning Indexer FP8 打分网格、ReLU 缩放折叠与 Top-3 筛选](./diagrams/03-dsa-indexer-relu-fold.drawio '图 3：Lightning Indexer FP8 打分网格与 ReLU 正齐次缩放折叠')
 
 <DsaLightningIndexExplainer
   client:visible
-  title="图 2：DSA Lightning Indexer 打分与稀疏 Gather 流程"
+  title="图 4：DSA Lightning Indexer 打分与稀疏 Gather 流程"
 />
 
-## 两阶段蒸馏预热与成本实证
+## DSA 第三阶段：非对称稀疏 MQA 与免逆旋转
 
-让已经训好的 128K 稠密底座平滑切换到 $k=2048$ 稀疏模式，DeepSeek-V3.2 采用两阶段继续预训练（图 3）[^ds32]：
+按下标集 $\mathcal{S}_t$ 从 656 B 主缓存离散 Gather 出 $k$ 条历史记录并直接读取潜向量。算子反量化 512 维 $\bar{\mathbf{c}}_s^{KV}$（零 Key 解压还原），直接与 128 头吸收查询做内积。设缩放系数为 $\tau = (d_h + d_r)^{-1/2} \cdot m_{\text{scale}}^2$（含 YaRN 长文本温度补偿），第 $h$ 个头的打分、Softmax 与输出聚合如下：
 
-```mermaid caption="图 3：两阶段 KL 蒸馏预热与稀疏联合训练梯度隔离"
+$$
+e_{t,h,s} = \tau \cdot \Big((\tilde{\mathbf{q}}_{t,h}^C)^\top \bar{\mathbf{c}}_s^{KV} + (\hat{\mathbf{q}}_{t,h}^R)^\top \hat{\mathbf{k}}_s^R\Big), \qquad \alpha_{t,h,s} = \frac{\exp(e_{t,h,s})}{\displaystyle\sum_{u \in \mathcal{S}_t} \exp(e_{t,h,u})}
+$$
+
+$$
+\tilde{\mathbf{o}}_{t,h} = \sum_{s \in \mathcal{S}_t} \alpha_{t,h,s}\,\bar{\mathbf{c}}_s^{KV} \in \mathbb{R}^{512}, \qquad \mathbf{u}_t = W^O \operatorname{Concat}_{h=1}^{128}\!\big(W_h^{UV}\tilde{\mathbf{o}}_{t,h}\big) \in \mathbb{R}^{7168}
+$$
+
+留意图 5 中的分工边界：携带绝对位置编码的 $\hat{\mathbf{k}}_s^R$ 只参与 Key 点积，充当 Value 的 $\bar{\mathbf{c}}_s^{KV}$ **完全不含 RoPE**，因此输出 $\tilde{\mathbf{o}}_{t,h}$ 不残留绝对位置旋转，无需输出端逆旋转。到了下一篇的 V4 CSA，为了省出单一向量格式让 $\hat{\mathbf{c}}_s$ 既当 Key 又当 Value，输出端才不得不补上逆向 RoPE。
+
+![DeepSeek-V3.2 离散 Gather 后的非对称吸收 MQA：Key 用 576 维、Value 仅聚合左 512 维 NoPE](./diagrams/03-dsa-asymmetric-sparse-mqa.drawio '图 5：离散 Gather 后的非对称吸收 MQA 与免逆旋转分工')
+
+### DSA 全流程维度与旋转检查单
+
+| 阶段           | 输入形状                     | 核心算子 / 位置坐标                                                                     | 输出形状                                                             |
+| :------------- | :--------------------------- | :-------------------------------------------------------------------------------------- | :------------------------------------------------------------------- |
+| 步 1A 主缓存   | $\mathbf{h}_t: (7168,)$      | RMSNorm + 4 块 UE8M0 + 尾 64 维 GPT-J($t$)                                              | 656 B/token（512 FP8 + 16 + 128）                                    |
+| 步 1B 索引缓存 | $\mathbf{h}_t: (7168,)$      | FP32 LayerNorm + 前 64 维 NeoX($t$) + 单块 UE8M0                                        | 132 B/token（128 FP8 + 4）                                           |
+| 步 2A/2B 查询  | $\mathbf{c}_t^Q: (1536,)$    | $W^{UK}$ 吸收 + GPT-J($t$)；前 64 维 NeoX($t$) + $s^Q$ 折叠                             | $\mathbf{q}^{\text{MQA}}: (128,576)$；$\bar{\mathbf{q}}^I: (64,128)$ |
+| 步 3 索引筛选  | $(64,128) \times (128, t+1)$ | 相对距离 $s-t$ + ReLU + $\tilde{w}$ 求和 + Top-$k$                                      | $\mathcal{S}_t$（$k=2048$ 个下标）                                   |
+| 步 4 精算输出  | $(128,576)$ 与 $k$ 条 Gather | Softmax($\tau\,\mathbf{q}\cdot\mathbf{k}$) 聚合 $\bar{\mathbf{c}}_s^{KV}$ + $W^{UV}W^O$ | $\mathbf{u}_t: (7168,)$（无逆 RoPE）                                 |
+
+## 两阶段 KL 蒸馏预热与成本实证
+
+让已经训好的 128K 稠密底座平滑切换到 $k=2048$ 稀疏模式，DeepSeek-V3.2 采用两阶段继续预训练（图 6）[^ds32]。第一阶段冻结 671B 主干，把全头主注意力概率求和并做 $L_1$ 归一化得教师分布 $p_{t,:}$，以 $10^{-3}$ 学习率用 KL 散度训练索引器 2.1B token。第二阶段开启 Top-2048，主干按常规交叉熵训练 943.7B token，索引器输入做 `detach` 仅在子集 $\mathcal{S}_t$ 上受 KL 约束，防止低比特噪声污染主干：
+
+$$
+\mathcal{L}_{\text{warm}}^I = \sum_{t} \mathbb{D}_{\mathrm{KL}}\!\big(p_{t,:} \,\|\, \operatorname{Softmax}(I_{t,:})\big), \qquad \mathcal{L}_{\text{sparse}}^I = \sum_{t} \mathbb{D}_{\mathrm{KL}}\!\big(p_{t,\mathcal{S}_t} \,\|\, \operatorname{Softmax}(I_{t,\mathcal{S}_t})\big)
+$$
+
+```mermaid caption="图 6：两阶段 KL 蒸馏预热与稀疏联合训练梯度隔离"
 flowchart TD
     M["稠密主注意力概率 $$p_t$$"] -->|"全头求和并 L1 归一"| KL1["阶段一：Dense Warm-up (2.1B token)"]
     IDX["Lightning Indexer $$I_{t,s}$$"] -->|"冻结主模型，lr=1e-3"| KL1
@@ -79,70 +152,224 @@ flowchart TD
     SP --> MAIN
 ```
 
-- **阶段一稠密预热**：冻结 671B 主干并求全头 L1 教师分布，以 $10^{-3}$ 学习率拟合 2.1B token。
-- **阶段二稀疏联合训练**：开启 Top-2048 训练 943.7B token，并对索引输入做 `detach` 防低比特噪声污染主干。
-
-如图 4 所示，H800 集群实测成本在 128K 处大幅拐弯[^ds32]。Prefilling 从每百万 token 约 \$0.67 降至约 \$0.19，Decoding 从约 \$2.15 降至约 \$0.25。同时 V3.2-Exp 在 AA-LCR 推理模式反超 V3.1-Terminus 4 分，ChatbotArena Elo 基本持平。
+如图 7a、图 7b 所示，H800 集群实测成本在 128K 处出现拐点[^ds32]。Prefilling 从每百万 token 约 \$0.67 降至约 \$0.19，Decoding 从约 \$2.15 降至约 \$0.25。同时 V3.2-Exp 在 AA-LCR 推理模式反超 V3.1-Terminus 4 分，ChatbotArena Elo 基本持平。
 
 <Figure
   src={paperFig3a}
   alt="论文图 3a：H800 集群上 DeepSeek-V3.2 与 V3.1-Terminus 的 Prefilling 百万 token 成本随序列位置变化"
-  caption="图 4a：H800 Prefilling 每百万 token 成本曲线（DeepSeek-V3.2 论文图 3a）"
+  caption="图 7a：H800 Prefilling 每百万 token 成本曲线（DeepSeek-V3.2 论文图 3a）"
 />
 
 <Figure
   src={paperFig3b}
   alt="论文图 3b：H800 集群上 DeepSeek-V3.2 与 V3.1-Terminus 的 Decoding 百万 token 成本随序列位置变化"
-  caption="图 4b：H800 Decoding 每百万 token 成本曲线（DeepSeek-V3.2 论文图 3b）"
+  caption="图 7b：H800 Decoding 每百万 token 成本曲线（DeepSeek-V3.2 论文图 3b）"
 />
 
-## 656 B 混合精度格式与双端协同
+## 工程落地：656 B 混合精度与双端实现
 
-按索引离散 Gather 让每条缓存字节数直接决定 HBM 搬运天花板。DeepSeek-V3.2 推出 `fp8_ds_mla` 格式（图 5），将 128K × 62 层主缓存从 8.72 GiB 降至 4.96 GiB[^flashmla]。每条缓存条目由 512 B `fp8_e4m3` 内容向量、16 B 缩放因子和 128 B BF16 RoPE 构成（合计 656 B），叠加 132 B 索引键后共 788 B/token。
+### 混合精度字节格式与双端硬件调度
 
-![DeepSeek-V3.2 fp8_ds_mla 与 IndexerCache 字节布局对照及 3,000 token 吞吐交叉点](./diagrams/03-dsa-cache-byte-ledger.drawio '图 5：DeepSeek-V3.2 双精度分离缓存字节对比（656 B + 132 B）')
+按索引离散 Gather 让每条缓存字节数直接决定 HBM 搬运天花板。DeepSeek-V3.2 推出 `fp8_ds_mla` 格式（图 8），将 128K × 62 层主缓存从 8.72 GiB 降至 4.96 GiB[^flashmla]。每条缓存条目由 512 B FP8 E4M3 内容向量、16 B 缩放因子和 128 B BF16 RoPE 构成（合计 656 B），叠加 132 B 索引键后共 788 B/token。
 
-然而 Hopper H800 上暴露出一道精准的时钟周期瓶颈[^flashmla]。H800 单 SM 每周期的 Tensor Core 吞吐约为 $989\text{ TFLOPS} / 1830\text{ MHz} / 132\text{ SM} \approx 4096\text{ FLOPs/cycle}$。处理 64 个查询头的 **CTA（CUDA Thread Block，CUDA 线程块）**执行 MMA 只需约 **34 个周期**。
+![DeepSeek-V3.2 fp8_ds_mla 与 IndexerCache 字节布局对照及 3,000 token 吞吐交叉点](./diagrams/03-dsa-cache-byte-ledger.drawio '图 8：DeepSeek-V3.2 双精度分离缓存字节对比（656 B + 132 B）')
 
-但由于硬件缺乏 `fp8_e4m3` 直转 `bf16` 指令，CUDA Core 须串行经 FP16 与 FP32 再乘缩放因子。单 token 反量化耗时高达 **50 个周期**，把算力卡死在 250 TFLOPS。
+然而 Hopper H800 上暴露出一道时钟周期瓶颈[^flashmla]。H800 单 SM 每周期 Tensor Core 吞吐约 4,096 FLOPs/cycle。处理 64 头的 **CTA（CUDA Thread Block，CUDA 线程块）**执行 MMA 只需约 **34 个周期**。但硬件缺乏 FP8 E4M3 直转 BF16 指令，串行反量化耗时高达 **50 个周期**，把算力卡死在 250 TFLOPS。
 
-因为 128 个查询头在矩阵吸收模式下共用低秩缓存，FlashMLA 提出了跨线程块交叉互换的 **Crossover** 调度（图 6 上半区）[^flashmla]。系统把两个各管 64 头的 CTA 编成 Cluster，各加载并反量化一半潜向量，把耗时压至 25 周期（低于 34 周期 MMA）。
+因为 128 个查询头共用低秩缓存，FlashMLA 提出了跨线程块交叉互换的 **Crossover** 调度（图 9）[^flashmla]。两个各管 64 头的 CTA 编成 Cluster，各反量化一半潜向量（耗时压至 25 周期）。随后双方经 `st.async` 与 **DSMEM（Distributed Shared Memory，分布式共享内存）**互换半份缓存。在 `topk=2048` 下跑出 **410 TFLOPS**，长度超过约 3,000 token 即反超稠密核。
 
-随后双方经 `st.async` 与 **DSMEM（Distributed Shared Memory，分布式共享内存）**互换半份缓存。在 `topk=2048` 下算子跑出 **410 TFLOPS**，长度超过约 3,000 token 即反超稠密核。
+![NVIDIA Hopper 2-CTA Cluster Crossover DSMEM 互换打破 FP8 反量化瓶颈](./diagrams/03-dsa-hopper-crossover.drawio '图 9：Hopper 2-CTA Cluster Crossover DSMEM 互换（250→410 TFLOPS）')
 
-对应在华为昇腾 NPU 上（图 6 下半区）[^flashmla-ascend]，FlashMLA 昇腾稀疏前向算子将长序列切为大小 64 或 96 的分块执行 Online Softmax。它还引入 `skip scale` 优化，仅当行最大值跃升超过 `RESCALE_THRES = 6` 时才重缩放累加结果。在 DeepSeek-V4.1 工况下，该算子跑出 410 TFLOPS（Prefill）与 360 TFLOPS（Decode）。
+对应在华为昇腾 NPU 上（图 10）[^flashmla-ascend]，FlashMLA 昇腾稀疏前向算子将长序列切为大小 64 或 96 的分块执行 Online Softmax。它还引入 `skip scale` 优化，仅当行最大值跃升超过 `RESCALE_THRES = 6` 时才重缩放累加结果。在 DeepSeek-V4.1 工况下，该算子跑出 410 TFLOPS（Prefill）与 360 TFLOPS（Decode）。
 
-![NVIDIA Hopper 2-CTA Cluster Crossover DSMEM 互换与华为昇腾 CV 双流及 skip scale 在线归约](./diagrams/03-dsa-crossover-and-ascend-cv.drawio '图 6：Hopper 2-CTA Crossover DSMEM 互换（250→410 TFLOPS）与昇腾 CV 双流及 skip scale')
+![华为昇腾 CV 双流并行掩蔽、闪电索引异步与 skip scale 在线归约](./diagrams/03-dsa-ascend-cv-skipscale.drawio '图 10：昇腾 CV 双流并行掩蔽与 skip scale 在线归约')
+
+### 双端入口与调用位置
+
+一句话说，这部分代码负责给每个 Query 算出一份“只读 Top-k 物理槽位的门票”，跳过无关的历史 KV。
+
+上游模型层调 `DeepseekV32Attention`，它先经 `DeepseekV32Indexer` 算出 `topk_indices_buffer`。
+
+然后它把稀疏计算转交给 `FlashMLASparseBackend`[^vllm-v32][^vllm-sparse]。
+
+昇腾侧由 `AscendSFABackend` 创建 `AscendSFAImpl` 或 `AscendDSAImpl`。
+
+两者都挂着 `AscendSFAIndexerBackend` 完成打分和缓存检索（图 11）[^ascend-sfa][^ascend-dsa]。
+
+```mermaid caption="图 11：vLLM GPU 与 vllm-ascend NPU 的 DSA / SFA 索引与稀疏注意力类关系"
+classDiagram
+    direction TB
+    class DeepseekV32Attention {
+        +DeepseekV32Indexer indexer
+        +topk_indices_buffer
+        +forward()
+    }
+    class DeepseekV32Indexer {
+        +DeepseekV32IndexerCache k_cache
+        +SparseAttnIndexer indexer_op
+    }
+    class FlashMLASparseBackend {
+        +FlashMLASparseImpl impl
+    }
+    class AscendSFABackend {
+        +AscendSFAImpl impl
+    }
+    class AscendSFAImpl {
+        +AscendSFAIndexerBackend indexer
+        +SparseMLAMetadataState state
+    }
+    class AscendSFAIndexerBackend {
+        +AscendSFAIndexerCache cache
+        +forward()
+    }
+    class AscendDSAImpl {
+        +attn_sink
+        +forward()
+    }
+    DeepseekV32Attention *-- DeepseekV32Indexer
+    DeepseekV32Attention ..> FlashMLASparseBackend : 调度稀疏 MLA
+    AscendSFABackend ..> AscendSFAImpl : 创建实现
+    AscendSFAImpl *-- AscendSFAIndexerBackend
+    AscendDSAImpl ..> AscendSFAImpl : 压缩与 SWA 变体
+```
+
+```mermaid caption="图 12：V3.2 双缓存量化、Cube/Vector 双流索引与稀疏 MQA 调用时序"
+sequenceDiagram
+    participant ATTN as 注意力层
+    participant QIDX as 索引器模块
+    participant AUX as 辅助流
+    participant SMLA as 稀疏 MLA 后端
+    ATTN->>ATTN: vLLM fused_norm_rope 与 fused_q
+    ATTN->>QIDX: sparse_attn_indexer 写 topk_indices
+    QIDX-->>SMLA: FlashMLASparseImpl.forward_mqa()
+    ATTN->>QIDX: 昇腾 AscendSFAIndexerBackend
+    QIDX->>AUX: 阶段一 Q 投影+Hadamard || 主流 K 旋转
+    AUX-->>QIDX: 阶段二 K Hadamard || 主流 Q 量化
+    QIDX-->>SMLA: 校验 sinks 与剥离草稿索引后调 SFA
+```
+
+### 跟着一个长上下文 Token 走一遍
+
+挑一个真实请求：1 个 Decode token 进入 `DeepseekV32Attention`，前面已经积了超 3,000 个历史 token，设 `topk=2048`。
+
+在 GPU 侧，`DeepseekV32Attention` 先跑 `vllm/models/deepseek_v32/common/kernels.py` 里的 `fused_norm_rope`[^vllm-v32]。
+
+它一趟完成两路归一化、两种 RoPE 和双缓存写入：512 维潜向量变 FP8 加上 E8M0 缩放因子和 BF16 RoPE 凑成 656 B，索引键另占 132 B。
+
+下面这段 `sf_perm` 重排代码直接决定了算子能不能读懂缩放因子。
+
+每 128 维一块的 4 个 E8M0 缩放字节按 `8 * (tile % 4) + (tile // 4)` 交错排布，专门对齐 DeepGEMM[^vllm-v32]。
+
+```python
+# vllm/models/deepseek_v32/common/kernels.py:346-352 (vllm@99b0b0b0)
+# scales, permuted: byte(s) = 8*(s&3) + (s>>2)
+sf_tile = tl.arange(0, MLA_NUM_TILES)
+sf_perm = 8 * (sf_tile % 4) + (sf_tile // 4)
+tl.store(
+    mla_cache_ptr + byte_base + (KV_DIM // 2 + 64) + sf_perm,
+    tl.reshape(sf8, (MLA_NUM_TILES,)),
+)
+```
+
+接着 `fused_q` 算出量化索引查询和吸收态主查询，跨过 `@eager_break_during_capture` 调用 `SparseAttnIndexer`。
+
+选出 Top-k 下标后，前向交给 `FlashMLASparseImpl.forward_mqa` 按下标离散取 KV（图 12）[^vllm-v32][^vllm-sparse]。
+
+`SparseAttnIndexer` 和 Hopper Crossover CUDA 算子内部我没通读，只核对了 Python 侧传参和约束[^vllm-v32]。
+
+换到华为昇腾 NPU，`AscendSFAIndexerBackend` 用主流（Cube）与辅助流 `q_stream`（Vector）握手。
+
+两阶段重叠把旋转量化藏进计算间隙（图 12）[^ascend-idx]。
+
+算出 `topk` 下标后，前向进入 `sparse_flash_mla.py:118-131` 打包发往 `npu_sparse_flash_attention`（图 13）[^ascend-sfa]。
+
+```python
+# vllm_ascend/attention/sparse_flash_mla.py:118-124 (vllm-ascend@b776261e)
+if kwargs.get("ori_sparse_indices") is not None and kwargs.get("cu_seqlens_ori_kv") is None:
+    draft_indices = kwargs.pop("ori_sparse_indices")
+    max_kv = kwargs.get("max_seqlen_kv")
+    if max_kv is not None and _fullcov_sparse_indices(draft_indices, int(max_kv)):
+        win_r = int(q.shape[0]) - 1
+kwargs["ori_win_left"] = int(kwargs.get("ori_win_left", 0))
+kwargs["ori_win_right"] = win_r
+```
+
+`npu_lightning_indexer` 与 `npu_sparse_flash_attention` 是 CANN 闭源二进制，算子内部没确认，只核对了 Python 侧传参和约束[^ascend-sfa]。
+
+```mermaid caption="图 13：vllm-ascend@b776261e 昇腾 SFA/DSA 双流掩蔽与静态图边界约束"
+flowchart TD
+    IN["AscendSFAImpl / AscendDSAImpl"] --> CV["Cube 主流 (wq_b/wkv)<br/>并发辅助流向量量化"]
+    CV --> IDX["AscendSFAIndexerBackend<br/>物理页 128 对齐 → npu_lightning_indexer"]
+    IDX --> SINK{"sparse_flash_mla 边界检查"}
+    SINK -->|"缺调用方持有的 sinks"| ERR1["防 ACLGraph 释放后引用崩溃 507011"]
+    SINK -->|"DSpark 借用模式带冗余索引"| ERR2["剥离 ori_sparse_indices 防 A5 陷阱 507015"]
+    SINK -->|"校验通过"| SFA["npu_sparse_flash_attention<br/>按 1 tok 逻辑稀疏 Gather"]
+```
+
+### 几个关键细节与改法
+
+第一，GPU `kernels.py:348` 那行重排看着绕，如果按线性下标直接写回 E8M0 缩放因子，DeepGEMM 算出来的打分立刻全乱；这就是硬件格式反推上来的真理。
+
+第二，GPU 对短于约 3,000 token 的序列会回退到 `DENSE_MHA`，因为离散 Gather 带宽收益还盖不住 2-CTA Crossover 的索引与调度开销[^flashmla]。
+
+第三，昇腾 `sparse_flash_mla.py:63-78` 规定 `sinks` 必须由外层 `SparseMLAMetadataState` 长期持有。
+
+如果函数里临时分配，ACLGraph 重放时会读到已释放内存，异步触发 **507011** 崩溃[^ascend-sfa]。
+
+第四，同样在 `sparse_flash_mla.py:118-124`，DSpark 借用解码不走 `cu_seqlens_ori_kv`，却传了全覆盖下标。
+
+包装层直接弹出 `ori_sparse_indices`，改成放宽右窗 `win_r`，专门防 A5 触发 **507015** 异常[^ascend-sfa]。
+
+想改 GPU 侧行为：改索引开关、字节重排或长短回退，动 `deepseek_v32/attention.py` 与 `kernels.py`。
+
+想改昇腾侧行为：改双流划分或草稿拦截，动 `indexer.py`、`sfa_v1.py` 与 `sparse_flash_mla.py`。
+
+| 机制维度       | `vLLM` GPU（`99b0b0b0`）                                | `vllm-ascend` NPU（`b776261e`）                             |
+| :------------- | :------------------------------------------------------ | :---------------------------------------------------------- |
+| 入口与缓存类   | `DeepseekV32Attention`、`DeepseekV32IndexerCache`       | `AscendSFAImpl`、`AscendSFAIndexerBackend`、`AscendDSAImpl` |
+| 物理分页粒度   | 统一 64 token（SM100 128）                              | 物理 128 块对齐，逻辑 1 token 稀疏读取                      |
+| 流水掩蔽技术   | 2-CTA Cluster DSMEM Crossover + `fused_q`               | 两阶段 Cube/Vector 双流重叠 + 辅助通道并发                  |
+| 静态图边界约束 | 短于 3K 回退 `DENSE_MHA`；`@eager_break_during_capture` | 调用方持有 `sinks` 防 507011；剥离 draft 索引防 507015      |
+
+留一个问题：若把 `sparse_flash_mla.py` 的 `sinks` 检查改成空时临时新建张量，为什么 Eager 能过而开 ACLGraph 才报错？
 
 ## PyTorch 参考实现与数值核验
 
-下面的独立 PyTorch 代码先核验前文的 8 位置计算示例，确认精确产出 `[0.0, 3.8, 0.4, 5.1, 0.0, 2.6, 0.2, 4.3]` 与选中历史位置 `{1, 3, 7}`。随后代码运行完整的 `LightningIndexer` 与 `sparse_mla_decode` 稀疏聚集流程：
+下面的独立 PyTorch 代码先核验前文的 8 位置索引打分示例。随后验证前 64 维 NeoX 旋转下把 $s_q$ 折入头权重的 ReLU 正齐次等价性，以及稀疏 Gather 后吸收态 MQA 的输出形状：
 
 ```python
 import math
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
-class LightningIndexer(nn.Module):
-    def __init__(self, d_model: int = 64, h_idx: int = 8, d_idx: int = 32, k_top: int = 16):
-        super().__init__()
-        self.h_idx, self.d_idx, self.k_top = h_idx, d_idx, k_top
-        self.wq_b = nn.Linear(d_model, h_idx * d_idx, bias=False)
-        self.wk = nn.Linear(d_model, d_idx, bias=False)
-        self.weights_proj = nn.Linear(d_model, h_idx, bias=False)
+def neox_front_rope(x: torch.Tensor, pos: torch.Tensor, rope_dim: int = 64, base: float = 10000.0) -> torch.Tensor:
+    half = rope_dim // 2
+    inv_freq = 1.0 / (base ** (torch.arange(0, half, dtype=x.dtype, device=x.device) / half))
+    ang = pos.to(x.dtype).unsqueeze(-1) * inv_freq
+    c, s = ang.cos(), ang.sin()
+    if x.ndim == 3:
+        c, s = c.unsqueeze(1), s.unsqueeze(1)
+    x_rot, x_pass = x[..., :rope_dim], x[..., rope_dim:]
+    x1, x2 = x_rot[..., :half], x_rot[..., half:]
+    return torch.cat([x1 * c - x2 * s, x2 * c + x1 * s, x_pass], dim=-1)
 
-    def forward(self, h_q: torch.Tensor, h_kv: torch.Tensor) -> torch.Tensor:
-        q_idx = self.wq_b(h_q).view(-1, self.h_idx, self.d_idx)
-        k_idx = self.wk(h_kv)
-        w_idx = self.weights_proj(h_q)
-        scores = (F.relu(torch.einsum("thd,sd->ths", q_idx, k_idx)) * w_idx.unsqueeze(-1)).sum(dim=1)
-        return torch.topk(scores, k=self.k_top, dim=-1, sorted=False).indices
+def indexer_topk_and_equiv_check(q_raw, k_raw, w_raw, s_q, ln_w, ln_b, pos_q, pos_k, k_top=16):
+    d_i, h_i = k_raw.shape[-1], q_raw.shape[1]
+    k_norm = F.layer_norm(k_raw, (d_i,), ln_w, ln_b, eps=1e-6)
+    k_rot = neox_front_rope(k_norm, pos_k)
+    q_rot = neox_front_rope(q_raw, pos_q)
+    # 1) 浮点未折叠路径 vs 2) ReLU 正齐次缩放折叠路径
+    dots_fp = torch.einsum("thd,sd->ths", q_rot, k_rot)
+    scores_fp = (F.relu(dots_fp) * (w_raw / math.sqrt(d_i * h_i)).unsqueeze(-1)).sum(dim=1)
+    q_scaled = q_rot / s_q.unsqueeze(-1)
+    w_folded = w_raw * s_q / math.sqrt(d_i * h_i)
+    scores_fold = (F.relu(torch.einsum("thd,sd->ths", q_scaled, k_rot)) * w_folded.unsqueeze(-1)).sum(dim=1)
+    assert torch.allclose(scores_fp, scores_fold, atol=1e-12)
+    return torch.topk(scores_fold, k=k_top, dim=-1, sorted=False).indices, (scores_fp - scores_fold).abs().max().item()
 
 def sparse_mla_decode(q_abs, q_pe, c_kv_cache, k_pe_cache, topk_ids, w_uv):
     c_sel, k_pe_sel = c_kv_cache[topk_ids], k_pe_cache[topk_ids]
-    q_mqa = torch.cat([q_abs, q_pe], dim=-1)
-    kv_sel = torch.cat([c_sel, k_pe_sel], dim=-1)
+    q_mqa, kv_sel = torch.cat([q_abs, q_pe], dim=-1), torch.cat([c_sel, k_pe_sel], dim=-1)
     attn_w = F.softmax((q_mqa @ kv_sel.T) / math.sqrt(q_mqa.shape[-1]), dim=-1)
     return torch.einsum("hc,hcv->hv", attn_w @ c_sel, w_uv)
 
@@ -154,113 +381,30 @@ if __name__ == "__main__":
     ex_topk = torch.topk(ex_scores, k=3).indices.sort().values
     assert ex_topk.tolist() == [1, 3, 7]
 
-    indexer = LightningIndexer(d_model=64, h_idx=8, d_idx=32, k_top=16)
-    with torch.no_grad():
-        topk_ids = indexer(torch.randn(1, 64), torch.randn(128, 64))
-        out = sparse_mla_decode(
-            torch.randn(4, 16), torch.randn(4, 8),
-            torch.randn(128, 16), torch.randn(128, 8),
-            topk_ids[0], torch.randn(4, 16, 12),
-        )
-        print(f"ex_scores={[round(x, 1) for x in ex_scores.tolist()]} ex_topk={ex_topk.tolist()} out={tuple(out.shape)}")
+    L, H_i, d_i = 128, 8, 96
+    q_raw = torch.randn(1, H_i, d_i, dtype=torch.float64)
+    k_raw = torch.randn(L, d_i, dtype=torch.float64)
+    w_raw = torch.randn(1, H_i, dtype=torch.float64)
+    s_q = torch.rand(1, H_i, dtype=torch.float64) + 0.5
+    topk_ids, fold_err = indexer_topk_and_equiv_check(
+        q_raw, k_raw, w_raw, s_q, torch.ones(d_i, dtype=torch.float64), torch.zeros(d_i, dtype=torch.float64),
+        torch.tensor([L - 1]), torch.arange(L), k_top=16,
+    )
+    out = sparse_mla_decode(
+        torch.randn(4, 16, dtype=torch.float64), torch.randn(4, 8, dtype=torch.float64),
+        torch.randn(L, 16, dtype=torch.float64), torch.randn(L, 8, dtype=torch.float64),
+        topk_ids[0], torch.randn(4, 16, 12, dtype=torch.float64),
+    )
+    print(f"ex_scores={[round(x, 1) for x in ex_scores.tolist()]} ex_topk={ex_topk.tolist()} fold_err={fold_err:.2e} out={tuple(out.shape)}")
 ```
 
-运行输出与正文计算示例完全一致：
+运行输出与正文推导完全一致：
 
 ```text
-ex_scores=[0.0, 3.8, 0.4, 5.1, 0.0, 2.6, 0.2, 4.3] ex_topk=[1, 3, 7] out=(4, 12)
+ex_scores=[0.0, 3.8, 0.4, 5.1, 0.0, 2.6, 0.2, 4.3] ex_topk=[1, 3, 7] fold_err=7.77e-16 out=(4, 12)
 ```
 
-## GPU 与昇腾 NPU 的生产引擎实现
-
-把 DSA 接进线上推理引擎时，`vllm@99b0b0b0`[^vllm-v32][^vllm-sparse] 与 `vllm-ascend@b776261e`[^ascend-sfa][^ascend-dsa][^ascend-idx] 分别围绕索引融合投影、多流掩蔽与静态图越界校验搭建了整套生产实现。
-
-### vLLM GPU 实现与模块化稀疏管线
-
-在 `vllm@99b0b0b0` 中，框架除保留通用 `Indexer` 与缓存类外，还在模型目录下拆出了专用稀疏注意力模块[^vllm-v32]。其中 `DeepseekV32Attention` 继承自 `MLAAttention`，并用融合算子 `fused_q` 一次产出量化索引查询与主查询，再经稀疏后端调度（图 7）。
-
-```mermaid caption="图 7：vllm@99b0b0b0 中 DeepSeek-V3.2 DSA 类设计与融合执行链路"
-classDiagram
-    class DeepseekV32Attention {
-        +fused_qkv_a_proj
-        +forward()
-        -_sparse_indexer_and_attn()
-    }
-    class DeepseekV32Indexer {
-        +wq_b
-        +wk_weights_proj
-        +k_norm
-        +indexer_op
-    }
-    class DeepseekV32IndexerCache {
-        +head_dim = 132B
-        +scale_fmt = ue8m0
-    }
-    class SparseAttnIndexer {
-        +fp8_fp4_paged_mqa_logits()
-    }
-    class FlashMLASparseBackend {
-        +DENSE_MHA 回退阈值 ~3K
-        +flash_mla_sparse_fwd()
-    }
-
-    DeepseekV32Attention *-- DeepseekV32Indexer : embeds
-    DeepseekV32Indexer --> DeepseekV32IndexerCache : stores 132B/tok
-    DeepseekV32Indexer --> SparseAttnIndexer : invokes
-    DeepseekV32Attention --> FlashMLASparseBackend : dispatches 656B gather
-```
-
-真实前向切分如下：注意 `fused_q` 同步生成量化索引查询 `index_q_fp8`、头权重与吸收态主查询 `mqa_q`[^vllm-v32]：
-
-```python
-# vllm/models/deepseek_v32/attention.py:447-467 (vllm@99b0b0b0)
-if self.indexer is not None and not self.skip_topk:
-    index_q = self.indexer.wq_b(q_c)[0].view(-1, self.indexer.n_head, self.indexer.head_dim)
-else:
-    index_q = None
-index_q_fp8, index_weights_out, mqa_q = fused_q(
-    positions, q_pe, self.rotary_emb.cos_sin_cache, index_q,
-    self.indexer_rope_emb.cos_sin_cache if has_indexer else None,
-    ql_nope, self._q_scale, index_weights, indexer_softmax_scale, indexer_n_head_scale,
-    has_indexer=has_indexer, index_rope_interleave=self._index_rope_interleave,
-    quantize_mqa=self._fp8_query and prepare_mqa_query,
-)
-```
-
-### 昇腾 NPU 的 CV 双流与边界约束
-
-转向华为昇腾栈，`vllm-ascend@b776261e` 由 `AscendSFAImpl`、`AscendSFAIndexerBackend` 与 `AscendDSAImpl` 承接稀疏注意力[^ascend-sfa][^ascend-dsa][^ascend-idx]。
-
-执行期间，主 Cube 流负责矩阵乘，辅助向量流趁矩阵等待时并行跑 RMSNorm 与动态量化（图 8）。索引侧也单独配备了辅助查询流并发计算索引特征，避免主向量流水线拥堵[^ascend-idx]。
-
-```mermaid caption="图 8：vllm-ascend@b776261e 昇腾 SFA/DSA 双流掩蔽与静态图边界约束"
-flowchart TD
-    IN["AscendSFAImpl / AscendDSAImpl"] --> CV["Cube 主流 (wq_b/wkv)<br/>并发 aux_stream 向量量化"]
-    CV --> IDX["AscendSFAIndexerBackend (_q_stream)<br/>物理页 128 对齐 → npu_lightning_indexer"]
-    IDX --> SINK{"sparse_flash_mla 边界检查"}
-    SINK -->|"缺调用方持有的 sinks"| ERR1["防 ACLGraph 释放后引用崩溃 507011"]
-    SINK -->|"DSpark 借用模式带冗余索引"| ERR2["剥离 ori_sparse_indices 防 A5 陷阱 507015"]
-    SINK -->|"校验通过"| SFA["npu_sparse_flash_attention<br/>按 1 tok 逻辑稀疏 Gather"]
-```
-
-昇腾封装层中还固化了两道 ACLGraph 保护机制[^ascend-sfa]。第一，强制由调用方长期持有 `sinks` 张量，防止静态图捕获临时地址引发异步 507011 崩溃。第二，DSpark 草稿在 A5 硬件上携带冗余物理索引会触发 507015 陷阱，须剥离后由窗口参数推导。此外，昇腾物理分页按 128 对齐达芬奇 Cube，但算子仍支持按 1 个 token 逻辑稀疏 Gather。
-
-```python
-# vllm_ascend/attention/dsa_v1.py:2630-2646 (vllm-ascend@b776261e)
-with npu_stream_switch(aux_stream, enabled=True):
-    torch.npu.current_stream().wait_event(e_part2_start)
-    kv = self.cv_wkv.matmul(kv_quant, kv_pertoken_scale)
-    e_kv_matmul_done = torch.npu.current_stream().record_event()
-```
-
-| 机制维度       | `vLLM` GPU（`99b0b0b0`）                                | `vllm-ascend` NPU（`b776261e`）                             |
-| :------------- | :------------------------------------------------------ | :---------------------------------------------------------- |
-| 入口与缓存类   | `DeepseekV32Attention`、`DeepseekV32IndexerCache`       | `AscendSFAImpl`、`AscendSFAIndexerBackend`、`AscendDSAImpl` |
-| 物理分页粒度   | 统一 64 token（SM100 128）                              | 物理 128 块对齐，逻辑 1 token 稀疏读取                      |
-| 流水掩蔽技术   | 2-CTA Cluster DSMEM Crossover + `fused_q`               | CV `aux_stream` 重叠 + `_q_stream` 并发                     |
-| 静态图边界约束 | 短于 3K 回退 `DENSE_MHA`；`@eager_break_during_capture` | 调用方持有 `sinks` 防 507011；剥离 draft 索引防 507015      |
-
-DSA 成功把主注意力的计算开销压至 $O(Lk)$，但在长度小于约 3,000 token 时索引启动开销反超收益，仍需切回稠密模式。更重要的是，DSA 并没有从 HBM 中减少哪怕一个历史 token——全长 $L$ 条 `656 B + 132 B` 缓存依然按 $O(L)$ 占满显存。要让百万 token 上下文真正放得进、跑得起，下一篇 [04 序列压缩注意力（上）：V4 CSA 与 HCA](../04-csa-and-hca/) 将转而直接压缩序列长度 $L$ 本身。
+DSA 成功把主注意力的计算开销压至 $O(Lk)$，但在长度小于约 3,000 token 时索引启动开销反超收益，仍需切回稠密模式。更重要的是，DSA 并没有从 HBM 中减少哪怕一个历史 token——61 层全长 $L$ 条 `656 B + 132 B` 缓存合计仍达 48,068 B/token，按 $O(L)$ 占满显存。要让百万 token 上下文真正放得进、跑得起，下一篇 [04 序列压缩注意力（上）：V4 CSA 与 HCA](../04-csa-and-hca/) 将转而直接压缩序列长度 $L$ 本身。
 
 [^ds32]: DeepSeek-AI，“DeepSeek-V3.2: Pushing the Frontier of Open Large Language Models”，2025。[arXiv:2512.02556](https://arxiv.org/abs/2512.02556)，§2.1–2.3（式 (1)–(4)、Fig. 2 与 Fig. 3）。
 
@@ -268,12 +412,12 @@ DSA 成功把主注意力的计算开销压至 $O(Lk)$，但在长度小于约 3
 
 [^flashmla-ascend]: DeepSeek-AI，`FlashMLA` 昇腾技术文档 `docs/20260930-ascend-prefill-deep-dive-zh.md`（L1–100：`B_TOPK=64/96`、`skip scale` `RESCALE_THRES=6` 与 410/360 TFLOPS 实测），commit `395cb3af`。
 
-[^vllm-v32]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/models/deepseek_v32/attention.py`（`L56-122` `DeepseekV32Indexer`、`L124-485` `DeepseekV32Attention`、`fused_q` 与 `_sparse_indexer_and_attn`）及 `vllm/model_executor/models/deepseek_v2.py`（`L641-920` `DeepseekV32IndexerCache`、`Indexer`）。
+[^vllm-v32]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/models/deepseek_v32/attention.py`（`L56-121` `DeepseekV32Indexer`、`L124-689` `DeepseekV32Attention`、`fused_q` 与 `_sparse_indexer_and_attn`）、`vllm/models/deepseek_v32/common/kernels.py`（`L518` `fused_norm_rope`、`L971-1130` `fused_q`）及 `vllm/model_executor/models/deepseek_v2.py`（`L641-852` `DeepseekV32IndexerCache`、`Indexer`）。
 
-[^vllm-sparse]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/model_executor/layers/sparse_attn_indexer.py`（`SparseAttnIndexer`、`fp8_fp4_paged_mqa_logits`）与 `vllm/v1/attention/backends/mla/flashmla_sparse.py`（`FlashMLASparseBackend`）。
+[^vllm-sparse]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/model_executor/layers/sparse_attn_indexer.py`（`L603-1785` `SparseAttnIndexer`、`fp8_fp4_paged_mqa_logits`）与 `vllm/v1/attention/backends/mla/flashmla_sparse.py`（`L183-295` `FlashMLASparseBackend`、`L719-1629` `FlashMLASparseImpl`）。
 
-[^ascend-sfa]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/attention/sfa_v1.py`（`L195-245, 362-860` `AscendSFAImpl`）与 `vllm_ascend/attention/sparse_flash_mla.py`（`L63-125` `sinks` UAF 507011 与 DSpark draft 陷阱 507015 保护机制）。
+[^ascend-sfa]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/attention/sfa_v1.py`（`L251-331` `SparseMLAMetadataState`、`L362-425` `AscendSFABackend`、`L771-2320` `AscendSFAImpl`）与 `vllm_ascend/attention/sparse_flash_mla.py`（`L63-131` `_ensure_sinks` 507011 与 DSpark 507015 保护机制）。
 
-[^ascend-dsa]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/attention/dsa_v1.py`（`L2600-2715` `AscendDSAImpl` CV 双流 `aux_stream` 与 `npu_stream_switch`）。
+[^ascend-dsa]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/attention/dsa_v1.py`（`L261-361` `AscendDSABackend`、`L2107-2947` `AscendDSAImpl` CV 双流 `aux_stream` 与 `_mla_prolog_multistream`）。
 
-[^ascend-idx]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/attention/indexer.py`（`L270-540, 895-955` `AscendSFAIndexerBackend` 与 `_q_stream`）。
+[^ascend-idx]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/attention/indexer.py`（`L241-267` `AscendSFAIndexerCache`、`L270-1138` `AscendSFAIndexerBackend` 与 `_q_stream` 两阶段重叠）。

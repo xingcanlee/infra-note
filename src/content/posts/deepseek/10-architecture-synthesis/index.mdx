@@ -12,16 +12,16 @@ toc: true
 import Figure from 'astro-wisp/components/Figure.astro';
 import paperFig1b from './images/paper-fig1b-v41-kv-cache.png';
 
-前九篇把 Roofline 访存模型、MLA 潜空间吸收、稀疏索引与序列压缩、DeepSeekMoE、mHC 多分支超连接、Engram 条件记忆和 MTP/DSpark 逐一拆解清楚。进入在线推理服务后，这些部件共同运行在同一套静态图捕获与多流调度边界之内，在张量形状、KV 内存开销与跨卡通信时序上紧密耦合。
+前九篇把 Roofline 访存模型、MLA 潜空间吸收、稀疏索引与序列压缩、DeepSeekMoE、mHC 四流残差、Engram 条件记忆以及 DSpark 推测解码逐一拆解清楚。进入在线推理服务后，这些模块必须咬合在同一条静态图与多流调度边界之内。
 
-工程落地的难点在于这些部件必须在同一条单步时间线上咬合。下面先顺着四分支残差张量 `[T, 4, d]` 走完 DeepSeek-V4.1 单步解码全链路，核对五代整网 KV 字节的压缩结果。随后进入集群级 **DBO（Dual-Batch Overlap，双微批重叠）**，对照 NVIDIA GPU 与华为昇腾 NPU 的源码调度[^vllm-synth][^ascend-synth]。
+下面先沿四流残差 `[T, 4, d]` 分阶段走完 DeepSeek-V4.1 单步解码全链路，核对五代整网 KV 字节的收敛曲线与存储层级分工。随后进入集群级 **DBO（Dual-Batch Overlap，双微批重叠）**，对照 NVIDIA GPU 与华为昇腾 NPU 的调度协同[^vllm-synth][^ascend-synth]。
 
 ## 全系列符号与 V4.1-Flash 维度总表
 
 下表把前九篇使用的核心符号映射到 DeepSeek-V4.1-Flash 的统一工程维度与张量边界：
 
 | 统一符号                                   | 对应章节与物理含义                          | V4.1-Flash 工程取值与归属                |
-| ------------------------------------------ | ------------------------------------------- | ---------------------------------------- |
+| :----------------------------------------- | :------------------------------------------ | :--------------------------------------- |
 | $h_t,\; u_t,\; h'_t \in \mathbb{R}^d$      | 第 01/06/07 篇：Attn 输入/输出与 MoE 输出   | 主干 552B（Prefill 8B / Decode 16B）     |
 | $c_j^{KV} \in \mathbb{R}^{d_c},\; k_j^R$   | 第 01/04/05 篇：MLA 潜向量与解耦 RoPE 键    | $d_c=512$，$d_h^R=64$，NVFP4 单槽 288 B  |
 | $\mathbf{X}_l \in \mathbb{R}^{4 \times d}$ | 第 07 篇：mHC 四流残差与 20 轮 Sinkhorn     | Mega-mHC 单遍读写 $10d$（`[T, 4, d]`）   |
@@ -31,34 +31,43 @@ import paperFig1b from './images/paper-fig1b-v41-kv-cache.png';
 | $K$                                        | 第 03/05/06/08 篇：稀疏筛选、路由与哈希头数 | HSI Top-512（候选 16,384）、MoE Top-$K$  |
 | 整网全局 KV                                | 第 01/03/05 篇：每 token 持久化全局缓存     | V3 70,272 B → V3.2 48,068 B → V4.1 890 B |
 
-## V4.1 单步解码全链路与多流张量流转
-
-DeepSeek-V4.1 主干在层间始终维护四条并行流形残差 `[T, 4, d]`，替代了传统 Transformer 的单流残差传递。图 1 展示了单步解码的六个阶段、张量形状、字节流向与算子边界。
+DeepSeek-V4.1 主干在层间始终维护四条并行残差流 `[T, 4, d]`，单步解码的六个算子阶段与跨模块接力边界如图 1 所示。
 
 ![DeepSeek-V4.1 单 token 解码六阶段流程：Mega-mHC Pre-Mix、CSA2/CED、Async Engram（L1,14）、DeepSeekMoE、mHC Post-Mix 与 DSpark Draft](./diagrams/10-v41-layer-panoramic.drawio '图 1：DeepSeek-V4.1 单 token 解码六阶段流程与算子边界')
 
-顺着 `[T, 4, d]` 的生命周期走完单层解码全链路。进入子层时，首先由 `Mega-mHC` 边界把上一子层的残差写回（`post_mix` 与 `res_mix`）、本子层错位时移的输入聚合权重 $A_{l-1}$ 以及 `RMSNorm` 合并成单遍读写（访存 $10d$）。
+## V4.1 单步解码全链路拆解
 
-这一边界把四条流聚合成单流 BF16 激活 `[T, d]` 送入注意力分支：SM100 走 `mhc_shifted_post_pre_deep_gemm`，昇腾走 `npu_hc_pre_v3`。同时 20 轮 FP32 Sinkhorn 保证深层连乘下的信号增益受控[^vllm-synth][^ascend-synth]。
+### 阶段 1–3：聚合、稀疏注意与逆旋转
 
-注意力侧执行 CSA2 / Sparse MLA，40 层按静态 Full / Reindex / Reuse 拓扑复用全局缓存[^v41-flash][^vllm-synth][^ascend-synth]。GPU 侧对应 `DeepseekV4MegaAttnAttention` 与 `DeepseekV4SparseMLABackend`，昇腾对应 `AscendDSAV41Impl`。具体角色由 `is_kv_source`、`is_index_source` 与 `DeepseekV41LayerRole` 控制。
+进入子层时，`Mega-mHC` 边界把上一子层的写回（`post_mix`、`res_mix`）、错位时移聚合 $A_{l-1}$ 与 RMSNorm 合并成单遍读写（访存 $10d$）。该边界把四流聚合成单流 `[T, d]`：SM100 走 `mhc_shifted_post_pre_deep_gemm`，昇腾走 `npu_hc_pre_v3`。同时 20 轮 FP32 Sinkhorn 锁住深层增益[^vllm-synth][^ascend-synth]。
 
-Full 与 Decoder Reindex 层需要重新筛选历史 KV 位置。512 维潜向量经压缩器与 **HSI（Hierarchical Sparse Indexer，两级分层稀疏索引器）**在 16,384 个槽位中选出 Top-512。每槽按 288 B 的 NVFP4 读取。Reuse 层则跳过投影与打分，直接消费上游缓存与索引。
+注意力侧执行 CSA2，40 层按静态 Full / Reindex / Reuse 拓扑复用缓存[^v41-flash]。GPU 侧由 `DeepseekV4MegaAttnAttention` 与稀疏后端实现，昇腾对应 `AscendDSAV41Impl`，由层角色标志控制写入或复用。
 
-由于压缩条目同时充当 Key 与 Value 并携带绝对位置旋转，注意力输出末尾 64 维在输出投影 `wo_a / wo_b` 之前还要施加逆旋转 $R_{-t}$，以恢复相对位置依赖。
+Full 与 Reindex 层需要重筛历史 KV 槽位。它们经 **HSI（两级分层稀疏索引器）**在 16,384 槽候选池选出 Top-512 后读取 288 B NVFP4 条目，Reuse 层则直接消费上游索引。输出末尾 64 维在 `wo_a / wo_b` 之前还要施加逆旋转 $R_{-t}$，恢复相对位置依赖。
 
-在第 1、14 层（`layers.1` 与 `layers.14`），计算流在 `mhc_post` 之后与 `mhc_pre` 前并入异步 Prefetch 的 Engram 静态记忆[^v41-flash][^vllm-synth][^ascend-synth]。因为哈希行索引在第 0 层前已确定，后台流可通过 UVA 或 RDMA 提前把主机表行搬至设备缓存。
+### 阶段 4–5：记忆注入、专家与残差写回
 
-计算流等待跨流事件（`cuda.Event` 或 `ExternalEvent`）就绪。随后把 6144 维向量（V4.1-Flash 3 阶 × 每阶 2048 维）投影为 4:1 的分支 Key 与共享 Value。随后经带符号开方 `RMSNorm` 门控原位写回 `[T, 4, d]`。GPU 侧需在 1、14 层显式拆开跨子层融合；NPU 侧由于 `npu_hc_post` 已在每个子层末尾写出四流，可直接原位注入。
+在第 1、14 层，主干等待跨流事件（`cuda.Event` 或 `ExternalEvent`）就绪后，把第 0 层前已发起异步预取的 6144 维 Engram 向量接回计算流[^v41-flash][^vllm-synth][^ascend-synth]。向量投出 4:1 的分支键与共享值，经带符号开方门控原位写回 `[T, 4, d]`。由于昇腾 `npu_hc_post` 已在每子层末尾写出四流，无需像 GPU 那样在 L1/L14 显式拆开融合边界。
 
-随后单流激活进入 DeepSeekMoE，在偏置 `e_score_correction_bias` 引导下选出 Top-K 细粒度路由专家，并与 1 个常驻共享专家并发执行。共享专家趁 `DeepEP` 或 `TokenDispatcherWithMC2` 执行 `Dispatch` 时算完。路由结果经 `Combine` 归位后，再由 mHC Post-Mix 写回 `[T, 4, d]`。
+随后单流激活进入 DeepSeekMoE，在偏置 `e_score_correction_bias` 引导下选出 Top-K 细粒度路由专家。常驻共享专家趁 `DeepEP` 或 `TokenDispatcherWithMC2` 执行 Dispatch 窗口并行算完。路由结果经 Combine 归位后，交回 mHC Post-Mix 更新 `[T, 4, d]`。
 
-整网末层归并回 `[T, d]` 后，抽取辅助层隐状态送入 DSpark（3 层 $n_{\text{win}}=128$ 并行 Draft 配秩 256 `DSparkMarkovHead` 与置信度头），由无损拒绝采样步进多 token[^v41-flash]。
+### 阶段 6：末层归并与 DSpark 推进
 
-下表对照 NVIDIA SM100 与华为昇腾两套生态在各模块的对应实现映射：
+整网末层把 `[T, 4, d]` 归并回单流 `[T, d]` 后，抽取代表层隐状态送入 DSpark 草稿模型。3 层 $n_{\text{win}}=128$ SWA 骨架一次算出基础分布，配秩 256 `DSparkMarkovHead` 与置信度头裁出最优验证前缀，最后由无损拒绝采样一次验证并推进多 token[^v41-flash]。
+
+### 单步解码与双硬件映射检查单
+
+| 阶段 | 输入张量           | 核心算子                             | 输出与持久化更新                          |
+| :--- | :----------------- | :----------------------------------- | :---------------------------------------- |
+| 1    | `[T, 4, d]`        | `Mega-mHC` 延迟写回与时移 `Pre`      | `[T, d]` BF16 激活                        |
+| 2    | `[T, d]`           | Full/Reindex 写缓存与 HSI Top-512    | NVFP4 288 B + MXFP4 68 B；$\mathcal{S}_t$ |
+| 3    | `[T, d]` + KV      | Shared MQA + 末 64 维逆旋转 `R(-t)`  | `GroupedWoA` 输出；L1/14 合入 Engram      |
+| 4    | `[T, d]`           | 偏置选路 + 共享分支并发 SwiGLU       | 经 `Dispatch`/`Combine` 后汇总输出        |
+| 5    | 增量 + `[T, 4, d]` | `Post-Mix` 四流写回或末层 `collapse` | 下一层 `[T, 4, d]` 或末层 `[T, d]`        |
+| 6    | 辅助层隐状态       | DSpark 并行骨架 + 秩 256 马尔可夫    | 置信度裁剪前缀与无损拒绝推进              |
 
 | 执行环节              | NVIDIA SM100（`vllm`）             | 华为昇腾 NPU（`vllm-ascend`）                |
-| --------------------- | ---------------------------------- | -------------------------------------------- |
+| :-------------------- | :--------------------------------- | :------------------------------------------- |
 | 残差混合边界          | `Mega-mHC` / CuTe 延迟融合         | `npu_hc_pre_v3` + `npu_hc_post` 成对边界     |
 | 稀疏注意力与逆向 RoPE | `FlashMLAMegaAttn` 融合逆 RoPE     | `AscendDSAV41Impl` + `packed_cache_ops`      |
 | 条件记忆卸载          | `DPSharedEngramStorage` / `DeepEP` | `HostUvaBuffer` $2^{22}$ 分块与 IPC          |
@@ -66,9 +75,9 @@ Full 与 Decoder Reindex 层需要重新筛选历史 KV 位置。512 维潜向�
 | 动态推测采样          | `all_to_all_vocab_shards` 请求转置 | `LmheadTPDraftSamplingMixin` 容量对齐        |
 | 静态图同步            | `FULL` CUDA Graph + `cuda.Event`   | `ACLGraphWrapper` + `ExternalEvent`          |
 
-## 五代演进与整网 KV 字节收敛
+## 五代演进与存储层级分工
 
-DeepSeek 五代架构演化始终围绕同一个系统目标推进：在保持长上下文检索与推理精度的同时，压缩单并发 KV 缓存容量与 Decode 阶段 HBM 带宽占用。图 2 给出官方技术报告实测的整网全局缓存收敛轨迹，图 3 进一步按比例尺拆解 V2/V3 到 V4.1-Flash 的字节开销、参数分工与双硬件执行栈。
+DeepSeek 五代架构演进始终围绕同一个目标推进：压缩单并发全局 KV 容量并压低解码权重访存。官方技术报告实测的全网收敛轨迹见图 2，而 V2 到 V4.1-Flash 的每 token 槽位与字节比例尺对照见图 3。
 
 <Figure
   src={paperFig1b}
@@ -76,43 +85,150 @@ DeepSeek 五代架构演化始终围绕同一个系统目标推进：在保持�
   caption="图 2：从 DeepSeek-V1 到 V4.1-Flash 的每 token 全局 KV Cache 字节收敛曲线（DeepSeek-V4.1-Flash 论文图 1b）"
 />
 
-![DeepSeek 五代 KV Cache 字节演化与双硬件执行栈](./diagrams/10-five-gen-ledger.drawio '图 3：从 V2 到 V4.1-Flash 每 token KV 字节演化与 Hopper/Blackwell / Ascend 910 双硬件执行栈')
-
-下表汇总五代方案的**单层 / 单槽位字节**与**整网每 token 总缓存**，与图 2、图 3 及第 01、03、05 篇字节估算完全对齐：
+![对比 V2/V3/R1 1,152 B/层（整网 70,272 B/tok）、V3.2 FP8+DSA 788 B/层（48,068 B/tok）与 V4.1-Flash 288B NVFP4+68B HSI 均摊 890 B/tok 的字节尺度](./diagrams/10-five-gen-kv-scale.drawio '图 3：三代稀疏架构单槽位与整网每 token 全局 KV 字节比例对照')
 
 | 模型代际              | 注意力与压缩配置                | 单层 / 单槽位字节              | 整网每 token 总缓存                    |
-| --------------------- | ------------------------------- | ------------------------------ | -------------------------------------- |
+| :-------------------- | :------------------------------ | :----------------------------- | :------------------------------------- |
 | 标准 MHA（基准）      | 61 层，128 KV 头，BF16          | 65,536 B / 层                  | 3,997,696 B（约 4.00 MB，第 01 篇）    |
 | DeepSeek-V2 / V3 / R1 | 61 层 BF16 MLA（512 + 64 维）   | 1,152 B / 层                   | 70,272 B（约 70.3 KB）                 |
 | DeepSeek-V3.2（DSA）  | 61 层 FP8 MLA + 128 维索引      | 656 + 132 = 788 B[^v32-kv]     | 48,068 B（纯裸负载 576 B/层）          |
-| DeepSeek-V4-Flash     | 43 层交错 CSA($m=4$)/HCA($128$) | 按序列比例折叠（含 SWA）       | 1M 下全局与 SWA 降至 V3.2 的约 7%      |
+| DeepSeek-V4-Flash     | 43 层交错 CSA($m=4$)/HCA($128$) | 584 B/压缩槽 + 1,088 B SWA     | **3,514 B**（1M 下降至 V3.2 的约 7%）  |
 | DeepSeek-V4.1-Flash   | 40 层三维 CSA2 + CED + NVFP4    | 288 B（均摊 144 B）+ 68 B 索引 | **890 B**（2.5×356 B，较 V3 降 79 倍） |
 
-把整网全局缓存从 V3 的 70,272 B 压到 V4.1-Flash 的 890 B（降幅约 79 倍，较 V3.2 的 48,068 B 也降低约 54 倍），依靠三条维度的乘法联合压缩[^v41-flash]。首先，单槽位体积从 1,152 B 降至 656 B 再到 NVFP4 的 288 B。其次，Encoder 18 层实施 $m = 2$ 序列折叠，使单主层均摊降至 144 B。配合跨层复用，40 层最终仅保留 2.5 份全局主 KV（720 B）与 2.5 份 MXFP4 HSI 索引（170 B）。
+全局 KV 从 V3 的 70,272 B 降到 V4.1 的 890 B（降约 79 倍），靠的是三维联合压缩[^v41-flash]。单槽位压至 288 B，编码器 18 层按 $m=2$ 均摊至 144 B，跨层复用又使 40 层仅保留 2.5 份全局主 KV 与 2.5 份 MXFP4 索引。
 
-为了同步削减前缀重算（重复 Prefill）并压低持久化缓存，V4.1-Flash 将非对称 CED（Causal Encoder-Decoder，因果编码-解码）与 SWA 有界重放绑定在一起[^v41-flash]。前 20 层编码器算完长序列后，后 20 层直接由第 20 层输出投影出全局 KV。热内存池中的 SWA 缓存过期后只需重放末尾 128 个 token，将 SSD 前缀池体积压至 V4 的 1/8。
+在总规模 748B 参数的分级存放上，V4.1-Flash 把 552B 主干放进 HBM（Prefill 激活 8B、Decode 16B），196B Engram 卸载进主机 DRAM。同时 CED 配合末 128 token 有界重放，将持久 SSD 体积降至 V4 的 1/8（图 4）。
 
-## 集群级 DBO 双微批与异步 Engram 协同
+![展示 V4.1-Flash 16B 在线激活、536B HBM 专家与 196B Host DRAM Engram 的内存层级分工，并对照 NVIDIA 与昇腾完整执行栈](./diagrams/10-v41-memory-hierarchy-and-stacks.drawio '图 4：V4.1-Flash 748B 参数内存层级与双硬件执行栈')
 
-即使单卡 Kernel 已经高度融合，多卡 EP 推理仍面临跨节点 `All-to-All` 通信裸露的问题。如果整批算完注意力再集体停下来等 `Dispatch` 与 `Combine`，计算单元会在网络等待期间空转。
+## 工程落地：双微批与异步记忆协同
 
-`vLLM` 的 `UBatchContext` 将一个全局批拆成交替推进的双微批 μB0 与 μB1，用计算流与通信流的事件屏障把网络传输藏进计算窗口[^vllm-synth]。图 4 按毫秒等比刻度展示了这一切换过程。
+一句话说，双端整网调度就是一场“流水线编排游戏”：GPU 用双微批线程交替掩盖 EP 通信和 Host 查表，昇腾则关掉双微批，改靠算子级通算融合与外置异步流抢时间（图 5）[^vllm-synth][^ascend-synth]。
 
-![集群级 Dual-Microbatch (DBO) 与 Host DDR Engram 异步 Prefetch 协同时间线：从串行 15.2 ms 降至稳态 9.4 ms（1.62 倍加速）](./diagrams/10-cluster-dbo-engram.drawio '图 4：集群级 Dual-Microbatch (DBO) 与异步 Engram Prefetch 毫秒等比时间线')
+![集群级 Dual-Microbatch (DBO) 与 Host DDR Engram 异步 Prefetch 协同时间线：从串行 15.2 ms 降至稳态 9.4 ms（1.62 倍加速）](./diagrams/10-cluster-dbo-engram.drawio '图 5：集群级 Dual-Microbatch (DBO) 与异步 Engram Prefetch 毫秒等比时间线')
 
-结合图 4 的时序刻度，串行执行两份微批加上同步等待 Engram 查表共耗时 15.2 ms。切入稳态 DBO 后，计算流先算 μB0 注意力；就在 μB0 进入 1.8 ms 的 Dispatch 通信瞬间，计算流立刻切去算 μB1 注意力（1.4 ms）。
+### 它在哪里：整网装配壳与静态图控制
 
-紧接着，μB0 的 MoE GEMM 掩盖 μB1 Dispatch，μB1 的 MoE GEMM 掩盖 μB0 Combine。最后一段 μB1 Combine（7.6–9.4 ms）则由下一层 μB0 注意力接管掩盖，使单层稳态步长收敛到 9.4 ms，较串行基线提速 1.62 倍。
+上游推理框架从顶层 `DeepseekV41ForCausalLM`（昇腾对应 `AscendDeepseekV41ForCausalLM`）装配整网。
 
-与此同时，第 1、14 层的 Engram 索引在第 0 层启动前已算完，后台流在首层启动时就同步发起主机内存 Prefetch，图 4 中 6.0 ms 的传输被前序层计算完全掩盖。为防止并发微批写入查表缓冲与元信息时发生覆盖冲突（数据竞争），`DeepseekV4Model` 与昇腾 `EngramModelState` 均隔离了 `ubatch_idx`（0 或 1）[^vllm-synth][^ascend-synth]。具体下标通过 `dbo_current_ubatch_id()` 读取。
+先走多模态与主干模型，再挂层内注意力、前馈与有界重放包装器（图 6）[^vllm-synth][^ascend-synth]。
 
-开启 DBO 时存在一条互斥回退约束：在 `vLLM` GPU 实现中，一旦开启 `use_ubatching`，`supports_mhc_overlap` 会返回 `False`[^vllm-synth]。这会关闭跨层边界的 `mhc_shifted_post_pre` 延迟融合重排。
+```mermaid caption="图 6：DeepSeek-V4.1 整模型装配在 vLLM GPU 与 vllm-ascend NPU 的核心类关系"
+classDiagram
+    direction TB
+    class DeepseekV41ForCausalLM {
+        +vision
+        +DeepseekV41LLMForCausalLM language_model
+    }
+    class DeepseekV4Model {
+        +layers
+        +DecoderReplayLayers decoder_replay_layers
+        +NgramHashState engram_hash
+    }
+    class DeepseekV4DecoderLayer {
+        +Engram engram
+        +attn
+        +ffn
+    }
+    class AscendDeepseekV41ForCausalLM {
+        +vision
+        +AscendDeepseekV41LLMForCausalLM language_model
+    }
+    class DeepseekV41Model {
+        +layers
+        +DeepseekV41SharedAttentionState shared_attention_state
+        +AscendDecoderReplayLayers decoder_replay_layers
+    }
+    class DeepseekV41DecoderLayer {
+        +AscendEngram engram
+        +self_attn
+        +mlp
+    }
+    DeepseekV41ForCausalLM *-- DeepseekV4Model
+    DeepseekV4Model *-- DeepseekV4DecoderLayer
+    AscendDeepseekV41ForCausalLM *-- DeepseekV41Model
+    DeepseekV41Model *-- DeepseekV41DecoderLayer
+```
 
-正常单批模式下，上一层的 MoE `Combine` 和张量并行 `AllReduce` 可以延后到下一层入口一并合并。开启 DBO 后，μB0 与 μB1 在 MoE 边界频繁交错切换事件，跨层延迟收尾会在 `compute_stream` 与 `comm_stream` 上引发冲突。因此每个微批必须在当层同步收尾后再让出执行权。
+### 跟着一步集群 Decode 请求走一遍
 
-## PyTorch 端到端全链路验证
+挑一个真实单步：集群多卡收到一批 Decode 请求，同时打开跨节点 EP、L1/L14 异步 Engram 预取和静态图重放。
 
-下面的自包含 `MiniV41DecodeStep` 把整套单步全链路微缩进可运行模型中。它串联了 `[B, 4, d]` 双随机多流混合、跨层 2 倍折叠 KV 共享、输出端逆旋转 $R_{-t}$、边界门控 Engram 与分组 MoE。最后将 $B = 4$ 批拆成两个微批对比执行，验证计算等价性与 890 B/token 整网 KV 开销。
+在 GPU 侧，步前先算出 L1/L14 的 Engram 哈希并让后台流开跑，用首层计算掩盖 6.0 ms 的主机读表；接着 `UBatchContext` 把全局批劈成两个微批 μB0 与 μB1[^vllm-synth]。
+
+μB0 算完注意力进 `Dispatch` 时，主线程立刻切去算 μB1 注意力。
+
+随后用 μB0 MoE 掩盖 μB1 Dispatch，再用 μB1 MoE 掩盖 μB0 Combine，单步压到 9.4 ms（图 5、图 7）。
+
+打开双微批还有两道硬开关：`ModelCudaGraphManager` 只认 `FULL` 整图。
+
+同时下面 `mhc.py:55-63` 规定一旦启用 `use_ubatching`，就强制关闭跨层 mHC 副流重叠[^vllm-synth]。
+
+```python
+# vllm/models/deepseek_v41/nvidia/ops/mhc.py:55-63 (vllm@99b0b0b0)
+mix_size = config.hc_mult * (config.hc_mult + 2)
+return (
+    current_platform.is_device_capability_family(100)
+    and is_deep_gemm_supported()
+    and config.hidden_size % 64 == 0
+    and 0 < mix_size <= 32
+    and mix_size % 8 == 0
+    and not vllm_config.parallel_config.use_ubatching
+)
+```
+
+换到华为昇腾 NPU，初始化逻辑直接禁用了双微批：下文 `platform.py:1117-1129` 把 `enable_dbo` 压回 `False` 并把 `ubatch_size` 清零[^ascend-plat]。
+
+```python
+# vllm_ascend/platform.py:1117-1129 (vllm-ascend@b776261e)
+if getattr(vllm_config.parallel_config, "enable_dbo", False):
+    vllm_config.parallel_config.enable_dbo = False
+ubatch_size = getattr(vllm_config.parallel_config, "ubatch_size", 0)
+if ubatch_size != 0:
+    vllm_config.parallel_config.ubatch_size = 0
+```
+
+因此整网按单批从头跑到底：跨卡通信靠 `MC2` 或 `MegaMoE` 在算子内自掩盖。
+
+L1/L14 的 Engram 查表由 `DeepseekV41Model` 按图分桶预置 `ExternalEvent` 同步，末尾由 DSpark 收尾（图 7）[^ascend-synth]。
+
+CANN 通信调度器与 GPU `ModelCudaGraphManager` 里其余图路由细节我没有逐行通读，只核对了整网开关和跨流协同边界[^vllm-synth][^ascend-synth]。
+
+```mermaid caption="图 7：DeepSeek-V4.1 单步执行的多流协同与双端静态图控制流时序"
+sequenceDiagram
+    participant RUN as ModelState
+    participant PRE as 预取与准备流
+    participant MAIN as 主计算流
+    participant COMM as 通信或副流
+    participant DRF as DSpark 草稿
+    RUN->>RUN: 收集 lookback 并构建重放裁剪计划
+    RUN->>PRE: 在首层前异步发起 Engram 查表
+    MAIN->>COMM: vLLM DBO 交替切入微批计算与 EP 通信
+    MAIN->>MAIN: 昇腾单批依次走 npu_hc_pre_v3 与 SP 汇聚
+    PRE-->>MAIN: L1 与 L14 经 Event 或 ExternalEvent 汇合
+    MAIN->>MAIN: L20 后按有界重放裁剪行进入尾层解码
+    MAIN-->>DRF: 末层归并四流后生成并验证多 token
+```
+
+### 几个关键细节与改法
+
+第一，昇腾 `EngramModelState` 签名里留着 `ubatch_idx: int = 0`（`model_state.py:146, 236`）。
+
+其实平台初始化早把 `enable_dbo` 压成 `False` 了，那个形参目前只为对齐上游接口而保留[^ascend-plat][^ascend-synth]。
+
+第二，GPU 为什么不准在 `use_ubatching` 时开 `supports_mhc_overlap`？因为两个微批在多条流之间靠事件屏障交替接力，若让 mHC 副系数流跨过层界异步写回，就会和另一个微批的计算流打架[^vllm-synth]。
+
+第三，GPU DBO 严禁用于 `PIECEWISE` 分段 CUDA Graph（`cudagraph_utils.py:798-805`），因为微批线程的让渡点不能跨越多次主机调度断点[^vllm-synth]。
+
+想改 GPU 侧行为：改双微批切分或 mHC 互斥条件，动 `worker/ubatching.py` 与 `nvidia/ops/mhc.py`。
+
+想改昇腾侧行为：改平台降级策略或 `ExternalEvent` 分桶，动 `vllm_ascend/platform.py` 与 `deepseek_v41/model.py`。
+
+留一个问题：在开启 GPU `use_ubatching` 时，如果强行删掉 `supports_mhc_overlap` 里的互斥判断并保持 DBO 打开，哪两类流之间的残差读写会第一时间发生竞态？
+
+## PyTorch 端到端全链路核验
+
+下面的 `MiniV41DecodeStep` 串联四流混合、压缩 KV 共享、逆旋转 $R_{-t}$ 与边界门控 Engram。脚本将 $B=4$ 批拆成双微批验证输出一致性与 890 B 整网 KV 开销：
 
 ```python
 import math
@@ -147,23 +263,23 @@ class MiniV41Layer(nn.Module):
         self.eg_wkv = nn.Linear(16, 80, bias=False) if has_eg else None
         self.router, self.shared, self.experts = nn.Linear(16, 4, bias=False), nn.Linear(16, 16, bias=False), nn.Linear(16, 64, bias=False)
 
-    def _mhc(self, X):  # 双随机流形混合：产出 pre、post 与 Sinkhorn res 系数
+    def _mhc(self, X):
         p, q, r = self.phi(rms(X.flatten(-2))).split([4, 4, 16], dim=-1)
         return torch.sigmoid(p).unsqueeze(-2), 2.0 * torch.sigmoid(q).unsqueeze(-2), sinkhorn(r.unflatten(-1, (4, 4)))
 
     def forward(self, H, prefix, tok_ids, pos, shared_kv=None, topk_idx=None):
         pre_a, post_a, res_a = self._mhc(H)
         q = partial_rope(self.wq((pre_a @ H).squeeze(-2)), pos, self.d_rope)
-        if self.is_kv_src:  # Full 层做 2x 序列折叠并产出共享压缩 KV 与 Top-K 索引
+        if self.is_kv_src:
             kv_c = self.wkv(prefix.unflatten(1, (-1, 2)).mean(dim=2))
-            pos_kv = torch.arange(kv_c.shape[1], device=H.device).unsqueeze(0)
+            pos_kv = torch.arange(kv_c.shape[1], device=H.device).unsqueeze(0) * 2
             shared_kv = partial_rope(kv_c, pos_kv, self.d_rope)
             topk_idx = torch.topk((q.unsqueeze(1) * shared_kv).sum(-1), 4, dim=-1).indices
         kv_sel = torch.gather(shared_kv, 1, topk_idx.unsqueeze(-1).expand(-1, -1, self.d_kv))
         attn_w = F.softmax((q.unsqueeze(1) @ kv_sel.transpose(-1, -2)).squeeze(1) / math.sqrt(self.d_kv), dim=-1)
         ctx = partial_rope((attn_w.unsqueeze(1) @ kv_sel).squeeze(1), pos, self.d_rope, inv=True)
         H = res_a @ H + post_a.transpose(-1, -2) * self.wo(ctx).unsqueeze(-2)
-        if self.eg_emb is not None:  # 边界门控注入 Engram（4:1 K/V 与带符号开方）
+        if self.eg_emb is not None:
             ek, ev = self.eg_wkv(self.eg_emb(tok_ids % 17)).split([64, 16], dim=-1)
             z = (rms(H) * rms(ek.unflatten(-1, (4, 16)))).sum(-1) / 4.0
             gate = torch.sigmoid(z.sign() * z.abs().clamp_min(1e-6).sqrt())
@@ -200,22 +316,18 @@ if __name__ == "__main__":
 运行输出：
 
 ```text
-[10-synthesis] out_shape=(4, 16), dbo_max_diff=5.96e-07, net_kv=(V3:70272B, V3.2:48068B, V4.1:890B)
+[10-synthesis] out_shape=(4, 16), dbo_max_diff=8.34e-07, net_kv=(V3:70272B, V3.2:48068B, V4.1:890B)
 ```
 
-校验结果显示，整批前向与拆成 μB0、μB1 两个微批独立执行的输出最大误差仅为 5.96e-07（源于浮点矩阵分块归约次序），验证了共享权重与只读压缩 KV 在微批拆分下的数学一致性。同时 V4.1-Flash 整网每 token 全局缓存 890 B，相比 V3 的 70,272 B 缩减约 79 倍，与前文统计对齐。
+把这么多部件合入同一张执行图后，稳定运行还取决于三项系统前提。开启多微批后须保持 `FULL` 静态图捕获并保证两微批计算均衡[^vllm-synth]，同时引擎需关闭依赖全局一致批长的跨级接力与有界重放[^vllm-synth]。此外，昇腾图模式依赖 `ExternalEvent` 与 `valid_token_count` 边界检查同步空跑卡，严防指针越界沿 4 条 mHC 通道扩散。
 
-把这么多部件放进同一张执行图之后，全链路的稳定就取决于几条必须同时成立的系统耦合前提。第一，在 `vLLM` 里启用 `num_ubatches > 1` 后，执行期必须保持 `FULL` 静态图捕获而不能回退分段图 `PIECEWISE`。同时批内需凑够可均衡拆分的计算量，否则切换与同步开销会抵消通信收益[^vllm-synth]。
+到这里，我们完成了从 DeepSeek-V2 到 V4.1-Flash 模型架构与单步全链路的拆解。接下来要把这套复杂模型拉起为高并发在线服务，工程重心将转向请求调度、`torch.compile` 分段图与静态图捕获编排——请继续阅读 [系列四：vLLM 推理引擎](../../vllm/)。
 
-第二，多卡部署时 `PipelineRelay`、上下文并行与分段编译受限于跨界状态传递；启用微批后，引擎还需关闭跨级缓存接力和有界解码重放等依赖全局一致批长的优化路径[^vllm-synth]。
+[^vllm-synth]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/models/deepseek_v41/nvidia/{vl_model,model,model_state}.py`（`DeepseekV41ForCausalLM`、`L370-777` `DeepseekV4DecoderLayer`、`L815-1864` `DeepseekV4Model`、`L1250` `dbo_current_ubatch_id`）、`nvidia/flash_mla_mega_attn.py`（`L185`）、`sparse_mla.py`（`L98, L285`）、`nvidia/ops/mhc.py`（`L51-63` `supports_mhc_overlap` 检查 `not vllm_config.parallel_config.use_ubatching`）、`vllm/v1/worker/ubatching.py`（`L21-263` `UBatchContext`）与 `vllm/v1/worker/gpu/cudagraph_utils.py`（`L793-805` DBO 仅支持 `FULL` 图断言）。
 
-第三，单步内同时并存环形尾缓存、跨层 `topk_indices_buffer`、双微批隔离的 `EngramModelState` 与 DSpark 回滚槽位。昇腾图模式还依赖 `ExternalEvent` 与 `valid_token_count` 边界检查同步空跑卡，任何指针越界都会沿着 4 条 mHC 残差通道向深层传播。
+[^ascend-synth]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/models/deepseek_v41/{vl_model,model,decoder_replay_layers}.py`（`AscendDeepseekV41ForCausalLM`、`L498-581` `DeepseekV41LayerRole`/`Topology`、`L981-1137` `DeepseekV41DecoderLayer`、`L1717-2027` `ExternalEvent` 与 `DeepseekV41Model.forward`）、`engram/model_state.py`（`L69-345` `EngramModelState`）、`engram/npu.py`（`L156-237` `HostUvaBuffer`）、`vllm_ascend/attention/dsa_v41.py`（`L351`）、`ops/fused_moe/fused_moe.py`（`L86`）与 `ops/fused_moe/token_dispatcher.py`（`L110`）。
 
-到这里，我们完成了从 DeepSeek-V2 到 V4.1-Flash 模型层架构与单步全链路的拆解。接下来要把这套复杂模型真正拉起为高并发在线服务，工程主战场转向请求调度、`torch.compile` 分段图与静态图捕获编排——请继续阅读 [系列四：vLLM 推理引擎](../../vllm/)。
-
-[^vllm-synth]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/models/deepseek_v41/nvidia/model.py`（`L370-777` `DeepseekV4DecoderLayer`、`L815-1494` `DeepseekV4Model`、`L1250` `dbo_current_ubatch_id`）、`vllm/models/deepseek_v41/nvidia/flash_mla_mega_attn.py`（`L185` `DeepseekV4MegaAttnAttention`）、`vllm/models/deepseek_v41/sparse_mla.py`（`L98` `DeepseekV4SparseMLABackend`、`L285` `FlashMLAMegaAttnBackend`）、`vllm/models/deepseek_v41/nvidia/ops/mhc.py`（`L51-63` `supports_mhc_overlap` 检查 `not vllm_config.parallel_config.use_ubatching`）、`vllm/v1/worker/ubatching.py`（`L21-165` `UBatchContext` 与 `dbo_current_ubatch_id`）与 `vllm/v1/worker/gpu/cudagraph_utils.py`（`L192`、`L270` DBO 仅支持 `FULL` 图断言）。
-
-[^ascend-synth]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/models/deepseek_v41/model.py`（`L499-529` `DeepseekV41LayerRole`、`L981-1137` `DeepseekV41DecoderLayer` 与 `npu_hc_pre_v3` / `npu_hc_post`、`L1717-1971` `ExternalEvent` 同步与 `DeepseekV41Model.forward`）、`vllm_ascend/models/deepseek_v41/engram/model_state.py`（`L69-116` `EngramModelState`）、`vllm_ascend/models/deepseek_v41/engram/npu.py`（`L29`、`L156-202` `HostUvaBuffer` $2^{22}$ 分块）、`vllm_ascend/attention/dsa_v41.py`（`L351` `AscendDSAV41Impl`）、`vllm_ascend/ops/fused_moe/fused_moe.py`（`L86` `AscendMoERunner`）与 `vllm_ascend/ops/fused_moe/token_dispatcher.py`（`L110` `TokenDispatcherWithMC2`）。
+[^ascend-plat]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/platform.py`（`L1117-1129` 初始化阶段强制将 `enable_dbo` 与 `ubatch_size` 重置为关闭状态）。
 
 [^v41-flash]: DeepSeek-AI, _DeepSeek-V4.1-Flash Technical Report_, [arXiv:2609.19969](https://arxiv.org/abs/2609.19969)（2026-09），§2.2–2.4 与 §3.2 阐述 40 层 552B 骨干 + 196B Engram、288 B NVFP4 主 KV 与 890 B/token 全网开销、CED 与 SWA 有界重放、10d Mega-mHC 及 DSpark 组合。
 
