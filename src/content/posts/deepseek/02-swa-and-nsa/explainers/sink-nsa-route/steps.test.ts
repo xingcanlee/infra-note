@@ -1,4 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('virtual:wisp/locale', () => ({ lang: 'zh-CN' }));
+
+import SinkNsaRouteExplainer from './index';
 import {
   P_FULL,
   P_PURE_SWA,
@@ -32,10 +38,25 @@ describe('sink-nsa-route 8-token scale invariants', () => {
     expect(steps).toHaveLength(4);
     for (const s of steps) {
       expect(s.label?.trim().length).toBeGreaterThan(0);
-      expect(s.duration).toBeGreaterThanOrEqual(3600);
       expect(s.caption).not.toMatch(/`|\*\*|[!！]|[「」『』]/);
       const unescaped = s.caption.replace(/\\\$/g, '');
       expect((unescaped.match(/\$/g) ?? []).length % 2).toBe(0);
     }
+  });
+
+  it('renders SSR markup with LabExplainer, Segmented, Slider, SlotStrip, StatStrip, and KaTeX math', () => {
+    const html = renderToStaticMarkup(
+      createElement(SinkNsaRouteExplainer, { title: '图 1：SWA、Sink 与 NSA 三分支对比' }),
+    );
+    expect(html).toContain('wisp-lab');
+    expect(html).toContain('wisp-seg');
+    expect(html).toContain('wisp-slider');
+    expect(html).toContain('wisp-strip');
+    expect(html).toContain('wisp-stats');
+    expect(html).toMatch(/wisp-tex|katex/);
+    expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+    expect(html).not.toMatch(/\brx=["']2["']/);
+    expect(html).not.toMatch(/\bNaN\b/);
+    expect(html).not.toContain('undefined');
   });
 });

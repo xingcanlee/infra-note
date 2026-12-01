@@ -1,5 +1,5 @@
 import type { Step } from 'astro-wisp/explainers';
-import { assertMaxHues } from '@/explainers/kit/motion';
+import { assertMaxHues } from '@/explainers/kit';
 
 export type SinkNsaMode = 'full_causal' | 'pure_swa' | 'sink_swa' | 'nsa_3branch';
 
@@ -186,7 +186,6 @@ export function buildSinkNsaRouteSteps(): Step<SinkNsaState>[] {
     const snap = computeSinkNsaSnapshot(opt.id, 6.0);
     return {
       label: opt.label,
-      duration: 4600,
       state: {
         phase: opt.id,
         formulaTex: snap.formulaTex,

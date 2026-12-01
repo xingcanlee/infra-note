@@ -1,5 +1,5 @@
 import type { Step } from 'astro-wisp/explainers';
-import { assertMaxHues } from '@/explainers/kit/motion';
+import { assertMaxHues } from '@/explainers/kit';
 
 export type SinkhornHalfStep = 'col' | 'row';
 
@@ -112,7 +112,6 @@ export function buildMhcSinkhornSteps(): Step<MhcSinkhornStepState>[] {
   return [
     {
       label: '正矩阵起点',
-      duration: 4200,
       state: {
         phase: 'init',
         formulaTex: '$\\mathbf{M}^{(0)} = \\begin{bmatrix}1 & 3\\\\ 1 & 1\\end{bmatrix} > 0$',
@@ -122,7 +121,6 @@ export function buildMhcSinkhornSteps(): Step<MhcSinkhornStepState>[] {
     },
     {
       label: '列归一半步',
-      duration: 4200,
       state: {
         phase: 'col_half',
         formulaTex: '$\\mathcal{T}_c(\\mathbf{M}^{(0)}) = \\mathbf{M}^{(0)} \\oslash [2,\\, 4]$',
@@ -132,7 +130,6 @@ export function buildMhcSinkhornSteps(): Step<MhcSinkhornStepState>[] {
     },
     {
       label: '行归一整步',
-      duration: 4200,
       state: {
         phase: 'row_full',
         formulaTex: '$\\mathbf{M}^{(1)} = \\mathcal{T}_r\\mathcal{T}_c(\\mathbf{M}^{(0)})$',
@@ -142,7 +139,6 @@ export function buildMhcSinkhornSteps(): Step<MhcSinkhornStepState>[] {
     },
     {
       label: '20 轮双随机收敛',
-      duration: 4400,
       state: {
         phase: 'converged',
         formulaTex: '$\\mathbf{M}^{(20)} \\to \\mathcal{M}^{\\mathrm{res}}$',

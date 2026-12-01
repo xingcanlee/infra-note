@@ -1,4 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('virtual:wisp/locale', () => ({ lang: 'zh-CN' }));
+
+import MhcSinkhornExplainer from './index';
 import {
   SK_M0,
   SK_M1_COL,
@@ -48,10 +54,24 @@ describe('mhc-sinkhorn steps model', () => {
     expect(steps).toHaveLength(4);
     for (const step of steps) {
       expect(step.label?.trim().length).toBeGreaterThan(0);
-      expect(step.duration).toBeGreaterThanOrEqual(3600);
       expect(step.caption).not.toMatch(/`|\*\*|[「」『』!！]/);
       const unescaped = step.caption.replace(/\\\$/g, '');
       expect((unescaped.match(/\$/g) ?? []).length % 2).toBe(0);
     }
+  });
+
+  it('renders clean SSR markup with LabExplainer, MatrixGrid, Slider, Segmented, and StatStrip', () => {
+    const html = renderToStaticMarkup(
+      createElement(MhcSinkhornExplainer, { title: '图 3：2×2 Sinkhorn-Knopp 双随机投影收敛演示' }),
+    );
+    expect(html).toContain('wisp-lab');
+    expect(html).toContain('wisp-slider');
+    expect(html).toContain('wisp-seg');
+    expect(html).toContain('wisp-matrix');
+    expect(html).toContain('wisp-stats');
+    expect(html).toMatch(/wisp-tex|katex/);
+    expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+    expect(html).not.toMatch(/\bNaN\b/);
+    expect(html).not.toContain('undefined');
   });
 });

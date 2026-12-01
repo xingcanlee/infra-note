@@ -1,4 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('virtual:wisp/locale', () => ({ lang: 'zh-CN' }));
+
+import DsaLightningIndexExplainer from './index';
 import {
   ALL_SLOTS,
   INDEX_SCORES,
@@ -19,7 +25,7 @@ describe('dsa-lightning-index 8-slot micro-example invariants', () => {
     expect(ALL_SLOTS).toHaveLength(8);
   });
 
-  it('builds 4 valid BeatExplainer steps with balanced math and clean captions', () => {
+  it('builds 4 valid StepExplainer steps with balanced math and clean captions', () => {
     const steps = buildDsaLightningIndexSteps();
     expect(steps).toHaveLength(4);
     expect(steps.map((s) => s.label)).toEqual([
@@ -30,12 +36,25 @@ describe('dsa-lightning-index 8-slot micro-example invariants', () => {
     ]);
     for (const s of steps) {
       expect(s.label?.trim().length).toBeGreaterThan(0);
-      expect(s.duration).toBeGreaterThanOrEqual(3600);
       expect(s.caption.trim().length).toBeGreaterThan(0);
       expect(s.caption).not.toMatch(/`|\*\*|[!！]|[「」『』]/);
       const unescaped = s.caption.replace(/\\\$/g, '');
       expect((unescaped.match(/\$/g) ?? []).length % 2).toBe(0);
       expect(s.state.formulaTex.trim().length).toBeGreaterThan(0);
     }
+  });
+
+  it('renders SSR markup with StepExplainer, StageBlock, StatStrip, and KaTeX math', () => {
+    const html = renderToStaticMarkup(
+      createElement(DsaLightningIndexExplainer, { title: '图 1：DSA 闪电索引打分与稀疏 Gather' }),
+    );
+    expect(html).toContain('wisp-explainer');
+    expect(html).toContain('wisp-block');
+    expect(html).toContain('wisp-stats');
+    expect(html).toMatch(/wisp-tex|katex/);
+    expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+    expect(html).not.toMatch(/\brx=["']2["']/);
+    expect(html).not.toMatch(/\bNaN\b/);
+    expect(html).not.toContain('undefined');
   });
 });

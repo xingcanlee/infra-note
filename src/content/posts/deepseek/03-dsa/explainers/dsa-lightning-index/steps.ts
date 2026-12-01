@@ -1,5 +1,5 @@
 import type { Step } from 'astro-wisp/explainers';
-import { assertMaxHues } from '@/explainers/kit/motion';
+import { assertMaxHues } from '@/explainers/kit';
 
 export type DsaPhase = 'raw_dot' | 'relu_zero' | 'weighted_sum' | 'sparse_gather';
 
@@ -34,13 +34,13 @@ export const GATHER_MODE_SPECS: Record<
     id: 'top2',
     label: 'Top-2',
     slots: TOPK_2_SLOTS,
-    summary: '仅从 8 槽中 Gather 最高分 2 槽 {s_3, s_7}（读取 25.0% 历史槽位）',
+    summary: '仅从 8 槽中 Gather 最高分 2 槽 $\\{s_3, s_7\\}$（读取 25.0% 历史槽位）',
   },
   top3: {
     id: 'top3',
     label: 'Top-3',
     slots: TOPK_3_SLOTS,
-    summary: 'Gather 前 3 高分槽位 {s_1, s_3, s_7}（读取 37.5% 历史槽位，跳过其余 5 槽）',
+    summary: 'Gather 前 3 高分槽位 $\\{s_1, s_3, s_7\\}$（读取 37.5% 历史槽位，跳过其余 5 槽）',
   },
   all: {
     id: 'all',
@@ -56,7 +56,6 @@ export function buildDsaLightningIndexSteps(): Step<DsaIndexState>[] {
   return [
     {
       label: '双头原始点积',
-      duration: 4600,
       state: {
         phase: 'raw_dot',
         formulaTex:
@@ -68,7 +67,6 @@ export function buildDsaLightningIndexSteps(): Step<DsaIndexState>[] {
     },
     {
       label: 'ReLU 负分归零',
-      duration: 4600,
       state: {
         phase: 'relu_zero',
         formulaTex:
@@ -80,7 +78,6 @@ export function buildDsaLightningIndexSteps(): Step<DsaIndexState>[] {
     },
     {
       label: '加权求和索引分',
-      duration: 4600,
       state: {
         phase: 'weighted_sum',
         formulaTex:
@@ -92,7 +89,6 @@ export function buildDsaLightningIndexSteps(): Step<DsaIndexState>[] {
     },
     {
       label: '稀疏 Gather',
-      duration: 4800,
       state: {
         phase: 'sparse_gather',
         formulaTex:

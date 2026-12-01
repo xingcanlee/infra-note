@@ -1,13 +1,18 @@
-import { useMemo } from 'react';
-import { Stage, type Step, type Tone } from 'astro-wisp/explainers';
-import { BeatExplainer } from '@/explainers/kit';
-import ActiveFocusFrame from '@/explainers/kit/ActiveFocusFrame';
-import DataFlowArrow from '@/explainers/kit/DataFlowArrow';
-import HeatmapMatrix from '@/explainers/kit/HeatmapMatrix';
-import { MetricRow, SectionBox } from '@/explainers/kit/MetricRow';
-import { SlotStrip } from '@/explainers/kit/PointerBoard';
-import ProbabilityBars from '@/explainers/kit/ProbabilityBars';
-import { assertMaxHues } from '@/explainers/kit/motion';
+import { useMemo, type CSSProperties } from 'react';
+import { RichText, type Step } from 'astro-wisp/explainers';
+import { motion } from 'motion/react';
+import {
+  AnimatedNumber,
+  MatrixGrid,
+  SPRING,
+  StageBlock,
+  StatStrip,
+  StepExplainer,
+  assertMaxHues,
+  toneFillVar,
+  toneStrokeVar,
+  type AnyTone,
+} from '@/explainers/kit';
 
 export interface MoeRoutingAlignState {
   stepIndex: number;
@@ -28,21 +33,30 @@ export interface MoeRoutingAlignState {
 
 const TOKEN_LABELS = ['$T_0$', '$T_1$', '$T_2$', '$T_3$'];
 const EXPERT_LABELS = ['$E_0$', '$E_1$', '$E_2$', '$E_3$', '$E_4$', '$E_5$'];
-
 const BASE_SCORES = [0.84, 0.72, 0.41, 0.56, 0.49, 0.36];
+const BLOCK_SIZE = 4;
 
-function fmt2(v: number | null): string {
-  return v === null ? '—' : v.toFixed(0);
-}
+const BAR_RAIL: CSSProperties = {
+  height: '0.5rem',
+  borderRadius: '3px',
+  background: 'var(--wisp-bg)',
+  border: '1px solid var(--wisp-border)',
+  overflow: 'hidden',
+};
+
+const EXP_ROW: CSSProperties = {
+  display: 'grid',
+  gridTemplateColumns: '2.2rem minmax(0, 1fr) 4.25rem 2.75rem',
+  alignItems: 'center',
+  gap: '0.45rem',
+};
 
 export function buildMoeRoutingAlignSteps(): Step<MoeRoutingAlignState>[] {
-  const tones: Tone[] = ['active', 'highlight', 'done'];
-  assertMaxHues(tones);
+  assertMaxHues(['active', 'highlight', 'done']);
 
   return [
     {
       label: '组限热点拥堵',
-      duration: 4600,
       state: {
         stepIndex: 0,
         phaseLabel: 'Step 1 · 组限门控热点拥堵',
@@ -70,7 +84,6 @@ export function buildMoeRoutingAlignSteps(): Step<MoeRoutingAlignState>[] {
     },
     {
       label: '偏置选路加权',
-      duration: 4600,
       state: {
         stepIndex: 1,
         phaseLabel: 'Step 2 · 偏置选路与无偏加权分离',
@@ -98,7 +111,6 @@ export function buildMoeRoutingAlignSteps(): Step<MoeRoutingAlignState>[] {
     },
     {
       label: '符号反馈均衡',
-      duration: 4600,
       state: {
         stepIndex: 2,
         phaseLabel: 'Step 3 · 免梯度符号规则均衡负载',
@@ -126,7 +138,6 @@ export function buildMoeRoutingAlignSteps(): Step<MoeRoutingAlignState>[] {
     },
     {
       label: '分块填充对齐',
-      duration: 4800,
       state: {
         stepIndex: 3,
         phaseLabel: 'Step 4 · 按专家编号重排并对齐分块',
@@ -163,418 +174,287 @@ export default function MoeRoutingAlignExplainer({
   const steps = useMemo(() => buildMoeRoutingAlignSteps(), []);
 
   return (
-    <BeatExplainer
+    <StepExplainer
       steps={steps}
       title={title}
       label={title}
-      stageMinHeight={514}
+      wide
       getFormula={(step) => step.state.formulaTex}
     >
-      {(step, ctx) => {
+      {(step) => {
         const s = step.state;
-        const barItems = EXPERT_LABELS.map((lbl, idx) => {
-          const biased = Math.max(0.05, Math.min(1.05, s.scoresRaw[idx] + s.bias[idx]));
-          const isPicked = s.selectedExperts.includes(idx);
-          const isMasked = !s.groupMask[idx];
-          return {
-            label: lbl,
-            sublabel: isPicked
-              ? 'Top-2'
-              : `$b=${s.bias[idx] >= 0 ? '+' : ''}${s.bias[idx].toFixed(2)}$`,
-            masked: isMasked,
-            bars: isMasked
-              ? [
-                  {
-                    value: 0,
-                    tone: 'mask' as const,
-                  },
-                ]
-              : [
-                  {
-                    value: s.scoresRaw[idx],
-                    tone: 'active' as const,
-                    highlight: isPicked && s.stepIndex === 0,
-                  },
-                  {
-                    value: biased,
-                    tone: (isPicked ? 'done' : 'highlight') as Tone,
-                    dashed: !isPicked,
-                    highlight: isPicked && s.stepIndex >= 1,
-                  },
-                ],
-          };
-        });
-
-        const selectedSet = new Set<string>();
-        const unalignedSlots: {
-          id: string;
-          label: string;
-          sub: string;
-          tone: Tone;
-          status: 'active' | 'selected';
-        }[] = [];
-
-        s.loadGrid.forEach((row, r) => {
-          row.forEach((val, c) => {
-            if (val === 1) {
-              selectedSet.add(`${r},${c}`);
-              unalignedSlots.push({
-                id: `u-${unalignedSlots.length}`,
-                label: `$T_${r}$`,
-                sub: `$E_${c}$`,
-                tone: c === 0 && s.stepIndex === 0 ? 'highlight' : c < 3 ? 'active' : 'done',
-                status: c === 0 && s.stepIndex === 0 ? 'active' : 'selected',
-              });
-            }
-          });
-        });
-
-        const expertBlocks = [
-          {
-            title: '块 0 · $E_0$（2 有效 + 2 PAD）',
-            slots: [
-              {
-                id: 'b0-0',
-                label: '$T_0$',
-                sub: '$E_0$',
-                tone: 'active' as const,
-                status: 'active' as const,
-              },
-              {
-                id: 'b0-1',
-                label: '$T_3$',
-                sub: '$E_0$',
-                tone: 'active' as const,
-                status: 'active' as const,
-              },
-              {
-                id: 'b0-2',
-                label: 'PAD',
-                sub: '$-1$',
-                tone: 'mask' as const,
-                status: 'masked' as const,
-              },
-              {
-                id: 'b0-3',
-                label: 'PAD',
-                sub: '$-1$',
-                tone: 'mask' as const,
-                status: 'masked' as const,
-              },
-            ],
-          },
-          {
-            title: '块 1 · $E_1$（2 有效 + 2 PAD）',
-            slots: [
-              {
-                id: 'b1-0',
-                label: '$T_1$',
-                sub: '$E_1$',
-                tone: 'done' as const,
-                status: 'selected' as const,
-              },
-              {
-                id: 'b1-1',
-                label: '$T_3$',
-                sub: '$E_1$',
-                tone: 'done' as const,
-                status: 'selected' as const,
-              },
-              {
-                id: 'b1-2',
-                label: 'PAD',
-                sub: '$-1$',
-                tone: 'mask' as const,
-                status: 'masked' as const,
-              },
-              {
-                id: 'b1-3',
-                label: 'PAD',
-                sub: '$-1$',
-                tone: 'mask' as const,
-                status: 'masked' as const,
-              },
-            ],
-          },
-          {
-            title: '块 2 · $E_2$（1 有效 + 3 PAD）',
-            slots: [
-              {
-                id: 'b2-0',
-                label: '$T_2$',
-                sub: '$E_2$',
-                tone: 'highlight' as const,
-                status: 'active' as const,
-              },
-              {
-                id: 'b2-1',
-                label: 'PAD',
-                sub: '$-1$',
-                tone: 'mask' as const,
-                status: 'masked' as const,
-              },
-              {
-                id: 'b2-2',
-                label: 'PAD',
-                sub: '$-1$',
-                tone: 'mask' as const,
-                status: 'masked' as const,
-              },
-              {
-                id: 'b2-3',
-                label: 'PAD',
-                sub: '$-1$',
-                tone: 'mask' as const,
-                status: 'masked' as const,
-              },
-            ],
-          },
-          {
-            title: '块 3 · $E_3$（1 有效 + 3 PAD）',
-            slots: [
-              {
-                id: 'b3-0',
-                label: '$T_0$',
-                sub: '$E_3$',
-                tone: 'active' as const,
-                status: 'active' as const,
-              },
-              {
-                id: 'b3-1',
-                label: 'PAD',
-                sub: '$-1$',
-                tone: 'mask' as const,
-                status: 'masked' as const,
-              },
-              {
-                id: 'b3-2',
-                label: 'PAD',
-                sub: '$-1$',
-                tone: 'mask' as const,
-                status: 'masked' as const,
-              },
-              {
-                id: 'b3-3',
-                label: 'PAD',
-                sub: '$-1$',
-                tone: 'mask' as const,
-                status: 'masked' as const,
-              },
-            ],
-          },
-          {
-            title: '块 4 · $E_4$（1 有效 + 3 PAD）',
-            slots: [
-              {
-                id: 'b4-0',
-                label: '$T_1$',
-                sub: '$E_4$',
-                tone: 'done' as const,
-                status: 'selected' as const,
-              },
-              {
-                id: 'b4-1',
-                label: 'PAD',
-                sub: '$-1$',
-                tone: 'mask' as const,
-                status: 'masked' as const,
-              },
-              {
-                id: 'b4-2',
-                label: 'PAD',
-                sub: '$-1$',
-                tone: 'mask' as const,
-                status: 'masked' as const,
-              },
-              {
-                id: 'b4-3',
-                label: 'PAD',
-                sub: '$-1$',
-                tone: 'mask' as const,
-                status: 'masked' as const,
-              },
-            ],
-          },
-          {
-            title: '块 5 · $E_5$（1 有效 + 3 PAD）',
-            slots: [
-              {
-                id: 'b5-0',
-                label: '$T_2$',
-                sub: '$E_5$',
-                tone: 'highlight' as const,
-                status: 'active' as const,
-              },
-              {
-                id: 'b5-1',
-                label: 'PAD',
-                sub: '$-1$',
-                tone: 'mask' as const,
-                status: 'masked' as const,
-              },
-              {
-                id: 'b5-2',
-                label: 'PAD',
-                sub: '$-1$',
-                tone: 'mask' as const,
-                status: 'masked' as const,
-              },
-              {
-                id: 'b5-3',
-                label: 'PAD',
-                sub: '$-1$',
-                tone: 'mask' as const,
-                status: 'masked' as const,
-              },
-            ],
-          },
-        ];
-
         const isRouter = s.focusArea === 'router';
         const isMatrix = s.focusArea === 'matrix';
         const isAlign = s.focusArea === 'align';
 
+        const selectedSet = new Set<string>();
+        const activePairs: { r: number; c: number; tone: AnyTone }[] = [];
+        s.loadGrid.forEach((row, r) => {
+          row.forEach((val, c) => {
+            if (val === 1) {
+              selectedSet.add(`${r},${c}`);
+              const tone: AnyTone =
+                c === 0 && s.stepIndex === 0 ? 'highlight' : c < 3 ? 'active' : 'done';
+              activePairs.push({ r, c, tone });
+            }
+          });
+        });
+
+        const blocksByExpert = EXPERT_LABELS.map((expLbl, expIdx) => {
+          const hits = activePairs.filter((p) => p.c === expIdx);
+          return { expIdx, expLbl, hits, padCount: BLOCK_SIZE - hits.length };
+        });
+
         return (
-          <Stage width={680} height={418} label={s.phaseLabel}>
-            <ActiveFocusFrame
-              x={8}
-              y={10}
-              w={358}
-              h={180}
-              tone={s.stepIndex === 0 ? 'highlight' : 'active'}
-              label={s.stepIndex === 0 ? '组限热点拥堵' : '偏置选路与原始加权'}
-              visible={isRouter}
-            />
-            <ProbabilityBars
-              x={14}
-              y={18}
-              w={346}
-              h={164}
-              maxValue={1.1}
-              items={barItems}
-              revealedSeries={s.stepIndex === 0 ? 1 : 2}
-              dimmed={isAlign}
-              valueFormat={(v) => v.toFixed(2).replace(/^0(?=\.)/, '')}
-              legend={[
-                { label: '原始 $s$', tone: 'active' },
-                { label: '选路 $s+b$', tone: 'highlight' },
-              ]}
-            />
+          <>
+            <div className="wisp-grid-2">
+              <StageBlock
+                title="无辅损偏置打分与专家负载"
+                badge={s.stepIndex === 0 ? '组限热点拥堵' : '偏置选路 $s+b$'}
+                tone={isRouter ? (s.stepIndex === 0 ? 'highlight' : 'active') : 'neutral'}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '0.45rem',
+                    opacity: isAlign ? 0.55 : 1,
+                    transition: 'opacity 180ms',
+                  }}
+                >
+                  {EXPERT_LABELS.map((lbl, idx) => {
+                    const isMasked = !s.groupMask[idx];
+                    const isPicked = s.selectedExperts.includes(idx);
+                    const raw = s.scoresRaw[idx];
+                    const biased = Math.max(0.05, Math.min(1.05, raw + s.bias[idx]));
+                    const count = s.expertCounts[idx];
+                    const bText = `${s.bias[idx] >= 0 ? '+' : ''}${s.bias[idx].toFixed(2)}`;
 
-            <DataFlowArrow
-              points={[
-                [362, 102],
-                [386, 102],
-              ]}
-              active={isRouter || isMatrix}
-              flow={isRouter || isMatrix}
-              dotToken={ctx.dotToken}
-              tone="active"
-            />
+                    return (
+                      <div
+                        key={`exp-bar-${idx}`}
+                        style={{ ...EXP_ROW, opacity: isMasked ? 0.4 : 1 }}
+                      >
+                        <span style={{ fontSize: '0.75rem', fontWeight: 600 }}>
+                          <RichText text={lbl} />
+                        </span>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                          <div style={BAR_RAIL}>
+                            <motion.div
+                              initial={false}
+                              animate={{ width: isMasked ? '0%' : `${(raw / 1.05) * 100}%` }}
+                              transition={SPRING}
+                              style={{
+                                height: '100%',
+                                background: toneFillVar('active'),
+                                borderRight: `2px solid ${toneStrokeVar('active')}`,
+                              }}
+                            />
+                          </div>
+                          {s.stepIndex >= 1 && (
+                            <div style={BAR_RAIL}>
+                              <motion.div
+                                initial={false}
+                                animate={{ width: `${(biased / 1.05) * 100}%` }}
+                                transition={SPRING}
+                                style={{
+                                  height: '100%',
+                                  background: toneFillVar(isPicked ? 'done' : 'highlight'),
+                                  borderRight: `2px solid ${toneStrokeVar(isPicked ? 'done' : 'highlight')}`,
+                                }}
+                              />
+                            </div>
+                          )}
+                        </div>
+                        <span
+                          style={{
+                            fontFamily: 'var(--wisp-font-mono)',
+                            fontSize: '0.6875rem',
+                            color: isPicked ? toneStrokeVar('done') : 'var(--wisp-muted)',
+                            textAlign: 'end',
+                          }}
+                        >
+                          {isMasked ? '组1屏蔽' : isPicked ? 'Top-2' : `b ${bText}`}
+                        </span>
+                        <span
+                          className="wisp-pill"
+                          data-tone={count >= 4 ? 'highlight' : count > 0 ? 'done' : 'neutral'}
+                          style={{ justifyContent: 'center' }}
+                        >
+                          <AnimatedNumber value={count} />
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </StageBlock>
 
-            <ActiveFocusFrame
-              x={376}
-              y={10}
-              w={296}
-              h={180}
-              tone="highlight"
-              label="Batch 负载统计均衡"
-              visible={isMatrix}
-            />
-            <HeatmapMatrix
-              x={384}
-              y={16}
-              values={s.loadGrid}
-              tone="active"
-              cellW={35}
-              cellH={25}
-              gap={4}
-              min={0}
-              max={1}
-              format={fmt2}
-              selected={selectedSet}
-              selectedTone="done"
-              showSelected={true}
-              showSums={true}
-              showMasks={true}
-              dimmed={isAlign}
-              rowLabels={TOKEN_LABELS}
-              colLabels={EXPERT_LABELS}
-              colSums={s.expertCounts.map((c) => `${c}`)}
-              rowLabelW={34}
-              title="4 Token × 6 Expert 命中负载 $c_i$"
-            />
-
-            <DataFlowArrow
-              points={[
-                [524, 186],
-                [524, 202],
-              ]}
-              active={isAlign}
-              flow={isAlign}
-              dotToken={ctx.dotToken}
-              tone="done"
-              dashed={!isAlign}
-            />
-
-            <SectionBox
-              x={8}
-              y={202}
-              w={664}
-              h={152}
-              tone={isAlign ? 'done' : 'neutral'}
-              dashed={!isAlign}
-              title="按专家分块对齐矩阵（block_size = 4 · 仅含同专家与 $-1$ 哨兵）"
-            />
-            <ActiveFocusFrame
-              x={8}
-              y={202}
-              w={664}
-              h={152}
-              tone="done"
-              label="按专家分块对齐"
-              labelAlign="right"
-              visible={isAlign}
-            />
-            {isAlign ? (
-              expertBlocks.map((blk, bi) => (
-                <SlotStrip
-                  key={blk.title}
-                  x={20 + (bi % 3) * 222}
-                  y={bi < 3 ? 224 : 288}
-                  slots={blk.slots}
-                  slotW={46}
-                  gap={4}
-                  slotH={34}
-                  title={blk.title}
+              <StageBlock
+                title="4 Token × 6 Expert 命中负载 $c_i$"
+                badge={isMatrix ? 'Batch 负载统计均衡' : undefined}
+                tone={isMatrix ? 'highlight' : 'neutral'}
+              >
+                <MatrixGrid
+                  values={s.loadGrid}
+                  tone="active"
+                  selected={selectedSet}
+                  selectedTone="done"
+                  masks={s.loadGrid.map((row) => row.map((v) => v === null))}
+                  decimals={0}
+                  min={0}
+                  max={1}
+                  dimmed={isAlign}
+                  compact
+                  rowLabels={TOKEN_LABELS}
+                  colLabels={EXPERT_LABELS}
                 />
-              ))
-            ) : (
-              <SlotStrip
-                x={20}
-                y={254}
-                slots={unalignedSlots}
-                slotW={72}
-                gap={9}
-                slotH={42}
-                title="重排前路由缓冲（按 Token 顺序）：8 条激活跨专家混排"
-              />
-            )}
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(6, minmax(0, 1fr))',
+                    gap: '0.25rem',
+                    paddingTop: '0.25rem',
+                    borderTop: '1px solid var(--wisp-border)',
+                    fontFamily: 'var(--wisp-font-mono)',
+                    fontSize: '0.6875rem',
+                    textAlign: 'center',
+                  }}
+                >
+                  {s.expertCounts.map((cnt, i) => (
+                    <span
+                      key={`cnt-${i}`}
+                      style={{
+                        color:
+                          cnt >= 4
+                            ? toneStrokeVar('highlight')
+                            : cnt > 0
+                              ? 'var(--wisp-fg)'
+                              : 'var(--wisp-muted)',
+                        fontWeight: 600,
+                      }}
+                    >
+                      c{i}=<AnimatedNumber value={cnt} />
+                    </span>
+                  ))}
+                </div>
+              </StageBlock>
+            </div>
 
-            <MetricRow
-              x={8}
-              y={366}
-              w={664}
-              h={42}
-              gap={10}
-              revealed={true}
-              metrics={[
+            <StageBlock
+              title="按专家分块对齐矩阵（block_size = 4 · 仅含同专家与 $-1$ 哨兵）"
+              badge={isAlign ? '按专家分块对齐' : '重排前路由缓冲（按 Token 顺序）'}
+              tone={isAlign ? 'done' : 'neutral'}
+            >
+              {isAlign ? (
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(11.5rem, 1fr))',
+                    gap: '0.5rem',
+                  }}
+                >
+                  {blocksByExpert.map((blk) => (
+                    <div
+                      key={`blk-${blk.expIdx}`}
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '0.35rem',
+                        padding: '0.45rem',
+                        border: `1px solid ${toneStrokeVar('done')}`,
+                        borderRadius: '4px',
+                        background: 'var(--wisp-bg)',
+                      }}
+                    >
+                      <div
+                        style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--wisp-fg)' }}
+                      >
+                        <RichText
+                          text={`块 ${blk.expIdx} · ${blk.expLbl}（${blk.hits.length} 有效 + ${blk.padCount} PAD）`}
+                        />
+                      </div>
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
+                          gap: '0.25rem',
+                        }}
+                      >
+                        {blk.hits.map((p) => (
+                          <motion.div
+                            key={`card-${p.r}-${p.c}`}
+                            layout
+                            layoutId={`moe-route-${p.r}-${p.c}`}
+                            transition={SPRING}
+                            className="wisp-slot"
+                            data-tone={p.tone}
+                            data-active="true"
+                            style={{ padding: '0.25rem 0.15rem' }}
+                          >
+                            <div className="wisp-slot__label">
+                              <RichText text={`$T_${p.r}$`} />
+                            </div>
+                            <div className="wisp-slot__sub">
+                              <RichText text={`$E_${p.c}$`} />
+                            </div>
+                          </motion.div>
+                        ))}
+                        {Array.from({ length: blk.padCount }, (_, pi) => (
+                          <div
+                            key={`pad-${blk.expIdx}-${pi}`}
+                            className="wisp-slot"
+                            data-tone="mask"
+                            data-dashed="true"
+                            data-dimmed="true"
+                            style={{ padding: '0.25rem 0.15rem' }}
+                          >
+                            <div className="wisp-slot__label">PAD</div>
+                            <div className="wisp-slot__sub">
+                              <RichText text={'$-1$'} />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(4.25rem, 1fr))',
+                    gap: '0.375rem',
+                  }}
+                >
+                  {activePairs.map((p) => (
+                    <motion.div
+                      key={`card-${p.r}-${p.c}`}
+                      layout
+                      layoutId={`moe-route-${p.r}-${p.c}`}
+                      transition={SPRING}
+                      className="wisp-slot"
+                      data-tone={p.tone}
+                      data-active={p.c === 0 && s.stepIndex === 0 ? 'true' : undefined}
+                    >
+                      <div className="wisp-slot__label">
+                        <RichText text={`$T_${p.r}$`} />
+                      </div>
+                      <div className="wisp-slot__sub">
+                        <RichText text={`$E_${p.c}$`} />
+                      </div>
+                    </motion.div>
+                  ))}
+                </div>
+              )}
+            </StageBlock>
+
+            <StatStrip
+              items={[
                 { label: '批均值 $\\bar{c}$', value: s.avgLoad, tone: 'neutral' },
                 {
                   label: '峰值专家负载',
                   value: s.maxLoad,
                   tone: s.stepIndex === 0 ? 'highlight' : 'done',
-                  active: true,
                 },
                 {
                   label: '分块与填充',
@@ -584,9 +464,9 @@ export default function MoeRoutingAlignExplainer({
                 { label: '偏置 / 块尺度', value: s.blockStat, tone: 'active' },
               ]}
             />
-          </Stage>
+          </>
         );
       }}
-    </BeatExplainer>
+    </StepExplainer>
   );
 }
