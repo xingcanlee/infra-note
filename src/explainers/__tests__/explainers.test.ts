@@ -86,6 +86,10 @@ import StreamEventPipelineExplainer, {
   buildStreamEventPipelineSteps,
 } from '@/content/posts/execgraph/01-heterogeneous-streams-and-events/explainers/stream-event-pipeline';
 
+import HybridSwaPoolExplainer, {
+  buildHybridSwaPoolSteps,
+} from '@/content/posts/implementations/04-swa-hybrid-kv/explainers/HybridSwaPoolExplainer';
+
 interface ExplainerEntry {
   name: string;
   kind: 'step' | 'lab';
@@ -235,12 +239,19 @@ const ALL_EXPLAINERS: ExplainerEntry[] = [
     Component: StreamEventPipelineExplainer,
     buildSteps: buildStreamEventPipelineSteps,
   },
+  {
+    name: 'HybridSwaPool',
+    kind: 'step',
+    tier: 'html',
+    Component: HybridSwaPoolExplainer,
+    buildSteps: buildHybridSwaPoolSteps,
+  },
 ];
 
-describe('all 20 two-tier interactive explainers', () => {
-  it('covers 20 explainers across 2 tiers (17 html + 3 math)', () => {
-    expect(ALL_EXPLAINERS).toHaveLength(20);
-    expect(ALL_EXPLAINERS.filter((e) => e.tier === 'html')).toHaveLength(17);
+describe('all 21 two-tier interactive explainers', () => {
+  it('covers 21 explainers across 2 tiers (18 html + 3 math)', () => {
+    expect(ALL_EXPLAINERS).toHaveLength(21);
+    expect(ALL_EXPLAINERS.filter((e) => e.tier === 'html')).toHaveLength(18);
     expect(ALL_EXPLAINERS.filter((e) => e.tier === 'math')).toHaveLength(3);
   });
 

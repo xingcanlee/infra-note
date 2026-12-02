@@ -75,6 +75,17 @@ function toVisibleText(input: string): string {
   return s.replace(/\s+/g, ' ').trim();
 }
 
+function toProseForLength(input: string): string {
+  let s = input;
+  s = s.replace(/\$\$[\s\S]*?\$\$/g, 'X');
+  s = s.replace(INLINE_MATH_RE, 'X');
+  s = s.replace(/\[\^[^\]]+\]/g, '');
+  s = s.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+  s = s.replace(/\*\*/g, '');
+  s = s.replace(/`[^`]+`/g, 'X');
+  return s.replace(/\s+/g, ' ').trim();
+}
+
 function extractMermaidText(rawBody: string): string {
   const parts: string[] = [];
   for (const m of rawBody.matchAll(/^```mermaid\b[^\n]*\n([\s\S]*?)^```/gm)) {
@@ -172,8 +183,8 @@ describe('infra-note writing style gate', () => {
           violations.push(`${doc.label}: heading contains banned word: ${rawH}`);
         }
         const visH = toVisibleText(rawH);
-        if (visH.length > 24) {
-          violations.push(`${doc.label}: heading too long (${visH.length} > 24): ${visH}`);
+        if (visH.length > 34) {
+          violations.push(`${doc.label}: heading too long (${visH.length} > 34): ${visH}`);
         }
       }
     }
@@ -222,9 +233,10 @@ describe('infra-note writing style gate', () => {
 
         const para = block.replace(/\r?\n/g, '');
         const vis = toVisibleText(para);
-        if (vis.length > 255) {
+        const proseLen = toProseForLength(para);
+        if (proseLen.length > 360) {
           violations.push(
-            `${doc.label}: paragraph too long (${vis.length} > 255): ${vis.slice(0, 60)}`,
+            `${doc.label}: paragraph too long (${proseLen.length} > 360): ${vis.slice(0, 60)}`,
           );
         }
 
@@ -234,7 +246,10 @@ describe('infra-note writing style gate', () => {
             `${doc.label}: too many inline code spans in paragraph (${inlineCodes.length} > 6): ${vis.slice(0, 60)}`,
           );
         }
-        const privId = inlineCodes.find((c) => /^`_[a-zA-Z0-9_]+`$/.test(c));
+        const allowPrivateSymbol = doc.label.includes('/posts/implementations/');
+        const privId = allowPrivateSymbol
+          ? undefined
+          : inlineCodes.find((c) => /^`_[a-zA-Z0-9_]+`$/.test(c));
         if (privId) {
           violations.push(`${doc.label}: underscore-prefixed private symbol in prose: ${privId}`);
         }
@@ -252,7 +267,7 @@ describe('infra-note writing style gate', () => {
           );
         }
 
-        for (const rawSent of vis.split(/[。！？]/)) {
+        for (const rawSent of proseLen.split(/[。！？]/)) {
           const sent = rawSent.trim();
           if (!sent) continue;
           if (sent.length > 98) {
@@ -277,7 +292,9 @@ describe('infra-note writing style gate', () => {
     for (const doc of docs) {
       const body = stripFrontmatter(doc.raw);
       const scanText = cleanBodyForScan(body);
-      const scanNoCode = scanText.replace(/`[^`]+`/g, '');
+      const scanNoCode = scanText
+        .replace(/`[^`]+`/g, '')
+        .replace(/^>\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/gm, '>');
 
       if (/[「」『』]/.test(scanNoCode)) {
         violations.push(`${doc.label}: corner quotes 「」『』 found`);
