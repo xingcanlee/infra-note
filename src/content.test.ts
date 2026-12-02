@@ -8,12 +8,13 @@ const POSTS = join(SRC, 'content', 'posts');
 const PAGES = join(SRC, 'content', 'pages');
 
 const SERIES_EXPECTED = [
-  { id: 'foundations', count: 7 },
-  { id: 'distributed', count: 4 },
+  { id: 'foundations', count: 10 },
   { id: 'deepseek', count: 11 },
-  { id: 'vllm', count: 12 },
-  { id: 'vllm-ascend', count: 8 },
+  { id: 'vllm', count: 10 },
+  { id: 'vllm-ascend', count: 7 },
   { id: 'execgraph', count: 8 },
+  { id: 'implementations', count: 12 },
+  { id: 'ops', count: 5 },
 ] as const;
 
 type SeriesId = (typeof SERIES_EXPECTED)[number]['id'];
@@ -124,21 +125,22 @@ const bySeries = Object.fromEntries(
 const allPosts = SERIES_EXPECTED.flatMap(({ id }) => bySeries[id]);
 
 describe('infra-note content integrity', () => {
-  it('has exact 6-series structure, contiguous orders, and homepage ordering', () => {
+  it('has exact 7-series structure, contiguous orders, and homepage ordering', () => {
     for (const { id, count } of SERIES_EXPECTED) {
       expect(bySeries[id]).toHaveLength(count);
       expect(bySeries[id].map((p) => p.series)).toEqual(
         Array.from({ length: count }, (_, idx) => ({ id, order: idx + 1 })),
       );
     }
-    expect(allPosts).toHaveLength(50);
+    expect(allPosts).toHaveLength(63);
 
     const topDirs = readdirSync(POSTS).filter((d) => statSync(join(POSTS, d)).isDirectory());
     expect(topDirs.sort()).toEqual([
       'deepseek',
-      'distributed',
       'execgraph',
       'foundations',
+      'implementations',
+      'ops',
       'vllm',
       'vllm-ascend',
     ]);
@@ -152,11 +154,12 @@ describe('infra-note content integrity', () => {
       .map((s) => s.id);
     expect(orderedByUpdated).toEqual([
       'foundations',
-      'distributed',
       'deepseek',
       'vllm',
       'vllm-ascend',
       'execgraph',
+      'implementations',
+      'ops',
     ]);
   });
 
@@ -182,7 +185,7 @@ describe('infra-note content integrity', () => {
 
   it('removes legacy toy.py scripts and verifies 4-way visual routing + GPU/NPU code coverage', () => {
     const chapterPosts = allPosts.filter((p) => p.series.order >= 2);
-    expect(chapterPosts).toHaveLength(44);
+    expect(chapterPosts).toHaveLength(56);
 
     const aboutText = readFileSync(join(PAGES, 'about.md'), 'utf8');
     expect(aboutText).not.toMatch(/\btoy\.py\b|verify_toys/);

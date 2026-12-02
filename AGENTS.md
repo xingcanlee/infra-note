@@ -2,7 +2,7 @@
 
 ## Project
 
-基础设施技术笔记站点，使用 Astro 7 与 `astro-wisp` 主题（`base: '/infra-note'`），覆盖 `foundations`、`distributed`、`deepseek`、`vllm`、`vllm-ascend`、`execgraph` 六大递进系列。
+基础设施技术笔记站点，使用 Astro 7 与 `astro-wisp` 主题（`base: '/infra-note'`），覆盖 `foundations`、`deepseek`、`vllm`、`vllm-ascend`、`execgraph`、`implementations`、`ops` 七大系列。
 
 开工前必读：
 

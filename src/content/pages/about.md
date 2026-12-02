@@ -7,16 +7,17 @@ description: '面向工程实践的大模型推理系统笔记：涵盖异构硬
 
 ## 内容结构
 
-全站按六个系列递进展开：单卡硬件与算子、多卡并行与通信、DeepSeek 模型架构、vLLM 推理引擎、vLLM-Ascend 昇腾拓展与推理执行图。每个系列均以导览篇开篇，后续章节按编号逐层深入：
+全站按七个正交系列展开，涵盖单卡与多卡基础、DeepSeek 模型演进、vLLM 核心骨架、vLLM-Ascend 插件底座、推理执行图、双端机制源码实现以及部署排障手册。每个系列均以导览篇开篇，后续章节按编号逐层深入：
 
-1. **[推理与异构硬件基础](../posts/foundations/)**：单卡算力与带宽瓶颈、GPU 与昇腾微架构、自注意力、KV 压缩、FlashAttention 与量化。
-2. **[分布式并行与跨卡通信](../posts/distributed/)**：多卡互连拓扑、集合通信开销、混合并行切分、PD 分离与 MoE 通算重叠。
-3. **[DeepSeek 架构演进](../posts/deepseek/)**：从 V2 到 V4.1 的 MLA 与稀疏注意力、细粒度 MoE、Engram、mHC 与 DSpark。
-4. **[vLLM 推理引擎：架构与核心组件](../posts/vllm/)**：V1 进程架构、并行拓扑、PagedAttention、连续批调度、ModelRunner V2 与 PD 协议。
-5. **[vLLM-Ascend 昇腾插件与硬件拓展](../posts/vllm-ascend/)**：OOT 插件、ARM 绑核、`PA_NZ`、KVPP、MC2、Mooncake 与自定义算子。
-6. **[推理执行图：CUDA Graph 与 ACL Graph](../posts/execgraph/)**：异步队列、编译分段、CUDA/ACL Graph 与 vLLM 模式编排。
+1. **[硬件、算子与分布式基础](../posts/foundations/)**：单卡算力与带宽瓶颈、GPU 与昇腾微架构、自注意力、KV 压缩、FlashAttention、量化与多卡通信并行。
+2. **[DeepSeek 模型架构演进](../posts/deepseek/)**：从 V2 到 V4.1 的 MLA 与稀疏注意力、细粒度 MoE、mHC、Engram 与 DSpark 算法推导。
+3. **[vLLM 引擎核心架构](../posts/vllm/)**：V1 进程架构、并行拓扑、PagedAttention、连续批调度、ModelRunner V2、PD 协议与通用投机采样。
+4. **[vLLM-Ascend 插件底座](../posts/vllm-ascend/)**：OOT 插件、ARM 绑核、`PA_NZ`、KVPP、专属 HCCL 通信域、Mooncake 与自定义算子。
+5. **[推理执行图：CUDA Graph 与 ACL Graph](../posts/execgraph/)**：异步队列、编译分段、CUDA/ACL Graph 与 vLLM 模式编排。
+6. **[双端核心实现：注意力、MoE 与模型落地](../posts/implementations/)**：MLA、SWA、DeepEP、MegaMoE、EPLB、mHC 与 Engram 源码实现。
+7. **[部署配置与故障排查手册](../posts/ops/)**：vLLM 与昇腾启动配置模板、环境变量、Profiler 与常见异步错误码排查清单。
 
-按上述六个系列顺序阅读最连贯。若专注推理引擎或硬件插件，也可直接切入[vLLM 推理引擎](../posts/vllm/)、[vLLM-Ascend 昇腾插件](../posts/vllm-ascend/)或[推理执行图：CUDA Graph 与 ACL Graph](../posts/execgraph/)。遇到算子或通信细节，再按需回查前序基础系列。
+按前五系列顺序阅读最连贯，随后进入[双端核心实现](../posts/implementations/)对照真实仓库代码，部署调优与排障随时翻阅[部署配置与故障排查手册](../posts/ops/)。
 
 ## 代码与源码基准
 

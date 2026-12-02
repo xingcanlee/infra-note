@@ -44,7 +44,7 @@ import RopeRotationExplainer, {
 
 import RingCollectivesExplainer, {
   buildRingCollectivesSteps,
-} from '@/content/posts/distributed/01-interconnects-and-collectives/explainers/RingCollectivesExplainer';
+} from '@/content/posts/foundations/07-interconnects-and-collectives/explainers/RingCollectivesExplainer';
 
 import MoeRoutingAlignExplainer, {
   buildMoeRoutingAlignSteps,
@@ -386,7 +386,7 @@ describe('two-tier explainer kit primitives', () => {
     expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   });
 
-  it('all explainer CSS/TSX files across 6 series reference defined --wisp-* tokens and valid formulaTex escaping', () => {
+  it('all explainer CSS/TSX files across 7 series reference defined --wisp-* tokens and valid formulaTex escaping', () => {
     function walk(dir: string): string[] {
       const files: string[] = [];
       for (const name of readdirSync(dir)) {
