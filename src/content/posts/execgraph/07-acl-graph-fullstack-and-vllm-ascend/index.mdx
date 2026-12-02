@@ -1,15 +1,15 @@
 ---
 title: '07 vLLM-Ascend 执行图：NPU 适配与排障'
-description: '分桶配置过密易突破 1024 物理队列上限，或引发 507011 异步释放崩溃。本文贯通 vllm-ascend 四层生产栈，梳理 NPU 图模式适配、MTP 对齐配额与三大故障二分定位法。'
+description: '分桶过密易突破 1024 物理队列上限触发 207008，张量提前释放则引发 507011 异步异常。本文贯通 vllm-ascend 四层栈，解析 NPU 模式限制、注意力分级、MTP 对齐与队列配额模型。'
 series: { id: execgraph, order: 8 }
 pubDate: 2026-10-22
 draft: false
 tags: [vLLM-Ascend, npugraph_ex, SuperKernel, XliteGraph, '207008', '507011', Profiling]
 ---
 
-把 ACL Graph 真正推进高并发生产服务后，收益与隐患常常成对出现。模式选型过激可能受限于 NPU 后端约束，分桶太密会在预热阶段当场报 **207008** 退出，工作区或输出张量过早释放又会在运行时触发异步异常 **507011**。
+把 ACL Graph 推向高并发生产服务后，模式选型、分桶配额与显存生命周期直接决定服务稳定性。模式选型过激会受限于 NPU 后端能力，分桶过密会在捕获阶段触发 **207008** 退出，工作区或输出张量提前释放则会在运行时触发异步异常 **507011**。
 
-解决这类线上疑难杂症不能靠盲猜环境变量，而需要先把 `vllm-ascend` 如何承接[第 4 章](../04-vllm-cudagraph-modes/)的 `CUDAGraphMode` 体系摸清，再把四层调用栈、队列配额与生命周期边界算实。
+定位这类异常不能只靠试探环境变量，而要先理清 `vllm-ascend` 如何承接[第 4 章](../04-vllm-cudagraph-modes/)的 `CUDAGraphMode` 体系，再把四层调用栈、队列配额模型与生命周期边界算实。
 
 ## 四层生产调用栈与源码映射
 
@@ -37,9 +37,9 @@ flowchart TD
 ```
 
 - **L1（`vllm-ascend` 调度层）**：承接 `CUDAGraphMode`，转由 `ACLGraphWrapper` 分派与弱引用回收。
-- **L2（`torch_npu` 桥接层）**：对齐 CUDA `NPUGraph` 接口，借调度代理接入 `TaskGrp` 原地更新。
+- **L2（`torch_npu` 桥接层）**：对齐 PyTorch 静态图接口，用调度代理接入 `TaskGrp` 原地更新。
 - **L3（`cann/runtime` 原生层）**：`CaptureSession` 校验拓扑，`CaptureModel` 构造影子 `LogicSQ` 并备份参数。
-- **L4（`HDK` 硬件驱动层）**：**HDK** 是昇腾底层驱动与固件套件，持有 1024 组物理 SQ/CQ。
+- **L4（HDK 硬件驱动层）**：**HDK（Hardware Development Kit，昇腾硬件开发套件）**持有 1024 组物理 SQ/CQ。
 
 ### 包装器替换与核心调用路径
 
@@ -80,7 +80,7 @@ classDiagram
     BreakableACLGraphWrapper ..> GraphParams : shares workspace contract
 ```
 
-下面这段代码提炼自 `acl_graph.py` 的核心生命周期：捕获完成后，`weak_ref_workspaces` 与 `weak_ref_tensors` 会释放多余的临时强引用。重放阶段，`FULL` 模式在非 Draft 路径下还须同步当前流，防止乱序[^vllm-acl-src]：
+下面这段代码提炼自 `acl_graph.py` 的核心生命周期：捕获完成后，`weak_ref_workspaces` 与 `weak_ref_tensors` 会释放多余的临时强引用。在非 Eagle Draft 的 `FULL` 模式下，重放前还须同步当前流，确保上一轮重放先完成再由 `update_attn_params` 刷新参数[^vllm-acl-src]：
 
 ```python
 with torch.npu.graph(aclgraph, pool=self.graph_pool):
@@ -99,67 +99,77 @@ if not self.enable_enpu and self.runtime_mode == CUDAGraphMode.FULL and not is_d
 
 ## NPU 模式适配与 SQ/CQ 配额
 
-`vllm-ascend`（提交 `b776261e`）通过 `NPUPlatform` 承接[第 4 章](../04-vllm-cudagraph-modes/)的 `CUDAGraphMode` 体系[^vllm-ascend-acl][^vllm-ascend-graph]。它在编译期显式设置 `use_inductor=False` 关闭 Inductor，按模式转走 `npugraph_ex` 优化栈。
+`vllm-ascend`（提交 `b776261e`）通过 `NPUPlatform` 承接[第 4 章](../04-vllm-cudagraph-modes/)的 `CUDAGraphMode` 体系[^vllm-ascend-acl][^vllm-ascend-graph]。它在编译期显式设置 `use_inductor=False` 并关闭图切分开关，转由自定义编译后端调用 `npugraph_ex` 优化栈[^vllm-ascend-plat]。
 
-运行时默认走标准 `ACLGraph` 通道。追求更低延迟时，也可选轻量路径 `XliteGraph`，或启用 `SuperKernel` 把多段小算子超融合为单次下发：
+运行时默认走标准 `ACLGraph` 通道。追求更低延迟时也可选轻量路径 `XliteGraph`，或沿 `npugraph_ex` 叠加 `static_kernel` 与 `SuperKernel` 把多段小算子超融合为单次下发：
 
-| 上层 `CUDAGraphMode` | 编译阶段图配置     | 运行时静态图路径         | `npugraph_ex` 兼容性与特征           |
-| :------------------- | :----------------- | :----------------------- | :----------------------------------- |
-| `NONE`               | 不启用编译图       | Eager 逐个发射           | 支持全算子动态形状或调试基线         |
-| `PIECEWISE`          | `PIECEWISE`        | 分段 ACL Graph           | 支持 `npugraph_ex` FX 融合优化       |
-| `FULL`               | `NONE`（关闭编译） | `FULL` 整图重放          | 不兼容 `npugraph_ex`，仅整图静态捕获 |
-| `FULL_DECODE_ONLY`   | `NONE`（关闭编译） | 解码走整图重放           | 不触发分段编译，适合 PD 分离节省显存 |
-| `FULL_AND_PIECEWISE` | `PIECEWISE`        | 纯解码走整图，混合批分段 | 混合批走 `npugraph_ex`，纯解码走整图 |
+| 上层 `CUDAGraphMode` | 编译阶段与切图策略             | 运行时静态图路径       | `npugraph_ex` 兼容性与特征                               |
+| :------------------- | :----------------------------- | :--------------------- | :------------------------------------------------------- |
+| `NONE`               | `NONE`（关闭编译）             | Eager 逐个发射         | 禁用 `npugraph_ex`、`static_kernel` 与 `SuperKernel`     |
+| `PIECEWISE`          | `VLLM_COMPILE`（保留切分算子） | 分段 ACL Graph         | 按段走 `npugraph_ex` 编译融合并分段捕获重放              |
+| `FULL`               | `VLLM_COMPILE`（清空切分算子） | `FULL` 整图重放        | `npugraph_ex` 优化整图（`force_eager=True`）后再整图捕获 |
+| `FULL_DECODE_ONLY`   | `VLLM_COMPILE`（清空切分算子） | 仅 Decode 走整图重放   | `npugraph_ex` 优化整图，Prefill 与混合批回退 Eager       |
+| `FULL_AND_PIECEWISE` | `VLLM_COMPILE`（保留切分算子） | 纯解码整图，混合批分段 | 混合批按段走 `npugraph_ex`，均一批量 Decode 走整图       |
 
-在多卡与特型模型上，`NPUPlatform` 还会执行比 GPU 更细致的检查[^vllm-ascend-acl]。编解码模型启用 `FULL` 整图时会自动回退，上下文并行（CP）场景也存在限制。[第 6 章](../06-acl-graph-task-update-and-conditional-subgraph/)的 `update_graph_params()` 也仅向部分注意力后端开放参数原地更新，分级如下[^vllm-ascend-graph]：
+`NPUPlatform` 还会执行更细致的准入与降级检查[^vllm-ascend-plat]。编解码模型请求整图模式时会自动降级为 `PIECEWISE` 或 `NONE`。启用 XliteGraph 且开启 `full_mode` 时，混合模式也会退回 `NONE`。
 
-| 昇腾注意力后端                    | `AttentionCGSupport` 等级 | 参数更新与模式适配要点                |
-| :-------------------------------- | :------------------------ | :------------------------------------ |
-| `attention_v1`                    | `ALWAYS`                  | 通用标准注意力，支持全部静态图模式    |
-| `mla_v1` / `sfa_v1`               | `UNIFORM_BATCH`           | 仅均一批量走 `FULL`，非均一需分段执行 |
-| `mla_cp` / `sfa_cp`（上下文并行） | `UNIFORM_BATCH`           | 上下文并行切分后配合原地更新执行解码  |
+此外，开启序列并行或共享专家 DP 且 TP 大于 1 时，捕获档位只保留 `tp_size` 的整数倍。
 
-启用 **`npugraph_ex`** 编译套件时，还要盯住一条隐藏成本：自定义 Triton Ascend 算子往往会在参数区生成 **`kernel_side_table`** 动态外部地址表。编译器为避免跨进程重启地址失配，会主动跳过这类子图的磁盘缓存，导致每次冷启动重新编译；若触发过慢，可用 `force_eager` 把疑难算子摘回常规通道[^vllm-ascend-npug]。
+[第 6 章](../06-acl-graph-task-update-and-conditional-subgraph/)的 `update_graph_params()` 也仅向实现了原地参数更新钩子的注意力后端开放，分级如下[^vllm-ascend-graph]：
 
-选定模式之后，必须核算**物理 SQ/CQ 队列预算**。由于单卡硬件池硬限为 `RT_DEVICE_SQCQ_RES_MAX_NUM = 1024U`[^sqcq-6]，多档分桶的总通道消耗绝不能踩线：
+| 昇腾注意力后端                 | `AttentionCGSupport` 等级 | 参数更新与模式适配要点                       |
+| :----------------------------- | :------------------------ | :------------------------------------------- |
+| `attention_v1`                 | `ALWAYS`                  | 通用标准注意力，支持全部静态图模式与原地更新 |
+| `mla_v1` / `sfa_v1` / `dsa_v1` | `UNIFORM_BATCH`           | 仅均一批量走 `FULL`，非均一需分段执行        |
+| `mla_cp` / `sfa_cp` / `dsa_cp` | `UNIFORM_BATCH`           | 上下文并行下限均一批量，整图模式受限较多     |
+
+启用 `npugraph_ex` 优化栈时，`SuperKernel` 依赖 `static_kernel`，后者又依赖 `npugraph_ex`；Atlas 300I Duo 等不支持硬件会自动关闭整条优化链[^vllm-ascend-npug][^vllm-ascend-graph]。
+
+自定义 Triton Ascend 算子会生成进程内局部索引表 `kernel_side_table`，导致编译器跳过此类子图的磁盘缓存。如果重启重新编译耗时过高，可关闭 `static_kernel` 或切回 Eager 模式旁路[^vllm-ascend-npug]。
+
+选定模式之后，必须核算**物理 SQ/CQ 队列预算**。由于单卡硬件池硬限为 `RT_DEVICE_SQCQ_RES_MAX_NUM = 1024U`[^sqcq-6]，多档分桶的总通道消耗绝不能超限：
 
 $$
 N_{\text{SQ/CQ}} = |\text{aligned\_buckets}| \times N_{\text{streams}} \le 1024
 $$
 
-一旦盲目配上 1 到 256 的密集桶、且每图挂接 4 条逻辑流（计算、通信、卸载拷贝与辅助更新流），总消耗立刻突破 1024 上限。生产配置应当“前密后疏”。若开启 **`MTP`**（Multi-Token Prediction，多 token 预测）一次校验多个 Draft token，分桶容量还须向上对齐到 `num_spec_tokens + 1` 的整数倍。
+一旦配置 1 到 256 的密集桶且每图挂接 4 条逻辑流（计算、通信、卸载拷贝与参数更新流），总消耗立刻突破 1024 上限，分段模式下子图数还会随模型层数倍增。因此生产配置应当“前密后疏”。
+
+开启 **MTP（Multi-Token Prediction，多 token 预测）**或 DSpark 后，每次验证会一次推进多步。此时每个请求每步占用 `num_spec_tokens + 1` 个 token。上层会把原始分桶向上取整到该步长的整数倍，注意力后端也必须按对齐后的真实 token 档位建表[^vllm-acl-utils]。
 
 ![SQ/CQ 1024 物理队列配额上限与 507011 异步释放重用 UAF 时间线](./diagrams/06-sqcq-budget-and-uaf-timeline.drawio '图 4：密集 vs 稀疏分桶物理 SQ/CQ 消耗对比（上）与弱引用过早释放触发 507011 UAF 崩溃时序（下）')
 
-## 三大高频故障与二分排障
+## 队列超限与异步内存故障根因
 
-生产打开 ACL Graph 后遇到异常，记住先看三类经典症状（图 4 下半区与图 5）[^err-codes][^cap-6]：
+生产打开 ACL Graph 后遇到异常，重点核对三类底层根因（图 4 下半区与图 5）[^err-codes][^cap-6]：
 
-### 错误码 207008 资源耗尽
+### 错误码 207008 队列资源超限
 
-冷启动预捕获各档分桶时进程突然退出，常见报错为 `ACL_ERROR_RT_NO_STREAM_RESOURCE`。它对应错误码 **207008**（日志 `EE1023`），提示 `driver error:no stream resource`[^err-codes]。这是因为 `CaptureModel::BuildSqCq` 绑定物理通道时突破了 1024 组上限。由于分配出的物理通道要等 `aclmdlRIDestroy` 才归还，排障只需按预算公式削减细碎分桶或合并冗余副流[^sqcq-6][^cap-6]。
+冷启动捕获或首次重放各档分桶时进程退出，常见报错为 `ACL_ERROR_RT_NO_STREAM_RESOURCE`（错误码 **207008**）。日志常伴随 `EE1023` 与 `driver error:no stream resource` 提示[^err-codes][^cap-6]。
 
-### 错误码 507011 设备内存异常
+根因在于 `CaptureModel::BuildSqCq` 校验或驱动分配物理通道时突破了单卡 1024 组上限，且已占用的物理通道要等到 `aclmdlRIDestroy` 才释放[^sqcq-6][^cap-6]。`ACLGraphWrapper` 捕获到该错误时会提示按预算公式缩减分桶、切至 `FULL_DECODE_ONLY` 或升级 HDK[^vllm-acl-src]。
 
-单请求跑得通，一进高并发抢占或回收内存就异常报错中断，设备流抛出 `ACL_ERROR_RT_MODEL_EXECUTE`（错误码 **507011**）[^err-codes]。这类问题多半源于异步 **`UAF`**（释放后重用，内存归还后被覆写却仍被旧图引用）。常见受害地址包括 `sinks` 汇总缓冲、局部 `Workspace` 与弱引用输出。
+### 错误码 507011 异步释放后重用
 
-排查时先设 `ASCEND_LAUNCH_BLOCKING=1` 同步定位报错算子。随后检查图内张量是否已用长生命周期缓冲保活，避免 `weak_ref_outputs` 误伤仍在下游引用的输出。
+单请求跑得通而高并发抢占时异常中断，设备流抛出 `ACL_ERROR_RT_MODEL_EXECUTE`（错误码 **507011**）[^err-codes]。根因是异步 **UAF（Use-After-Free，释放后重用）**：算子在捕获期绑定了 `sinks` 汇总缓冲、局部 `Workspace` 或输出张量地址。随后弱引用回收或作用域结束把显存归还分配器，重放时却继续读取旧地址[^vllm-acl-src][^sparse-mla]。
 
-### 异步读写冲突与性能回退
+由于设备错误默认异步上报，异常往往延迟到后续无关的流同步点才暴露。具体的同步定位开关、指针漂移日志与完整报错码对照，见[04 昇腾性能剖析与异步错误码清单](../../ops/04-ascend-profiling-and-error-codes/)。
 
-有时进程未崩溃，却偶尔输出异常 token，或吞吐掉回 Eager 水平。前一种常见于主机连发太快：第 $t$ 步影子流还没读完静态输入，第 $t+1$ 步就覆盖了输入缓冲；后一种往往是隐含动态分支触发静默回退，或 `ExternalEvent` 漏了 `reset` 造成死等。
+### 异步写入冲突与静态回退
 
-这时设 `VLLM_ASCEND_ENABLE_ACLGRAPH=0` 做二分隔离（图 5）。关掉后仍报错说明故障在权重或算子；立刻恢复则用 `msprof`（昇腾性能剖析工具）查看 `ACL` 轨，密集发射柱说明已回退，空白则指向事件堵塞。
+有时进程未崩溃，却偶发输出异常 token 或吞吐退回 Eager 水平。前者多因第 $t+1$ 步主机拷贝或 `update_attn_params` 抢在第 $t$ 步影子流读完前覆写了静态输入或元数据缓冲[^vllm-acl-src]。后者通常源于隐含动态分支触发静默回退，或 `ExternalEvent` 漏了 `reset` 造成流互等。
+
+定位时可按图 5 的二分逻辑逐层剥离模型算子、队列配额、内存生命周期与事件同步。实际排障命令、`TorchNPUProfilerWrapper` 采集步骤与 `device_print` 用法，见[04 昇腾性能剖析与异步错误码清单](../../ops/04-ascend-profiling-and-error-codes/)。
 
 ```mermaid caption="图 5：ACL Graph 线上故障（207008、507011 与性能回退）二分定位决策路径"
 flowchart TD
-    S["ACL Graph 异常 / 507011 / 低吞吐"] --> B{"设 VLLM_ASCEND_ENABLE_ACLGRAPH=0<br/>切回 Eager 是否恢复?"}
+    S["ACL Graph 异常 / 507011 / 低吞吐"] --> B{"设 --enforce-eager 或 NONE<br/>切回 Eager 是否恢复?"}
     B -->|"仍然报错"| M["权重、量化或单算子故障<br/>开 ASCEND_LAUNCH_BLOCKING=1"]
     B -->|"关闭后恢复"| C{"冷启动预热直接报 207008?"}
     C -->|"是"| R1["核算 桶数 * 流数 <= 1024<br/>精简桶位与合并冗余副流"]
     C -->|"否"| D{"507011 或偶发乱码?"}
     D -->|"是"| R2["查 Workspace / sinks UAF<br/>与静态输入缓冲异步覆写"]
-    D -->|"性能回退"| P["msprof 查 Host 发射柱与气泡<br/>核对分桶命中与 ExternalEvent"]
+    D -->|"性能回退"| P["采集 Trace 查发射柱与气泡<br/>核对分桶命中与 ExternalEvent"]
 ```
 
 ## 配额核算与内存越界仿真
@@ -210,19 +220,27 @@ print(f"[UAF Bug] {trk.check_replay([sinks_ptr, work_ptr])}")
 [UAF Bug] 507011 ACL_ERROR_RT_MODEL_EXECUTE (UAF on ['0x12004000'])
 ```
 
-至此，本系列贯通了异步队列、`torch.compile`、CUDA Graph、影子流与 `vllm-ascend` 全栈排障。想了解上层调度与 Profiling 实战，可读[《vLLM 推理引擎》](../../vllm/)、[《vLLM-Ascend 昇腾插件与硬件扩展》](../../vllm-ascend/)与[性能观测与线上故障定位](../../ops/03-profiling-and-gpu-debugging/)。
+至此，本系列贯通了异步队列、`torch.compile`、CUDA Graph、影子流与 `vllm-ascend` 执行图适配。想继续了解引擎调度、插件底座与双端算子落地，可读[《vLLM 引擎核心架构》](../../vllm/)、[《vLLM-Ascend 插件底座》](../../vllm-ascend/)与[《双端核心实现：注意力、MoE 与模型落地》](../../implementations/)。
+
+具体性能观测与线上排障命令手册，见[03 GPU 性能观测与线上故障定位](../../ops/03-profiling-and-gpu-debugging/)和[04 昇腾性能剖析与异步错误码清单](../../ops/04-ascend-profiling-and-error-codes/)。
 
 [^vllm-ascend-acl]: 参阅 `vllm-ascend`（提交 `b776261e`）设计文档 `docs/source/developer_guide/Design_Documents/ACL_Graph.md`。
 
-[^vllm-ascend-npug]: 参阅 `vllm-ascend`（提交 `b776261e`）设计文档 `docs/source/developer_guide/Design_Documents/npugraph_ex.md`，详述 `force_eager` 与 Triton 磁盘缓存约束。
+[^vllm-ascend-plat]: 参阅 `vllm-ascend`（提交 `b776261e`）源码 `vllm_ascend/platform.py` 第 1377–1594 行对模式降级、TP 档位过滤与 `splitting_ops` 的配置逻辑。
 
-[^vllm-ascend-graph]: 参阅 `vllm-ascend`（提交 `b776261e`）用户指南 `docs/source/user_guide/feature_guide/graph_mode.md`，说明 `cudagraph_mode` 与 `SuperKernel` 配置。
+[^vllm-ascend-npug]: 参阅 `vllm-ascend`（提交 `b776261e`）设计文档 `docs/source/developer_guide/Design_Documents/npugraph_ex.md`、源码 `vllm_ascend/compilation/compiler_interface.py` 第 139–268 及 370–380 行（`force_eager` 与 `kernel_side_table` 缓存跳过逻辑）与 `vllm_ascend/ascend_config.py` 第 130–177 行。
 
-[^vllm-acl-src]: 参阅 `vllm-ascend`（提交 `b776261e`）源码 `vllm_ascend/compilation/acl_graph.py` 第 60–400 行对 `ACLGraphWrapper`、`ACLGraphEntry` 与工作区弱引用的实现。
+[^vllm-ascend-graph]: 参阅 `vllm-ascend`（提交 `b776261e`）用户指南 `docs/source/user_guide/feature_guide/graph_mode.md`，说明 `cudagraph_mode`、`AttentionCGSupport` 分级与 `SuperKernel` 依赖关系。
+
+[^vllm-acl-src]: 参阅 `vllm-ascend`（提交 `b776261e`）源码 `vllm_ascend/compilation/acl_graph.py` 第 39–400 行对 `ACLGraphWrapper`、207008 捕获引导、重放同步与工作区弱引用的实现。
 
 [^vllm-brk-src]: 参阅 `vllm-ascend`（提交 `b776261e`）源码 `vllm_ascend/compilation/breakable_aclgraph.py` 第 38–91 行 `BreakableACLGraphWrapper`。
 
-[^err-codes]: 参阅 `cann/runtime`（提交 `1954820a`）头文件 `include/external/acl/error_codes/rt_error_codes.h` 第 76、102 行及 `errcode_manage.cc` 错误码映射。
+[^vllm-acl-utils]: 参阅 `vllm-ascend`（提交 `b776261e`）源码 `vllm_ascend/worker/v2/aclgraph_utils.py` 第 54–66 行对投机解码下分桶向 `decode_query_len` 对齐的说明。
+
+[^sparse-mla]: 参阅 `vllm-ascend`（提交 `b776261e`）源码 `vllm_ascend/attention/sparse_flash_mla.py` 第 63–78 行对 507011 异步 UAF 成因的说明。
+
+[^err-codes]: 参阅 `cann/runtime`（提交 `1954820a`）头文件 `include/external/acl/error_codes/rt_error_codes.h` 第 76、102 行及 `src/runtime/core/src/common/errcode_manage.cc` 第 94–104 行错误码映射。
 
 [^sqcq-6]: 参阅 `cann/runtime`（提交 `1954820a`）源码 `src/runtime/core/src/device/device_sq_cq_pool.hpp` 第 23 行常量 `RT_DEVICE_SQCQ_RES_MAX_NUM = 1024U`。
 

@@ -7,23 +7,23 @@ draft: false
 tags: [ACL Graph, Shadow Stream, CANN Runtime, Capture, Replay, Fork-Join, Notify]
 ---
 
-[第 3 章](../03-cuda-graph-fundamentals/)确立了 CUDA Graph 的静态图硬边界，[第 4 章](../04-vllm-cudagraph-modes/)拆解了 vLLM 的 `CUDAGraphMode` 上层模式编排。在华为昇腾 NPU 上，`vllm-ascend` 通过 `NPUPlatform` 沿用同一套上层模式编排，但在底层把执行载体切换为 `torch_npu.npu.NPUGraph`。虽然 Python 接口与 CUDA 几乎一致，昇腾底层却面临三道独特的硬件约束[^cann-acl-api]：
+在华为昇腾 NPU 上，`vllm-ascend` 通过 `NPUPlatform` 沿用[第 4 章](../04-vllm-cudagraph-modes/)的 `CUDAGraphMode` 上层编排。底层执行载体则切换为 `torch_npu.npu.NPUGraph`。尽管 Python 接口形态与 CUDA 相近，昇腾芯片与运行时存在三项硬件约束，使静态图不能直接沿用 CUDA 的流捕获实现[^cann-acl-api]：
 
 - **TS 固件调度**：任务调度器需要专属模型队列来连续拉取整图描述符。
 - **易变参数暂存**：`aclnn` 算子的运行参数结构 `comm.args` 默认落在易被图外覆盖的暂存区。
-- **稀缺物理通道**：单卡物理 SQ/CQ 池上限只有 1024 组，不能在建图瞬间盲目占满。
+- **稀缺物理通道**：单卡物理 SQ/CQ 池上限只有 1024 组，建图阶段不能提前占满。
 
-为了跨过这三道门槛，CANN Runtime 引入了 **Shadow Model Stream（影子模型流）** 双流架构。它的核心接口代表是 `aclmdlRI`（模型运行实例）。
+为满足上述三项约束，CANN Runtime 引入了 **Shadow Model Stream（影子模型流）** 双流架构，对外核心句柄为 `aclmdlRI`（模型运行实例）。
 
 ## 为什么 ACL Graph 也聚焦 Decode
 
 和 GPU 一样，昇腾生产推理也将静态图限制在 Decode 阶段。以 40 层 **DeepSeek-V4.1-Flash** 为例，每层含约 28 个算子，再加上第 1、14 层的异步 Engram 注入，单步共需提交超过 1120 次算子[^v41-cap]。
 
-小批量解码时单算子只跑几微秒，主机下发算子时间远大于设备计算时间。Prefill 阶段长序列计算饱和且长度剧变，保持 Eager 更省 Padding 与图捕获开销。请求进入 Decode 后，框架再按 `CUDAGraphMode` 切入 ACL Graph[^cann-acl-api]。
+小批量解码时单算子只跑几微秒，主机下发算子时间远大于设备计算时间。Prefill 阶段长序列计算饱和且输入长度变化频繁，保持 Eager 更省 Padding 与图捕获开销。请求进入 Decode 后，框架再按 `CUDAGraphMode` 切入 ACL Graph[^cann-acl-api]。
 
 ## Capture 录制的六个步骤与参数备份
 
-ACL Graph 将静态图生命周期拆成隔离的两个阶段。**Capture（图捕获）** 先搭建仅驻留主机内存的 **`LogicSQ`（逻辑提交队列）**；**Replay（图重放）** 再绑定硬件物理通道并激发计算，架构如图 1 所示[^model-ri-impl][^cap-session]。
+ACL Graph 将静态图生命周期拆成两个隔离阶段。**Capture（图捕获）** 先搭建仅驻留主机内存的 **`LogicSQ`（逻辑提交队列）**；**Replay（图重放）** 再绑定硬件物理通道并触发计算，架构如图 1 所示[^model-ri-impl][^cap-session]。
 
 ![ACL Graph Capture 与 Replay 双阶段架构与硬件防读写冲突隔离](./diagrams/04-aclgraph-capture-replay-arch.drawio '图 1：Capture 阶段构造影子流 LogicSQ 与 D2D 参数备份及 Replay 阶段延迟绑定物理 SQ/CQ 流程')
 
@@ -34,23 +34,23 @@ ACL Graph 将静态图生命周期拆成隔离的两个阶段。**Capture（图�
 | 动作 1   | 劫持用户流原任务参数体     | `CaptureSession::StreamBeginCapture`                   |
 | 动作 2   | 申请持久缓冲并做设备内备份 | `CaptureModel::CopyTaskArgsDeviceBuffer`[^args-backup] |
 | 动作 3   | 内存态生成逻辑任务描述符   | 构造 `LogicSQ` 链表条目                                |
-| 动作 4   | 闭合校验流依赖与 DAG 合法  | `CheckCaptureModelValidity`（十六进制码 `0x0703001F`） |
-| 动作 5   | 严守调用序列与跨流先后关系 | 按原始顺序追加进逻辑流任务表                           |
-| 动作 6   | 捕获期不实际下发硬件执行   | `IsSoftwareSqEnable` 只记录不真正下发硬件              |
+| 动作 4   | 校验流闭合与 DAG 合法性    | `CheckCaptureModelValidity`（十六进制码 `0x0703001F`） |
+| 动作 5   | 按调用顺序保持跨流依赖     | 按原始顺序追加进逻辑流任务表                           |
+| 动作 6   | 只记录任务，不下发硬件     | `IsSoftwareSqEnable` 只记录而不下发硬件                |
 
-动作 2 是静态图正确重放的关键前提。昇腾主机发算子时，会把输入地址、张量维度等元数据放进 **`comm.args`** 参数结构体。这类结构体默认落在主机与设备共用的临时缓冲区里，下一轮算子一旦复写这块内存，静态图就会读到错位维度。
+动作 2 是静态图正确重放的关键前提。主机下发算子时，会把输入地址、张量维度等元数据放进 **`comm.args`** 参数结构体。这类结构体默认落在主机与设备共用的临时缓冲区里，下一轮算子一旦覆写这块内存，静态图就会读到错误的维度参数。
 
-因此，`CaptureModel::CopyTaskArgsDeviceBuffer` 会申请持久化设备显存[^args-backup]。随后发出一笔 **D2D（Device-to-Device，设备显存内部高速拷贝）**，把每份参数快照锁进影子流专属副本区，完全与图外内存隔离。
+因此，`CaptureModel::CopyTaskArgsDeviceBuffer` 会申请持久化设备显存[^args-backup]。随后发出一笔 **D2D（Device-to-Device，设备显存内部高速拷贝）**，把每份参数快照拷入影子流专属副本区，与图外内存隔离。
 
-到了 **Replay 阶段**，流程简化为两步[^cap-model]。初次调用 `aclmdlRIExecuteAsync` 时，`PreModelExecute` 触发 `BuildSqCq` 延迟申请物理队列并分配硬同步信号 **`Notify`（芯片内部硬件同步信号）**。此后日常重放只需向用户流写入一条触发指令，调度器就会顺着影子队列连续跑完上千算子。
+进入 **Replay 阶段**，重放流程分为两步[^cap-model]。初次调用 `aclmdlRIExecuteAsync` 时，`PreModelExecute` 触发 `BuildSqCq` 延迟申请物理队列，并分配硬同步信号 **`Notify`（芯片内部硬件同步信号）**。后续重放只需向用户流写入一条触发指令，调度器就会顺着影子队列连续执行整条任务链。
 
 ## Shadow Stream 与图结束同步
 
-逻辑上，“影子流”是专门承载静态图内部任务链的隔离通道，使主用户流中图外与图内算子互不干扰（图 1 已标出重定向与 D2D 参数备份流程）。
+影子流是承载静态图内部任务链的隔离通道，使主用户流中图外与图内算子互不干扰，重定向与 D2D 参数备份路径见图 1。
 
-单流重放的关键在于收尾同步。调用 `aclmdlRICaptureEnd` 结束捕获时，Runtime 会在影子流末端追加 EndGraph 通知，对应硬件任务 `TS_TASK_TYPE_NOTIFY_RECORD`。随后冻结图句柄 `modelRI`[^cap-model]。
+单流重放依赖末端的硬件通知完成同步。调用 `aclmdlRICaptureEnd` 结束捕获时，Runtime 会在影子流末端追加 EndGraph 通知（对应硬件任务 `TS_TASK_TYPE_NOTIFY_RECORD`）。随后冻结图句柄 `modelRI`[^cap-model]。
 
-正式推理重放时，用户流 `Stream 1` 会在 `task 3` 之后紧贴写入 `model exe` 与 `notify wait` 两条轻指令，时序见图 2。前者触发影子流开始执行，后者让硬件在芯片内挂起用户流，直到影子流算完发回 `Notify` 才继续后面的 `task n`。全过程都在设备内部完成，无需 CPU 介入。
+正式推理重放时，用户流 `Stream 1` 会在 `task 3` 之后紧贴写入 `model exe` 与 `notify wait` 两条指令，时序如图 2 所示。前者触发影子流开始执行，后者让硬件在芯片内挂起用户流，直到影子流算完发回 `Notify` 再继续执行 `task n`。全过程都在设备内部完成，无需 CPU 介入。
 
 ```mermaid caption="图 2：Replay 阶段用户流下发 model exe 与 notify wait 触发影子流硬件握手时序"
 sequenceDiagram
@@ -66,7 +66,7 @@ sequenceDiagram
 
 ## 多流汇合校验与捕获模式
 
-实际推理常要开启副流做通信或 Engram 异步 Prefetch，与主流构成并行的 **Fork-Join** 拓扑。在 CANN Runtime 中，多流捕获必须通过原生 **Event Record / Wait** 形成完整的 Fork-Join 闭合拓扑，标准写法与官方例程一致[^model-ri-doc]：
+实际推理常把通信或 `Engram` 异步 Prefetch 放到副流，与主流构成 **Fork-Join** 拓扑（如[DeepSeek-V4.1 整网与 DBO 调度](../../implementations/11-deepseek-v41-pipeline-and-dbo/)中的 `ExternalEvent` 流水）。在 CANN Runtime 中，多流捕获必须使用原生 **Event Record / Wait** 构成闭合的 Fork-Join 拓扑，标准写法见官方例程[^model-ri-doc]：
 
 ```cpp
 // 1. 从 stream1 开启全局捕获
@@ -88,7 +88,7 @@ CHECK_ERROR(aclrtStreamWaitEvent(stream1, event2));
 CHECK_ERROR(aclmdlRICaptureEnd(stream1, &modelRI));
 ```
 
-到了 `aclmdlRICaptureEnd`，`CaptureSession::CheckCaptureModelValidity` 会强制核对两条约束[^cap-session]。只要有任何旁路流没通过反向事件汇回原点流 `origCaptureStream`，或者误用了图间通信用的 `RT_EVENT_EXTERNAL`，系统就会立刻拒绝生成静态图。此时报错 **`RT_ERROR_STREAM_UNJOINED`**，对应十六进制错误码 `0x0703001F` 与日志标记 EE1017。
+到了 `aclmdlRICaptureEnd`，`CaptureSession::CheckCaptureModelValidity` 会核对两条约束[^cap-session]。只要有旁路流没通过反向事件汇回原点流 `origCaptureStream`，或者误用了跨图同步的 `RT_EVENT_EXTERNAL`，系统就会拒绝生成静态图。此时返回 **`RT_ERROR_STREAM_UNJOINED`**（十六进制错误码 `0x0703001F`，日志标记 EE1017）。
 
 为了配合多线程调度（如后台监控线程），`aclmdlRICaptureBegin` 提供三种与 CUDA 语义一致的安全模式。捕获期间还可用 `aclmdlRICaptureThreadExchangeMode` 动态切换：
 
@@ -98,7 +98,7 @@ CHECK_ERROR(aclmdlRICaptureEnd(stream1, &modelRI));
 | `ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL` | 仅拦截发起捕获线程，其余流正常   | 多线程调度与指标统计并行 |
 | `ACL_MODEL_RI_CAPTURE_MODE_RELAXED`      | 放开隐式截断，调用方自行保证隔离 | 底层沙箱与定制内存池集成 |
 
-将对外 C 接口、捕获会话管理器与硬件资源池串起来，`cann/runtime`（提交 `1954820a`）的核心类协作用图 3 总结如下：
+对外 C 接口、捕获会话管理器与硬件资源池在 `cann/runtime`（提交 `1954820a`）中的类协作关系如图 3 所示：
 
 ```mermaid caption="图 3：cann/runtime@1954820a 静态图对外接口、会话校验与物理队列池核心类关系"
 classDiagram
@@ -212,7 +212,7 @@ print(f"[Replay #1] {sess.execute_async('stream_1')}")
 print(f"[Replay #2] {sess.execute_async('stream_1')}")
 ```
 
-输出印证了两项机制：图外把 `host_dims[0]` 改为 999 后，图内备份副本仍安全停在 `(8, 128)`。`BuildSqCq` 也只在初次重放时按需分配出 2 条物理流，后续调用直接触发重放：
+输出印证了两项机制：图外把 `host_dims[0]` 改为 999 后，图内备份副本仍保持为 `(8, 128)`。`BuildSqCq` 也只在初次重放时按需分配出 2 条物理流，后续调用直接触发重放：
 
 ```text
 [Captured LogicSQ] count=3, args_backup_of_task0=(8, 128), tail=TS_TASK_TYPE_NOTIFY_RECORD(EndGraph)
@@ -220,7 +220,7 @@ print(f"[Replay #2] {sess.execute_async('stream_1')}")
 [Replay #2] ['stream_1<-model_exe(trigger shadow_model_s0)', 'stream_1<-notify_wait(EndGraph)']
 ```
 
-至此我们掌握了静态图的捕获与基础重放机制。但长序列 KV 增长会改变 Attention 的 Host Tiling 切分参数，投机解码又需要循环跳出控制流。[第 6 章：ACL Graph 动态更新：参数槽位与条件子图](../06-acl-graph-task-update-and-conditional-subgraph/)将说明如何在静态骨架内部“原地更新参数槽位”并下沉条件跳转。
+静态捕获与重放解决了发射瓶颈，但长序列 KV 增长会改变 Attention 的 Host Tiling 参数，投机解码也需要设备侧循环跳出控制流。[第 6 章：ACL Graph 动态更新：参数槽位与条件子图](../06-acl-graph-task-update-and-conditional-subgraph/)将说明如何在静态骨架内原地更新参数槽位并下沉条件跳转。
 
 [^cann-acl-api]: 参阅 `cann/runtime`（提交 `1954820a`）文档 `docs/zh/api_ref/15_model_running_instance_management.md`，完整说明 `aclmdlRICaptureBegin`、`aclmdlRICaptureEnd` 与 `aclmdlRIExecuteAsync` 约束。
 

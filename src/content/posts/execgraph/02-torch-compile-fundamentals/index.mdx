@@ -1,6 +1,6 @@
 ---
 title: '02 PyTorch 编译栈：分段融合与发射上限'
-description: '小算子在 Eager 下既吃主机发射开销又反复读写显存。本文解释 FX 与 Core ATen IR 概念、TorchDynamo 图捕获、Custom Op 避免图中断及双端后端分叉。'
+description: '小算子在 Eager 模式下既增加主机发射开销，又反复读写显存。本篇拆解 FX 与 Core ATen IR、TorchDynamo 图捕获、Custom Op 避免图中断及 GPU/NPU 后端分叉。'
 series: { id: execgraph, order: 3 }
 pubDate: 2026-10-17
 draft: false
@@ -11,25 +11,23 @@ import Figure from 'astro-wisp/components/Figure.astro';
 import vllmBlogGraphBreak from './images/vllm-blog-graph-break.png';
 import vllmBlogPiecewiseSplit from './images/vllm-blog-piecewise-split.png';
 
-在[第 1 章](../01-heterogeneous-streams-and-events/)里，我们看到异步队列只能掩盖 CPU 发射等待，却无法减少算子数量。但仅靠打开 `torch.compile` 将模型编译为计算图，仍无法直接取代设备静态图。
+[第 1 章](../01-heterogeneous-streams-and-events/)中的异步队列可以隐藏 CPU 发射等待，却无法减少算子总数。在 PyTorch **Eager（逐算子即时执行模式）** 下，每个算子都要付一次主机发射耗时 $T_{\text{launch}}$。同时碎片算子每算一步都要把中间结果写回 **HBM（High Bandwidth Memory，高带宽显存）** 再重读。
 
-实际推理工程远没有这么简单。在 PyTorch **Eager（逐算子即时执行模式）** 下，系统同时要交两笔税。一是每个算子都要付一次主机发射耗时 $T_{\text{launch}}$；二是碎片算子每算完一步都要把中间结果写回 **HBM（High Bandwidth Memory，高带宽显存）**，下个算子再重读。
+以大模型前馈网络常见的 SwiGLU（$\text{SiLU}(a) \odot b$）为例，设输入批量 $B = 8$、半隐维 $D = 5120$、BF16 单片张量占 $80\,\text{KB}$。Eager 下先算 `silu` 读 $a$ 写中间值，再算 `mul` 读中间值与 $b$ 写输出，来回需要 5 趟 HBM 搬运（共 $400\,\text{KB}$）。
 
-以大模型前馈网络常见的 SwiGLU（$\text{SiLU}(a) \odot b$）为例，设输入批量 $B = 8$、半隐维 $D = 5120$、BF16 单片张量占 $80\,\text{KB}$。Eager 下先算 `silu` 读 $a$ 写中间值，再算 `mul` 读中间值与 $b$ 写输出，来回跑了 5 趟 HBM（共 $400\,\text{KB}$）。
-
-`torch.compile` 真正擅长的是把 `silu` 和 `mul` 融合进同一个计算 Kernel 里，把 5 趟搬运压成 3 趟（$240\,\text{KB}$）。但它并不能把整网一次打包下发，生产上仍需在外层套用设备静态图。
+`torch.compile` 能把 `silu` 与 `mul` 融进同一个 Kernel，将 5 趟 HBM 搬运减至 3 趟（$240\,\text{KB}$），并合并部分发射指令。但由于动态注意力算子无法静态展开成纯张量循环，整网只能按注意力切段编译，外层仍需设备静态图消除残余发射开销。
 
 ## Dynamo 如何把字节码转为计算图
 
-想把日常写的 Python 模型代码变成可优化的计算图，第一步必须解决：Python 是动态解释语言，编译器怎么把张量算子提取出来？
+Python 是动态解释语言，编译器要把张量算子从模型代码里提取出来，首先要解决字节码拦截问题。
 
 ### PEP 523 与 Graph Break
 
-PyTorch 2 在 ASPLOS 2024 论文[^pytorch2-paper]中系统阐述了 `torch.compile`。依托 **TorchDynamo** 与 **TorchInductor**，该方案在 180 多个模型上相对 Eager 取得推理 2.27 倍、训练 1.41 倍的几何平均加速。
+PyTorch 2 在 ASPLOS 2024 论文[^pytorch2-paper]中系统阐述了 `torch.compile`。通过 **TorchDynamo** 与 **TorchInductor**，该方案在 180 多个模型上相对 Eager 取得推理 2.27 倍、训练 1.41 倍的几何平均加速。
 
-理解编译前端只要先认清三个角色：**`PEP 523`** 是 CPython 暴露的底层钩子，允许在 Python 函数运行前拦截并替换字节码。**`FX` 图（`torch.fx.GraphModule`）** 是 PyTorch 的 Python 级显式计算图。它由输入、算子与输出节点构成，方便程序遍历切分。
+编译前端通过两个基础机制提取计算图。**`PEP 523`** 是 CPython 暴露的底层钩子，允许在 Python 函数运行前拦截并替换字节码。**`FX` 图（`torch.fx.GraphModule`）** 是 PyTorch 的 Python 级显式计算图，由输入、算子与输出节点构成，方便程序遍历切分。
 
-工作流程如图 1 所示：TorchDynamo 借 PEP 523 拦住函数字节码，遇到张量运算不立即求值，而是逐行记成 FX 图[^vllm-compile-doc]。一旦遇到 `print(x.item())`、`torch.save` 或未知 C 扩展，就会触发 **`Graph Break`（计算图中断）**（图 2）。此时编译器把前段 `g(x)` 与后段 `h(x)` 拆开编译，中间退回 Python 跑完断点[^vllm-tc-blog]。
+工作流程如图 1 所示：TorchDynamo 用 `PEP 523` 拦截函数字节码，遇到张量运算不立即求值，而是逐行记成 FX 图[^vllm-compile-doc]。一旦遇到 `print(x.item())`、`torch.save` 或未知 C 扩展，就会触发 **`Graph Break`（计算图中断）**（图 2）。此时编译器把前段 `g(x)` 与后段 `h(x)` 拆开编译，中间退回 Python 执行断点[^vllm-tc-blog]。
 
 ```mermaid caption="图 1：TorchDynamo 字节码捕获、Dynamo Guard 校验与 Graph Break 切分路径"
 flowchart TD
@@ -50,9 +48,9 @@ flowchart TD
 
 ### 动态批大小：SymInt 与 Guard 陷阱
 
-推理服务的批大小每步都在跳变，上一毫秒 4 个解码 token，下一毫秒涌入 512 个 Prefill token。若编译时把维度写死为常量，每遇到新长度就得重新编译数秒，在线服务会出现严重卡顿。
+推理服务的批大小每步都在跳变，上一毫秒 4 个解码 token，下一毫秒变为 512 个 Prefill token。若编译时把维度写死为常量，每遇到新长度就得重新编译数秒，导致在线服务卡顿。
 
-为此，PyTorch 用 **Symbolic Shapes（`SymInt`，符号整数）** 代表动态维度，并用 **`Dynamo Guard`**（运行时守卫条件）核对请求尺寸是否仍匹配产物。图 3 与图 4 展示了 vLLM 捕获计算图的流程，以及用诊断工具 **`tlparse`** 抓出的异常现场[^vllm-debug-doc]。
+为此，PyTorch 用 **Symbolic Shapes（`SymInt`，符号整数）** 代表动态维度，并用 **`Dynamo Guard`**（运行时守卫条件）核对请求尺寸是否匹配缓存产物。vLLM 的图捕获与缓存流程如图 3 所示，用诊断工具 **`tlparse`** 定位的 Guard 异常堆栈见图 4[^vllm-debug-doc]。
 
 | 符号机制                     | 运行时行为与约束                 | 在线风险与规避手段                      |
 | :--------------------------- | :------------------------------- | :-------------------------------------- |
@@ -64,17 +62,19 @@ flowchart TD
 
 ![tlparse 中因模余条件分支泄漏出的动态 Guard 堆栈](./images/vllm-dynamic-shapes-tlparse.png '图 4：调试工具 tlparse 暴露出的由 % 128 对齐分支注入的符号 Guard 堆栈，这类隐蔽守卫常导致动态批大小反复重新编译（来源 vLLM 官方文档，Apache-2.0）')
 
-图 4 揭示了一个隐蔽踩坑：代码里只要写了 `if num_tokens % 128 == 0:`，Dynamo 就会自动注入一条取模约束。一旦出现第 129 个 token，缓存立刻失效并重新编译。默认的 **0/1 步长特化** 还会把 `bs = 1` 单独特化，请求在单条与多条间波动时就会反复重新编译。
+图 4 展示了一个常见陷阱：只要代码里出现 `if num_tokens % 128 == 0:`，Dynamo 就会自动注入取模约束。一旦出现第 129 个 token，缓存就会失效并重新编译。默认的 **0/1 步长特化** 还会把 `bs = 1` 单独特化，请求在单条与多条间波动时便会反复重新编译。
 
-正因如此，vLLM 封装了 **`TorchCompileWithNoGuardsWrapper`** 在顶层做无 Guard 整图追踪。它开启全局符号尺寸并跳过 `bs = 1` 步长特化，整个模型只编译 1 份通用 FX 图，把变长分发留给后端处理。
+为此，vLLM 在顶层封装了 **`TorchCompileWithNoGuardsWrapper`** 做无 Guard 整图追踪。它跳过常规 Guard 校验与 `bs = 1` 步长特化，整个模型只编译 1 份通用 FX 图，把变长分发留给后端处理。
 
 ## AOTAutograd 与算子融合流水线
 
-拿到 FX 图之后，编译器还要经 **AOTAutograd** 把 FX 计算图降级为面向后端的 **IR（Intermediate Representation，中间表示）**。它先用只记形状不占显存的 **FakeTensor** 跑一遍维度推导，确认张量严丝合缝。
+拿到 FX 图之后，编译器通过 **AOTAutograd** 把 FX 计算图降级为面向后端的 **IR（Intermediate Representation，中间表示）**。它先用只记形状不占显存的 **FakeTensor** 跑一遍维度推导，确认各节点张量形状匹配。
 
 接着执行 **Functionalization（函数化）**：把类似 `x.add_(y)` 的原地修改重写成无副作用的 **Core ATen IR** 节点[^vllm-compile-doc]。**ATen** 是 PyTorch 底层数千个 C++ 算子的集合，Core ATen IR 把它们归约为两百多个核心基础原语，方便各类硬件后端对齐适配。
 
-完成降级的 Core ATen IR 在 NVIDIA GPU 与华为昇腾 NPU 上走向两条路线，分叉如图 5 所示[^ascend-compile-doc]。GPU 侧的 **`TorchInductor`** 用 **`Triton`**（Python 风格算子编程语言）直接生成融合代码。昇腾则关闭 Inductor，改用 **`npugraph_ex`**（昇腾编译期 FX 图优化层）做 **`Pass`**（图上模式匹配与替换）并替换为 CANN 单算子库 **`aclnn`** 或融合算子库 **`NNAL`**[^ascend-pass]。
+完成降级的 Core ATen IR 在 NVIDIA GPU 与华为昇腾 NPU 上走向两条路线，分叉如图 5 所示[^ascend-compile-doc]。GPU 侧的 **`TorchInductor`** 用 **`Triton`**（Python 风格算子编程语言）直接生成融合代码。
+
+昇腾侧则关闭 Inductor，默认由 **`npugraph_ex`**（昇腾编译期 FX 图优化层）或 **`GraphFusionPassManager`** 执行图模式替换 **Pass**。这些 Pass 把匹配的算子组合替换为 CANN 单算子 `aclnn` 或 `NNAL` 融合算子[^ascend-pass]。
 
 ![PyTorch 前端降级链及 GPU Inductor 与昇腾 AscendCompiler 后端分叉架构](./diagrams/02-compile-ir-and-backends.drawio '图 5：PyTorch 前端 FX 提取、splitting_ops 切段与 GPU/NPU 双端融合代码生成路径')
 
@@ -84,17 +84,19 @@ flowchart TD
 | 产物运行形态 | 生成 Triton 或 CUDA 算子，减少 HBM 读写     | 替换为 CANN `aclnn` 或 NNAL 融合算子       |
 | 共同调度边界 | 逐段生成编译产物，外层需 `CUDAGraphWrapper` | 按 `splitting_ops` 切段，接 `ACLGraph`     |
 
-在 GPU 上，`TorchInductor` 把相邻逐元素与归约算子直接编译成一段 Triton 代码。而在昇腾上，`vllm-ascend`（提交 `b776261e`）用 `GraphFusionPassManager` 在 FX 图上做模式替换，再交由 `npugraph_ex` 下发[^ascend-compile-doc][^ascend-pass]。
+在 GPU 上，`TorchInductor` 把相邻逐元素与归约算子直接编译成一段 Triton 代码。
 
-典型融合覆盖三类模式：归一化量化融合 `AddRMSNormQuantFusionPass` 与位置编码 `QKNormRopeFusionPass` 等。此外还有矩阵通信 `MatmulReduceScatterFusionPass` 等通道级替换。
+在昇腾上，vllm-ascend（提交 `b776261e`）的 `AscendCompiler` 默认走 `npugraph_ex` 优化 FX 图。关闭 `enable_npugraph_ex` 时，则退回 `GraphFusionPassManager` 做模式替换[^ascend-compile-doc][^ascend-pass]。
+
+`GraphFusionPassManager` 注册了四类融合 Pass。计算融合包含 `AddRMSNormQuantFusionPass`、`QKNormRopeFusionPass` 与 `MulsAddFusionPass`。通信融合则由 `MatmulReduceScatterFusionPass` 负责。
 
 ## 为什么编译到头仍绕不开静态执行图
 
-即便前后段算子已经充分融合，大模型里仍有一类算子无法静态编译——注意力计算（如 PagedAttention 或 `AscendDSAV41Impl`）。它每一步都要按请求动态读取变长 KV 块表，无法静态展开成纯张量循环。
+即使前后段算子已经完成融合，注意力计算（如 PagedAttention 或 `AscendDSAV41Impl`）仍无法静态编译。它每一步都要按请求动态读取变长 KV 块表，无法静态展开成纯张量循环。
 
-为了不触发被动 Graph Break，vLLM 先用 **Custom Op**（自定义黑盒算子）封装注意力，并配套 `fake_impl` 与 `mutates_args` 声明。前端借此一次捕获整网，后端再按 `splitting_ops` 调 `split_graph` 切开（图 6）[^vllm-v1-blog][^vllm-tc-blog]。
+为了不触发被动 Graph Break，vLLM 先用 **Custom Op**（自定义黑盒算子）封装注意力，并配套 `fake_impl` 与 `mutates_args` 声明。前端由此一次捕获整网，后端再按 `splitting_ops` 调 `split_graph` 切开（图 6）[^vllm-v1-blog][^vllm-tc-blog]。
 
-夹在注意力之间的投影与 MLP 编译成独立产物并套上静态执行图，注意力算子保持 Eager 动态调度，同时用自定义 Pass 融合激活与量化。这种设计通过分段编译和轻量调度拿到最高 1.7 倍吞吐提升，并缓存进磁盘；只是跨注意力的 `AttnQuantFusionPass` 等全局 Pass 需关闭 `splitting_ops` 才能生效[^vllm-tc-blog]。
+夹在注意力之间的投影与 MLP 编译成独立产物并套上静态执行图，注意力算子保持 Eager 动态调度，同时用自定义 Pass 融合激活与量化。这种分段编译与轻量调度可带来最高 1.7 倍吞吐提升，编译产物可缓存到磁盘。不过，跨注意力的 `AttnQuantFusionPass` 等全局 Pass 需关闭 `splitting_ops` 才能生效[^vllm-tc-blog]。
 
 <Figure
   src={vllmBlogPiecewiseSplit}
@@ -106,7 +108,7 @@ flowchart TD
 
 ![torch.compile 分段编译、Inductor 算子融合与 40 层残余 CPU 发射开销对比](./diagrams/02-compile-split-fusion.drawio '图 7：torch.compile 分段编译、降低 HBM 访存与 40 层残余发射开销对比')
 
-下面的纯 CPU Python 脚本量化核算了 SwiGLU 的 HBM 访存降幅、0/1 特化重新编译次数以及 40 层模型的残余主机发射耗时：
+下面的纯 CPU Python 脚本按单次发射 $12\,\mu\text{s}$、单融合算子设备耗时 $8.5\,\mu\text{s}$ 估算，量化对比 SwiGLU 的 HBM 访存降幅、0/1 特化重新编译次数以及 40 层模型的残余主机发射耗时：
 
 ```python
 from dataclasses import dataclass
@@ -158,7 +160,7 @@ print(f"[Guard Recompiles] 0/1_spec={re_01} vs uniform_dynamic={re_sym}")
 print(f"[40L V4.1-Flash] EagerHost={eager_host_us:.0f}us, CompiledHost={compiled_host_us:.0f}us vs Dev={compiled_dev_us:.0f}us ({compiled_host_us/compiled_dev_us:.2f}x)")
 ```
 
-脚本输出证实，融合把逐元素访存削减了 40%，把主机发射耗时从 $13440\,\mu\text{s}$ 压到了 $4800\,\mu\text{s}$。但对比 $3400\,\mu\text{s}$ 的设备算力耗时，主机下发依旧占到设备执行时间的 1.41 倍：
+估算输出显示，融合把逐元素访存削减了 40%，主机发射耗时从 $13440\,\mu\text{s}$ 降至 $4800\,\mu\text{s}$。对比 $3400\,\mu\text{s}$ 的设备执行耗时，主机发射仍占设备执行时间的 1.41 倍：
 
 ```text
 [FX Nodes] total=7, ops=['x', 'w_gate', 'chunk', 'silu', 'mul', 'w_down', 'add']
@@ -199,9 +201,11 @@ classDiagram
     AscendCompiler --> npugraph_ex_compile : lowers to NPU backend
 ```
 
-昇腾编译通道在 `npugraph_ex_compile` 里有一项关键工程保护[^ascend-ci]。若子图包含自定义 Triton Ascend 算子，代码会依赖进程内临时注册的 `kernel_side_table` 跳转索引，跨进程读取缓存必定报错。因此编译器会检测 `triton_kernel_wrapper` 并跳过磁盘缓存，必要时可用 `force_eager` 把疑难算子切出编译图。
+昇腾编译通道在 `npugraph_ex_compile` 里设置了跨进程缓存保护[^ascend-ci]。若子图包含自定义 Triton Ascend 算子，代码会依赖进程内注册的 `kernel_side_table` 索引，跨进程反序列化缓存会报错。
 
-要消除残余的数千微秒主机发射开销瓶颈，光靠编译器做算子融合已经到头，必须把整段指令拓扑固化到驱动侧实现单次发射。[第 3 章：CUDA Graph 原理：流捕获、四边界与条件节点](../03-cuda-graph-fundamentals/)将确立设备静态执行图的核心契约。
+因此编译器检测到 `triton_kernel_wrapper` 时会跳过磁盘写缓存，加载缺失时由 `AscendCompiler.load` 触发本地重新编译。同时编译配置传入 `force_eager=True`，让 `npugraph_ex` 只优化 FX 图而不自行录制，将图捕获留给外层 ACLGraph。
+
+要消除残余的数千微秒主机发射开销，必须把整段指令拓扑固化到驱动侧实现单次发射。[第 3 章：CUDA Graph 原理：流捕获、四边界与条件节点](../03-cuda-graph-fundamentals/)将拆解设备静态图的录制机制与四道硬件约束。
 
 [^vllm-compile-doc]: 参阅 `vllm`（提交 `99b0b0b0`）架构设计文档 `docs/design/torch_compile.md` 与调试指南 `docs/design/debug_vllm_compile.md`。
 
