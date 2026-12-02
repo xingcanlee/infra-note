@@ -1,6 +1,6 @@
 ---
 title: '07 动态 EPLB 热点监控与权重迁移'
-description: '对比 vLLM 与 vLLM-Ascend 的动态专家负载均衡实现，拆解热点采集、后台异步迁移与原子切换。'
+description: '热点专家倾斜会拖慢整组 EP 集合通信。本文对照 vLLM 与 vLLM-Ascend 的动态 EPLB 实现，拆解负载统计、异步迁移与原子切换。'
 series: { id: implementations, order: 8 }
 pubDate: 2026-10-08
 draft: false
@@ -9,19 +9,405 @@ category: AI Infra
 toc: true
 ---
 
-本篇对照 `vllm` 与 `vllm-ascend` 上游源码，梳理该模块在通用引擎与昇腾插件之间的调用链路与代际分支。
+> 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261` ｜ 前置阅读：[04 昇腾通信组、MC2 通算融合与 EPLB](../../vllm-ascend/04-hccl-parallel-groups-and-comm/)、[05 DeepSeekMoE 路由与 DeepEP 通信](../05-moe-routing-and-deepep/)（本文不重复通信域底层创建与 MoE Dispatch 算子，重点追踪双端 EPLB 控制链路、迁移时序与图兼容边界）。
 
-## 源码骨架与双端入口
+当 MoE 模型部署到多卡 EP（Expert Parallelism，专家并行）集群时，路由器常把大量 token 集中送往少数热点专家。EP 通信要求各卡在分组矩阵乘后同步等待，最慢卡会直接拖高 TTFT 与 TPOT。
 
-核心实现位于上游主干与昇腾插件对应目录，双端协同入口如图 1 所示：
+静态重排无法应对请求分布的实时波动，在线停服搬运权重又会阻塞前向流。EPLB（Expert Parallelism Load Balancer，专家并行负载均衡器）预留冗余物理槽位，在后台异步迁移热专家并原地切表。
+
+## 配置开关与双端挂载入口
+
+在上游 `vllm` 中，EPLB 由 `ParallelConfig.enable_eplb` 与 `EPLBConfig` 控制[^vllm-cfg]。默认配置启用 `use_async=True`，采样窗口 `window_size=1000`，重排周期 `step_interval=3000`。
+
+当 `num_redundant_experts` 未指定时，引擎按逻辑专家数和 `ep_size` 自动向上取整，保证物理专家总数可被 `ep_size` 整除[^vllm-cfg]。`communicator` 与 `policy` 默认设为 `None`，由平台校验阶段自动选型[^vllm-plat]。
+
+在 `vllm-ascend` 中，EPLB 经历了从 V1 到 MRv2（Model Runner V2）的演进[^ascend-guide]。旧版 `vllm_ascend/eplb/` 依赖 `DYNAMIC_EPLB` 环境变量与旧开关 `dynamic_eplb`，这套控制面已在 MRv2 中被移除[^ascend-plat]。
+
+现行 MRv2 路径通过平台补丁接管上游 `enable_eplb` 与 `--eplb-config`[^ascend-plat][^ascend-patch]。补丁默认把策略设为 `"stair"` 并强制开启 `use_async=True`。
+
+其余昇腾扩展字段集中在 `additional_config.eplb_config` 下。目前仅开放 `load_collection_phase` 与 `stair_config` 两项。
 
 ```text
-vllm_ascend/eplb/core/eplb_worker.py
+vllm/ (@99b0b0b0)
+├── config/parallel.py                         # EPLBConfig 与 enable_eplb 默认配置
+├── distributed/eplb/
+│   ├── eplb_state.py                          # EplbState、EplbModelState、EplbLayerState
+│   ├── async_worker.py                        # 后台线程循环与 CpuGpuEvent 交接
+│   ├── rebalance_execute.py                   # move_to_buffer、move_from_buffer 与 copy_rows
+│   ├── migration_scheduler.py                 # 按边着色拆出无冲突迁移批次
+│   ├── eplb_communicator.py                   # NIXL / Gloo / SymmMem / PyNCCL / NCCL 后端
+│   └── policy/default.py                      # DefaultEplbPolicy 贪心复制与均衡装箱
+├── model_executor/layers/fused_moe/
+│   ├── eplb_triton.py                         # eplb_map_and_record 融合映射与计数算子
+│   └── router/base_router.py                  # BaseRouter 路由后映射入口
+└── v1/worker/gpu/eplb_utils.py                # EPLBController 与 step_eplb_after 装饰器
+
+vllm-ascend/ (@b776261)
+├── vllm_ascend/distributed/eplb/              # 现行 MRv2 EPLB 扩展层
+│   ├── eplb_state.py                          # AscendEplbState 与 AscendEplbLayerState
+│   ├── eplb_communicator.py                   # AscendHixlEplbCommunicator 与 Gloo 回退
+│   ├── explicit_transfer.py                   # 按 [ranks, slots] 显式源地址搬运
+│   ├── tensor_ops.py                          # 1024 行副本路由表构建与 AllGather 计数
+│   └── policy/stair.py                        # StairEplbPolicy 独立规划子进程
+├── vllm_ascend/worker/v2/eplb.py              # AscendEPLBController 与批阶段过滤
+├── vllm_ascend/patch/platform/patch_eplb.py   # 注入 STAIR/HIXL、轮询分布与延迟提交钩子
+├── vllm_ascend/ops/fused_moe/eplb.py          # PrivateUse1 查表与物理负载记录自定义算子
+└── vllm_ascend/eplb/                          # 旧版 V1 dynamic_eplb 目录（100 MB HCCL 组）
 ```
 
-```mermaid caption="图 1：动态 EPLB 热点监控与权重迁移双端调用骨架"
-flowchart TB
-    A["vLLM 配置与调度入口"] --> B["核心模型与算子分发"]
-    B --> C["GPU 后端实现"]
-    B --> D["vllm-ascend OOT 插件分支"]
+执行挂载点位于模型跑批前后。`GPUModelRunner` 与昇腾 V2 Runner 初始化时构造控制器，并在权重加载后通过 `set_eplb_state` 收集各层专家权重视图[^vllm-runner][^vllm-iface]。
+
+每次前向开始前，Runner 调用 `prepare_forward` 刷新真实 token 数与采样状态[^vllm-runner]。采样与池化方法上的 `step_eplb_after` 装饰器则在步末推进窗口并在到期时触发重排[^vllm-ctrl]。
+
+## 四卡最小实例与映射生命周期
+
+我们固定一个 $4$ 卡 EP 例子来跟踪状态变化：设逻辑专家 $E_{\text{log}} = 8$，冗余槽位 $R = 4$，全局共 $E_{\text{phy}} = 12$ 个物理槽位，每张卡固定持有 $3$ 个本地槽位。
+
+上游 `EplbState` 把冗余副本顺序追加到尾部，得到 `[0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3]`，前两张卡没有冗余副本[^vllm-state]。昇腾补丁改写初始映射生成器，将冗余槽位轮询均摊到各卡，得到 `[0, 1, 2, 2, 3, 4, 4, 5, 6, 6, 7, 0]`[^ascend-patch]。
+
+设窗口结束时逻辑专家负载为 `[60, 24, 6, 6, 6, 6, 6, 6]`，总负载 $120$，单卡理想均值 $30.0$。按昇腾初始分布均摊到各物理副本后，四张卡的负载分别为 `[57.0, 12.0, 12.0, 39.0]`，最大均值比为 $1.900$。
+
+| 核心张量与状态                 | 形状与精度                         | 持有方与更新时机                            |
+| :----------------------------- | :--------------------------------- | :------------------------------------------ |
+| `physical_to_logical_map`      | `[L, E_phy]`（`int64`）            | `EplbModelState` 持有；每层提交时原地更新   |
+| `logical_to_physical_map`      | `[L, E_log, R+1]`（`-1` 填充）     | 由反查推导，固定显存地址供路由器读取        |
+| `logical_replica_count`        | `[L, E_log]`（`int64`）            | 记录每个逻辑专家的可用物理副本数            |
+| `expert_load_window`           | `[W, L, E_phy]`（`int32`）         | `EplbModelState` 持有；仅窗口末尾开启记录   |
+| `expert_buffer`                | 与单层专家权重同形                 | 后台写入、主线程读取的单层中转缓冲区        |
+| `expert_replica_routing_table` | `[1024, E_log]`（`int32`，仅昇腾） | `AscendEplbLayerState` 持有；提交后原地刷新 |
+
+重排按四步推进。第一步，系统把物理槽位负载累加回逻辑专家，并在 EP 组做一次 `AllReduce`[^vllm-state]。第二步，规划器给最热的专家 $0$ 分配 $4$ 个副本、专家 $1$ 分配 $2$ 个副本，再结合旧映射保留同卡槽位，得到新映射 `[0, 1, 5, 0, 1, 4, 0, 2, 7, 6, 3, 0]`。
+
+第三步，后台线程按层对比新旧映射，仅搬运缺失专家并写入 `expert_buffer`[^vllm-async]。以 Rank 0 为例，槽位 $0$ 与槽位 $1$ 保留本地专家 $0$ 与专家 $1$，仅需从 Rank 2 拉取专家 $5$ 写入槽位 $2$。
+
+第四步，全组 EP Rank 确认该层缓冲区就绪后，主线程把权重拷贝回参数区并原地刷新映射表[^vllm-state]。新分布下四张卡负载收敛为 `[33.0, 33.0, 27.0, 27.0]`，最大均值比从 $1.900$ 降到 $1.100$。
+
+## vLLM GPU 主路径与异步流转
+
+在 GPU 端，副本映射与负载统计融合在路由器的一条 Triton Kernel 中[^vllm-router]。`BaseRouter` 算出逻辑专家编号后，调用 `eplb_map_and_record` 在片上完成查表与计数[^vllm-triton]。
+
+对多副本专家，Kernel 先用 Knuth 乘法散列 `(token_idx * 2654435769) & 0xFFFFFFFF` 取模[^vllm-triton]。这样能把同一批 token 均摊到多个物理副本。随后受 `should_record_tensor` 与 `num_unpadded_tokens` 门控，仅有效 token 触发 `tl.atomic_add`[^vllm-triton]。
+
+为避免无效原子写，`EplbState` 仅在距离重排或日志输出不足 `window_size` 步时打开 `should_record_tensor`[^vllm-state]。步数到达 `step_interval` 时，主线程快照当前负载窗口，置位 `rebalanced` 并记录 `rearrange_event` 唤醒后台线程[^vllm-state]。
+
+```mermaid caption="图 1：vLLM GPU 异步 EPLB 后台迁移与前台原子提交时序"
+sequenceDiagram
+    participant Main as GPU 主线程 / 前向流
+    participant Router as BaseRouter Triton
+    participant Worker as 后台线程 / 异步流
+    participant Peer as 远端 EP Rank
+    Main->>Router: 前向计算并按 Knuth 哈希选副本
+    Router->>Main: 窗口末通过 atomic_add 写 expert_load_pass
+    Main->>Worker: step() 拷贝窗口快照并触发 rearrange_event
+    Worker->>Worker: DefaultEplbPolicy 算新映射并切分迁移批次
+    loop 逐 MoE 层推进
+        Worker->>Peer: NIXL RDMA READ 或 Gloo P2P 写入 expert_buffer
+        Worker->>Main: 设 pending_result 并等待 consumed_event
+        Main->>Main: ep_group CPU AllReduce 确认全组就绪
+        Main->>Main: copy_rows 落入参数区并原地更新映射表
+        Main->>Worker: 记录 consumed_event 释放 expert_buffer
+    end
 ```
+
+后台线程与主线程的逐层同步如图 1 所示，关键时序位于 `async_worker.py` 的逐层循环[^vllm-async]。后台线程用 `CpuGpuEvent` 把单层中转与消费严格串行化，防止下一层覆写未落盘的数据：
+
+```python
+# vllm@99b0b0b0: vllm/distributed/eplb/async_worker.py:189-221
+            transfer_metadata = transfer_layer(
+                old_layer_indices=physical_to_logical_map_cpu[layer_idx],
+                new_layer_indices=new_physical_to_logical_map[layer_idx],
+                expert_weights=model_state.model.expert_weights[layer_idx],
+                expert_weights_buffer=model_state.expert_buffer,
+                communicator=model_state.communicator,
+                ep_group=eplb_group,
+                is_profile=is_profile,
+                stream=stream,
+                layer_idx=layer_idx,
+                enable_migration_batching=(
+                    state.parallel_config.eplb_config.migration_batching_enabled
+                ),
+            )
+            stream.synchronize()
+            consumed_event = CpuGpuEvent()
+            model_state.pending_result = AsyncEplbLayerResult(
+                layer_idx=layer_idx,
+                new_physical_to_logical_map=new_physical_to_logical_map[layer_idx],
+                transfer_metadata=transfer_metadata,
+                consumed_event=consumed_event,
+            )
+            consumed_event.wait(stream=stream)
+            stream.synchronize()
+```
+
+当接收方需从多张远端卡同时拉取数据时，打开 `enable_migration_batching` 会先调用 `schedule_migration_batches`[^vllm-sched]。它用边着色把搬运拆成多批，保证每批内每张卡至多与一个对端通信。
+
+若 `communicator` 留空，非 XPU 平台优先选用 `nixl` 执行零拷贝 RDMA READ[^vllm-plat]。当 `nixl` 不可用时，弹性 EP 选用 `pynccl`，静态 EP 则回退 `torch_gloo` 经 CPU Pinned Memory 中转[^vllm-plat][^vllm-comm]。同处单个 NVLink 或 MNNVL 域（如 SM90/SM100）时，也可指定 `symm_mem` 直接写入对端对称内存[^vllm-comm]。
+
+GPU 端有三项代际与后端边界。第一，异步模式禁用 `torch_nccl` 与 `pynccl`，防止多流下 NCCL 通信死锁[^vllm-plat]。第二，在 DP 下同时使用 `deep_gemm_mega_moe` 与 NCCL 通信器时，`override_envs_for_eplb` 把 `NCCL_MAX_CTAS` 限为 $8$[^vllm-utils]。这能为协作核留出足够的 SM（Streaming Multiprocessor，流式多处理器）资源。第三，`b12x` 与部分 ROCm FP4 算子尚未开放 EPLB 支持[^vllm-b12x]。
+
+## vLLM-Ascend NPU 主路径与代际分支
+
+昇腾侧包含两代实现，排查源码时需先区分 V1 与 MRv2[^ascend-guide]。旧版 V1 `dynamic_eplb` 位于 `vllm_ascend/eplb/`，由 `EplbUpdator`、`EplbWorker` 与 `D2DExpertWeightLoader` 组成[^ascend-updator][^ascend-loader]。它通过单独划分的 $100\text{ MB}$ `dynamic_eplb` HCCL 通信组搬运权重[^ascend-utils]。
+
+现行 MRv2 架构收敛到 `vllm_ascend/distributed/eplb/` 与 `patch_eplb.py`[^ascend-patch]。初始化时由 `AscendEPLBController` 接管流程，并默认启用独立子进程里的 `StairEplbPolicy`[^ascend-ctrl][^ascend-stair]。
+
+批首阶段则按 `load_collection_phase` 过滤 `prefill` 或 `decode` 负载样本[^ascend-ctrl]。
+
+在数据面，昇腾不改动上游 Triton 路由核。`AscendEplbLayerState` 预分配固定形状的设备查表张量 `expert_replica_routing_table`，行数为 $1024$、列数为 `E_log`[^ascend-state][^ascend-ops]。前向调 `PrivateUse1` 算子 `ascend_eplb_map_to_physical` 按行取模查表[^ascend-fused-ops]。执行分组矩阵乘后，再调 `ascend_eplb_record_expert_tokens` 累加真实执行的物理负载[^ascend-routed]。
+
+```mermaid caption="图 2：vLLM-Ascend MRv2 控制面、数据面与迁移面协同架构"
+flowchart TB
+    CTRL["AscendEPLBController 过滤批阶段"] --> STATE["AscendEplbState + STAIR 子进程"]
+    STATE -->|"协商共识"| COMM{"HIXL 绑定检测"}
+    COMM -->|"全组一致"| HIXL["AscendHixlEplbCommunicator 单边 READ"]
+    COMM -->|"缺失或版本混杂"| GLOO["AscendGlooEplbCommunicator + npu_format_cast"]
+    HIXL --> BUF["expert_buffer 中转区"]
+    GLOO --> BUF
+    BUF -->|"move_from_buffer + 延迟确认"| VIEW["quant_method.get_eplb_weight_views"]
+    STATE -->|"原地 copy_"| TBL["expert_replica_routing_table 1024 行查表"]
+    TBL --> MOE["AscendRoutedExperts 查表与计算"]
+    MOE -->|"ascend_eplb_record_expert_tokens"| STATE
+```
+
+如图 2 所示，MRv2 在启动时由 `resolve_ascend_eplb_communicator` 执行全组一致性协商，彻底避开 HCCL 多流排队冲突[^ascend-patch]。只要所有 Rank 均具备官方 `hixl` 包或 CANN 的 `libcann_hixl.so` ctypes 绑定，全组就启用 `AscendHixlEplbCommunicator`[^ascend-patch]。HIXL 引擎把权重和接收缓冲按 $2\text{ MB}$ 对齐合并注册（最多 $4000$ 段），在后台发起跨卡单边 NPU 内存 READ[^ascend-comm]。
+
+只要任意一张卡缺失 HIXL 或各卡绑定类型不同，全组即回退到 `AscendGlooEplbCommunicator` 走 CPU Pinned Memory 中转[^ascend-patch]。此时补丁会把用户未配置的 STAIR 单步迁出限额钳位为 $1$，防止主机内存带宽打满。
+
+同时，MRv2 仅搬运映射发生变化的 MoE 层，并在提交阶段插入延迟确认封装[^ascend-patch]。只有当新权重拷贝与 `refresh_model_routing_tables` 刷新设备查表全部完成后，主线程才向后台释放 `expert_buffer`：
+
+```python
+# vllm-ascend@b776261: vllm_ascend/patch/platform/patch_eplb.py:845-864, 888-893
+        if pending_result is not None:
+            consumed_event = pending_result.consumed_event
+            deferred_event = _DeferredConsumedEvent(consumed_event)
+            pending_result.consumed_event = deferred_event
+        result = None
+        try:
+            if isinstance(pending_result, _AscendAsyncLayerResult):
+                _move_changed_layer_to_workspace(
+                    model_state,
+                    bound.arguments["ep_rank"],
+                )
+            else:
+                result = original_move(*bound.args, **bound.kwargs)
+            if layer_idx is not None:
+                refresh_model_routing_tables(model_state, layer_idx)
+        finally:
+            if pending_result is not None and consumed_event is not None:
+                pending_result.consumed_event = consumed_event
+        if deferred_event is not None:
+            deferred_event.flush()
+```
+
+需要标清闭源边界：HIXL 底层库 `libcann_hixl.so` 的调度与 `npu_format_cast` 内部算子属于闭源 CANN 实现。本文仅核对到 Python 调度与传参层。
+
+昇腾芯片代际与量化精度分流由平台与硬件画像共同约束，四代芯片支持边界如下[^ascend-guide][^ascend-hw]：
+
+| 芯片代际     | 冗余专家支持 | 支持的权重与量化格式      | 专属路由或通信约束                                      |
+| :----------- | :----------- | :------------------------ | :------------------------------------------------------ |
+| `310P`       | 不支持 MRv2  | 走兼容栈                  | 固定 `ALLGATHER` 分发，不运行异步 EPLB                  |
+| `A2`（910B） | 必须设为 $0$ | BF16、FP16、W8A8、W4A8    | 仅调整整专家排布，`CAPACITY_AND_EXPERT_DENSITY`         |
+| `A3`（910C） | 支持非零配置 | BF16、FP16、W8A8、W4A8    | 兼容 `FUSED_OR_CAPACITY` 通算融合                       |
+| `A5`（950）  | 支持非零配置 | 新增 W4A4/W8A8 MXFP（ND） | Gloo 需 `npu_format_cast` 重建 NZ；`ALLGATHER` 用全局表 |
+
+所有代际在初始化期统一拒绝 W4A8 MXFP、W4A16 与 W4A16 MXFP（声明不支持 EPLB）[^ascend-guide]。此外，系统禁止将 EPLB 与 `cpu_offload_gb > 0` 或弹性 EP 同时开启[^ascend-plat]。
+
+## 双端对比与工程防护边界
+
+将双端核心机制并列对照，可以看出两者虽共用上游状态机，但在通信避让与硬件布局适配上分道扬镳：
+
+| 对比维度         | `vLLM` GPU（`99b0b0b0`）                    | `vLLM-Ascend` NPU（`b776261`）                            |
+| :--------------- | :------------------------------------------ | :-------------------------------------------------------- |
+| 控制面与策略     | `EplbState` + `DefaultEplbPolicy`           | 复用控制面；默认切 `StairEplbPolicy` 子进程               |
+| 路由与负载统计   | 路由器内联 Triton Knuth 哈希与原子计数      | $1024$ 行设备表查表 + 算子后计数                          |
+| 通信通道与隔离   | `eplb` 组；首选 NIXL / Gloo / SymmMem       | V1 走 $100\text{ MB}$ `dynamic_eplb`；MRv2 走 HIXL / Gloo |
+| 量化与格式视图   | `MixtureOfExperts` 收取 `expert_weights`    | `get_eplb_weight_views` 绑定 `NzCastSpec` 视图            |
+| 静态图与原子提交 | 原地 `copy_` 刷新 `logical_to_physical_map` | 延迟确认事件保护 `refresh_model_routing_tables`           |
+| 芯片代际限制     | `symm_mem` 需 NVLink 域；MegaMoE 限 CTA     | A2 禁冗余专家；A5 增 MXFP 与 NZ 重建                      |
+
+两仓代码中埋设了三类关键工程防护，专门规避线上死锁、精度错位与静态图失效。
+
+第一类防护是通信域隔离防死锁。前向流通常运行阻塞式集合通信或占满算力的融合算子，若后台权重迁移共用默认计算组或并发下发异步 NCCL/HCCL，极易发生队列互锁。因此上游新建独立 `eplb` 组并在异步模式下封禁 `torch_nccl` 与 `pynccl`[^vllm-pg][^vllm-plat]。昇腾 V1 划分 $100\text{ MB}$ `dynamic_eplb` HCCL 组[^ascend-utils]，MRv2 则改用单边 HIXL READ 或 CPU 侧 Gloo 绕开 HCCL[^ascend-comm]。
+
+第二类防护是量化权重、Scale 与 `FRACTAL_NZ` 同步迁移。量化计算不仅读取权重本体，还依赖耦合的 Scale 与分形描述；如果只搬权重不搬 Scale，计算精度会立即崩溃。昇腾通过 `get_eplb_weight_views` 把权重与耦合 Scale 打包为 `EplbExpertTensorList` 并附带 `NzCastSpec`[^ascend-routed][^ascend-w8a8][^ascend-w4a8]。
+
+当 Ascend 950 降级走 `torch_gloo` 时，CPU 数据无法直接拷贝进内部存储。接收端会按 `NzCastSpec` 调用 `npu_format_cast` 重建 `ACL_FORMAT_FRACTAL_NZ`，消除格式描述不匹配报错[^ascend-comm]。
+
+第三类防护是静态图重放安全与 Warmup 防污染。CUDA Graph 与 ACL Graph 重放期间禁止变更输入指针与重建映射对象。GPU 端固定 `logical_to_physical_map` 地址，昇腾端固定 `expert_replica_routing_table` 地址[^vllm-state][^ascend-state]。提交时仅执行 `non_blocking=True` 原地拷贝。
+
+在缓冲回收上，昇腾借延迟确认事件阻止后台覆写未完成刷新的表项[^ascend-patch]。预热与 Profile 步则传入 `skip_eplb=True` 并进入 `suppress()` 清零采集标志，避免假批次污染热点窗口[^vllm-ctrl]。
+
+## 无卡验证、实测命令与改码导航
+
+无卡环境下可以运行以下 CPU Python 脚本，复现前述 $4$ 卡、$8$ 逻辑专家与 $12$ 物理槽位示例。脚本验证贪心复制、均衡装箱、同卡槽位保留与 Knuth 哈希查表，并省略多线程与异步传输：
+
+```python
+import numpy as np
+import torch
+
+def replicate_experts(weight, num_phy):
+    n, num_log = weight.shape
+    phy2log = np.tile(np.arange(num_phy, dtype=np.int64), (n, 1))
+    logcnt = np.ones((n, num_log), dtype=np.int64)
+    for i in range(num_log, num_phy):
+        idx = np.argmax(weight / logcnt, axis=-1)
+        phy2log[:, i] = idx
+        logcnt[np.arange(n), idx] += 1
+    return phy2log, logcnt
+
+def balanced_packing(weight, num_packs):
+    num_layers, num_items = weight.shape
+    cap = num_items // num_packs
+    order = np.argsort(-weight, axis=-1)
+    pack_idx = np.full((num_layers, num_items), -1, dtype=np.int64)
+    rank_in_pack = np.full((num_layers, num_items), -1, dtype=np.int64)
+    pack_w = np.zeros((num_layers, num_packs), dtype=np.float64)
+    pack_n = np.zeros((num_layers, num_packs), dtype=np.int64)
+    for l_idx in range(num_layers):
+        for g in order[l_idx]:
+            p = int(np.argmin(pack_w[l_idx]))
+            pack_idx[l_idx, g] = p
+            rank_in_pack[l_idx, g] = pack_n[l_idx, p]
+            pack_w[l_idx, p] += weight[l_idx, g]
+            pack_n[l_idx, p] += 1
+            if pack_n[l_idx, p] == cap:
+                pack_w[l_idx, p] = np.inf
+    return pack_idx, rank_in_pack
+
+def preserve_intragpu_slots(phy2log, num_ranks, old_phy2log):
+    slots = phy2log.shape[1] // num_ranks
+    out = phy2log.copy()
+    for r in range(num_ranks):
+        s, e = r * slots, (r + 1) * slots
+        old_loc, new_loc = old_phy2log[0, s:e], phy2log[0, s:e]
+        used, kept = np.zeros(slots, dtype=bool), np.zeros(slots, dtype=bool)
+        for i in range(slots):
+            m = (new_loc == old_loc[i]) & (~used)
+            if m.any():
+                j = int(np.argmax(m))
+                out[0, s + i] = new_loc[j]
+                used[j] = kept[i] = True
+        out[0, s + np.flatnonzero(~kept)] = new_loc[np.flatnonzero(~used)]
+    return out
+
+loads = np.array([[60, 24, 6, 6, 6, 6, 6, 6]], dtype=np.float64)
+old_p2l = np.array([[0, 1, 2, 2, 3, 4, 4, 5, 6, 6, 7, 0]], dtype=np.int64)
+old_cnt = np.bincount(old_p2l[0], minlength=8)
+old_rank_loads = (loads[0] / old_cnt)[old_p2l[0]].reshape(4, 3).sum(axis=1)
+
+phy2log, logcnt = replicate_experts(loads, 12)
+eff_w = np.take_along_axis(loads / logcnt, phy2log, axis=1)
+pack_idx, rip = balanced_packing(eff_w, 4)
+p2p = pack_idx * 3 + rip
+inv = np.empty_like(p2p)
+inv[0, p2p[0]] = np.arange(12)
+new_p2l = preserve_intragpu_slots(np.take_along_axis(phy2log, inv, axis=1), 4, old_p2l)
+new_rank_loads = (loads[0] / logcnt[0])[new_p2l[0]].reshape(4, 3).sum(axis=1)
+
+l2p = np.full((8, int(logcnt.max())), -1, dtype=np.int64)
+cnt = np.zeros(8, dtype=np.int64)
+for slot, eid in enumerate(new_p2l[0]):
+    l2p[eid, cnt[eid]] = slot
+    cnt[eid] += 1
+chosen = l2p[0, ((torch.arange(8) * 2654435769) & 0xFFFFFFFF) % cnt[0]]
+print("old_loads:", old_rank_loads.tolist())
+print("logcnt:", logcnt[0].tolist())
+print("new_p2l:", new_p2l[0].tolist(), "new_loads:", new_rank_loads.tolist())
+print("l2p[0]:", l2p[0].tolist(), "exp0_routed:", chosen.tolist())
+```
+
+在本地使用 `uv run --with numpy --with torch python` 运行上述代码，实际标准输出如下：
+
+```text
+old_loads: [57.0, 12.0, 12.0, 39.0]
+logcnt: [4, 2, 1, 1, 1, 1, 1, 1]
+new_p2l: [0, 1, 5, 0, 1, 4, 0, 2, 7, 6, 3, 0] new_loads: [33.0, 33.0, 27.0, 27.0]
+l2p[0]: [0, 3, 6, 11] exp0_routed: [0, 3, 6, 11, 0, 3, 6, 11]
+```
+
+在具备 GPU 或昇腾 NPU 集群的仓库环境下，可执行以下真实测试验证端到端均衡与权重一致性（当前无卡环境均**未实测**）：
+
+```bash
+# vllm 仓库（未实测）：校验重排算法、异步事件与量化 Scale 一致性
+pytest tests/distributed/test_eplb_algo.py tests/distributed/test_eplb_quant_scale_consistency.py
+
+# vllm-ascend 仓库（未实测）：四卡 MRv2 异步 EPLB 端到端回归
+pytest tests/e2e/pull_request/four_card/test_qwen3_mrv2_eplb.py
+```
+
+测试通过时，日志会打印 `Ascend EPLB selected hixl`（或降级 `torch_gloo`）与周期提交摘要 `Ascend async EPLB cycle committed`。随后会输出重排前后各 Rank 的 `mean` 与 `p95` 负载比。按修改目标定位双端源码入口如下：
+
+| 常见修改需求           | `vllm` 入口                                  | `vllm-ascend` 入口                                  | 关注符号与关联测试                             |
+| :--------------------- | :------------------------------------------- | :-------------------------------------------------- | :--------------------------------------------- |
+| 修改冗余分配与装箱策略 | `vllm/distributed/eplb/policy/default.py`    | `vllm_ascend/distributed/eplb/policy/stair.py`      | `DefaultEplbPolicy` / `StairEplbPolicy`        |
+| 调整采样阶段与窗口门控 | `vllm/distributed/eplb/eplb_state.py`        | `vllm_ascend/worker/v2/eplb.py`                     | `EplbState.step` / `AscendEPLBController`      |
+| 新增量化格式或布局视图 | `vllm/model_executor/models/interfaces.py`   | `vllm_ascend/ops/fused_moe/routed_experts.py`       | `get_eplb_weight_views` / `NzCastSpec`         |
+| 修改跨卡传输与原子提交 | `vllm/distributed/eplb/eplb_communicator.py` | `vllm_ascend/distributed/eplb/eplb_communicator.py` | `AscendHixlEplbCommunicator` / `patch_eplb.py` |
+
+读者可以用以下三个定位问题核对本次源码追踪细节：
+
+1. 为什么在 `vllm` 开启 `use_async=True` 并指定 `torch_nccl` 会启动报错？（`vllm/platforms/interface.py:1361-1370`）
+2. `vllm-ascend` 如何确保设备查表刷新前不释放 `expert_buffer`？（`vllm_ascend/patch/platform/patch_eplb.py:58-76,843-893`）
+3. 在 Ascend 950 走 Gloo 接收 `FRACTAL_NZ` 权重时为何不能直接 `copy_`？（`vllm_ascend/distributed/eplb/eplb_communicator.py:193-224`）
+
+动态 EPLB 解决了多卡 MoE 层的计算与通信负载倾斜，但深层网络的前向瓶颈还来自残差支路与微批重叠策略。下一章 [08 mHC 四流残差与算子融合落地](../08-mhc-residual-fusion/) 将追踪超连接四流残差在双端的算子融合与双微批调度冲突。
+
+[^vllm-cfg]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/config/parallel.py:171-245`（`EPLBConfig` 字段与默认值）、`L318-320`（`enable_eplb` 与 `eplb_config`）、`L773-797`（自动计算 `num_redundant_experts`）。
+
+[^vllm-plat]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/platforms/interface.py:1321-1370`（`supports_eplb` 与 `check_and_update_eplb_config` 自动后端选择及异步 NCCL 限制）。
+
+[^vllm-pg]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/distributed/parallel_state.py:1719-1728`、`L2435-2459`（独立 `_EPLB` 进程组隔离重排通信）。
+
+[^vllm-runner]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/v1/worker/gpu/model_runner.py:384`、`L417`、`L585-588`、`L913`、`L1158`、`L2162`、`L2278`、`L2502`。
+
+[^vllm-iface]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/model_executor/models/interfaces.py:1132-1169`（`MixtureOfExperts.set_eplb_state` 注册权重视图与层状态）。
+
+[^vllm-ctrl]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/v1/worker/gpu/eplb_utils.py:47-218`（`step_eplb_after` 装饰器、`EPLBController.suppress` 与模型注册）。
+
+[^vllm-state]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/distributed/eplb/eplb_state.py:77-319`（`EplbModelState`、`_commit_eplb_maps_for_layer` 与 `_move_to_workspace`）、`L409-426`、`L450-659`、`L660-1154`、`L1366-1399`、`L1438-1513`。
+
+[^vllm-triton]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/model_executor/layers/fused_moe/eplb_triton.py:9-47`（`eplb_map_and_record` 内联 Triton 核与 `KNUTH_MULTIPLIER`）。
+
+[^vllm-router]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/model_executor/layers/fused_moe/router/base_router.py:69-118`、`L191-293`（`BaseRouter._apply_eplb_mapping`）。
+
+[^vllm-async]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/distributed/eplb/async_worker.py:24-233`（`start_async_worker`、`transfer_run_periodically` 与 `_transfer_cycle`）。
+
+[^vllm-sched]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/distributed/eplb/migration_scheduler.py:20-104`（`schedule_migration_batches` 按端点掩码边着色分批）。
+
+[^vllm-comm]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/distributed/eplb/eplb_communicator.py:122-250`、`L490-971`（`TorchDistNcclEplbCommunicator`、`TorchDistGlooStagedEplbCommunicator`、`NixlEplbCommunicator`、`PyNcclEplbCommunicator`、`SymmMemEplbCommunicator`）。
+
+[^vllm-utils]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/distributed/eplb/eplb_utils.py:33-80`（`CpuGpuEvent`）、`L82-127`（`override_envs_for_eplb` 设置 `NCCL_MAX_CTAS=8`）。
+
+[^vllm-b12x]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/model_executor/layers/fused_moe/b12x.py:645` 与 `vllm/model_executor/layers/fused_moe/experts/aiter_mxfp4_w4a8_moe.py:244`。
+
+[^ascend-guide]: `vllm-ascend` 仓库（commit `b776261`）：`docs/source/user_guide/feature_guide/expert_parallelism_load_balancer.md:29-64`、`L104-210`（MRv2 支持矩阵、A2 零冗余限制与 V1 遗留模式移除说明）。
+
+[^ascend-plat]: `vllm-ascend` 仓库（commit `b776261`）：`vllm_ascend/platform.py:104`、`L1150-1229`（`_validate_eplb_config` 校验 `load_collection_phase`、`stair_config` 与 `use_async`）。
+
+[^ascend-patch]: `vllm-ascend` 仓库（commit `b776261`）：`vllm_ascend/patch/platform/patch_eplb.py:58-76`（`_DeferredConsumedEvent`）、`L124-240`（`_group_hixl_binding_consensus` 与 `resolve_ascend_eplb_communicator`）、`L242-374`、`L376-400`（`_build_distributed_initial_expert_map`）、`L576-903`。
+
+[^ascend-utils]: `vllm-ascend` 仓库（commit `b776261`）：`vllm_ascend/utils.py:77`（`_DYNAMIC_EPLB_BUFFER_SIZE = 100`）、`L1294-1324`（`create_hccl_pg_options`）与 `vllm_ascend/distributed/parallel_state.py:29`、`L197-201`（`_DYNAMIC_EPLB`）。
+
+[^ascend-updator]: `vllm-ascend` 仓库（commit `b776261`）：`vllm_ascend/eplb/eplb_updator.py:32-192`（`EplbUpdator`）与 `vllm_ascend/eplb/core/eplb_worker.py:29-220`（`EplbWorker`）。
+
+[^ascend-loader]: `vllm-ascend` 仓库（commit `b776261`）：`vllm_ascend/eplb/core/eplb_device_transfer_loader.py:32-138`（`D2DExpertWeightLoader`）与 `vllm_ascend/eplb/adaptor/vllm_adaptor.py:30-247`（`VllmEplbAdaptor`）。
+
+[^ascend-ctrl]: `vllm-ascend` 仓库（commit `b776261`）：`vllm_ascend/worker/v2/eplb.py:21-122`（`AscendEPLBController`）与 `vllm_ascend/worker/v2/model_runner.py:241-245`、`L1081`。
+
+[^ascend-stair]: `vllm-ascend` 仓库（commit `b776261`）：`vllm_ascend/distributed/eplb/policy/stair.py:100-180`（`StairEplbPolicy` 独立子进程规划器）。
+
+[^ascend-state]: `vllm-ascend` 仓库（commit `b776261`）：`vllm_ascend/distributed/eplb/eplb_state.py:73-250`（`AscendEplbLayerState` 与 `refresh_model_routing_tables`）、`L265-778`（`AscendEplbState`）。
+
+[^ascend-ops]: `vllm-ascend` 仓库（commit `b776261`）：`vllm_ascend/distributed/eplb/tensor_ops.py:8-73`（`EXPERT_REPLICA_ROUTING_TABLE_NUM_ROWS = 1024` 与 `build_expert_replica_routing_table`）。
+
+[^ascend-fused-ops]: `vllm-ascend` 仓库（commit `b776261`）：`vllm_ascend/ops/fused_moe/eplb.py:11-144`（`use_allgather_eplb`、`ascend_eplb_map_to_physical` 与 `ascend_eplb_record_expert_tokens`）。
+
+[^ascend-routed]: `vllm-ascend` 仓库（commit `b776261`）：`vllm_ascend/ops/fused_moe/routed_experts.py:463-501`（`get_expert_weights`）、`L758-800`（`record_load` 与旧版 `dynamic_eplb` 计数分支）。
+
+[^ascend-comm]: `vllm-ascend` 仓库（commit `b776261`）：`vllm_ascend/distributed/eplb/eplb_communicator.py:108-228`（`AscendGlooEplbCommunicator` 与 `npu_format_cast`）、`L231-419`（`_HixlSession`）、`L537-749`（`AscendHixlEplbCommunicator`）。
+
+[^ascend-hw]: `vllm-ascend` 仓库（commit `b776261`）：`vllm_ascend/device/hardware_profile.py:420-530`（`A2` / `A3` / `_310P` / `A5` 的 `MoECommPolicy` 与能力集映射）。
+
+[^ascend-w8a8]: `vllm-ascend` 仓库（commit `b776261`）：`vllm_ascend/quantization/methods/w8a8/w8a8_dynamic.py:238-277`（`get_eplb_weight_views` 打包权重与多重 Scale）。
+
+[^ascend-w4a8]: `vllm-ascend` 仓库（commit `b776261`）：`vllm_ascend/quantization/methods/w4a8/w4a8_mxfp4.py:292-307`（`EplbExpertTensorList` 绑定 `NzCastSpec`）与 `vllm_ascend/quantization/methods/w4a4/w4a4_mxfp4.py:324-330`。

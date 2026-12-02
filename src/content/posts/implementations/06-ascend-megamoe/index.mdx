@@ -1,6 +1,6 @@
 ---
 title: '06 昇腾 MegaMoE 单算子通算融合'
-description: '对照 FusedMC2CommImpl 与 HardwareProfile，拆解昇腾 A2、A3 与 A5 上 MegaMoE 的对称缓冲约束与双端差异。'
+description: '分立 MC2 仍需多次算子发射与 HBM 往返。本文对照 vllm-ascend 与 vllm 源码，拆解 MegaMoe 的对称缓冲、四代 NPU 分流与防错边界。'
 series: { id: implementations, order: 7 }
 pubDate: 2026-10-09
 draft: false
@@ -9,19 +9,378 @@ category: AI Infra
 toc: true
 ---
 
-本篇对照 `vllm` 与 `vllm-ascend` 上游源码，梳理该模块在通用引擎与昇腾插件之间的调用链路与代际分支。
+分立版 `MC2（Matrix Computation and Communication，通算融合）` 将路由分发、两次分组矩阵乘、激活与结果聚合拆成多个独立算子。每次调用都要经历主机发射、片上 `UB（Unified Buffer）` 到 `HBM（High Bandwidth Memory，高带宽显存）` 往返，并在算子间插入同步。`MegaMoe` 把整段路由专家计算和可选共享专家并入单个闭源算子，靠一次对称内存读写完成全部通算流程[^ascend-comm-impl]。
 
-## 源码骨架与双端入口
+本文基于 `vllm-ascend@b776261` 与 `vllm@99b0b0b0` 核对源码路径。前置原理与环境脉络可参见[昇腾通信组、MC2 通算融合与 EPLB](../../vllm-ascend/04-hccl-parallel-groups-and-comm/)、[DeepSeekMoE 路由与 DeepEP 通信](../05-moe-routing-and-deepep/)与[vLLM-Ascend 执行图：NPU 适配与排障](../../execgraph/07-acl-graph-fullstack-and-vllm-ascend/)。
 
-核心实现位于上游主干与昇腾插件对应目录，双端协同入口如图 1 所示：
+## 源码骨架与开关挂载
+
+进入执行路径前，插件先通过 `AscendConfig` 校验模型几何维度、量化类型与通信拓扑。相关逻辑分布在配置校验、硬件画像、前向上下文、MoE 算子与休眠管理器五个目录，骨架如下：
 
 ```text
-vllm_ascend/ops/moe/moe_comm_method.py
+vllm_ascend/
+├── ascend_config.py                     # enable_fused_mc2 / mega_moe_max_tokens 与配置准入
+├── ascend_forward_context.py            # use_cann_megamoe / 容量上限与 select_moe_comm_method
+├── device/hardware_profile.py           # 310P / A2 / A3 / A5 能力位与 MoECommPolicy
+├── distributed/parallel_state.py        # _MC2 通信组切分 (DP × PCP × TP)
+├── device_allocator/sleep_mem_optimized.py # 休眠销毁与唤醒重绑定协调
+└── ops/fused_moe/
+    ├── fused_moe.py                     # AscendMoERunner（OOT 替换 MoERunner）
+    ├── routed_experts.py                # AscendRoutedExperts 与负载采集
+    ├── shared_experts.py                # AscendSharedExperts（mode=3 权重重排与门控）
+    ├── moe_comm_method.py               # FusedMC2CommImpl 与对称缓冲生命周期
+    ├── moe_utils.py                     # load_cann_mega_moe_ops 与 ACL dtype 映射
+    └── token_dispatcher.py              # TokenDispatcherWithMC2（编译期容量与 global_bs）
 ```
 
-```mermaid caption="图 1：昇腾 MegaMoE 单算子通算融合双端调用骨架"
+用户在启动参数 `--additional-config` 中通过 `enable_fused_mc2` 与 `mega_moe_max_tokens` 控制融合路径[^ascend-cfg-fields]。`AscendConfig` 在校验期完成模式归一化与准入拦截[^ascend-cfg-validate]：
+
+- 模式 0 与 1 关闭融合或只走 `dispatch_ffn_combine`，共享融合开关为假。
+- 模式 2 与 3 先检查 `cann_ops_transformer` 是否就绪，再将开关折算为 1。
+- 隐藏维度 `hidden_size` 须在 1024 到 8192 且被 512 整除。
+- 中间维度 `moe_intermediate_size` 须在 256 到 4096 且被 128 整除。
+- 专家并行数须在 2 到 64 且整除总专家数，`num_top_k` 不超过 16。
+
+该开关同时与 LoRA、分层通信 `hierarchy` 及 `multistream_overlap_shared_expert` 互斥[^ascend-cfg-derive]。若模型包含逐层 SwiGLU 限幅，或属于 Kimi K3 这类带残差投影的 Latent-MoE 架构，校验器会自动回退或中止 mode 3 启动[^ascend-cfg-shared]。
+
+## 四卡 EP 对称缓冲与形变
+
+我们用一个可在纸面算清的 $4$ 卡最小例子串联后续所有维度与容量计算。设集群配置为 $EP = 4$、$TP = 1$、$DP = 4$、总专家数 $E = 8$（每卡本地专家数 $2$）、每 token 选 $2$ 个专家。
+
+设隐藏层维度 $H = 1024$、专家中间维度 $I = 256$、单卡输入上限为 $16$ 个 token。初始化阶段，`init_ascend_model_parallel` 沿 `DP × PCP × TP` 维度切分出名为 `"mc2"` 的专属通信组[^parallel-mc2]。
+
+构建通信组选项时，`get_hccl_config_for_pg_options` 遇到组名包含 `"mc2"` 会返回 `None`[^pg-bypass]。因为普通 MC2 与 `dispatch_ffn_combine` 按环境变量 `HCCL_BUFFSIZE` 划窗，额外注入缓冲参数会引发偏移错位。
+
+`MegaMoe` 把跨卡交换区与 `HCCL_BUFFSIZE` 解耦，改为调用 `get_symm_buffer_for_mega_moe` 申请独立对称内存[^symm-alloc]。容量推导在编译期固定下来，每卡关键张量规格如下表[^mc2-cap][^symm-init]：
+
+| 对象或张量                  | 4 卡例子中的维度或数值             | 生成位置                          | 关键约束                             |
+| :-------------------------- | :--------------------------------- | :-------------------------------- | :----------------------------------- |
+| `mc2_tokens_capacity`       | $16$（上限 16384）                 | `set_mc2_tokens_capacity`         | 仅在非 `decode_only` 取全量 Profile  |
+| `num_max_tokens_per_rank`   | $16$（按 TP 均分）                 | `TokenDispatcherWithMC2`          | 必须全组一致，禁止读动态批大小       |
+| `absolute_safe_max_recv`    | $16 \times 4 \times \min(2,2)=128$ | `FusedMC2CommImpl` 对称缓冲初始化 | `mega_moe_max_tokens=0` 时按此自动算 |
+| `hidden_states`             | `[16, 1024]`（BF16）               | `PrepareAndFinalizeWithMC2`       | 对齐补齐后送入融合算子               |
+| `topk_ids` / `topk_weights` | `[16, 2]`（`int32` / `float32`）   | `AscendRoutedExperts` 路由阶段    | 融合共享专家时折叠缩放系数           |
+
+当 `mega_moe_max_tokens` 设为正整数（如 64）时，初始化逻辑会将其钳位到 $\min(64, 128) = 64$ 以节省显存[^symm-init]。运行期一旦单卡实际接收数超过该参考值，算子会截断超额 token 并引起精度下降。
+
+## FusedMC2 主路径与共享融合
+
+上游 `FusedMoEFactory` 通过平台补丁替换为 `AscendMoERunner`[^patch-moe]。每个解码步开始时，`set_ascend_forward_context` 把硬件策略和批容量写入上下文，再由 `AscendRoutedExperts` 调起 `FusedMC2CommImpl`[^fwd-ctx][^routed-fwd]。
+
+```mermaid caption="图 1：昇腾 MC2 分立三段式与 FusedMC2 单算子融合路径对照"
 flowchart TB
-    A["vLLM 配置与调度入口"] --> B["核心模型与算子分发"]
-    B --> C["GPU 后端实现"]
-    B --> D["vllm-ascend OOT 插件分支"]
+    IN["AscendMoERunner 接收 hidden_states 与 router_logits"] --> CTX["AscendRoutedExperts.forward_impl 读取 _EXTRA_CTX"]
+    CTX -->|"MC2CommImpl"| SEP["npu_moe_distribute_dispatch_v2 -> GMM -> combine_v2"]
+    CTX -->|"FusedMC2CommImpl"| CHK{"use_mega_moe 为真?"}
+    CHK -->|"是: mode 2 或 3"| MEGA["cann_ops_transformer.ops.mega_moe"]
+    CHK -->|"否: mode 1"| DFC["torch.ops._C_ascend.dispatch_ffn_combine"]
+    MEGA --> OUT["FusedExpertsResult 返回 routed_out 与 expert_tokens"]
+    DFC --> OUT
+    SEP --> OUT
 ```
+
+如图 1 所示，`FusedMC2CommImpl.fused_experts` 内部包含两条执行分支[^fused-experts]。当 `use_cann_megamoe` 为真时进入闭源 `MegaMoe`；否则回退到 `dispatch_ffn_combine`，后者要求传入缩放偏置张量且输出容量固定为 65536。
+
+权重加载完成后，各量化方法把专家权重转为 `FRACTAL_NZ` 分形格式并拆成按专家编号的列表[^w4a8-weights][^w8a8d-weights][^w4a4-weights]。前向调用时再通过 `get_fused_mc2_weights` 打包张量列表与量化参数，核心调度代码如下[^apply-mega]：
+
+```python
+# vllm_ascend/ops/fused_moe/moe_comm_method.py:513-533, 616-632 (节选)
+dispatch_quant_mode, dispatch_quant_out_dtype, weight_type = (
+    moe_utils._get_cann_mega_moe_quant_settings(fused_experts_input.quant.quant_type)
+)
+if self.mega_moe_symm_buffer is None:
+    self.mega_moe_symm_buffer = self._init_mega_moe_symm_buffer(
+        dispatch_quant_mode, dispatch_quant_out_dtype, is_decode_only_node=is_decode_only_node
+    )
+if get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
+    x_active_mask = None
+elif self.token_dispatcher.global_bs == 0 and fused_experts_input.routing.mc2_mask is not None:
+    raw_mask = fused_experts_input.routing.mc2_mask
+    x_active_mask = raw_mask.contiguous() if raw_mask.dtype == torch.int8 else raw_mask.to(torch.int8).contiguous()
+
+out, expert_tokens = self.mega_moe(
+    fused_experts_input.hidden_states,
+    fused_experts_input.topk_ids.to(torch.int32),
+    topk_weights, weight1, weight2, self.mega_moe_symm_buffer,
+    l1_weights_sf=weight_scales1, l2_weights_sf=weight_scales2,
+    l1_bias=l1_bias, l2_bias=l2_bias, x_active_mask=x_active_mask,
+    weight1_type=weight_type, weight2_type=weight_type,
+    **shared_kwargs, **activation_kwargs,
+)
+```
+
+上述参数中的量化编码由 `moe_utils` 查表生成[^quant-map]。W8A8 与 W4A8 走整数模式（mode 2，输出类型 258 对应 INT8，W4A8 权重类型 285 对应 INT4）。MXFP8 与 MXFP4 走微缩放浮点模式（mode 4，分别对应 24 的 FP8 E4M3FN 与 296 的 FP4 E2M1）。
+
+开启 `enable_fused_mc2=3` 时，共享专家通过两步协同并入同一个融合算子[^shared-setup][^runner-shared]：
+
+1. `AscendSharedExperts` 重建共享权重列表并发布至路由层，要求激活函数与 TP 副本一致。
+2. 通讯层把 `routed_scaling_factor` 预先乘入 `topk_weights`[^apply-mega]，`AscendMoERunner` 随后将外层 `shared_output` 置为 `None`[^runner-fwd]。
+
+需要划清源码分析边界。`mega_moe`、`get_symm_buffer_for_mega_moe` 与 `dispatch_ffn_combine` 的底层 AscendC 算子属于闭源 CANN 库。本文仅核验 Python 侧传参、签名过滤与调度逻辑，不涉及核内指令流水。
+
+## 四代昇腾芯片分流与回退
+
+上层业务不直接匹配芯片型号字符串，而是读取 `HardwareProfile` 中的能力位与 `moe_comm_policy`[^hw-profile]。`select_moe_comm_method` 先拦截单卡和 LoRA 请求，再按硬件代际分发给三套策略函数[^comm-select]，路由关系如图 2 所示。
+
+```mermaid caption="图 2：HardwareProfile 与 select_moe_comm_method 四代芯片分流路径"
+flowchart LR
+    REQ["select_moe_comm_method"] -->|"EP=1 或 310P"| AG["ALLGATHER 兼容路径"]
+    REQ -->|"启用 LoRA"| A2A["ALLTOALL 动态分派"]
+    REQ -->|"A2 910B"| P1["CAPACITY_AND_EXPERT_DENSITY"]
+    REQ -->|"A3 910C"| P2["FUSED_OR_CAPACITY"]
+    REQ -->|"A5 950"| P3["CAPACITY_AND_WORLD_SIZE"]
+    P1 -->|"mode 2 且 W8A8/W4A8"| FM2["FusedMC2 arch22 整数路径"]
+    P2 -->|"mode 2/3 且 W8A8/W4A8"| FM3["FusedMC2 含共享融合"]
+    P3 -->|"MXFP 权重"| FM5["FusedMC2 MXFP 无掩码"]
+```
+
+四代昇腾芯片的能力位差异与回退条件汇总如下[^hw-profile][^comm-select]：
+
+| 芯片代际   | 策略枚举与能力位                        | `MegaMoe` 量化与掩码约定                 | 共享融合与回退条件                                     |
+| :--------- | :-------------------------------------- | :--------------------------------------- | :----------------------------------------------------- |
+| 310P       | `ALLGATHER`；无 `CANN_MEGAMOE`          | 不支持融合通算                           | 独立走 `vllm_ascend/_310p/` 兼容栈                     |
+| A2（910B） | `CAPACITY_AND_EXPERT_DENSITY`；有基础位 | `arch22` 整数路径；必传 `int8` 掩码      | 不支持共享融合；回退需专家密度 $\le 24$ 且 $EP \ge 16$ |
+| A3（910C） | `FUSED_OR_CAPACITY`；增共享融合位       | `arch22` 整数路径；必传 `int8` 掩码      | 仅 W8A8 可熔共享专家；超容量切 `ALLTOALL`              |
+| A5（950）  | `CAPACITY_AND_WORLD_SIZE`；增 MXFP 位   | 仅支持 MXFP；`x_active_mask` 必为 `None` | 非 MXFP 的 BF16 层与 Draft 模型自动回退                |
+
+代际分流中有两处关键防护。其一，A2 刻意不授予 `CANN_MEGAMOE_MXFP`，否则会把 `x_active_mask` 置为 `None`，违反 A2 `arch22` 算子的掩码契约[^hw-a2]。
+
+其二，A5 上若投机解码 Draft 层未走 MXFP 量化，策略校验会让 Draft 层跳过 `FUSED_MC2`，自动回退到标准 MC2 或 `ALLTOALL`[^a5-draft-guard][^quant-types]。
+
+## GPU 与昇腾横向对照
+
+在 `vllm@99b0b0b0` 主干中，GPU 端包含两套路线。通用模型通过 `FusedMoEKernelModularImpl` 衔接 `DeepEPLLPrepareAndFinalize` 等通信后端[^vllm-modular][^vllm-deepep]。Hopper 与 Blackwell 架构的前沿模型则直接启用单次发射的 `DeepGemmMegaMoEExperts`[^vllm-megamoe]。
+
+| 对比维度       | `vLLM` GPU（`vllm@99b0b0b0`）                            | `vLLM-Ascend` NPU（`vllm-ascend@b776261`）                |
+| :------------- | :------------------------------------------------------- | :-------------------------------------------------------- |
+| 单算子入口     | `DeepGemmMegaMoEExperts`（`fp8_fp4_mega_moe` 等）        | `FusedMC2CommImpl`（`cann_ops_transformer.ops.mega_moe`） |
+| 代际分流边界   | SM80/89 走模块化执行；SM90/100 进 DeepGEMM               | 310P 走 AllGather；A2/A3 走整数；A5 走 MXFP               |
+| 对称缓冲机制   | DeepGEMM 管理 NVSHMEM 对称缓冲，按 `max_num_tokens` 分配 | `get_symm_buffer_for_mega_moe` 独立申请，绕过环境窗       |
+| 通信与分块协同 | SM90 需用均值函数全组对齐 `BLOCK_M`                      | 编译期固定 `num_max_tokens_per_rank` 保证全 EP 卡对齐     |
+| 共享专家融合   | 构造期接管 `shared_experts` 参数并置空外层模块           | mode 3 动态重排权重并折叠 `routed_scaling_factor`         |
+
+两端的硬件分水岭高度对称。GPU 在 SM80 与 SM89 上不支持 `DeepGemmMegaMoEExperts`，必须回退到常规分组矩阵乘。Hopper（SM90）开放了 MXFP4 与分块 FP8 融合，但要求全卡通过 `DP` 元数据计算一致的分块大小 `BLOCK_M`。
+
+Blackwell（SM100）进一步支持原生 NVFP4（配合 `prepare_megamoe_nvfp4_inputs` 生成逐 token 缩放）与 BF16 融合[^vllm-megamoe][^vllm-prep]。对应到昇腾，A2 与 A3 承担 INT8 和 INT4 融合，A5 则把融合边界推进到 MXFP8 与 MXFP4。
+
+## 四项工程防坑与生命周期
+
+把 `MegaMoe` 推向多卡生产集群时，源码里布设了四道专门防止死锁与异常退出的工程护栏：
+
+第一道护栏防范 **507057 非对称批大小异常**。`get_symm_buffer_for_mega_moe` 会在 `mc2` 组内发起集体握手[^symm-init]。如果任意一张卡读取当前步动态行数来计算 `num_max_tokens_per_rank`，各卡分配的对称缓冲尺寸就会错位并触发 `HCCL` 中止报错 507057。
+
+为此源码规定只能从编译期一致的 `mc2_tokens_capacity` 推导缓冲上限。函数 `should_skip_allreduce_across_dp_group` 检测到 `is_mega_moe_supported()` 时返回 `False`，确保 DP 卡填充长度统一[^skip-dp-ar]。
+
+第二道护栏是 mc2 组 `pg_options` 旁路。初始化通信组时，只有名称含 `"mc2"` 的分支跳过 `hccl_buffer_size` 注入[^pg-bypass]。普通 MC2 与 `dispatch_ffn_combine` 依赖 `HCCL_BUFFSIZE` 且上限为 512；MegaMoe 把单卡上限放宽到 16384 并改用独立设备内存池[^mc2-cap]。
+
+第三道护栏处理 **休眠与唤醒时的句柄重绑定**。休眠销毁 `HCCL` 进程组会让对称缓冲里的通信指针失效，唤醒时的协同恢复流程如图 3 所示[^sleep-mgr][^teardown-refresh]：
+
+```mermaid caption="图 3：休眠与唤醒期间 MegaMoe 对称缓冲 HCCL 上下文失效与重绑时序"
+sequenceDiagram
+    participant SM as SleepMemoryManager
+    participant FM as FusedMC2CommImpl
+    participant TD as TokenDispatcherWithMC2
+    participant CANN as symm_buffer._ctx_manager
+    SM->>FM: prepare_hccl_teardown() 标记 stale=True
+    SM->>SM: destroy_hccl() 保留 lifecycle_anchor
+    Note over SM,CANN: 休眠期释放业务 HCCL 进程组
+    SM->>SM: restore_hccl() 重建业务通信组
+    SM->>TD: refresh_hccl_group() 更新组名
+    SM->>FM: refresh_hccl_runtime_state()
+    FM->>CANN: update_group(group_name, context) + barrier
+```
+
+第四道护栏约束 **ACLGraph 与 `npugraph_ex` 图捕获**。`load_cann_mega_moe_ops` 在初始化期预编译通信扩展，防止编译动作掉进 TorchDynamo 追踪期[^load-ops]。`FusedMC2CommImpl` 也提前缓存激活参数与签名白名单，热路径不再做签名反射[^comm-init]。
+
+在捕获区内部，`AscendMoERunner` 通过不透明算子 `torch.ops.vllm.moe_forward` 整体入图。开启 `enable_fused_mc2=3` 时必须显式置空 `shared_output`，防止编译生成的张量列表相加节点在重放期收到 `None` 而引发 schema 报错[^runner-fwd]。
+
+## 无卡验证与修改导航
+
+下面是一段自包含的纯 CPU Python 脚本，不依赖任何 NPU 或 GPU 驱动。脚本按前文 $4$ 卡例子复现对称缓冲钳位计算，以及四代昇腾芯片的路由选择与掩码约定：
+
+```python
+from dataclasses import dataclass
+
+CAPABILITIES = {
+    "_310P": set(),
+    "A2": {"CANN_MEGAMOE"},
+    "A3": {"CANN_MEGAMOE", "CANN_MEGAMOE_SHARED_EXPERT_FUSION"},
+    "A5": {"CANN_MEGAMOE", "CANN_MEGAMOE_MXFP", "CANN_MEGAMOE_SHARED_EXPERT_FUSION"},
+}
+QUANT_SETTINGS = {
+    "W8A8": (2, 258, 258),
+    "W4A8": (2, 258, 285),
+    "NONE": (0, None, None),
+    "W8A8MXFP": (4, 24, 24),
+    "W4A8MXFP": (4, 24, 296),
+    "W4A4MXFP": (4, 296, 296),
+}
+
+@dataclass(frozen=True)
+class SymmBufferPlan:
+    num_max_tokens_per_rank: int
+    expert_per_rank: int
+    safe_max_recv: int
+    effective_max_recv: int
+
+def plan_symm_buffer(max_num_tokens, tp_size, ep_world_size, num_experts,
+                     top_k, mega_moe_max_tokens, use_mega_moe=True) -> SymmBufferPlan:
+    per_tp = (max_num_tokens + tp_size - 1) // tp_size
+    limit = 16384 if use_mega_moe else 512
+    num_max_tokens_per_rank = max(1, min(per_tp, limit))
+    expert_per_rank = max(1, num_experts // ep_world_size)
+    safe_max = max(1, num_max_tokens_per_rank * ep_world_size * min(top_k, expert_per_rank))
+    eff = min(mega_moe_max_tokens, safe_max) if mega_moe_max_tokens > 0 else safe_max
+    return SymmBufferPlan(num_max_tokens_per_rank, expert_per_rank, safe_max, eff)
+
+def route_step(chip, ep_world_size, num_tokens, mc2_cap, num_experts,
+               user_fused_mode, quant_type, is_draft=False, cann_pkg=True):
+    caps = CAPABILITIES[chip]
+    if ep_world_size <= 1 or chip == "_310P":
+        return "ALLGATHER", "none", "skip"
+    use_mega = cann_pkg and ("CANN_MEGAMOE" in caps) and (user_fused_mode in (2, 3)) and (1 < ep_world_size <= 64)
+    if chip == "A5" and user_fused_mode in (2, 3) and cann_pkg:
+        if is_draft and quant_type not in {"W4A4MXFP", "W4A8MXFP", "W8A8MXFP"}:
+            return ("MC2" if num_tokens <= mc2_cap else "ALLTOALL"), "draft_fallback", "separate"
+        if quant_type not in {"W4A4MXFP", "W4A8MXFP", "W8A8MXFP"}:
+            return "FUSED_MC2", "bf16_layer_fallback", "separate"
+        mode, out_dt, w_dt = QUANT_SETTINGS[quant_type]
+        shared = "fused" if (user_fused_mode == 3 and "CANN_MEGAMOE_SHARED_EXPERT_FUSION" in caps) else "separate"
+        return "FUSED_MC2", f"MegaMoe(m={mode},out={out_dt},w={w_dt},mask=None)", shared
+    if use_mega:
+        mode, out_dt, w_dt = QUANT_SETTINGS[quant_type]
+        shared = "fused" if (user_fused_mode == 3 and "CANN_MEGAMOE_SHARED_EXPERT_FUSION" in caps and quant_type == "W8A8") else "separate"
+        return "FUSED_MC2", f"MegaMoe(m={mode},out={out_dt},w={w_dt},mask=int8)", shared
+    if user_fused_mode == 1 and ep_world_size <= 32:
+        return "FUSED_MC2", "dispatch_ffn_combine", "separate"
+    if chip == "A2":
+        cond = (num_experts // ep_world_size <= 24) and (ep_world_size >= 16) and (num_tokens <= mc2_cap)
+        return ("MC2" if cond else "ALLGATHER"), "std", "separate"
+    return ("MC2" if num_tokens <= mc2_cap else "ALLTOALL"), "std", "separate"
+
+for cfg_val in (0, 64, 256):
+    p = plan_symm_buffer(16, 1, 4, 8, 2, cfg_val)
+    print(f"symm cfg={cfg_val:3d}: per_rank={p.num_max_tokens_per_rank}, exp_per_rank={p.expert_per_rank}, safe_max={p.safe_max_recv}, effective={p.effective_max_recv}")
+
+cases = [
+    ("_310P", 4, 16, 16, 2, "W8A8", False),
+    ("A2",    4, 16, 16, 2, "W4A8", False),
+    ("A3",    4, 16, 16, 3, "W8A8", False),
+    ("A5",    4, 16, 16, 3, "W4A8MXFP", False),
+    ("A5",    4, 16, 16, 3, "NONE", True),
+]
+for chip, ep, tok, cap, mode, qt, draft in cases:
+    comm, kernel, shared = route_step(chip, ep, tok, cap, 8, mode, qt, draft)
+    print(f"{chip:5s} | mode={mode} quant={qt:8s} draft={str(draft):5s} -> {comm:9s} | {kernel} | shared={shared}")
+```
+
+上述脚本省略了隐藏层重排细节，仅核验容量公式与分流矩阵。在本地 CPU 环境执行后，输出如下：
+
+```text
+symm cfg=  0: per_rank=16, exp_per_rank=2, safe_max=128, effective=128
+symm cfg= 64: per_rank=16, exp_per_rank=2, safe_max=128, effective=64
+symm cfg=256: per_rank=16, exp_per_rank=2, safe_max=128, effective=128
+_310P | mode=2 quant=W8A8     draft=False -> ALLGATHER | none | shared=skip
+A2    | mode=2 quant=W4A8     draft=False -> FUSED_MC2 | MegaMoe(m=2,out=258,w=285,mask=int8) | shared=separate
+A3    | mode=3 quant=W8A8     draft=False -> FUSED_MC2 | MegaMoe(m=2,out=258,w=258,mask=int8) | shared=fused
+A5    | mode=3 quant=W4A8MXFP draft=False -> FUSED_MC2 | MegaMoe(m=4,out=24,w=296,mask=None) | shared=fused
+A5    | mode=3 quant=NONE     draft=True  -> MC2       | draft_fallback | shared=separate
+```
+
+若在 `vllm-ascend` 仓库运行单元测试与 8 卡 A5 算子压测，可用如下命令（均未实测）：
+
+```bash
+# 在 vllm-ascend 仓库根目录执行（未实测）
+pytest tests/ut/ops/test_moe_comm_method.py tests/ut/test_ascend_forward_context.py
+# 8 卡 A5 真机算子对照测试（未实测）
+torchrun --nproc_per_node=8 tests/e2e/nightly/single_node/ops/test_mega_moe.py --tokens 4 32 256 --graph
+```
+
+在真机日志中看到 `CANN MegaMoe sym buffer max_recv_token_num=` 即可确认对称缓冲容量生效。看到 `Fused the shared expert into the ... MegaMoe operator` 日志则说明 mode 3 共享融合已经激活。日常按需改码时，可按以下入口定位：
+
+| 常见修改需求               | `vllm` 入口             | `vllm-ascend` 入口                                  | 关注符号与关联测试                                    |
+| :------------------------- | :---------------------- | :-------------------------------------------------- | :---------------------------------------------------- |
+| 放宽模型或形状准入范围     | `deep_gemm_mega_moe.py` | `vllm_ascend/ascend_config.py`                      | `AscendConfig` 校验 / `test_ascend_config.py`         |
+| 调整代际策略或 EP 上限     | `deep_gemm_mega_moe.py` | `vllm_ascend/ascend_forward_context.py`             | `use_cann_megamoe` / `test_ascend_forward_context.py` |
+| 新增量化与共享融合格式     | `prepare_megamoe.py`    | `ops/fused_moe/moe_utils.py` 与 `shared_experts.py` | `AscendSharedExperts` / `test_moe_comm_method.py`     |
+| 排查 507057 或休眠恢复异常 | `deep_gemm_mega_moe.py` | `ops/fused_moe/moe_comm_method.py`                  | `FusedMC2CommImpl` / `test_platform.py`               |
+
+读者可尝试对照源码定位以下三个具体问题：
+
+1. 为什么 `AscendConfig` 把用户输入的 mode 2 和 mode 3 折算为 1，而不是直接透传给前向路径？（见 `ascend_config.py:804-822`）
+2. 开启共享专家融合后，`AscendMoERunner` 为什么必须置空 `shared_output` 并跳过外层缩放？（见 `fused_moe.py:243-277`）
+3. GPU 端 `DeepGemmMegaMoEExperts` 对齐 `BLOCK_M` 与昇腾 `MegaMoe` 对齐对称缓冲有何异同？（见 `deep_gemm_mega_moe.py:934-1001`）
+
+下一章将进入[07 动态 EPLB 热点监控与权重迁移](../07-dynamic-eplb/)，拆解 `MegaMoe` 中的 `FRACTAL_NZ` 权重列表如何与动态均衡器共享底层显存并完成原子提交。
+
+[^ascend-comm-impl]: `vllm-ascend@b776261`，`vllm_ascend/ops/fused_moe/moe_comm_method.py:275-323`（`FusedMC2CommImpl` 初始化与成员绑定）。
+
+[^ascend-cfg-fields]: `vllm-ascend@b776261`，`vllm_ascend/ascend_config.py:714-740`（`mega_moe_max_tokens`、`enable_fused_mc2` 与 `megamoe_shared_expert_fusion` 字段定义）。
+
+[^ascend-cfg-validate]: `vllm-ascend@b776261`，`vllm_ascend/ascend_config.py:794-823`（`_validate_user_input_ranges`）与 `1223-1341`（`_is_megamoe_supported_by_config` 几何与拓扑边界）。
+
+[^ascend-cfg-derive]: `vllm-ascend@b776261`，`vllm_ascend/ascend_config.py:944-969` 与 `1137-1142`（`MiniMax M3`、逐层 `SwiGLU` 限幅、`multistream_overlap_shared_expert` 及 `hierarchy` 互斥校验）。
+
+[^ascend-cfg-shared]: `vllm-ascend@b776261`，`vllm_ascend/ascend_config.py:1144-1174`（`_validate_megamoe_shared_expert_fusion` 硬件与 Latent-MoE 校验）。
+
+[^parallel-mc2]: `vllm-ascend@b776261`，`vllm_ascend/distributed/parallel_state.py:184-195`（`init_ascend_model_parallel` 构建 `mc2` 通信组）。
+
+[^pg-bypass]: `vllm-ascend@b776261`，`vllm_ascend/utils.py:1294-1324`（`create_hccl_pg_options` 与 `get_hccl_config_for_pg_options` 对 `"mc2"` 组返回 `None`）。
+
+[^symm-alloc]: `vllm-ascend@b776261`，`vllm_ascend/ascend_forward_context.py:268-271`（普通 `MC2` 使用 `HCCL_BUFFSIZE`，`MegaMoe` 使用独立对称缓冲）。
+
+[^mc2-cap]: `vllm-ascend@b776261`，`vllm_ascend/ascend_forward_context.py:53-55` 与 `260-320`（`set_mc2_tokens_capacity` 及上限常量 16384 与 512）。
+
+[^symm-init]: `vllm-ascend@b776261`，`vllm_ascend/ops/fused_moe/token_dispatcher.py:130-150` 与 `vllm_ascend/ops/fused_moe/moe_comm_method.py:384-480`（`_init_mega_moe_symm_buffer` 对称容量计算与钳位）。
+
+[^patch-moe]: `vllm-ascend@b776261`，`vllm_ascend/patch/platform/patch_fused_moe.py:18-73`（将上游 `FusedMoEFactory` 重定向到 `AscendMoERunner`）。
+
+[^fwd-ctx]: `vllm-ascend@b776261`，`vllm_ascend/ascend_forward_context.py:103-186`（`use_cann_megamoe` 与 `set_ascend_forward_context`）。
+
+[^routed-fwd]: `vllm-ascend@b776261`，`vllm_ascend/ops/fused_moe/routed_experts.py:698-757`（`AscendRoutedExperts.forward_impl` 调用 `quant_method.apply`）。
+
+[^fused-experts]: `vllm-ascend@b776261`，`vllm_ascend/ops/fused_moe/moe_comm_method.py:640-697`（`FusedMC2CommImpl.fused_experts` 分派 `MegaMoe` 与 `dispatch_ffn_combine`）。
+
+[^w4a8-weights]: `vllm-ascend@b776261`，`vllm_ascend/quantization/methods/w4a8/w4a8.py:326-350` 与 `418-457`（`W4A8` 构造按专家拆分的 `FRACTAL_NZ` 列表）。
+
+[^w8a8d-weights]: `vllm-ascend@b776261`，`vllm_ascend/quantization/methods/w8a8/w8a8_dynamic.py:325-420`（`W8A8` 动态量化列表重排）。
+
+[^w4a4-weights]: `vllm-ascend@b776261`，`vllm_ascend/quantization/methods/w4a4/w4a4_mxfp4.py:294-370`（`W4A4MXFP` 在 A5 上的分形与 `E8M0` 缩放视图）。
+
+[^apply-mega]: `vllm-ascend@b776261`，`vllm_ascend/ops/fused_moe/moe_comm_method.py:482-638`（`_apply_cann_mega_moe` 传参、掩码与折叠缩放）。
+
+[^quant-map]: `vllm-ascend@b776261`，`vllm_ascend/ops/fused_moe/moe_utils.py:39-60` 与 `257-293`（`_QUANT_SETTING_MAP` 与 ACL dtype 整数常量）。
+
+[^shared-setup]: `vllm-ascend@b776261`，`vllm_ascend/ops/fused_moe/shared_experts.py:174-298` 与 `615-665`（`AscendSharedExperts` 准入条件与 `MegamoeSharedExpertFusion` 发布）。
+
+[^runner-shared]: `vllm-ascend@b776261`，`vllm_ascend/ops/fused_moe/fused_moe.py:141-161` 与 `203-212`（注入共享融合句柄并传递 `ascend_megamoe_fold_scale`）。
+
+[^runner-fwd]: `vllm-ascend@b776261`，`vllm_ascend/ops/fused_moe/fused_moe.py:243-286` 与 `596-602`（置空 `shared_output` 避免 Dynamo/重放异常与重复缩放）。
+
+[^hw-profile]: `vllm-ascend@b776261`，`vllm_ascend/device/hardware_profile.py:70-80` 与 `420-566`（四代硬件 `MoECommPolicy` 与 `HardwareCapability` 注册表）。
+
+[^comm-select]: `vllm-ascend@b776261`，`vllm_ascend/ascend_forward_context.py:342-482`（三套策略选择器与 `select_moe_comm_method` 主分发）。
+
+[^hw-a2]: `vllm-ascend@b776261`，`vllm_ascend/device/hardware_profile.py:444-451`（A2 不授予 `CANN_MEGAMOE_MXFP` 的 `x_active_mask` 契约原因）。
+
+[^a5-draft-guard]: `vllm-ascend@b776261`，`vllm_ascend/ascend_forward_context.py:395-404`（A5 Draft 模型不支持 `MXFP` 时跳过 `FUSED_MC2`）。
+
+[^quant-types]: `vllm-ascend@b776261`，`vllm_ascend/quantization/quant_type.py:41-47`（`A5_SUPPORT_MEGA_MOE_QUANT_TYPES`）。
+
+[^vllm-modular]: `vllm@99b0b0b0`，`vllm/model_executor/layers/fused_moe/modular_kernel.py:1226-1330`（`FusedMoEKernelModularImpl` 缓冲与分块执行）。
+
+[^vllm-deepep]: `vllm@99b0b0b0`，`vllm/model_executor/layers/fused_moe/prepare_finalize/deepep_ll.py:51-250`（`DeepEPLLPrepareAndFinalize` 低延迟分发）。
+
+[^vllm-megamoe]: `vllm@99b0b0b0`，`vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py:153-241`、`270-350`、`807-858` 与 `934-1066`（`DeepGemmMegaMoEExperts` 代际约束与对称缓冲）。
+
+[^vllm-prep]: `vllm@99b0b0b0`，`vllm/model_executor/layers/fused_moe/prepare_megamoe.py:533-748`（`prepare_megamoe_inputs` 与 `prepare_megamoe_nvfp4_inputs`）。
+
+[^skip-dp-ar]: `vllm-ascend@b776261`，`vllm_ascend/utils.py:1431-1459`（`should_skip_allreduce_across_dp_group` 在 `is_mega_moe_supported()` 时返回 `False`）。
+
+[^sleep-mgr]: `vllm-ascend@b776261`，`vllm_ascend/device_allocator/sleep_mem_optimized.py:218-302`（`destroy_hccl`、`sleep` 与 `wakeup` 回调顺序）。
+
+[^teardown-refresh]: `vllm-ascend@b776261`，`vllm_ascend/ops/fused_moe/moe_comm_method.py:333-382`（`prepare_hccl_teardown` 与 `refresh_hccl_runtime_state`）及 `token_dispatcher.py:152-157`。
+
+[^load-ops]: `vllm-ascend@b776261`，`vllm_ascend/ops/fused_moe/moe_utils.py:144-164`（`load_cann_mega_moe_ops` 在初始化期预编译加载通信扩展）。
+
+[^comm-init]: `vllm-ascend@b776261`，`vllm_ascend/ops/fused_moe/moe_comm_method.py:285-315`（初始化期快照 `_mega_moe_supported_kwargs` 与激活参数）。
