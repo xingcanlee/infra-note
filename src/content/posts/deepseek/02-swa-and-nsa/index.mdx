@@ -1,6 +1,6 @@
 ---
 title: '02 SWA、Attention Sink 与 NSA 块稀疏'
-description: '滑动窗口注意力能把 KV 缓存压成常数规模，却会在丢掉开头词时破坏分布；训练后稀疏又难兼顾精度与 GQA 访存。本文按阶段拆解 Attention Sink、Pre-RoPE 重旋转、NSA 三分支原生稀疏与双端实现。'
+description: '滑动窗口注意力能把 KV 缓存压成常数规模，却会在丢掉起始 token 时破坏分布；训练后稀疏又难兼顾精度与 GQA 访存。本文按阶段拆解 Attention Sink、Pre-RoPE 重旋转、NSA 三分支原生稀疏与数值核验。'
 series: { id: deepseek, order: 3 }
 pubDate: 2026-11-05
 tags: [DeepSeek, Sparse Attention, NSA, KV Cache, FlashAttention, vLLM, Ascend]
@@ -18,9 +18,9 @@ import paperFig3NsaKernel from './images/paper-fig3-nsa-kernel.png';
 import paperFig5 from './images/paper-fig5-nsa-niah.png';
 import paperFig8 from './images/paper-fig8-nsa-visual.png';
 
-在[01 MLA 多头潜在注意力](../01-mla/)中，每层每个 token 的 KV 缓存已压至 576 维潜向量。但进入 64K 甚至 128K 长上下文后，注意力算子仍须扫描全部历史位置；NSA 论文实测 Softmax 注意力在 64K 解码下占总延迟的 70%–80%[^nsa]。
+在[01 MLA 多头潜在注意力](../01-mla/)中，每层每个 token 的 KV 缓存已压至 576 维潜向量。但进入 64K 甚至 128K 长上下文后，注意力算子仍须扫描全部历史位置。**NSA（Native Sparse Attention，原生稀疏注意力）**论文实测，Softmax 注意力在 64K 解码下占总延迟的 70%–80%[^nsa]。
 
-长文本中超过 95% 的历史位置分到的权重接近零，但直接切出固定 **SWA（Sliding Window Attention，滑动窗口注意力）**或训练后再做剪枝，均会在精度或硬件效率上受限。需先说明范围：双端 `vllm` 与 `vllm-ascend` 当前仅落地 SWA 与 Attention Sink，三分支 NSA 仅作算法原型拆解。下文统一采用 0-based 位置下标 $t \in \{0, \dots, L-1\}$，核心符号如下：
+长文本中超过 95% 的历史位置分到的权重接近零。直接切出固定 **SWA（Sliding Window Attention，滑动窗口注意力）**或训练后再做剪枝，均会在精度或硬件效率上受限。下文统一采用 0-based 位置下标 $t \in \{0, \dots, L-1\}$，核心符号如下：
 
 | 符号                                                               | 含义                                    | 张量形状 / 取值域                                |
 | :----------------------------------------------------------------- | :-------------------------------------- | :----------------------------------------------- |
@@ -36,17 +36,17 @@ import paperFig8 from './images/paper-fig8-nsa-visual.png';
 
 ### 滑动窗口与注意力掩码
 
-标准因果注意力中，第 $t$ 个 token 须关注前面全部历史位置 $0 \dots t$。随着序列长度 $L$ 增长，单步解码需要读取的 KV Cache 线性膨胀，总计算量呈 $O(L^2)$ 上升。**SWA（Sliding Window Attention，滑动窗口注意力）**让每个查询只关注最近 $w$ 个位置 $[\max(0, t - w + 1),\; t]$，超出窗口的早期历史在当前层屏蔽。
+标准因果注意力中，第 $t$ 个 token 须关注前面全部历史位置 $0 \dots t$。随着序列长度 $L$ 增长，单步解码需要读取的 KV Cache 线性膨胀，总计算量呈 $O(L^2)$ 上升。SWA 让每个查询只关注最近 $w$ 个位置 $[\max(0, t - w + 1),\; t]$，超出窗口的早期历史在当前层屏蔽。
 
-由于每层只依赖最近 $w$ 个键值向量，推理引擎只需维护定长为 $w$ 的滚动 KV Cache，把每步显存占用和带宽开销从 $O(L)$ 压成常数 $O(w)$。以 6 词短句 `[BOS] The cat sat down on` 配窗口 $W=3$ 为例（图 1），矩阵右上角是因果掩码零区，左下角则是滑窗越界零区。但若把按全量注意力预训练的模型直接切换为固定滑窗推理，早期 token 一旦离开左下窗口就会破坏输出分布。
+由于每层只依赖最近 $w$ 个键值向量，推理引擎只需维护定长为 $w$ 的滚动 KV Cache，把每步显存占用和带宽开销从 $O(L)$ 压成常数 $O(w)$。以 6 个 token 的短句 `[BOS] The cat sat down on` 配窗口 $W=3$ 为例（图 1），矩阵右上角是因果掩码零区，左下角则是滑窗越界零区。但若把按全量注意力预训练的模型直接切换为固定滑窗推理，早期 token 一旦离开左下窗口就会破坏输出分布。
 
 ![SWA Prefill 双向零值掩码矩阵：右上角因果掩码零区与左下角滑窗越界零区](./diagrams/02-swa-prefill-mask.drawio '图 1：SWA Prefill 注意力掩码中的因果零区与滑窗越界零区')
 
 ### 纯滑动窗口失效与 Attention Sink
 
-当序列长度超过窗口宽度 $w$ 时，如果直接把最早的 token 移出缓存，即使只丢掉开头几个 token，语言模型的 **PPL（Perplexity，困惑度）**也会急剧飙升，输出很快崩溃[^sink]。PPL 衡量模型预测下一个 token 时的不确定性，数值越低说明预测越准。
+当序列长度超过窗口宽度 $w$ 时，如果直接把最早的 token 移出缓存，即使只丢掉开头几个 token，语言模型的 **PPL（Perplexity，困惑度）**也会急剧上升，输出很快崩溃[^sink]。PPL 衡量模型预测下一个 token 时的不确定性，数值越低说明预测越准。
 
-StreamingLLM（图 2）对比了四种缓存策略，指出背后有两个叠加原因。第一，Softmax 要求可见位置权重之和为 1（$\sum_{j\le t} p_{t,j}=1$），当前词找不到强相关对象时，多余权重仍须分配出去。第二，因果掩码使起始几个 token 对后续所有位置始终可见，模型顺势将其固定成吸收多余概率的锚点，即 **Attention Sink**（图 3，见图 4）。
+StreamingLLM（图 2）对比了四种缓存策略，指出背后有两个叠加原因。第一，Softmax 要求可见位置权重之和为 1（$\sum_{j\le t} p_{t,j}=1$），当前 token 找不到强相关对象时，多余权重仍须分配出去。第二，因果掩码使起始几个 token 对后续所有位置始终可见，模型顺势将其固定成吸收多余概率的锚点，即 **Attention Sink**（图 3、图 4）。
 
 <Figure
   src={paperFig1Sink}
@@ -72,7 +72,7 @@ $$
 \alpha_{t,h,j} = \frac{\exp(z_{t,h,j})}{\displaystyle\sum_{u \in \mathcal{W}_t} \exp(z_{t,h,u}) + \exp(s_{\text{aux},h})}, \qquad \mathbf{o}_{t,h} = \sum_{j \in \mathcal{W}_t} \alpha_{t,h,j}\,\mathbf{v}_j
 $$
 
-从代数上看，这等价于在序列开头拼接一条虚拟条目：其点积恒等于 $s_{\text{aux},h}$，而对应的 Value 恒为零向量 $\mathbf{0}$。它只向 Softmax 分母注入缓冲项 $\exp(s_{\text{aux},h})$，无需占用物理 KV 显存页[^sink]。
+这一做法等价于在序列开头拼接一条虚拟条目：其点积恒等于 $s_{\text{aux},h}$，对应的 Value 恒为零向量 $\mathbf{0}$。它只向 Softmax 分母注入缓冲项 $\exp(s_{\text{aux},h})$，不占用物理 KV 显存页[^sink]。
 
 ![Attention Sink 固定汇点缓存、8-token 分布与虚拟零值偏置 s_aux 等价性](./diagrams/02-attention-sink-buffer.drawio '图 4：保留 Sink 或虚拟零值偏置 s_aux 可避免局部权重被放大 27.9 倍')
 
@@ -92,7 +92,7 @@ $$
 \begin{bmatrix} x'_{2i} \\ x'_{2i+1} \end{bmatrix} = \begin{bmatrix} \cos(p\theta_i) & -\sin(p\theta_i) \\ \sin(p\theta_i) & \cos(p\theta_i) \end{bmatrix} \begin{bmatrix} x_{2i} \\ x_{2i+1} \end{bmatrix}, \qquad \mathbf{R}(a)^\top = \mathbf{R}(-a), \qquad \mathbf{R}(a)\,\mathbf{R}(b) = \mathbf{R}(a + b)
 $$
 
-位置 $t$ 的查询与位置 $p$ 的键做点积时，由正交可加律得到 $\big(\mathbf{R}(t)\mathbf{q}\big)^\top \big(\mathbf{R}(p)\mathbf{k}\big) = \mathbf{q}^\top \mathbf{R}(p - t)\mathbf{k}$。假设保留前 4 个 Sink（$j \in \{0..3\}$）并滑动到最近 4 个词（$j \in \{1000..1003\}$），当前查询 $t=1004$ 与 $j=3$ 的相对位移会拉大到 $1001$，相邻槽位 $3$ 与 $1000$ 之间突现 $997$ 步断层，直接破坏外推区间（图 6 上半区）。
+位置 $t$ 的查询与位置 $p$ 的键做点积时，由正交可加律得到 $\big(\mathbf{R}(t)\mathbf{q}\big)^\top \big(\mathbf{R}(p)\mathbf{k}\big) = \mathbf{q}^\top \mathbf{R}(p - t)\mathbf{k}$。假设保留前 4 个 Sink（$j \in \{0..3\}$）并滑动到最近 4 个 token（$j \in \{1000..1003\}$），当前查询 $t=1004$ 与 $j=3$ 的相对位移会拉大到 $1001$。相邻槽位 $3$ 与 $1000$ 之间突现 $997$ 步断层，直接破坏外推区间（图 6 上半区）。
 
 为此，StreamingLLM 必须在 KV Cache 中保存**未施加 RoPE 的原始键向量 $\mathbf{k}_j$**。读取时，算子按照缓存内的连续槽位下标 $c \in \{0, 1, \dots, S+w-1\}$ 重新施加 $\mathbf{R}(c)$，查询 $t$ 则固定施加 $\mathbf{R}(S+w)$，确保相对距离始终连续落在 $[1, S+w]$（图 6 下半区）。
 
@@ -112,7 +112,7 @@ $$
   caption="图 7：全量注意力分数热力图的块状聚集规律（NSA 论文图 8）"
 />
 
-**NSA（Native Sparse Attention，原生稀疏注意力）**直接在预训练阶段引入三条独立分支，最后经可学习的 Sigmoid 门控 $g_t^c \in (0, 1)$ 加权汇聚（图 8）[^nsa]：
+NSA 直接在预训练阶段引入三条独立分支，最后经可学习的 Sigmoid 门控 $g_t^c \in (0, 1)$ 加权汇聚（图 8）[^nsa]：
 
 $$
 \mathbf{o}_t^* = \sum_{c\in\{\text{cmp},\, \text{slc},\, \text{win}\}} g_t^c \cdot \operatorname{Attn}\!\bigl(\mathbf{q}_t,\, \tilde{K}_t^c,\, \tilde{V}_t^c\bigr)
@@ -126,9 +126,9 @@ $$
 
 ### 压缩分支（cmp）：块级摘要注意力
 
-给定截至位置 $t$ 的原始键矩阵 $\mathbf{k}_{0:t} \in \mathbb{R}^{(t+1) \times d_k}$ 与值矩阵 $\mathbf{v}_{0:t} \in \mathbb{R}^{(t+1) \times d_v}$，压缩分支以块长 $l=32$、步长 $d=16$ 沿时间维滑动切块。先看一套贯穿后文 CSA 的 12 词临床短句：`"The patient was born in New York in 1974 with severe asthma."`。
+给定截至位置 $t$ 的原始键矩阵 $\mathbf{k}_{0:t} \in \mathbb{R}^{(t+1) \times d_k}$ 与值矩阵 $\mathbf{v}_{0:t} \in \mathbb{R}^{(t+1) \times d_v}$，压缩分支以块长 $l=32$、步长 $d=16$ 沿时间维滑动切块。先看一句 12 词临床短句：`"The patient was born in New York in 1974 with severe asthma."`。
 
-在微观步长下，相邻滑动窗口重叠半块（如 `"The..New"`、`"born in New York in 1974"`、`"York..asthma"`），专门覆盖跨界短语 `"born in"`。放到生产尺寸（$l=32, d=16$），块 0 覆盖 $[0, 31]$，块 1 覆盖 $[16, 47]$，条目净缩为 $1 / 16$。为了满足严格因果，第 $i$ 块必须满足 $id + l - 1 \le t$，合法块总数为 $N_{\text{cmp}} = \lfloor (t + 1 - l) / d \rfloor + 1$。
+在微观步长下，相邻滑动窗口重叠半块（如 `"The..New"`、`"born in New York in 1974"`、`"York..asthma"`），专门覆盖跨界短语 `"born in"`。放到生产尺寸（$l=32, d=16$），块 0 覆盖 $[0, 31]$，块 1 覆盖 $[16, 47]$，条目净缩为 $1 / 16$。受因果约束限制，第 $i$ 块须满足 $id + l - 1 \le t$，合法块总数为 $N_{\text{cmp}} = \lfloor (t + 1 - l) / d \rfloor + 1$。
 
 对每个合法块内的 $l$ 个键向量，先逐位置叠加上可学习的块内位置偏置矩阵 $\mathbf{P}^{\text{intra}} \in \mathbb{R}^{l \times d_k}$，展平后送入两层投影网络 $\varphi_K: \mathbb{R}^{l d_k} \to \mathbb{R}^{d_k}$（Value 侧用独立 $\varphi_V$）：
 
@@ -164,7 +164,7 @@ $$
 
 ![NSA GQA 头块选择矩阵：分头独立选块并集膨胀 vs 整组求和共享](./diagrams/02-nsa-gqa-group-select.drawio '图 10：同组 16 头共享选块列表消除并集读取膨胀')
 
-为了避免在 HBM 中生成 $(G \times n l')$ 的中间注意力矩阵，算子一次性将整组查询 $Q_g \in \mathbb{R}^{16 \times d_k}$ 驻留在片上 SRAM（或 NPU 侧的 UB），随后沿选中块切出长度为 $B_k \mid l'$ 的子块 $(\mathbf{K}_b, \mathbf{V}_b)$ 顺序流式迭代。
+为了避免在 HBM 中生成 $(G \times n l')$ 的中间注意力矩阵，算子一次性将整组查询 $Q_g \in \mathbb{R}^{16 \times d_k}$ 驻留在片上 SRAM 或昇腾 **UB（Unified Buffer，片上统一缓存）**。随后沿选中块切出长度为 $B_k \mid l'$ 的子块 $(\mathbf{K}_b, \mathbf{V}_b)$ 顺序流式迭代。
 
 为防止直接算 $\exp(\mathbf{S}_b)$ 发生浮点上溢，Online Softmax 始终减去当前已知最大值 $m_b$。一旦后续分块出现更大的行最大值，缩放因子 $\alpha_b = \exp(m_{b-1} - m_b)$ 会把此前累加的分母 $\ell_{b-1}$ 与输出分子 $\tilde{\mathbf{O}}_{b-1}$ 统一折算到新基准。初始状态设为 $m_0 = -\infty,\; \ell_0 = 0,\; \tilde{\mathbf{O}}_0 = \mathbf{0}$，第 $b$ 步执行四条原子更新：
 
@@ -180,7 +180,7 @@ $$
 
 ### 滑动窗口分支（win）与门控聚合
 
-局部相关性通常收敛更快；若与远距分支共用同一套投影权重，梯度极易退化为过度依赖近邻词，导致远距压缩与精筛参数学不到有效表示[^nsa]。因此 NSA 为滑动窗口分支单独设置投影矩阵 $W_K^{\text{win}}, W_V^{\text{win}}$，只截取最近 $w=512$ 个原词算出 $\mathbf{o}_t^{\text{win}}$。最终，模型由当前隐状态 $\mathbf{h}_t$ 经门控投影与 Sigmoid 生成三个标量权重 $g_t^c = \sigma(\mathbf{w}_g^{c,\top} \mathbf{h}_t) \in (0, 1)$ 线性汇合（图 11）。
+局部相关性通常收敛更快；若与远距分支共用同一套投影权重，梯度极易退化为过度依赖近邻 token，导致远距压缩与精筛参数学不到有效表示[^nsa]。因此 NSA 为滑动窗口分支单独设置投影矩阵 $W_K^{\text{win}}, W_V^{\text{win}}$，只截取最近 $w=512$ 个原始 token 算出 $\mathbf{o}_t^{\text{win}}$。最终，模型由当前隐状态 $\mathbf{h}_t$ 经门控投影与 Sigmoid 生成三个标量权重 $g_t^c = \sigma(\mathbf{w}_g^{c,\top} \mathbf{h}_t) \in (0, 1)$ 线性汇合（图 11）。
 
 ![NSA cmp、slc、win 三分支因果掩码几何与 Sigmoid 门控融合](./diagrams/02-nsa-three-branch-gate.drawio '图 11：NSA 三分支因果掩码几何与 Sigmoid 门控融合')
 
@@ -203,7 +203,7 @@ $$
 
 ## 硬件对齐 Kernel 与长上下文实测
 
-由于同组 $G=16$ 个查询头共享选中块下标集 $\mathcal{I}_t$，执行链路（图 13）得以重构。算子一次性将整组查询头装入片上 SRAM 或 **UB（Unified Buffer，片上统一缓存）**，随后顺序搬运共享连续块，使矩阵乘高度 $M=16$ 跨越计算拐点。
+由于同组 $G=16$ 个查询头共享选中块下标集 $\mathcal{I}_t$，执行链路（图 13）得以重构。算子一次性将整组查询头装入片上 SRAM 或 UB，随后顺序搬运共享连续块，使矩阵乘高度 $M=16$ 跨越计算拐点。
 
 <Figure
   src={paperFig3NsaKernel}
@@ -226,150 +226,9 @@ $$
 | Full Attention 基线   |       65,536（1.0×）       |     0.350     |   0.305   |   0.437   |
 | **NSA（原生组共享）** | **等效 5,632（降 11.6×）** |   **0.437**   | **0.356** | **0.469** |
 
-## 工程落地：vLLM GPU 与昇腾 NPU 实现
+## 生产源码入口
 
-先核对工程实现范围：`vllm@99b0b0b0` 与 `vllm-ascend@b776261e` 均未实现前文的三分支 NSA（DeepSeek 稀疏主线在第 03 篇开始的 MLA 索引体系里）。双端实际落地的核心组件是 **SWA 滑动窗口与可学习 Attention Sink**。
-
-推理引擎不再把“第 0 块物理 KV”锁死在显存里，而是给每个头挂一个虚拟分母偏置 `sinks`。这使 **APC（自动前缀缓存）**能按前缀哈希复用历史分片。下文先按双端类图走通带 Sink 的 SWA 请求，再列出窗口边界差 1 与静态图掩码保留的源码改法。
-
-### 后端分叉与类关系
-
-上游注意力层统一通过 `AttentionBackend` 获取具体实现[^vllm-fa][^vllm-ascend]。GPU 侧分两条执行路：`FlashAttentionBackend` 负责标准硬件加速，`TritonAttentionBackend` 承接自定义回退或异构场景[^vllm-fa][^vllm-triton]。昇腾侧由 `AscendAttentionBackend` 创建 `AscendAttentionBackendImpl`。它并配合 `FIAV2ParamProvider`，在静态图重放时动态修改序列长度（图 15）[^vllm-ascend]。
-
-```mermaid caption="图 15：vLLM GPU 与 vllm-ascend NPU 的 SWA 与 Attention Sink 后端类关系"
-classDiagram
-    direction TB
-    class AttentionBackend {
-        <<abstract>>
-        +get_impl_cls()
-        +get_builder_cls()
-    }
-    class FlashAttentionBackend {
-        +supports_sliding_window()
-        +supports_sink()
-    }
-    class TritonAttentionBackend {
-        +supports_sliding_window()
-        +supports_sink()
-    }
-    class FlashAttentionImpl {
-        +sliding_window
-        +sinks
-        +forward()
-    }
-    class AscendAttentionBackend {
-        +get_supported_kernel_block_sizes()
-    }
-    class AscendAttentionBackendImpl {
-        +sliding_window
-        +sinks
-        +full_graph_fia_v2()
-        +forward_fused_infer_attention()
-    }
-    class FIAV2ParamProvider {
-        +resolve()
-    }
-    AttentionBackend <|-- FlashAttentionBackend
-    AttentionBackend <|-- TritonAttentionBackend
-    AttentionBackend <|-- AscendAttentionBackend
-    FlashAttentionBackend ..> FlashAttentionImpl : 创建实现
-    AscendAttentionBackend ..> AscendAttentionBackendImpl : 创建实现
-    AscendAttentionBackendImpl ..> FIAV2ParamProvider : 注册 UpdatableGraph
-```
-
-### 带 Sink 的 SWA 请求链路
-
-以窗口宽 $W=128$、携带每头偏置 $s_{\mathrm{aux}}$ 的请求为例追踪双端调度。在 GPU 侧，`FlashAttentionBackend` 在 `flash_attn.py:1508-1521` 换算左闭边界。它将 `(127, 0)` 连同 `s_aux=self.sinks` 直接送进底层算子（图 16）[^vllm-fa]。
-
-```mermaid caption="图 16：vllm@99b0b0b0 中 FlashAttentionBackend 滑窗与 s_aux 偏置调度链路"
-flowchart TD
-    CFG["ModelConfig.sliding_window<br/>+ s_aux 权重加载"] --> BE["FlashAttentionBackend<br/>supports_sink() 检查"]
-    BE --> CONV{"后端 Kernel 语义换算"}
-    CONV -->|"FlashAttention"| FA["window_size=(W-1, 0)<br/>透传 s_aux 到 Softmax 分母"]
-    CONV -->|"Triton 回退"| TR["左窗宽 1 + window_size[0]<br/>按前缀树偏移兼容分页"]
-    FA --> OUT["无需锁定物理第 0 页<br/>完整复用 APC 前缀哈希"]
-```
-
-如果落到 Triton 回退路径，`triton_unified_attention.py:1159, 1476` 用 `1 + window_size[0]` 换回左开右闭索引差。算完 Softmax 之后，它在 `P @ V` 前还用 `sw_mask_v` 把窗外的 `V` 行清零。这样可防止滑窗把整块置成 $-\infty$ 时 Softmax 除零出现 `NaN`[^vllm-triton]。
-
-需说明的是，`s_aux` 在 FlashAttention CUDA 算子里的归约实现未通读。本文仅核对了 Python 侧的传参和约束[^vllm-fa]。
-
-```python
-# vllm/v1/attention/ops/triton_unified_attention.py:694-708 (vllm@99b0b0b0)
-if SLIDING_WINDOW:
-    qpos_lo = q_block_local_idx * BLOCK_Q
-    dist = context_len + qpos_lo - seq_offset[:, None]
-    if USE_CAUSAL:
-        sw_mask_v = dist < SLIDING_WINDOW
-    else:
-        sw_mask_v = (dist < SLIDING_WINDOW) & (dist > -SLIDING_WINDOW)
-    V = tl.where(sw_mask_v, V, 0.0)
-```
-
-在华为昇腾 NPU 上，`AscendAttentionBackendImpl.forward_fused_infer_attention` 接收 `TND` 布局张量。只要启用滑窗或 Sink，执行器便绕过纯 Decode PagedAttention，改调 **FIA（融合推理注意力）**算子（图 17）[^vllm-ascend]。
-
-```mermaid caption="图 17：vllm-ascend@b776261e 昇腾 FIA 滑窗掩码、Sink 偏置与混批切分路径"
-flowchart TD
-    IN["AscendAttentionBackendImpl<br/>input_layout='TND'"] --> CHK{"A5 架构或开启批确定性 ?"}
-    CHK -->|"是（混合 Prefill+Decode）"| SPLIT["Chunked Prefill 混批拆分<br/>解码与预填充各自调用 FIA"]
-    CHK -->|"否（常规路径）"| FIA["npu_fused_infer_attention_score_v2<br/>sparse_mode=4 + learnable_sink"]
-    SPLIT --> FIA
-    FIA --> CG["FULL ACLGraph 捕获<br/>由 UpdatableGraph 更新长度"]
-```
-
-参数打包位于 `vllm_ascend/attention/attention_v1.py:645-663`。因果 SWA 设 `sparse_mode=4` 与 `pre_tokens=self.sliding_window`，非因果模式将半径减 1 对齐上游。
-
-随后 `full_graph_fia_v2` 在 ACLGraph 捕获期向 `UpdatableGraph` 注册 `FIAV2ParamProvider`。重放时由 `update_stream` 热更新序列长度，并在 A5 或批确定性模式下退回拆分子批（图 18）[^vllm-ascend]。`npu_fused_infer_attention_score_v2` 内部属于闭源二进制，本文仅核对 Python 侧传参和约束[^vllm-ascend]。
-
-```python
-# vllm_ascend/attention/attention_v1.py:647-648, 658-663 (vllm-ascend@b776261e)
-radius = self.sliding_window - 1
-return self._non_causal_swa_attn_mask, 4, radius, radius
-# ... 因果模式在 FULL-graph 捕获时必须保留 attn_mask 与 sparse_mode
-return (
-    attn_metadata.attn_mask, 4 if self.sliding_window else 3,
-    self.sliding_window or SWA_INT_MAX, 0 if self.sliding_window else SWA_INT_MAX,
-)
-```
-
-```mermaid caption="图 18：昇腾 FIA V2 的 UpdatableGraph 静态图捕获与重放更新时序"
-sequenceDiagram
-    participant RUN as NPUModelRunner
-    participant FIA as AscendAttentionImpl
-    participant UG as UpdatableGraph
-    participant UPD as update_stream
-    RUN->>FIA: forward_fused_infer_attention()
-    alt ACLGraph 捕获期
-        FIA->>UG: register_task(npu_fia_v2, FIAV2ParamProvider)
-        UG->>UG: 插入 ExternalEvent 等待并记录任务组
-    else ACLGraph 重放期
-        RUN->>UG: resolve_tasks(attn_metadata)
-        UG->>UPD: graph_task_update_begin/end 更新 seq_len
-        UPD-->>UG: ExternalEvent.record() 放行计算
-    else A5 混批或确定性 Eager
-        FIA->>FIA: 拆分 Decode 与 Prefill 重算 qlen 后调 FIA
-    end
-```
-
-### 窗口边界差 1 与静态图掩码陷阱
-
-GPU `FlashAttention` 在 `flash_attn.py:1179-1184` 有一处隐蔽约束。即使传入自定义 `mask_mod`，框架也不会自动清掉因果或滑窗掩码，两者会叠加生效。
-
-此外，Triton 从 `window_size=(W-1, 0)` 到 `SLIDING_WINDOW` 时加 1，专门用于抵消开闭区间差异[^vllm-fa][^vllm-triton]。调整 GPU 侧滑窗或 `s_aux` 边界时，修改入口在 `FlashAttentionImpl` 与 `triton_unified_attention.py`。
-
-昇腾在 `FULL-graph` 捕获时虽然只使用单 token Decode Dummy 输入，仍必须保留完整的 `attn_mask`。`attention_v1.py:649-657` 指出，`FIAV2ParamProvider` 重放时只能改长度和页表，无法替换静态掩码。
-
-省掉 `attn_mask` 会导致后续多 token 验证批次算错。调整 `sparse_mode` 或混批拆分策略时，修改入口在 `vllm_ascend/attention/attention_v1.py` 的 `AscendAttentionBackendImpl`。
-
-| 机制维度         | `vLLM` GPU（`99b0b0b0`）           | `vllm-ascend` NPU（`b776261e`）         |
-| :--------------- | :--------------------------------- | :-------------------------------------- |
-| NSA 三分支支持   | 未实现三分支原生稀疏               | 未实现三分支原生稀疏                    |
-| Sink 滑窗入口    | `FlashAttentionBackend`（`s_aux`） | `AscendAttentionBackendImpl` 调用 FIA   |
-| 掩码与偏置传参   | `window_size` 换算后传 `s_aux`     | `sparse_mode=4` 配 `learnable_sink`     |
-| 混批与确定性限制 | `mask_mod` 支持常规混批            | A5 / 确定性模式拆分子批执行             |
-| 静态图参数更新   | `scheduler_metadata` 缓冲重放      | `FIAV2ParamProvider` + `UpdatableGraph` |
-
-供延伸思考：为什么 Triton 在 `SLIDING_WINDOW` 分支里对分数 `S` 掩码后，乘 `V` 前还要多做一次 `tl.where(sw_mask_v, V, 0.0)`？
+在 `vllm` 与 `vllm-ascend` 生产代码中，SWA 与可学习 Attention Sink 已落地到混合 KV 缓存调度和双端注意力算子。块回收规则、GPU 后端边界换算与昇腾静态图更新见[04 SWA 滑动窗口与混合 KV 管理](../../implementations/04-swa-hybrid-kv/)。三分支 GQA-NSA 仅作前序稀疏原型拆解，DeepSeek 单头 MLA 上的生产级稀疏注意力与双端代码入口见[03 稀疏注意力：DSA、CSA 与 CED](../../implementations/03-sparse-attention-dsa-csa-ced/)。
 
 ## PyTorch 参考实现与数值核验
 
@@ -434,14 +293,8 @@ full_w3=0.0358 pure_w3=1.0000 sink_w3=0.0363 s_aux_w3=0.0363
 K_slc=(256, 24) O_tile_diff=1.94e-16
 ```
 
-从双端对照可以看到，DeepSeek-V3.2 并未将 GQA-NSA 直接引入生产主干。NSA 强绑定多头分组共享 KV 的 GQA 架构，且需要从头联合预训练；而 DeepSeek-V3 已通过 MLA 将历史缓存压缩为单头共享潜向量。要在既有 128K 底座上低成本演进动态稀疏注意力，选块索引必须直接架在单头低秩潜空间之上——这正是下一篇 [03 DSA：Lightning Indexer 与稀疏筛选](../03-dsa/) 的主题。
+DeepSeek-V3.2 并未将 GQA-NSA 直接引入生产主干。NSA 强绑定多头分组共享 KV 的 GQA 架构，且需要从头联合预训练；而 DeepSeek-V3 已通过 MLA 将历史缓存压缩为单头共享潜向量。要在既有 128K 底座上低成本演进动态稀疏注意力，选块索引必须直接架在单头低秩潜空间之上，这正是下一篇[03 DSA：Lightning Indexer 与稀疏筛选](../03-dsa/)的主题。
 
 [^sink]: Guangxuan Xiao 等，“Efficient Streaming Language Models with Attention Sinks”，ICLR 2024。[arXiv:2309.17453](https://arxiv.org/abs/2309.17453)（CC BY 4.0），§3.1–3.3（Fig. 1、Fig. 2、Fig. 3 与 Table 1/2）。
 
 [^nsa]: Jingyang Yuan 等，“Native Sparse Attention: Hardware-Aligned and Natively Trainable Sparse Attention”，2025。[arXiv:2502.11089](https://arxiv.org/abs/2502.11089)，§2–5（式 (5)–(12)、Table 1/2、Fig. 2、Fig. 3、Fig. 5 与 Fig. 8）。
-
-[^vllm-fa]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/v1/attention/backends/flash_attn.py`（`L396-565` `FlashAttentionBackend`、`L545-548` `supports_sink`、`L1154-1522` `FlashAttentionImpl.forward` 传 `sliding_window_size` 与 `s_aux=self.sinks`）。
-
-[^vllm-triton]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/v1/attention/backends/triton_attn.py`（`L306-753` `TritonAttentionBackend` / `TritonAttentionImpl`）与 `vllm/v1/attention/ops/triton_unified_attention.py`（`L1159, L1476` `1 + window_size[0]`、`L1446-1475` `SLIDING_WINDOW` 与 `USE_SINKS`）。
-
-[^vllm-ascend]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/attention/attention_v1.py`（`L74-143` `AscendAttentionBackend`、`L477-532` `FIAParamProvider` / `FIAV2ParamProvider`、`L622-630` `update_graph_params`、`L763-828` `full_graph_fia_v2`、`L920-1093` `forward_fused_infer_attention`、`L1095-1180` `_forward_fia_chunked_prefill_split`）。
