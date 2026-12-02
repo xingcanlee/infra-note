@@ -42,7 +42,7 @@ export const STREAM_PIPELINE_MODES: Record<StreamPipelineMode, StreamModeSpec> =
     formulaTex: '$K_1 \\prec K_2 \\prec K_3 \\prec K_4 \\;(\\text{同队列硬件保序})$',
     caption:
       '同一条 Stream 对应唯一的硬件 FIFO 队列。Host 在 $48\\,\\mu\\text{s}$ 写完 K1 到 K4 描述符即可返回准备下一批输入，Stream 0 按投入顺序隐式保序执行。',
-    note: '单队列无需插同步屏障即可保证写后读安全，但独立通信或预取算子只能排队串行，无法与计算重叠。',
+    note: '单队列无需插同步屏障即可保证写后读安全，但独立通信或 Prefetch 算子只能排队串行，无法与计算重叠。',
     lanes: [
       {
         id: 'host',
@@ -172,7 +172,7 @@ export const STREAM_PIPELINE_MODES: Record<StreamPipelineMode, StreamModeSpec> =
     formulaTex:
       '$T_{\\text{launch}} = 12\\,\\mu\\text{s} > T_{\\text{kernel}} = 4\\text{–}8\\,\\mu\\text{s}$',
     caption:
-      '小批量解码阶段单算子缩水至 $4\\text{–}8\\,\\mu\\text{s}$，而 Host 每次发射仍耗时 $12\\,\\mu\\text{s}$。Stream 0 算完即停下干等下一条指令，有效占空比跌至 $40\\%$。',
+      '小批量解码阶段单算子缩水至 $4\\text{–}8\\,\\mu\\text{s}$，而 Host 每次发射仍耗时 $12\\,\\mu\\text{s}$。Stream 0 算完即停下空等下一条指令，有效占空比跌至 $40\\%$。',
     note: '此时设备算力早已过剩，优化单个算子无法填平气泡，必须通过算子融合或静态执行图一次发射整段任务链。',
     lanes: [
       {

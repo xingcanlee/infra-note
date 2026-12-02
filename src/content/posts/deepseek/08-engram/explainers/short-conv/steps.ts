@@ -106,9 +106,9 @@ export function buildShortConvSteps(): Step<ShortConvStepState>[] {
 
   return [
     {
-      label: '因果左补零',
+      label: '左侧 Padding',
       caption:
-        '核长 $k=4$ 在左侧补 $(k-1)\\delta$ 个 0 格，使位置 $t=0$ 仅访问当前词与历史补零区，不偷看未来词元。',
+        '核长 $k=4$ 在左侧补 $(k-1)\\delta$ 个 0 格，使位置 $t=0$ 仅访问当前词与历史 Padding 区，不偷看未来 token。',
       state: {
         phase: 'pad',
         formulaTex: '$\\text{left\\_pad} = (k-1)\\delta,\\; y_0 = w_0 u_0 = 0.50$',
@@ -129,7 +129,7 @@ export function buildShortConvSteps(): Step<ShortConvStepState>[] {
     {
       label: '加权求和扫描',
       caption:
-        '拖动位置滑块 $t=0..9$ 可实时观察核长 $k=4$ 的卷积采样位置、左补零退出过程以及输出 $y_t$ 的计算结果。',
+        '拖动位置滑块 $t=0..9$ 可实时观察核长 $k=4$ 的卷积采样位置、左侧 Padding 退出过程以及输出 $y_t$ 的计算结果。',
       state: {
         phase: 'scan',
         formulaTex: '$y_t = \\sum_{i=0}^{3} w_i\\, u_{t - i\\delta}$',
@@ -139,7 +139,7 @@ export function buildShortConvSteps(): Step<ShortConvStepState>[] {
     {
       label: '无状态取舍',
       caption:
-        '推理解码时保留跨步历史采样点会迫使引擎为每个请求维护滑窗缓存，V4.1 因此移除短卷积以保持无状态。',
+        '推理解码时保留跨步历史采样点会迫使引擎为每个请求维护滑窗缓存，V4.1 因此移除 ShortConv 以保持无状态。',
       state: {
         phase: 'tradeoff',
         formulaTex: '$[B, 4d, T] \\xrightarrow{[4d, 1, 4]} [B, 4d, T]$',

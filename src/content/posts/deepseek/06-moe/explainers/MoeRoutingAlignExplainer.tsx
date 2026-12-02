@@ -56,10 +56,10 @@ export function buildMoeRoutingAlignSteps(): Step<MoeRoutingAlignState>[] {
 
   return [
     {
-      label: '组限热点拥堵',
+      label: '分组热点拥堵',
       state: {
         stepIndex: 0,
-        phaseLabel: 'Step 1 · 组限门控热点拥堵',
+        phaseLabel: 'Step 1 · 分组门控热点拥堵',
         formulaTex:
           '$g_{i,t} \\propto s_{i,t} \\cdot \\mathbb{I}(\\text{组 } 0\\text{ 保留}),\\; c = [4, 2, 2, 0, 0, 0]$',
         scoresRaw: BASE_SCORES,
@@ -210,7 +210,7 @@ export default function MoeRoutingAlignExplainer({
             <div className="wisp-grid-2">
               <StageBlock
                 title="无辅损偏置打分与专家负载"
-                badge={s.stepIndex === 0 ? '组限热点拥堵' : '偏置选路 $s+b$'}
+                badge={s.stepIndex === 0 ? '分组热点拥堵' : '偏置选路 $s+b$'}
                 tone={isRouter ? (s.stepIndex === 0 ? 'highlight' : 'active') : 'neutral'}
               >
                 <div

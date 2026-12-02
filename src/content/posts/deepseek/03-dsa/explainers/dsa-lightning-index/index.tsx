@@ -160,7 +160,7 @@ export default function DsaLightningIndexExplainer({ title }: DsaLightningIndexE
     <StepExplainer
       steps={steps}
       title={title}
-      label="DSA 闪电索引打分与稀疏 Gather 流程"
+      label="DSA Lightning Indexer 打分与稀疏 Gather 流程"
       getFormula={(s) => s.state.formulaTex}
     >
       {(step) => {

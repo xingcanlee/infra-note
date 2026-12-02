@@ -42,15 +42,15 @@ export function buildSpecDecVerifySteps(): Step<SpecDecVerifyState>[] {
   assertMaxHues(['active', 'highlight', 'done']);
   return [
     {
-      label: '草稿提案',
+      label: 'Draft 候选',
       state: {
         stepIndex: 0,
-        phaseLabel: '草稿与目标分布对比',
+        phaseLabel: 'Draft 与目标分布对比',
         formulaTex: '$q=[0.20,0.50,0.20,0.10],\\; p=[0.35,0.25,0.30,0.10]$',
         uThreshold: 0.72,
       },
       caption:
-        '4 词词表 $[A,B,C,D]$ 下，草稿提出序列 $[A,B,C,D]$，其中位置 $k=2$ 的 B 满足 $q(B)=0.50 > p(B)=0.25$。',
+        '4 词词表 $[A,B,C,D]$ 下，Draft 提出序列 $[A,B,C,D]$，其中位置 $k=2$ 的 B 满足 $q(B)=0.50 > p(B)=0.25$。',
     },
     {
       label: '阈值判定',
@@ -103,8 +103,8 @@ export default function SpecDecVerifyExplainer({
     : `$u=${u.toFixed(2)} \\le 0.50 \\Rightarrow \\text{全收 }[A,B,C,D]+\\text{Bonus},\\; P_{\\text{final}}(x)=p(x)$`;
 
   const caption = isRejected
-    ? `位置 $k=2$ 的候选 $B$ 草稿概率高出 $0.25$（$q=0.50 > p=0.25$），随机阈值 $u=${u.toFixed(2)} > 0.50$ 将其拒收并截断 $C,D$；多出的 $Z=0.25$ 拒绝质量按 $P_{\\text{res}}=[0.60, 0, 0.40, 0]$ 补回 $A(+0.15)$ 与 $C(+0.10)$，最终分布保持等于目标 $p(x)$。`
-    : `随机阈值 $u=${u.toFixed(2)}$ 未超过所有位置的接收上限 $\\min(1,p/q)$（最低为 $B$ 的 $0.50$），4 个草稿全部通过校验并额外生成第 5 个 Bonus token；长期统计下，直接接收与残差补齐之和同样保持等于 $p(x)$。`;
+    ? `位置 $k=2$ 的候选 $B$ Draft 概率高出 $0.25$（$q=0.50 > p=0.25$），随机阈值 $u=${u.toFixed(2)} > 0.50$ 将其拒收并截断 $C,D$；多出的 $Z=0.25$ 拒绝质量按 $P_{\\text{res}}=[0.60, 0, 0.40, 0]$ 补回 $A(+0.15)$ 与 $C(+0.10)$，最终分布保持等于目标 $p(x)$。`
+    : `随机阈值 $u=${u.toFixed(2)}$ 未超过所有位置的接收上限 $\\min(1,p/q)$（最低为 $B$ 的 $0.50$），4 个 Draft token 全部通过校验并额外生成第 5 个 Bonus token；长期统计下，直接接收与残差补齐之和同样保持等于 $p(x)$。`;
 
   const slotItems: SlotItem[] = [
     { id: 'd0', label: '$D_0$: A', value: '1.00', sublabel: '必接收', tone: 'done', active: true },
@@ -146,7 +146,7 @@ export default function SpecDecVerifyExplainer({
   ];
 
   const compareRows = VOCAB.flatMap((tok, i) => [
-    { tok, series: '草稿 q(x)', prob: DRAFT_Q[i], tone: 'active' as AnyTone },
+    { tok, series: 'Draft q(x)', prob: DRAFT_Q[i], tone: 'active' as AnyTone },
     { tok, series: '目标 p(x)', prob: TARGET_P[i], tone: 'done' as AnyTone },
   ]);
 
@@ -196,12 +196,12 @@ export default function SpecDecVerifyExplainer({
 
       <div className="wisp-grid-2">
         <StageBlock
-          title="2. 草稿 $q(x)$ vs 目标 $p(x)$（$B$ 处阈值线 $u \cdot q(B)$）"
+          title="2. Draft $q(x)$ vs 目标 $p(x)$（$B$ 处阈值线 $u \cdot q(B)$）"
           tone="neutral"
         >
           <PlotChart
             height={210}
-            ariaLabel="草稿与目标概率分布对比柱状图"
+            ariaLabel="Draft 与目标概率分布对比柱状图"
             deps={[u]}
             build={() => ({
               marginTop: 18,

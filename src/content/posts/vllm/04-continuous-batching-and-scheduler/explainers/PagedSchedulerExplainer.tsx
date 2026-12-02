@@ -112,7 +112,7 @@ export function buildPagedSchedulerSteps(): Step<PagedSchedulerState>[] {
         focusBadge: 'Prefix 登记 B1',
       },
       caption:
-        '第 1 步（前缀入池映射）：16 块物理池保留 $B_0$ 为安全哨兵 null_block；Req A 完成 9 token 预填充，占用 $B_1\\text{–}B_3$ 并将满块 $B_1$ 按前缀哈希 0x9a 登记进 Prefix Cache（ref=1）。',
+        '第 1 步（前缀入池映射）：16 块物理池保留 $B_0$ 为安全哨兵 null_block；Req A 完成 9 token Prefill，占用 $B_1\\text{–}B_3$ 并将满块 $B_1$ 按前缀哈希 0x9a 登记进 Prefix Cache（ref=1）。',
       focus: ['blk-1', 'blk-2', 'blk-3'],
     },
     {
@@ -163,7 +163,7 @@ export function buildPagedSchedulerSteps(): Step<PagedSchedulerState>[] {
         focusBadge: '共享复用 ref=2',
       },
       caption:
-        '第 2 步（Prefix 共享命中）：Req B 共享相同系统提示，KVCacheManager 直接将页表指向 $B_1$（ref=2）跳过预填充，仅从空闲队列分配 $B_4$ 写入后 2 个新 token。',
+        '第 2 步（Prefix 共享命中）：Req B 共享相同系统提示，KVCacheManager 直接将页表指向 $B_1$（ref=2）跳过 Prefill，仅从空闲队列分配 $B_4$ 写入后 2 个新 token。',
       focus: ['blk-1', 'blk-4'],
     },
     {

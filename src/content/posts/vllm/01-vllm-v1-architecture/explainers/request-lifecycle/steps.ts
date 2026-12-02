@@ -92,7 +92,7 @@ export function buildRequestLifecycleSteps(): Step<LifecycleStepState>[] {
     {
       label: '调度与前向采样',
       caption:
-        'EngineCore 扣除 $4$ 预算并分配 KV 块 B1 后经 MultiprocExecutor 下发任务；Worker 驱动 GPUModelRunner 执行 $1/16$ 分片前向（$8\\text{ ms}$）并采样新词元 9906 写回 output_queue。',
+        'EngineCore 扣除 $4$ 预算并分配 KV 块 B1 后经 MultiprocExecutor 下发任务；Worker 驱动 GPUModelRunner 执行 $1/16$ 分片前向（$8\\text{ ms}$）并采样新 token 9906 写回 output_queue。',
       state: {
         phase: 'schedule_worker',
         stepNum: 3,

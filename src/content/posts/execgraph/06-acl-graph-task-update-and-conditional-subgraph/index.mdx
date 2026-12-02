@@ -10,7 +10,7 @@ tags: [ACL Graph, TaskGrp, TaskUpdate, ExternalEvent, Conditional Subgraph, Cond
 上一章建出的静态 ACL Graph 能把上千个算子打包重放，但生产推理很快会在两处碰到“静态前提破碎”的难题：
 
 - **主机侧动态切片**：`seq_kv` 不断拉长，昇腾算子需在主机重算切片参数 `Tiling`。
-- **设备侧动态分支**：投机解码循环校验草稿 token，直到某一层拒绝才跳出[^dspark-sub]。
+- **设备侧动态分支**：投机解码循环校验 Draft token，直到某一层拒绝才跳出[^dspark-sub]。
 
 先把两个昇腾基础词拆清：**`Tiling`（算子分块切片参数）** 告诉硬件核每次搬多大的块、循环几轮算完；**`Workspace`（临时工作区显存）** 则是算子运行期存放中间结果的暂存缓冲。
 
@@ -23,7 +23,7 @@ tags: [ACL Graph, TaskGrp, TaskUpdate, ExternalEvent, Conditional Subgraph, Cond
 
 ![TaskGrp 原地更新槽位与 CondHandle 条件子图架构总览](./diagrams/05-taskgrp-cond-arch.drawio '图 1：父图内嵌可原地覆写的 TaskGrp 槽位、ExternalEvent 防读写冲突护栏以及 CondHandle 条件子图结构')
 
-## TaskGrp 槽位原地更新
+## 用 TaskGrp 原地更新图参数
 
 NVIDIA GPU 注意力算子习惯直接从设备常驻张量读取 `seq_lens`，所以在 `FULL` 模式下不用重算主机描述即可重放。相比之下，昇腾常用的分页注意力 **`PA`** 与融合注意力 **`FIA`** 会提前在主机算好 `Tiling` 与 `Workspace` 尺寸，再写入任务描述符。
 
@@ -36,9 +36,9 @@ NVIDIA GPU 注意力算子习惯直接从设备常驻张量读取 `seq_lens`，�
 | 发射新参数描述符 | 重算新 `seq_kv` 下的 FIA/PA 算子  | `isUpdateSinkSqe=1` 一对一覆写原参数描述符           |
 | 更新完毕封闭生效 | `CaptureTaskUpdateEnd`            | 结束切片更新作用域，其余图节点维持不变               |
 
-### ExternalEvent 防冲突协议
+### 用 ExternalEvent 避免写入冲突
 
-只做原地覆写还不够安全。在流水线重放场景中，如果第 $t+1$ 步的 `update_stream` 在第 $t$ 步物理算子读完参数槽位前就提前改写，就会读到脏数据。同理，若主图未等更新完成就进入下一轮计算，同样会触发竞态或卡死。
+只做原地覆写还不够安全。在流水线重放场景中，如果第 $t+1$ 步的 `update_stream` 在第 $t$ 步物理算子读完参数槽位前就提前改写，就会读到脏数据。同理，若主图未等更新完成就进入下一轮计算，同样会触发竞态或死锁。
 
 为此，图分发层借用 `ExternalEvent` 构造了可复用的单次触发屏障（图 2）[^torch-graphs][^torch-streams-up]：
 
@@ -63,7 +63,7 @@ sequenceDiagram
 
 如果说 `TaskGrp` 解决了“算子参数会变”，那么 **`CondHandle`（条件句柄）** 解决的就是“图该往哪走”。图 1 已将 `TaskGrp` 原地覆写机制与 `CondHandle` 条件子图结构并排对照。
 
-### 条件句柄复位与分支参数
+### CondHandle 复位与条件分支参数
 
 调用 `aclmdlRICondHandleCreate` 时，`CondHandle::Setup` 会在设备显存申请 8 字节的 `devAddr_`。主机侧同时保存一份默认值 `defaultValue_`[^cond-hpp]。前序算子能通过 `aclmdlRICondHandleGetCondPtr` 拿到这个地址，直接在芯片里写入 0 或非 0 判断字。这种把跳转判断完全留在芯片侧的思路，与 NVIDIA 在 CUDA 12.4–12.8 引入的 Conditional Nodes 一脉相承[^nv-cond-blog]。
 
@@ -138,7 +138,7 @@ classDiagram
 
 另一边的控制流模块把高阶分支算子无缝转译为设备条件节点。其中 `cond` 与 `while_loop` 分别映射到 `begin_capture_to_if_node` 和 `begin_capture_to_while_node`[^torch-cond]。
 
-到了生产引擎层，`vllm-ascend`（提交 `b776261e`）进一步抽象出了继承自 `NPUGraph` 的 `UpdatableGraph`[^vllm-upd]。它把每次注意力元数据的来源解耦为 `ContextSource`（常规步主模型）与 `SharedSource`（草稿头多模型共享），下面这段从源码提炼的写法展示了捕获注册与更新重放的配合：
+到了生产引擎层，`vllm-ascend`（提交 `b776261e`）进一步抽象出了继承自 `NPUGraph` 的 `UpdatableGraph`[^vllm-upd]。它把每次注意力元数据来源解耦为 `ContextSource`（常规步主模型）与 `SharedSource`（多 Draft Head 共享）。下面这段从源码提炼的写法展示了捕获注册与更新重放的配合：
 
 ```python
 class GraphUpdateTask:
@@ -164,7 +164,7 @@ class UpdatableGraph(torch.npu.NPUGraph):
 
 ## 参数更新与设备循环仿真
 
-下面的纯 CPU Python 脚本把两套机制组合起来，验证 `seq_kv` 增长时原地更新 Tiling 槽位，以及设备侧根据草稿接受率自循环退出时 CPU 零干预：
+下面的纯 CPU Python 脚本把两套机制组合起来，验证 `seq_kv` 增长时原地更新 Tiling 槽位，以及设备侧根据 Draft 接受率自循环退出时 CPU 零干预：
 
 ```python
 class CondHandleSim:
@@ -231,6 +231,6 @@ for idx, (skv, probs) in enumerate([(128, [0.91, 0.88, 0.52, 0.80]), (512, [0.95
 
 [^vllm-upd]: 参阅 `vllm-ascend`（提交 `b776261e`）源码 `vllm_ascend/compilation/updatable_graph.py` 第 1–180 行对 `UpdatableGraph` 与 `GraphUpdateTask` 的实现。
 
-[^dspark-sub]: DeepSeek-V4.1-Flash DSpark 3 层 SWA 草稿头细节见本站[09 多 token 预测与 DSpark 动态推测解码](../../deepseek/09-mtp-and-dspark/)。
+[^dspark-sub]: DeepSeek-V4.1-Flash DSpark 3 层 SWA Draft Head 细节见本站[09 多 token 预测与 DSpark 动态推测解码](../../deepseek/09-mtp-and-dspark/)。
 
 [^nv-cond-blog]: NVIDIA Technical Blog, [Dynamic Control Flow in CUDA Graphs with Conditional Nodes](https://developer.nvidia.com/blog/dynamic-control-flow-in-cuda-graphs-with-conditional-nodes/)，介绍 CUDA 12.4 至 12.8 图内 `IF`/`WHILE`/`SWITCH` 设备控制流原语。

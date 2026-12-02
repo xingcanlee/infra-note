@@ -59,8 +59,8 @@ export default function ShortConvExplainer({ title }: ShortConvExplainerProps) {
 
   const formulaTex = `$y_{${pos}} = \\sum_{i=0}^{3} w_i\\,u_{${pos}-${dilation}i} = ${res.y.toFixed(2)}$`;
   const captionText =
-    `当前位置 $t=${pos}$（“${res.tokenText}”，$u_${pos}=${res.xAtPos}$），空洞率 $\\delta=${dilation}$ 对应左补零 ${activePadCount} 格、感受野跨度 ${spanWidth} 格；` +
-    `本次 4 个采样位置中有 ${padHitCount} 个落入补零区，算得 $y_${pos} = ${res.y.toFixed(2)}$，经 SiLU 加回残差得 ${res.out.toFixed(2)}。`;
+    `当前位置 $t=${pos}$（“${res.tokenText}”，$u_${pos}=${res.xAtPos}$），空洞率 $\\delta=${dilation}$ 对应左侧 Padding ${activePadCount} 格、感受野跨度 ${spanWidth} 格；` +
+    `本次 4 个采样位置中有 ${padHitCount} 个落入 Padding 区，算得 $y_${pos} = ${res.y.toFixed(2)}$，经 SiLU 加回残差得 ${res.out.toFixed(2)}。`;
 
   const tokenItems: SlotItem[] = CONV_TOKENS.map((tok) => {
     const hitTap = tapMap.get(tok.pos);
@@ -123,8 +123,8 @@ export default function ShortConvExplainer({ title }: ShortConvExplainerProps) {
       }
     >
       <StageBlock
-        title={`输入序列与 1D 因果卷积（$k=4$，感受野跨度 ${spanWidth} 格，左补零上限 ${activePadCount} 格）`}
-        badge={padHitCount > 0 ? `补零区命中 ${padHitCount} 个` : '4 个采样位置均在序列内'}
+        title={`输入序列与 1D 因果卷积（$k=4$，感受野跨度 ${spanWidth} 格，左侧 Padding 上限 ${activePadCount} 格）`}
+        badge={padHitCount > 0 ? `Padding 区命中 ${padHitCount} 个` : '4 个采样位置均在序列内'}
         tone={padHitCount > 0 ? 'highlight' : rfTone}
       >
         <SlotStrip
@@ -160,7 +160,7 @@ export default function ShortConvExplainer({ title }: ShortConvExplainerProps) {
                   </div>
                   <div className="wisp-slot__sub">
                     {tap.isPad
-                      ? '补零区（t < 0）· 贡献 0.00'
+                      ? 'Padding 区（t < 0）· 贡献 0.00'
                       : `${tap.tokenText} · 乘积 ${tap.term.toFixed(2)}`}
                   </div>
                 </div>
@@ -188,7 +188,9 @@ export default function ShortConvExplainer({ title }: ShortConvExplainerProps) {
               .slice()
               .reverse()
               .map((t) => t.srcPos)
-              .join(',\\;')}]$（补零 ${padHitCount} 个）：$y_${pos} = ${formatDotTex(res.taps)}$`}
+              .join(
+                ',\\;',
+              )}]$（Padding ${padHitCount} 个）：$y_${pos} = ${formatDotTex(res.taps)}$`}
           />
         </div>
         <StatStrip
@@ -202,7 +204,7 @@ export default function ShortConvExplainer({ title }: ShortConvExplainerProps) {
             },
             { label: '感受野跨度', value: spanWidth, suffix: ' 格', decimals: 0, tone: rfTone },
             {
-              label: '补零位置数',
+              label: 'Padding 位置数',
               value: padHitCount,
               suffix: ' 个',
               decimals: 0,

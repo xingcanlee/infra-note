@@ -1,6 +1,6 @@
 ---
-title: '06 异步执行模型与发射墙'
-description: '小批量解码时算子在硬件上只跑几微秒，CPU 主机逐个下发指令却跟不上消费。本文通过异步 FIFO 时序模型定位发射墙，并拆解 vLLM V1 跨步异步占位与 AsyncOutput 延迟同步。'
+title: '06 异步执行模型与 CPU 发射瓶颈'
+description: '小批量解码时算子在硬件上只跑几微秒，CPU 主机逐个下发指令却跟不上消费。本文通过异步 FIFO 时序模型定位 CPU 发射瓶颈，并拆解 vLLM V1 跨步异步占位与 AsyncOutput 延迟同步。'
 series: { id: vllm, order: 7 }
 pubDate: 2026-10-31
 draft: false
@@ -11,9 +11,9 @@ toc: true
 
 [ModelRunner V2](../05-worker-and-model-runner-v2/) 把请求状态常驻显存并压扁了跨步输入组装的拷贝开销，但小批量 **Decode（解码）**的 **Trace（执行时间线）**上仍会出现显著失衡。计算单元上的每个 Kernel 只跑短短几微秒，算子之间的硬件时间轨却留出大片空白间隔。
 
-这种硬件等待源于 CPU 主机侧的指令供给速度落后于设备消耗速度，在推理系统中称为 **Launch Wall（发射墙）**。在真实集群上，Python 线程通过 PyTorch C++ **Dispatcher（算子分发器）**向底层计算驱动提交单个轻量算子通常需要 5–15 μs。一个 60 层 Transformer 单步前向要穿过数百个归一化、激活、线性投影与残差加法节点，累计主机下发耗时往往达到 2–5 ms。
+这种硬件等待源于 CPU 主机侧的指令供给速度落后于设备消耗速度，在推理系统中称为 **CPU Launch Bound（CPU 发射瓶颈）**。在真实集群上，Python 线程通过 PyTorch C++ **Dispatcher（算子分发器）**向底层计算驱动提交单个轻量算子通常需要 5–15 μs。一个 60 层 Transformer 单步前向要穿过数百个归一化、激活、线性投影与残差加法节点，累计主机下发耗时往往达到 2–5 ms。
 
-## 同步发射、异步 FIFO 与两种瓶颈形态
+## 同步发射、异步队列与两类性能瓶颈
 
 要看清空闲间隔从何而来，我们先从最朴素的**同步发射模式**算起。如果 CPU 每发起一个算子就阻塞等待设备算完返回，那么顺序执行 $N$ 个算子的总耗时为两侧耗时之和：
 
@@ -48,7 +48,7 @@ $$
 
 即便代码里一处 `.item()` 同步都不写，发射受限场景的设备利用率也存在渐近天花板 $t_{\text{dev}} / t_{\text{cpu}}$（例如 $0.6 / 0.8 = 75.0\%$，而在 3 μs 对 10 μs 的实机比例下上限仅约 30%）。如图 1 与图 2 所示，同步串行、异步 FIFO 积攒、`.item()` 同步屏障以及发射受限场景的双泳道差异非常直观。
 
-![CPU-Device 发射墙、Async FIFO、.item() 同步排空与 AsyncOutput 跨步重叠对比](./diagrams/06-async-launch-timeline.drawio '图 1：CPU-Device 发射墙、Async FIFO 与 .item() 同步清空对比')
+![CPU-Device 发射瓶颈、Async FIFO、.item() 同步排空与 AsyncOutput 跨步重叠对比](./diagrams/06-async-launch-timeline.drawio '图 1：CPU-Device 发射瓶颈、Async FIFO 与 .item() 同步清空对比')
 
 ```mermaid caption="图 2：CPU 调度线程与 GPU 命令流异步发射泳道对比"
 flowchart TB
@@ -139,7 +139,7 @@ flowchart TB
   HK -->|"延迟同步"| CORE
 ```
 
-对照上游源码片段，GPU 侧 `AsyncOutput` 与昇腾外层 `AscendAsyncOutput` 保持了完全一致的非阻塞契约[^vllm-async-output][^ascend-async-guard]。昇腾 NPU 的 `TaskQueue` 异步流水与锁页计数维护细节见[vLLM-Ascend 第 3 章](../../vllm-ascend/03-npu-worker-runner-and-kv-layout/)。
+对照上游源码片段，GPU 侧 `AsyncOutput` 与昇腾外层 `AscendAsyncOutput` 保持了完全一致的非阻塞契约[^vllm-async-output][^ascend-async-guard]。昇腾 NPU 的 `TaskQueue` 异步流水与 Pinned 计数维护细节见[vLLM-Ascend 第 3 章](../../vllm-ascend/03-npu-worker-runner-and-kv-layout/)。
 
 ```python
 # Upstream: vllm/v1/worker/gpu/async_utils.py:147-193 (vllm@99b0b0b0)
@@ -161,19 +161,19 @@ class AscendAsyncOutput(AsyncModelRunnerOutput):
 | 异步执行维度      | vLLM GPU（`AsyncOutput`）                   | 昇腾适配（[vLLM-Ascend 第 3 章](../../vllm-ascend/03-npu-worker-runner-and-kv-layout/)） |
 | ----------------- | ------------------------------------------- | ---------------------------------------------------------------------------------------- |
 | 非阻塞异步封装    | `AsyncOutput` 继承 `AsyncModelRunnerOutput` | `AscendAsyncOutput` 包装内层 `AsyncOutput`                                               |
-| 异步 D2H 拷贝路径 | 独立 `copy_stream` + 锁页内存非阻塞拷贝     | 继承 `copy_stream` 锁页回传与 `TaskQueue`                                                |
+| 异步 D2H 拷贝路径 | 独立 `copy_stream` + Pinned Memory 拷贝     | 继承 `copy_stream` 异步回传与 `TaskQueue`                                                |
 | 延迟同步与检查    | `get_output` 调用 `copy_event.synchronize`  | 同步并裁剪后触发采样检错，拦截主线程同步                                                 |
 
-跨步异步调度藏起了步间编排与 D2H 拷贝延迟，单步 `model.forward()` 的主机发射墙则仍需交由下层 `torch.compile` 与静态图抹平（详见[图编译基础](../../execgraph/02-torch-compile-fundamentals/)）。把异步执行扩展到多副本数据并行与跨节点服务时，各 DP 副本的静态图对齐与 PD 分离场景的 KV 交接会带来新的协调问题。这部分机制将在[第 7 章：多卡 DP 协同与 PD 分离 KV 传输](../07-dp-coordination-and-kv-transfer/)展开。
+跨步异步调度藏起了步间编排与 D2H 拷贝延迟，单步 `model.forward()` 的 CPU 发射瓶颈则仍需交由下层 `torch.compile` 与静态图抹平（详见[图编译基础](../../execgraph/02-torch-compile-fundamentals/)）。把异步执行扩展到多副本数据并行与跨节点服务时，各 DP 副本的静态图对齐与 PD 分离场景的 KV 交接会带来新的协调问题。这部分机制将在[第 7 章：多卡 DP 协同与 PD 分离 KV 传输](../07-dp-coordination-and-kv-transfer/)展开。
 
 [^vllm-async-core]: `vllm`（commit `99b0b0b0`），`vllm/v1/engine/core.py:746-871`（`EngineCore.step_with_batch_queue` 维护在途批队列并重叠下轮调度与输出等待）。
 
-[^vllm-async-sched]: `vllm`（commit `99b0b0b0`），`vllm/v1/core/sched/async_scheduler.py:18-62`（`AsyncScheduler._update_after_schedule` 预增 `num_output_placeholders` 与占位草稿位）。
+[^vllm-async-sched]: `vllm`（commit `99b0b0b0`），`vllm/v1/core/sched/async_scheduler.py:18-62`（`AsyncScheduler._update_after_schedule` 预增 `num_output_placeholders` 与占位 Draft 槽位）。
 
 [^vllm-mrv2-runner]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/model_runner.py:1616-1627`（`prepare_inputs` 调用 `combine_sampled_and_draft_tokens`）及 `2377-2424`（`sample_tokens` 先构建 `AsyncOutput` 再调用 `postprocess_sampled`）。
 
 [^vllm-input-batch]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/input_batch.py:414-513`（`_combine_sampled_and_draft_tokens_kernel` 从设备侧读取 `last_sampled_tokens`）与 `565-686`（`_post_update_kernel` 原地更新设备请求状态）。
 
-[^vllm-async-output]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/async_utils.py:117-240`（`AsyncOutput` 在 `copy_stream` 异步拷贝至锁页内存并记录 `copy_event`，由 `get_output` 触发事件同步）。
+[^vllm-async-output]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/async_utils.py:117-240`（`AsyncOutput` 在 `copy_stream` 异步拷贝至 Pinned Memory 并记录 `copy_event`，由 `get_output` 触发事件同步）。
 
 [^ascend-async-guard]: `vllm-ascend`（commit `b776261`），`vllm_ascend/observability/runtime_guard/hooks.py:319-350`（`AscendAsyncOutput` 推迟至 `get_output` 完成 D2H 裁剪后再执行采样检查）。

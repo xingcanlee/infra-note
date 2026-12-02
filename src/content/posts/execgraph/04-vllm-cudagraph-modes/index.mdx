@@ -1,27 +1,27 @@
 ---
 title: '04 vLLM GPU 执行图与 CUDAGraphMode'
-description: '线上服务常将解码与分块预填充混排，单一静态图无法直接适配全网。本文拆解 vLLM GPU 执行图架构，涵盖 CUDAGraphMode 五种模式、注意力能力自动降级与三层同心包装。'
+description: '线上服务常将 Decode 与 Chunked Prefill 混排，单一静态图无法直接适配全网。本文拆解 vLLM GPU 执行图架构，涵盖 CUDAGraphMode 五种模式、注意力能力自动降级与三层同心包装。'
 series: { id: execgraph, order: 5 }
 pubDate: 2026-10-19
 draft: false
 tags: [vLLM, CUDA Graph, CUDAGraphMode, Piecewise, AttentionCGSupport, Padding]
 ---
 
-[第 3 章](../03-cuda-graph-fundamentals/)拆解了驱动与 PyTorch 层的纯 CUDA Graph 原理，它要求整张图的输入形状与控制流在捕获时完全锁定。进入真实推理服务后，请求流量并不总是整整齐齐的纯解码。引擎常开启 **`Chunked Prefill`（分块预填充）** 把长提示词切小块与解码混排，或采用 **`PD 分离`** 把预填充实例和解码实例拆开部署[^vllm-cg-doc]。
+[第 3 章](../03-cuda-graph-fundamentals/)拆解了驱动与 PyTorch 层的纯 CUDA Graph 原理，它要求整张图的输入形状与控制流在捕获时完全锁定。进入真实推理服务后，请求流量并不总是整整齐齐的纯解码。引擎常开启 **`Chunked Prefill`（分块预填充）** 把长提示词切小块与解码混排，或采用 **`PD 分离`** 把 Prefill 实例和 Decode 实例拆开部署[^vllm-cg-doc]。
 
 因此，vLLM 设计了 **`CUDAGraphMode`** 上层编排体系。它统一定义了全图、分段与降级规则，再在昇腾后端由 `vllm-ascend` 通过 `NPUPlatform` 复用到 NPU 侧。
 
-## 五种图模式与混合批分流
+## 五种 CUDAGraphMode 与混合批路由
 
-分派的核心判断叫 **`uniform decode`（均一解码批）**，即批内每条请求的查询长度完全一致（常规解码等于 1，投机解码等于 1 加草稿数）[^vllm-cg-doc]。含预填充切片的混批不满足均一条件，vLLM 上游据此定义了五种图模式并按平台分叉到底层实现（图 1）[^vllm-cg-doc]：
+分派的核心判断叫 **`uniform decode`（均一解码批）**，即批内每条请求的查询长度完全一致（常规解码等于 1，投机解码等于 1 加 Draft 步数）[^vllm-cg-doc]。含 Prefill 切片的混批不满足均一条件，vLLM 上游据此定义了五种图模式并按平台分叉到底层实现（图 1）[^vllm-cg-doc]：
 
-| 模式枚举             | 类型   | 均一解码批路径      | 混合或预填充批路径  | 典型适用场景               |
-| :------------------- | :----- | :------------------ | :------------------ | :------------------------- |
-| `NONE`               | 关闭   | Eager 逐个发射      | Eager 逐个发射      | 纯调试基线或禁用静态图     |
-| `PIECEWISE`          | 单模式 | 分段图 + 动态注意力 | 分段图 + 动态注意力 | 注意力不支持整图捕获时     |
-| `FULL`               | 单模式 | 整图重放            | 整图重放（低效）    | 仅限全批次均一致的特定场景 |
-| `FULL_DECODE_ONLY`   | 双模式 | 整图重放            | Eager 逐个发射      | PD 分离解码节点，节省显存  |
-| `FULL_AND_PIECEWISE` | 双模式 | 整图重放            | 分段图 + 动态注意力 | V1 默认，兼顾混排与低延迟  |
+| 模式枚举             | 类型   | 均一解码批路径      | 混合或 Prefill 批路径 | 典型适用场景               |
+| :------------------- | :----- | :------------------ | :-------------------- | :------------------------- |
+| `NONE`               | 关闭   | Eager 逐个发射      | Eager 逐个发射        | 纯调试基线或禁用静态图     |
+| `PIECEWISE`          | 单模式 | 分段图 + 动态注意力 | 分段图 + 动态注意力   | 注意力不支持整图捕获时     |
+| `FULL`               | 单模式 | 整图重放            | 整图重放（低效）      | 仅限全批次均一致的特定场景 |
+| `FULL_DECODE_ONLY`   | 双模式 | 整图重放            | Eager 逐个发射        | PD 分离解码节点，节省显存  |
+| `FULL_AND_PIECEWISE` | 双模式 | 整图重放            | 分段图 + 动态注意力   | V1 默认，兼顾混排与低延迟  |
 
 ```mermaid caption="图 1：vLLM 上游统一 CUDAGraphMode 编排与 GPU CUDA Graph / NPU ACL Graph 双端分叉架构"
 flowchart TD
@@ -37,12 +37,12 @@ flowchart TD
 
 全图 `FULL` 虽快，但部分注意力算子无法在变长批次下安全录制。vLLM 将注意力后端对静态图的支持划分为四级枚举 **`AttentionCGSupport`**，优先级从高到低依次为[^vllm-cg-doc][^vllm-attn-backend]：
 
-- **`ALWAYS`**：任意混批与预填充都能录成整图，全模式畅通。
+- **`ALWAYS`**：任意混批与 Prefill 都能录成整图，全模式畅通。
 - **`UNIFORM_BATCH`**：仅均一批量可走全图，混批需分段执行或退回 Eager。
 - **`UNIFORM_SINGLE_TOKEN_DECODE`**：只允许单 token 均一解码走全图。
 - **`NEVER`**：完全不可捕获，必须隔离在图外执行。
 
-只有少数采用统一调度路由的后端能在单张静态图内处理变长预填充与解码[^vllm-cg-doc]。大多数高性能解码后端面向固定步长编写线程网格，遇到混合批查询长度参差不齐时，就必须退回分段或 Eager。GPU 侧主流后端能力分级如下[^vllm-cg-doc]：
+只有少数采用统一调度路由的后端能在单张静态图内处理变长 Prefill 与 Decode[^vllm-cg-doc]。大多数高性能解码后端面向固定步长编写线程网格，遇到混合批查询长度参差不齐时，就必须退回分段或 Eager。GPU 侧主流后端能力分级如下[^vllm-cg-doc]：
 
 | 注意力支持分级                | GPU 典型后端（`vllm@99b0b0b0`）                                  |
 | :---------------------------- | :--------------------------------------------------------------- |
@@ -73,7 +73,7 @@ flowchart TD
     T --> D["运行期 dispatch 常量时间命中"]
 ```
 
-## 三层同心包装与可中断捕获
+## 三层包装器与分段图捕获
 
 确定安全模式后，单卡模型如何在 `FULL`、`PIECEWISE` 与 `NONE` 之间瞬时切换，而不必在显存里维护多份权重？vLLM 在启动构图期将同一个 Python 模型由外到内套上**三层同心包装结构**[^vllm-cg-utils][^vllm-backends]：
 

@@ -49,6 +49,9 @@ import RingCollectivesExplainer, {
 import MoeRoutingAlignExplainer, {
   buildMoeRoutingAlignSteps,
 } from '@/content/posts/deepseek/06-moe/explainers/MoeRoutingAlignExplainer';
+import MlaDecodeAbsorbExplainer, {
+  buildMlaDecodeAbsorbSteps,
+} from '@/content/posts/deepseek/01-mla/explainers/mla-decode-absorb';
 import SinkNsaRouteExplainer, {
   buildSinkNsaRouteSteps,
 } from '@/content/posts/deepseek/02-swa-and-nsa/explainers/sink-nsa-route';
@@ -58,6 +61,9 @@ import DsaLightningIndexExplainer, {
 import MhcSinkhornExplainer, {
   buildMhcSinkhornSteps,
 } from '@/content/posts/deepseek/07-mhc/explainers/mhc-sinkhorn';
+import EngramLookupExplainer, {
+  buildEngramLookupSteps,
+} from '@/content/posts/deepseek/08-engram/explainers/engram-lookup';
 import ShortConvExplainer, {
   buildShortConvSteps,
 } from '@/content/posts/deepseek/08-engram/explainers/short-conv';
@@ -146,6 +152,13 @@ const ALL_EXPLAINERS: ExplainerEntry[] = [
     buildSteps: buildRingCollectivesSteps,
   },
   {
+    name: 'MlaDecodeAbsorb',
+    kind: 'step',
+    tier: 'html',
+    Component: MlaDecodeAbsorbExplainer,
+    buildSteps: buildMlaDecodeAbsorbSteps,
+  },
+  {
     name: 'SinkNsaRoute',
     kind: 'lab',
     tier: 'html',
@@ -165,6 +178,13 @@ const ALL_EXPLAINERS: ExplainerEntry[] = [
     tier: 'html',
     Component: MoeRoutingAlignExplainer,
     buildSteps: buildMoeRoutingAlignSteps,
+  },
+  {
+    name: 'EngramLookup',
+    kind: 'lab',
+    tier: 'html',
+    Component: EngramLookupExplainer,
+    buildSteps: buildEngramLookupSteps,
   },
   {
     name: 'ShortConv',
@@ -217,10 +237,10 @@ const ALL_EXPLAINERS: ExplainerEntry[] = [
   },
 ];
 
-describe('all 18 two-tier interactive explainers', () => {
-  it('covers 18 explainers across 2 tiers (15 html + 3 math)', () => {
-    expect(ALL_EXPLAINERS).toHaveLength(18);
-    expect(ALL_EXPLAINERS.filter((e) => e.tier === 'html')).toHaveLength(15);
+describe('all 20 two-tier interactive explainers', () => {
+  it('covers 20 explainers across 2 tiers (17 html + 3 math)', () => {
+    expect(ALL_EXPLAINERS).toHaveLength(20);
+    expect(ALL_EXPLAINERS.filter((e) => e.tier === 'html')).toHaveLength(17);
     expect(ALL_EXPLAINERS.filter((e) => e.tier === 'math')).toHaveLength(3);
   });
 

@@ -1,6 +1,6 @@
 ---
-title: '04 连续批处理、分块预填充与统一调度器'
-description: '单请求解码只用不到 5% 算力，而朴素批处理受制于长尾填充与预填充阻塞。本文剖析连续批处理、分块预填充与 vLLM V1 统一调度循环及抢占重算机制。'
+title: '04 连续批处理、Chunked Prefill 与统一调度'
+description: '单请求解码只用不到 5% 算力，而朴素批处理受制于长尾填充与 Prefill 阻塞。本文剖析连续批处理、Chunked Prefill 与 vLLM V1 统一调度循环及抢占重算机制。'
 series: { id: vllm, order: 5 }
 pubDate: 2026-10-29
 draft: false
@@ -15,31 +15,31 @@ import PagedSchedulerExplainer from './explainers/PagedSchedulerExplainer';
 
 把多条并发请求装进同一个前向步，就能把一次权重读取的开销分摊给多条序列，将算术强度拉升到算力受限区[^paged-attention-paper]。但线上推理的请求到达时间错落、输入提示词与生成长度差距悬殊，静态拼批很快会暴露出排队延迟与空转浪费。
 
-## 从静态批到统一配额的四代演进
+## 从静态批到统一 Token 预算的演进
 
 考虑一个便于手动追踪的三请求小规模负载：共有 $3$ 条请求先后到达。其中 $R_0$ 在第 $0$ 步到达（提示词 $4$、输出 $4$），$R_1$ 同在 $0$ 步到达（提示词 $8$、输出 $7$），$R_2$ 在第 $2$ 步到达（提示词 $32$、输出 $2$）。每步算子耗时按线性近似 $1.0 + 0.25 \cdot N_{\text{exec}}$ 毫秒计。
 
-第一代 **Static Batching（静态批处理）**以整批请求为粒度设置执行屏障。第 $0$ 步同时启动 $R_0$ 与 $R_1$ 时，较短的 $R_0$ 必须在输入侧补齐 $4$ 个 `Padding` 槽位；当 $R_0$ 在第 $3$ 步提前生成结束符后，仍被锁在批内空转 $3$ 步，直到第 $6$ 步 $R_1$ 收尾才一起退出。第 $2$ 步到达的 $R_2$ 只能全程在队列外干等，批利用率跌至 $88.5\%$。
+第一代 **Static Batching（静态批处理）**以整批请求为粒度设置执行屏障。第 $0$ 步同时启动 $R_0$ 与 $R_1$ 时，较短的 $R_0$ 必须在输入侧补齐 $4$ 个 `Padding` 槽位；当 $R_0$ 在第 $3$ 步提前生成结束符后，仍被锁在批内空转 $3$ 步，直到第 $6$ 步 $R_1$ 收尾才一起退出。第 $2$ 步到达的 $R_2$ 只能全程在队列外等待，批利用率跌至 $88.5\%$。
 
 第二代 **Continuous Batching（连续批处理）**由 Orca 等系统率先引入，将调度粒度从整批下沉到单次迭代[^paged-attention-paper]。每完成一个前向步，结束的序列立即退出，等待队列中的新请求只需等当前步结束即可插入；配合将所有有效 token 压平为 1D Ragged 张量的扁平打包，序列间的 `Padding` 算力浪费彻底清零。
 
 连续批处理必须与第 3 章拆解的分页 **KV Cache（Key-Value Cache，键值缓存）**配对，才能真正把并发批大小推高。若沿用早期系统的连续显存预留，即便能步级进出，每条请求锁死的预留尾部仍会快速耗尽显存。PagedAttention 论文图 13 表明，在 OPT-13B 与 ShareGPT 负载下，vLLM 的平均并发批大小达到 Orca（Oracle）的 $2.2\times$、Orca（Max）的 $4.3\times$[^paged-attention-paper]。
 
-第三代架构则为了消除预填充与解码之间的资源抢占。早期 V0 引擎把 **Prefill（预填充）**与 **Decode（解码）**拆成互斥阶段：第 $2$ 步 $R_2$ 携带 $32$ 个提示词到达时，整批会挂起 $R_0$ 与 $R_1$ 去独占执行 $R_2$ 的全量预填充。线上出现上万 token 的长提示词时，正在解码的用户会遭遇明显的 **TPOT（Time Per Output Token，单 token 生成延迟）**毛刺。
+第三代架构则为了消除 Prefill 与 Decode 之间的资源抢占。早期 V0 引擎把 **Prefill（预填充）**与 **Decode（解码）**拆成互斥阶段：第 $2$ 步 $R_2$ 携带 $32$ 个提示词到达时，整批会挂起 $R_0$ 与 $R_1$ 去独占执行 $R_2$ 的全量 Prefill。线上出现上万 token 的长提示词时，正在解码的用户会遭遇明显的 **TPOT（Time Per Output Token，单 token 生成延迟）**毛刺。
 
-**Chunked Prefill（分块预填充）**通过单步 token 上限打破这一阻塞。以上述示例设单步上限为 $16$：第 $2$ 步先为 $R_0$ 与 $R_1$ 各分配 $1$ 个解码槽，再切出 $14$ 个预算执行 $R_2$ 的首块提示词。高算力密度的预填充矩阵乘与访存密集型的解码读取同批执行，将峰值 TPOT 从 $10.75$ 毫秒压半至 $5.00$ 毫秒。
+**Chunked Prefill（分块预填充）**通过单步 token 上限打破这一阻塞。以上述示例设单步上限为 $16$：第 $2$ 步先为 $R_0$ 与 $R_1$ 各分配 $1$ 个解码槽，再切出 $14$ 个预算执行 $R_2$ 的首块提示词。高算力密度的 Prefill 矩阵乘与访存密集型的 Decode 读取同批执行，将峰值 TPOT 从 $10.75$ 毫秒减半至 $5.00$ 毫秒。
 
-第四代 **vLLM V1 统一调度器**进一步删掉了预填充与解码的阶段标签[^vllm-arch-doc][^vllm-scheduler-loop]。调度器内部只记录每条请求已完成的 `num_computed_tokens` 以及含投机草稿的总目标长度 `num_tokens_with_spec`[^vllm-request]。每步围绕唯一配额 `token_budget`（来自 `max_num_scheduled_tokens`）拉平两者差值。同一循环即可同时打包解码、分块预填充、前缀缓存与 **Speculative Decoding（投机解码）**验证[^vllm-arch-doc]。
+第四代 **vLLM V1 统一调度器**进一步删掉了 Prefill 与 Decode 的阶段标签[^vllm-arch-doc][^vllm-scheduler-loop]。调度器内部只记录每条请求已完成的 `num_computed_tokens` 以及含投机 Draft 的总目标长度 `num_tokens_with_spec`[^vllm-request]。每步围绕唯一配额 `token_budget`（来自 `max_num_scheduled_tokens`）拉平两者差值。同一循环即可同时打包解码、Chunked Prefill、前缀缓存与 **Speculative Decoding（投机解码）**验证[^vllm-arch-doc]。
 
-![静态批、阶段隔离连续批、分块预填充与 V1 统一配额调度对比](./diagrams/04-batching-evolution.drawio '图 1：静态批、阶段隔离连续批、分块预填充与 V1 统一配额调度对比')
+![静态批、阶段隔离连续批、Chunked Prefill 与 V1 统一配额调度对比](./diagrams/04-batching-evolution.drawio '图 1：静态批、阶段隔离连续批、Chunked Prefill 与 V1 统一配额调度对比')
 
 图 1 按比例对比了四代调度器在 $R_0, R_1, R_2$ 示例上的时间线。静态批因屏障浪费 $11.5\%$ 有效算力，阶段隔离在 $t_2$ 触发长停顿，而 V1 用单一配额循环把全部形态纳入平坦的步长预算之内。
 
-## 分页显存池与统一配额调度
+## Paged KV 与统一 Token 预算调度
 
 理解统一调度如何与分页显存联动，可以先看一个更紧凑的 $16$ 块物理池案例。每块容量为 $4$ 个 token，初始时 `BlockPool` 弹出 $B_0$ 永久保留为安全哨兵 `null_block`。其余 $B_1\text{–}B_{15}$ 共 $15$ 个块可供分配，单步预算 `token_budget` 仍为 $16$。
 
-请求 A 率先完成 $9$ 个 token 预填充，占用 $B_1\text{–}B_3$ 并将写满的 $B_1$ 登记进前缀缓存。随后的请求 B 共享相同系统前缀，直接复用 $B_1$ 省去重复计算。接着新到的请求 C 在同一 $16$ token 预算内与进入解码阶段的 A、B（各 $1$ 个 token）混排，分块消耗余下的 $14$ 个预算。当突发请求占满 $B_9\text{–}B_{15}$ 引发块枯竭时，调度器驱逐低优的请求 C，并把静态图补齐槽位指向 $B_0$ 与负槽位 `-1`。
+请求 A 率先完成 $9$ 个 token 的 Prefill，占用 $B_1\text{–}B_3$ 并将写满的 $B_1$ 登记进前缀缓存。随后的请求 B 共享相同系统前缀，直接复用 $B_1$ 省去重复计算。接着新到的请求 C 在同一 $16$ token 预算内与进入解码阶段的 A、B（各 $1$ 个 token）混排，分块消耗余下的 $14$ 个预算。当突发请求占满 $B_9\text{–}B_{15}$ 引发块枯竭时，调度器驱逐低优的请求 C，并把静态图补齐槽位指向 $B_0$ 与负槽位 `-1`。
 
 <PagedSchedulerExplainer client:visible title="图 2：V1 调度器、Prefix Caching 与抢占交互演示" />
 
@@ -62,7 +62,7 @@ flowchart TD
     S9 --> S10
 ```
 
-在第一段循环中，调度器优先保证已经进入 `running` 的请求推进[^vllm-scheduler-loop]。每条请求的待调度 token 数先由 `num_tokens_with_spec + num_output_placeholders - num_computed_tokens` 算出。若配置了长预填充单步阈值，调度器还会做一次上限裁剪，再与剩余 `token_budget` 及投机草稿预留槽取最小值。
+在第一段循环中，调度器优先保证已经进入 `running` 的请求推进[^vllm-scheduler-loop]。每条请求的待调度 token 数先由 `num_tokens_with_spec + num_output_placeholders - num_computed_tokens` 算出。若配置了长 Prefill 单步阈值，调度器还会做一次上限裁剪，再与剩余 `token_budget` 及投机 Draft 预留槽取最小值。
 
 随后调度器调用 `KVCacheManager.allocate_slots` 申请物理块。当空闲块不足以容纳新 token 时，系统在内部循环中不断挑选淘汰目标请求（victim request）执行抢占，直到腾出足够物理块或当前请求自身也被驱逐[^vllm-scheduler-preempt]。
 

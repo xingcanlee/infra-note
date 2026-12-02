@@ -329,4 +329,19 @@ describe('infra-note content integrity', () => {
       }
     }
   });
+
+  it('keeps figure numbers monotonically ordered without skips in every post', () => {
+    const captionRe = /(?:caption|title)\s*=\s*["']图\s*(\d+)[a-z]?：|['"]图\s*(\d+)[a-z]?：/g;
+    for (const post of allPosts) {
+      let prev = 0;
+      for (const m of post.raw.matchAll(captionRe)) {
+        const num = Number(m[1] ?? m[2]);
+        expect(
+          num === prev || num === prev + 1,
+          `Out-of-order or skipped figure number 图 ${num} after 图 ${prev} in ${post.slug}`,
+        ).toBe(true);
+        prev = num;
+      }
+    }
+  });
 });

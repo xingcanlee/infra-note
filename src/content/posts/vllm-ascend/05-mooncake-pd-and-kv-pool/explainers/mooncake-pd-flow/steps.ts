@@ -201,12 +201,12 @@ export const PD_MODES: readonly PdModeSpec[] = [
     formulaTex:
       '$T_{\\text{hold}}^{\\text{hit}} = 0\\text{ ms},\\; \\text{TTFT}_{\\text{hit}} = 0.5 + 4.0 + 1.0 = 5.5\\text{ ms}$',
     caption:
-      'Host 前缀命中：后续请求共享前缀并命中 D 侧 HostCacheKey 指纹时，完全跳过 P 节点预填充与 RDMA 拉取，仅执行 $4.0\\text{ ms}$ 本地 H2D 加载与 $1.0\\text{ ms}$ 解码，TTFT 降至 $5.5\\text{ ms}$。',
+      'Host 前缀命中：后续请求共享前缀并命中 D 侧 HostCacheKey 指纹时，完全跳过 P 节点 Prefill 与 RDMA 拉取，仅执行 $4.0\\text{ ms}$ 本地 H2D 加载与 $1.0\\text{ ms}$ 解码，TTFT 降至 $5.5\\text{ ms}$。',
     pathActive: { pNode: false, rdma: false, host: true, dNode: true },
     pathLabel: 'HostCacheKey 命中短路 P 节点与 RDMA',
     pathTone: 'done',
     lanes: [
-      { id: 'p-hbm', title: 'P 节点 HBM', subtitle: '跳过预填充', blocks: [] },
+      { id: 'p-hbm', title: 'P 节点 HBM', subtitle: '跳过 Prefill', blocks: [] },
       { id: 'rdma', title: 'RDMA 跨机传输', subtitle: '零网络拉取', blocks: [] },
       {
         id: 'host-dram',

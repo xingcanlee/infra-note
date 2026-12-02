@@ -11,7 +11,7 @@ toc: true
 
 上一章完成了单卡分形布局与跨卡 KV 层并行，但把 MoE（Mixture of Experts，混合专家）大模型推向 $8$ 至 $64$ 卡昇腾集群时，通信与负载会立刻成为新瓶颈。主流推理引擎默认的 `TP`、`DP`、`PP` 与 `EP` 组无法直接满足硬件融合算子的排布约束。
 
-具体矛盾集中在三处。第一，通算融合算子与非对称 PD 预填充需要专属的通信拓扑与缓冲规则。第二，路由分发在不同批大小与芯片代际下需要切换通信策略；第三，热点专家倾斜会拖慢分组矩阵乘，而在线迁移权重又不能阻塞前向集合通信。
+具体矛盾集中在三处。第一，通算融合算子与非对称 PD 分离中的 P 节点需要专属的通信拓扑与缓冲规则。第二，路由分发在不同批大小与芯片代际下需要切换通信策略；第三，热点专家倾斜会拖慢分组矩阵乘，而在线迁移权重又不能阻塞前向集合通信。
 
 ## 为什么默认并行组不够用
 
@@ -25,7 +25,7 @@ flowchart TB
     EXT1 --> EXT2["细粒度 TP (otp/mlptp) + ReplicatedGroup"]
 ```
 
-- **专属子域**：覆盖 `DP × PCP × TP` 通算融合、KV 层广播、`pd_tp_ratio` 预填充与动态均衡队列[^parallel-state][^kvpp-pg][^p-tp-pg]。
+- **专属子域**：覆盖 `DP × PCP × TP` 通算融合、KV 层广播、`pd_tp_ratio` P 节点映射与动态均衡队列[^parallel-state][^kvpp-pg][^p-tp-pg]。
 - **细粒度与单卡**：细粒度域按模块在 `DP` 维切分[^fine-tp]；`ReplicatedGroup` 免除未开 TP 层的句柄开销[^replicated-group]。
 
 ## 通信后端与缓冲区陷阱
@@ -54,15 +54,15 @@ flowchart TB
 
 若走 `AllGather` 路径，每张卡先把本卡 $8$ 个 token 广播并聚合成 $4 \times 8 = 32$ 个 token 的全量激活。本地算子再过滤出属于本卡 $2$ 个专家的条目参与计算，通信量随卡数线性放大。
 
-若走 `AllToAllV` 或 `MC2` 点对点分发，每张卡只把路由目标在远程卡上的激活发送出去。在均衡负载下，每卡仅收发约 $16$ 条激活，消除了全收集（AllGather）带来的冗余数据。
+若走 `AllToAllV` 或 `MC2` 点对点分发，每张卡只把路由目标在远程卡上的激活发送出去。在均衡负载下，每卡仅收发约 $16$ 条激活，消除了 `AllGather` 带来的冗余数据。
 
 `setup_moe_comm_method` 在初始化阶段注册了最多四套通信实现[^moe-comm-setup]，在执行期按数据规模与硬件代际切换。
 
 `AllGather` 路径 `AllGatherCommImpl` 面向单卡 EP 或昇腾 310P 等兼容硬件。它调用 `npu_moe_init_routing` 完成重排与可选量化，计算后经 `npu_moe_token_unpermute` 恢复形状与加权[^ag-dispatcher]。
 
-异步分发路径 `AlltoAllCommImpl` 面向超出融合算子容量的大批量或开启 LoRA 的场景。它借助锁页内存异步拷出 `input_splits` 与 `output_splits`，再通过 `async_all_to_all` 交换激活。每次 `wait()` 完成后，算子立刻调用 `.untyped_storage().resize_(0)` 释放临时显存[^a2a-dispatcher]。
+异步分发路径 `AlltoAllCommImpl` 面向超出融合算子容量的大批量或开启 LoRA 的场景。它借助 **Pinned Memory（锁页内存）**异步拷出 `input_splits` 与 `output_splits`，再通过 `async_all_to_all` 交换激活。每次 `wait()` 完成后，算子立刻调用 `.untyped_storage().resize_(0)` 释放临时显存[^a2a-dispatcher]。
 
-通算重叠路径 `MC2CommImpl` 通过 `npu_moe_distribute_dispatch_v2` 与 `combine_v2` 重叠点对点通信与计算[^mc2-dispatcher]。跳过 DP 全归约时，调度器把 `global_bs` 设为上限容量并关闭掩码；否则保持 `global_bs = 0` 并传入掩码跳过空位。
+通算重叠路径 `MC2CommImpl` 通过 `npu_moe_distribute_dispatch_v2` 与 `combine_v2` 重叠点对点通信与计算[^mc2-dispatcher]。跳过 DP `AllReduce` 时，调度器把 `global_bs` 设为上限容量并关闭掩码；否则保持 `global_bs = 0` 并传入掩码跳过空位。
 
 单算子通算融合路径 `FusedMC2CommImpl` 在开启 `enable_fused_mc2 == 1` 时进一步把前向全链路融合进同一算子[^fused-mc2]。它底层对应 `dispatch_ffn_combine` 或 CANN `MegaMoe`，还能将共享专家一并内联到同一个 Kernel 内。
 
@@ -72,7 +72,7 @@ flowchart TB
 
 ![AllGather、AllToAllV、MC2 与 FusedMC2 四种 MoE 通信路径对比及后台 EPLB 异步迁移与主线程原子提交时序图](./diagrams/04-ascend-moe-comm-and-eplb.drawio '图 2：昇腾四种 MoE 通信路径对比与动态 EPLB 重排时序')
 
-### 通信路径路由与缓冲区旁路
+### 通信路径选择与缓冲区优化
 
 每次前向进入模型上下文时，`select_moe_comm_method` 会依据硬件能力配置（`HardwareProfile`）中的 `moe_comm_policy` 决策本步路径[^moe-selector]：
 
@@ -106,7 +106,7 @@ flowchart TB
 
 ![vllm-ascend 序列并行与 MoE 阶段间 FX 图模式重写与通算融合路径](./images/vllm-ascend-sp-moe-pass.png '图 4：序列并行（SP）下 FX 图模式重写、All-to-All / AllGather 分流与层间融合（来源 vllm-ascend 官方文档，Apache-2.0）')
 
-原生计算图先把大尺寸矩阵乘算完，再给输出拼接全零行。融合 Pass 则把零填充挪到无偏置矩阵乘的输入侧，仅对更窄的激活做 `constant_pad_nd`，然后统一替换为 `npu_mm_reduce_scatter_base`。
+原生计算图先把大尺寸矩阵乘算完，再给输出拼接全零行。融合 Pass 则把 Zero Padding 挪到无偏置矩阵乘的输入侧，仅对更窄的激活做 `constant_pad_nd`，然后统一替换为 `npu_mm_reduce_scatter_base`。
 
 这一替换要求 `TP` 规模属于 `{2, 4, 8}` 且归约维度位于 `[256, 65535)`。
 
