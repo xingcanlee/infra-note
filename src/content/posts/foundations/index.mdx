@@ -9,9 +9,9 @@ toc: true
 featured: true
 ---
 
-初读大模型推理引擎源码时，开发者往往会被调度状态机、跨卡通信切分和底层定制算子分散注意力。追根溯源，推理系统的绝大多数工程取舍都围绕单张加速卡上的三道物理边界展开：算力峰值、**HBM（High Bandwidth Memory，高带宽显存）**的读写带宽，以及片上暂存容量。
+大模型推理的调度策略、并行切分与算子优化，都受制于底层的物理硬件边界。单卡侧瓶颈集中在算力峰值、**HBM（High Bandwidth Memory，高带宽显存）**带宽与片上缓存容量，多卡侧则取决于互连延迟与链路带宽。
 
-本系列对应全站[《硬件、算子与分布式基础》](./)，把跨模型、跨框架共用的单卡算子与多卡通信底座拆解清楚。内容面向熟悉基本 Python 与数组计算的开发者，同时对照 NVIDIA GPU（`vLLM`）与华为昇腾 NPU（`vllm-ascend`）两条芯片路线。图 1 展示了九章递进主线。
+《硬件、算子与分布式基础》共九章，对照 NVIDIA GPU（`vLLM`）与华为昇腾 NPU（`vllm-ascend`）两条芯片路线，用微型数值示例和真实源码拆解单卡算子与多卡通信底座。全系列按“单卡负载与微架构 → 注意力与量化 → 多卡通信与并行”递进，如图 1 所示。
 
 ```mermaid caption="图 1：硬件、算子与分布式基础九章演进路线"
 flowchart TD
@@ -22,39 +22,42 @@ flowchart TD
     C3 --> V["《vLLM 引擎核心架构》"]
 ```
 
-## 单卡推理的共同约束
+## 从单卡约束到多卡底座
 
-单张芯片内部，Transformer 每层前向都混合着两类负载：计算密集的 **GEMM（General Matrix Multiply，通用稠密矩阵乘法）**，以及受限于访存的向量归约。这使 Prefill（预填充）与 Decode（解码）两阶段在 Roofline 模型上表现出完全不同的瓶颈。前者一次性送入整段提示词，同一份权重矩阵会被成百上千个 token 充分复用；后者每次只推进一个新 token，整份权重与历史键值都得从片外显存搬进核心算一次就丢掉。
+单张芯片内部，Transformer 每层前向都混合着计算密集的 **GEMM（General Matrix Multiply，通用稠密矩阵乘法）**与访存密集的向量归约。这让 **Prefill（预填充）**与 **Decode（解码）**两阶段落在 Roofline 模型的不同区间。Prefill 一次处理整段提示词，成百上千个 token 复用同一份权重矩阵；Decode 每步只生成一个新 token，每次都要从片外显存搬入整份权重与历史键值，算完即弃。
 
-面对同一条 Roofline 约束，NVIDIA 与华为昇腾走出了两条差异鲜明的微架构路线。NVIDIA **SM（Streaming Multiprocessor，流式多处理器）**把并行计算组织为线程、Warp、Thread Block 与 Grid 四级层次。硬件依靠海量常驻寄存器的 Warp 零开销切换来掩盖访存延迟，并用 **SMEM（Shared Memory，片上共享内存）**与自动管理的 L1/L2 Cache 构成存储金字塔。
+面对同一道访存墙，NVIDIA 与华为昇腾采用了两种微架构设计。NVIDIA **SM（Streaming Multiprocessor，流式多处理器）**把并行任务分为线程、Warp、Thread Block 与 Grid 四级。硬件靠常驻寄存器的 Warp 快速切换掩盖访存延迟，并用 **SMEM（Shared Memory，片上共享内存）**与 L1/L2 Cache 组成片上存储层次。
 
-华为昇腾 DaVinci AI Core 则取消了硬件 **SIMT（Single Instruction, Multiple Threads，单指令多线程）**线程束池。它在 `1C2V` 核组内把 Scalar 标量核、Cube 矩阵单元与两个独立 Vector 长向量核解耦为异步流水线，由软件显式编排数据搬运与计算重叠。
+华为昇腾 DaVinci AI Core 取消了硬件 **SIMT（Single Instruction, Multiple Threads，单指令多线程）**线程束池。它在 `1C2V` 核组内将 Scalar 核、Cube 矩阵单元与两个 Vector 核拆为异步流水线，由软件编排搬运与计算重叠。
 
-具体到片上搬运通路，昇腾由软件调度 **MTE（Memory Transfer Engine，数据搬运引擎）**双缓冲乒乓。同时在 L1/L0 缓存与 **UB（Unified Buffer，片上统一缓存）**之间显式管理分块，配合权重 `FRACTAL_NZ` 分形排布打满矩阵单元。
+片上搬运通路则由软件调度 **MTE（Memory Transfer Engine，数据搬运引擎）**双缓冲。算子在 L1/L0 缓存与 **UB（Unified Buffer，片上统一缓存）**之间显式管理分块，并配合权重 `FRACTAL_NZ` 分形排布打满矩阵单元。
 
-建立负载与微架构标尺后，第 03 至 04 章聚焦序列维度的计算与显存开销。我们先推导因果自注意力、**RoPE（Rotary Position Embedding，旋转位置编码）**与 **YaRN（Yet another RoPE extensioN，长上下文分频外推）**。随后从显存与带宽开销出发，剖析头共享折中方案 **MQA（Multi-Query Attention，多查询注意力）**与 GQA。
+第 03 至 04 章转向序列维度的计算与显存压力。第 03 章推导因果自注意力、**RoPE（Rotary Position Embedding，旋转位置编码）**与 **YaRN（Yet another RoPE extensioN，长上下文分频外推）**。第 04 章量化长序列 KV Cache 开销，对比 **MQA（Multi-Query Attention，多查询注意力）**与 GQA 的头共享取舍。
 
-第 05 至 06 章进一步把注意力搬运与数据位宽压到硬件极限。第 05 章展示 Online Softmax 片上分块如何绕开 $O(N^2)$ 显存往返。第 06 章对比 INT8、FP8 E4M3 与 **OCP（Open Compute Project）MXFP4（4 比特微缩放浮点）**，拆解如何压缩每次搬运的字节数。
+第 05 至 06 章围绕带宽与位宽压缩展开。第 05 章用 Online Softmax 片上分块消除注意力矩阵的 $O(N^2)$ 显存往返。第 06 章对比 INT8、FP8 E4M3 与 **OCP（Open Compute Project）MXFP4（4 比特微缩放浮点）**，说明低比特量化如何降低单次访存字节数。
+
+第 07 至 09 章把视野从单卡扩展到多卡互连与分布式执行。第 07 章建立通信延迟带宽模型，对比节点内高带宽域与节点间网络边界，并对照 `NCCL` 与 `HCCL` 通信栈。第 08 章分析 TP、SP、Ring CP、DP/EP 切分与 **PD（Prefill-Decode，预填充与解码）**分离传输。第 09 章聚焦 MoE 变长 `All-to-All` 阻塞，对比 `DeepEP`、DBO 与昇腾 `MC2` 的通信计算重叠设计。
 
 ## 全系列九章导读
 
 建议按顺序阅读以下九章：
 
-1. [01 Transformer 负载与 Roofline 瓶颈](./01-workload-and-roofline/)：提炼单层三类计算负载，看清算子融合如何压缩 HBM 往返，并用 Roofline 模型划分 Prefill 与 Decode 拐点。
-2. [02 GPU SM 与昇腾 AI Core 微架构](./02-gpu-and-ascend-architecture/)：解耦执行模型与物理核组，对比 Warp 调度与昇腾双缓冲、访存合并、矩阵硬件契约及 `PrivateUse1` 分发。
+1. [01 Transformer 负载与 Roofline 瓶颈](./01-workload-and-roofline/)：提炼单层三类计算负载，说明算子融合如何压缩 HBM 往返，并用 Roofline 模型划分 Prefill 与 Decode 拐点。
+2. [02 GPU SM 与昇腾 AI Core 微架构](./02-gpu-and-ascend-architecture/)：拆解执行模型与物理核组，对比 Warp 调度与昇腾双缓冲、访存合并、矩阵硬件契约及 `PrivateUse1` 分发。
 3. [03 自注意力与 RoPE 旋转位置编码](./03-attention-and-rope/)：从检索直觉推导因果自注意力，用二维旋转解释 RoPE 相对不变性，并展开布局等价性与 YaRN 分频外推。
 4. [04 KV Cache 与 MQA / GQA](./04-kv-cache-and-gqa/)：解释增量解码为何必须缓存历史键值，量化分析 64 层多头显存与带宽压力，并对比 MQA、GQA 与双端分页排布。
 5. [05 FlashAttention 与硬件对齐 Kernel](./05-flash-attention/)：用最小分块例子推导在线 Softmax，梳理 FA-2 到 FA-4 演进、Split-KV 归并，以及昇腾 `UB` 在线归并。
 6. [06 模型与 KV 低比特量化](./06-quantization/)：从离群通道量化归零讲起，对比平滑旋转恢复、块缩放与微缩放格式，以及 KV 量化与双端路由差异。
-7. [07 多卡互连、集合通信与 NVIDIA / 昇腾通信栈](./07-interconnects-and-collectives/)：推导延迟带宽模型下 Ring 与 Tree 归约的时延拐点，厘清 Scale-Up 与 Scale-Out 物理边界，并对照双端运行时分发策略。
+7. [07 多卡互连、集合通信与 NVIDIA / 昇腾通信栈](./07-interconnects-and-collectives/)：推导延迟带宽模型下 Ring 与 Tree 归约的时延拐点，划清 Scale-Up 与 Scale-Out 物理边界，并对照双端运行时分发策略。
 8. [08 张量、序列、专家并行与 PD 分离架构](./08-parallelism-and-disaggregation/)：分析 TP、SP、Ring CP 与混合 DP/EP 如何取舍通信频次和 KV Cache 显存，并拆解 PD 分离传输栈。
 9. [09 MoE 跨卡通信：DeepEP、MC2 与 DBO](./09-moe-comm-and-overlap/)：定位偏斜路由与变长 `All-to-All` 阻塞根源，对比 NVIDIA `DeepEP` 与 DBO、昇腾 `MC2` 融合及共享专家流实现。
 
 ## 后续延伸
 
-完成《硬件、算子与分布式基础》后，四条进阶路线分别从不同方向承接这里的单卡与通信底座：
+完成《硬件、算子与分布式基础》后，可根据关注方向继续进入后续专题：
 
-- 想剖析前沿模型如何在架构层面压低缓存体积与激活计算量，进入[《DeepSeek 模型架构演进》](../deepseek/)，跟踪低秩键值压缩、稀疏注意力、细粒度 MoE 与多步投机解码。
-- 想把底层算子放回真实的并发请求调度流里审视，前往[《vLLM 引擎核心架构》](../vllm/)，学习连续批处理、跨步异步调度与多卡 DP 共识。
-- 想深入算力队列、编译静态化、CUDA Graph 与昇腾 ACL Graph，查阅[《推理执行图：CUDA Graph 与 ACL Graph》](../execgraph/)，贯通双端静态图捕获与重放机制。
-- 想结合真实仓库追踪双端特性实现，可直接衔接[《双端核心实现：注意力、MoE 与模型落地》](../implementations/)。
+- [《DeepSeek 模型架构演进》](../deepseek/)：追踪模型层面的缓存压缩与稀疏化演进，包括低秩键值压缩、稀疏注意力、细粒度 MoE 与多步投机解码。
+- [《vLLM 引擎核心架构》](../vllm/)：把单卡算子放回并发请求调度流，拆解连续批处理、异步调度与多卡 DP 状态同步。
+- [《vLLM-Ascend 插件底座》](../vllm-ascend/)：对照 OOT 插件注册、平台分发与昇腾硬件适配边界。
+- [《推理执行图：CUDA Graph 与 ACL Graph》](../execgraph/)：拆解算力队列、编译静态化以及双端静态图的捕获与重放机制。
+- [《双端核心实现：注意力、MoE 与模型落地》](../implementations/)：结合真实仓库代码，对照注意力、MoE 与整网模型的双端落地实现。
