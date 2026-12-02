@@ -1,6 +1,6 @@
 ---
 title: '03 PagedAttention 与分块 KV 缓存池'
-description: '静态连续预分配导致高达近八成显存浪费。本文拆解 PagedAttention 两级寻址、V1 链式前缀哈希、逆序 LRU 队列与混合 KV 分组池。'
+description: '静态连续预分配会导致近八成显存浪费。本文拆解 PagedAttention 两级寻址、V1 链式前缀哈希、逆序 LRU 队列与混合 KV 分组池。'
 series: { id: vllm, order: 4 }
 pubDate: 2026-10-28
 draft: false
@@ -21,11 +21,11 @@ toc: true
 
 ## 逻辑块表与两级物理寻址
 
-借鉴操作系统虚拟内存的分页思想，**PagedAttention（分页注意力）**把连续逻辑 KV 空间切分为固定容量 $B_s$ 的逻辑块[^paper-paged]。每条请求维护独立的页表 `block_table`，映射到物理上可完全不连续的显存块。
+借鉴操作系统虚拟内存的分页思想，**PagedAttention（分页注意力）** 将连续逻辑 KV 空间切分为固定容量 $B_s$ 的逻辑块[^paper-paged]。每条请求维护独立的页表 `block_table`，映射到物理上不连续的显存块。
 
-先用一个小型物理块池示例建立直觉。设物理 KV 池共有 $16$ 个块（$B_0$ 至 $B_{15}$），每块容纳 $B_s = 4$ 个 token，其中 $B_0$ 永久保留为只读零块 `null_block`。请求 A 带着 $7$ 个提示词 token 抵达时，需要 $\lceil 7 / 4 \rceil = 2$ 个逻辑块 $L_0, L_1$，调度器为其分配不连续的物理块，写入 `block_table_A = [7, 1]`[^paper-walkthrough]。
+我们以 $16$ 块物理池（$B_0$ 至 $B_{15}$）来演示这一映射。设每块容纳 $B_s = 4$ 个 token，其中 $B_0$ 永久保留为只读零块 `null_block`。请求 A 带着 $7$ 个提示词 token 抵达时，需要 $\lceil 7 / 4 \rceil = 2$ 个逻辑块 $L_0, L_1$，调度器分配两个物理块并写入 `block_table_A = [7, 1]`[^paper-walkthrough]。
 
-首轮生成第 $8$ 个 token（下标 $t = 7$）时，$L_1$ 尚有 $1$ 个空槽，直接写入 $B_1$ 的末槽；第二轮生成下标 $t = 8$ 时 $L_1$ 已满，调度器新配物理块 $B_3$，页表追加为 `[7, 1, 3]`。整条序列在运行期只需把碎片压在最后一个未满块内，内部浪费严格低于 $B_s - 1$ 个槽位。
+首轮生成第 $8$ 个 token（下标 $t = 7$）时，$L_1$ 尚余 $1$ 个空槽，直接写入 $B_1$ 末槽；第二轮生成下标 $t = 8$ 时 $L_1$ 已满，调度器新配物理块 $B_3$，页表追加为 `[7, 1, 3]`。整条序列仅在最后一个未满块产生碎片，内部浪费不超过 $B_s - 1$ 个槽位。
 
 写入和读取阶段都要把一维逻辑位置 $t$ 换算成物理槽位下标。计算过程分为两步：先定位逻辑块号 $k$ 与块内偏移 $o$，再查 `block_table` 得到物理块号 $b$ 并拼出线性槽位索引 `slot_mapping`：
 
@@ -45,13 +45,13 @@ $$
 A_{ij} = \frac{\exp(q_i^\top K_j / \sqrt{d})}{\sum_{t=1}^{\lceil i / B_s \rceil} \exp(q_i^\top K_t \mathbf{1} / \sqrt{d})}, \quad o_i = \sum_{j=1}^{\lceil i / B_s \rceil} V_j A_{ij}^\top
 $$
 
-块大小 $B_s$ 是一道经典的硬件权衡。$B_s$ 过小会削弱单个 GPU Warp 沿序列维度的并行读取宽度，增加页表查表次数；$B_s$ 过大则会放大每条序列末块的尾部闲置，并降低后续前缀缓存的块级命中率。因此 GPU 后端（如 FlashAttention）常将默认块大小选在 $16$ 至 $64$ 之间[^fa-blocksize]。
+块大小 $B_s$ 需要在并行度与碎片率之间权衡。$B_s$ 过小会削弱单个 GPU Warp 沿序列维度的并行读取宽度，增加页表查表次数；$B_s$ 过大则会放大每条序列末块的尾部闲置，并降低前缀缓存的块级命中率。因此 GPU 后端（如 FlashAttention）常将默认块大小选在 $16$ 至 $64$ 之间[^fa-blocksize]。
 
-在物理张量排布上，vLLM 经历了一次明显的布局演进。初版手写算子为了配合线程组 $16$ 字节合并访存，将键缓存拆成五维形状 `[num_blocks, num_kv_heads, head_size/x, block_size, x]`，值缓存拆成四维。其中打包宽度 $x = 16 / \text{sizeof}(\text{dtype})$，FP16 下等于 $8$[^legacy-layout]。
+在物理张量排布上，vLLM 经历过一次布局重构。初版手写算子为了配合线程组 $16$ 字节合并访存，将键缓存拆成五维形状 `[num_blocks, num_kv_heads, head_size/x, block_size, x]`，值缓存拆成四维。其中打包宽度 $x = 16 / \text{sizeof}(\text{dtype})$，FP16 下等于 $8$[^legacy-layout]。
 
 现代 FlashAttention 后端则采用统一的底层块池 `[num_blocks, num_kv_heads, block_size, 2*head_size]`。前向先通过 `transpose(1, 2)` 与 `split` 切出四维视图 `[num_blocks, block_size, num_kv_heads, head_size]`。随后再由 `reshape_and_cache_flash` 按 `slot_mapping` 执行 Scatter 写入[^fa-layout]。
 
-若服务部署在华为昇腾 NPU 上，底层硬件要求分形格式存储，缓存布局会变为 `PA_NZ` 五维分形张量。具体对齐与搬运细节将在[昇腾第 3 章](../../vllm-ascend/03-npu-worker-runner-and-kv-layout/)中展开。
+若服务部署在华为昇腾 NPU 上，底层硬件要求分形格式存储，缓存布局会变为 `PA_NZ` 五维分形张量。具体对齐与搬运细节见《vLLM-Ascend 插件底座》中的[03 NPUWorker、分形缓存与 KV 层并行](../../vllm-ascend/03-npu-worker-runner-and-kv-layout/)。
 
 ## Copy-on-Write 与前缀缓存复用
 
@@ -80,7 +80,7 @@ classDiagram
     BlockPool *-- KVCacheBlock : 链式前缀哈希与 O(1) 双向链表
 ```
 
-V1 的页表与哈希缓存遵循两条刚性约束。第一是 **Append-Only 页表**，运行中只允许尾部追加块，禁止中途替换已分配块[^v1-append-only]。第二是**满块缓存与减一上限**，仅写满 $B_s$ 个 token 的块写入缓存，检索上限截断在 `prompt_length - 1`[^v1-cap]，保证末个提示词必经前向算出 `Logits`。
+V1 的页表与哈希缓存遵循两条约束。第一是 **Append-Only 页表**，运行中只允许尾部追加块，禁止中途替换已分配块[^v1-append-only]。第二是**满块缓存与减一上限**，仅写满 $B_s$ 个 token 的块写入缓存，检索上限截断在 `prompt_length - 1`[^v1-cap]，保证末个提示词必经前向算出 `Logits`。
 
 标识每个满块的链式哈希把上一块 `parent_block_hash`（首块锚定全局常量）、当前块 token 序列与扩展隔离键拼成摘要[^v1-chain-hash]。隔离键按需注入多模态图像标识、LoRA 名称、多租户盐 `cache_salt` 与嵌入摘要[^v1-extra-keys]。默认 `sha256` 支持跨节点复现；选用非加密 `xxhash` 时会为初始锚点注入每进程随机种子，防止碰撞窥探[^v1-hash-algo]。
 
@@ -90,7 +90,7 @@ V1 的页表与哈希缓存遵循两条刚性约束。第一是 **Append-Only �
 
 当请求命中已缓存前缀时，调度器调用 `touch` 把命中块的 `ref_cnt` 加 $1$。若该块原本处于空闲状态（`ref_cnt` 为 $0$），就直接靠前后指针在 $O(1)$ 时间内从链表摘除，避免后续分配误将其驱逐[^v1-touch]。
 
-当请求结束调用 `free` 归还物理块时，调度器必须把列表**逆序**送回空闲队列[^v1-reverse-free]。如果一个块连哈希都没有（例如未写满的尾块或已淘汰的旧块），它会被插到队列**头部**优先复用以维持空间局部性；已写入前缀哈希的块则按逆序追加到队列**尾部**。因为越靠后的块对应越长的历史前缀，在未来请求中被复用的概率越低，逆序挂尾能让长后缀深层块先一步抵达队头被淘汰，尽量把高频共享的系统提示词首块留在池尾[^v1-free-policy]。
+当请求结束调用 `free` 归还物理块时，调度器必须把列表**逆序**送回空闲队列[^v1-reverse-free]。如果一个块没有哈希（例如未写满的尾块或已淘汰的旧块），它会插回队列**头部**优先复用以保持空间局部性；已写入前缀哈希的块则按逆序追加到队列**尾部**。因为越靠后的块对应越长的历史前缀，在未来请求中被复用的概率越低，逆序挂尾能让长后缀深层块更早抵达队头被淘汰，尽量把高频共享的系统提示词首块留在池尾[^v1-free-policy]。
 
 除了块生命周期管理，前向计算和写回的边界越界也由两个专用常量提供保护[^v1-sentinels]。在读侧，占用物理编号 $0$ 的 `null_block` 在初始化时即从空闲队列永久移出[^v1-null-init]。当滑动窗口把早期块移出窗口，或静态图填充行需要占满批表时，页表对应槽位填入 $0$，保证注意力算子只读到全零安全区。
 
@@ -117,7 +117,7 @@ flowchart TB
 
 越来越多模型（如 Gemma 2/3、Jamba、Llama 4）在同一网络里混排多种注意力算子。全注意力层必须保留全部历史块，而 **SWA（Sliding Window Attention，滑动窗口注意力）**层只需保留最近 `sliding_window` 个 token。若按注意力类型拆出多个物理内存池，显存容量又会重演静态切分时的跨池碎片。
 
-V1 混合缓存管理器的核心策略是让所有分组共享同一个物理块池，前提是每个 **KVCacheGroup（KV 缓存分组）**必须拥有完全相同的物理页大小 $\text{page\_size} = \text{num\_layers} \times \text{block\_size} \times \text{kv\_hidden\_size}$[^hybrid-page]。针对不同层数比例，分组器采用三档对齐方式：
+V1 混合缓存管理器的核心策略是让所有分组共享同一个物理块池，前提是每个 **KVCacheGroup（KV 缓存分组）** 拥有相同的物理页大小 $\text{page\_size} = \text{num\_layers} \times \text{block\_size} \times \text{kv\_hidden\_size}$[^hybrid-page]。针对不同层数比例，分组器采用三档对齐方式：
 
 - **整比模型**：$10$ 层 Full 配 $20$ 层 SWA（$1:2$），拆成 $1$ 个 Full 组与 $2$ 个 SWA 组，每组 $10$ 层。
 - **非整比模型**：Gemma-3-27B 含 $52$ 层 SWA 与 $10$ 层 Full，按最小层数 $10$ 切组，末组补齐 $8$ 空位。
@@ -131,7 +131,7 @@ V1 混合缓存管理器的核心策略是让所有分组共享同一个物理�
 
 ![V1 链式前缀哈希、逆序 LRU 队列与混合 KV 分组池交互架构](./diagrams/03-hybrid-kv-groups.drawio '图 4：链式前缀哈希、逆序 LRU 队列与混合 KV 分组池')
 
-官方混合 KV 缓存管理器在组件分层上由 `KVCacheManager` 统领三类协调器与多种单一注意力管理器，如图 5 所示[^hybrid-page]。
+官方混合 KV 缓存管理器由 `KVCacheManager` 统领三类协调器与单一注意力管理器，如图 5 所示[^hybrid-page]。双端源码如何在 GPU Triton 块表屏蔽、昇腾 `AscendBlockTables` 与算子路由中落地，详见[04 SWA 滑动窗口与混合 KV 管理](../../implementations/04-swa-hybrid-kv/)。
 
 ![vLLM 官方 HybridKVCacheCoordinator 混合 KV 缓存分层架构](./images/vllm-hybrid-kv-overview.png '图 5：KVCacheManager 到 HybridKVCacheCoordinator 与单一类型 KV 管理器分层关系（来源 vLLM 官方文档，Apache-2.0）')
 
@@ -229,7 +229,7 @@ print("tenant-b hit_len:", miss_len, "slot_mapping:", slots)
 assert hit_len == 12 and miss_len == 0 and slots == [4, 9, 15, -1]
 ```
 
-运行上述脚本，实测终端打印结果如下：
+运行上述脚本，终端输出如下：
 
 ```text
 free_q after reverse free: [5, 9, 10, 11, 12, 13, 14, 15, 4, 3, 2, 1, 8, 7, 6]
@@ -240,7 +240,7 @@ tenant-b hit_len: 0 slot_mapping: [4, 9, 15, -1]
 
 观察输出结果：SWA 未缓存的块 $5$ 被前置到队头优先复用，Full 与 SWA 已缓存块则逆序挂入队尾。随后 `tenant-a` 凭借上限 $15$ 截断并命中 $12$ 个 token，SWA 跳过的块 $0$ 自动补入 `null_block`，而 `tenant-b` 因盐值变化全链失配。最终 `slot_mapping` 将位置 $5$ 落入物理槽 $9$，负值填充位保持 $-1$。
 
-至此，KV 显存已经被虚拟化为可复用、可混合部署且具备读写哨兵保护的物理块池。下一章[04 连续批处理与调度器](../04-continuous-batching-and-scheduler/)将回到调度层。面对每轮动态增减的请求流，调度器如何利用块池预算 token 配额并触发抢占恢复？
+KV 显存至此已被虚拟化为可复用、支持混合分组且带读写哨兵保护的物理块池。下一章[04 连续批处理、Chunked Prefill 与统一调度](../04-continuous-batching-and-scheduler/)将回到调度层，拆解调度器如何用块池预算 token 配额并触发抢占恢复。
 
 [^paper-kv-size]: Kwon et al., _Efficient Memory Management for Large Language Model Serving with PagedAttention_ (SOSP '23, [arXiv:2309.06180](https://arxiv.org/abs/2309.06180), CC BY 4.0), §3 “Large KV cache”。
 
