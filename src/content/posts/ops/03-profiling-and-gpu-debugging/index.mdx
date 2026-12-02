@@ -1,6 +1,6 @@
 ---
 title: '03 GPU 性能观测与线上故障定位'
-description: '静态图启用后的服务卡顿、通信挂死与偶发乱码难从常规日志定位。本文映射 TTFT/TPOT/Goodput 指标与五类 Trace 异常模式，规避 with_stack 采集开销干扰，给出二分排障树与尾部越界复现。'
+description: '静态图启用后的服务卡顿、通信挂死与偶发乱码难从常规日志定位。本文映射 TTFT、TPOT 与 Goodput 指标和五类 Trace 异常模式，规避 with_stack 采集开销干扰，给出二分排障树与尾部越界复现。'
 pubDate: 2026-09-30
 draft: false
 series: { id: ops, order: 4 }
@@ -9,11 +9,11 @@ category: AI Infra
 toc: true
 ---
 
-推理引擎把连续批调度、异步发射队列、分段编译以及静态图重放全部串联运行后，线上压测与新模型适配期的问题很少直接报出语法错误。更常见的是服务吞吐跌落、解码间隔周期性拉长、多卡集合通信阻塞死锁，或模型间歇输出乱码。排查这类运行期缺陷的第一步，是把业务侧感知的服务指标拆解到对应的硬件子系统与调度环节。
+推理引擎同时开启连续批调度、异步发射队列、分段编译与静态图重放后，线上压测与模型适配期常出现吞吐下跌、解码间隔周期性拉长、多卡集合通信挂死或间歇输出乱码。定位这类运行期故障的第一步，是将业务侧指标拆解到对应的硬件子系统与调度环节。
 
 ## 推理服务时延指标与观测映射
 
-评价大模型在线推理服务核心看 **TTFT（Time to First Token，首字延迟）**与 **TPOT（Time Per Output Token，解码步间延迟）**。两者在 **SLO（Service Level Objective，服务等级目标）**下共同决定有效吞吐。如图 1 与图 2 所示，单条请求的延迟拆解对应排队、Prefill 计算与步间 HBM 访存三个阶段[^vllm-metrics-doc]。
+评估在线推理服务核心看 **TTFT（Time to First Token，首字延迟）**与 **TPOT（Time Per Output Token，解码步间延迟）**。两者在 **SLO（Service Level Objective，服务等级目标）**约束下共同决定有效吞吐 **Goodput**。
 
 ```mermaid caption="图 1：单条推理请求端到端时延指标拆解时序"
 sequenceDiagram
@@ -29,82 +29,81 @@ sequenceDiagram
         SCH->>GPU: 步间访存 (TPOT)
         GPU-->>CLI: SSE 流式返回
     end
-    Note over CLI,GPU: 全程计为 E2E 延迟与 Goodput
+    Note over CLI,GPU: 全程计为端到端延迟与 Goodput
 ```
 
 ![vLLM 官方请求生命周期时延区间指标定义](./images/vllm-metrics-intervals.png '图 2：vLLM 官方文档定义的请求状态区间（ARRIVED/QUEUED/SCHEDULED 到 TTFT 与 ITL，来源 vLLM 官方文档，Apache-2.0）')
 
-对照图 1、图 2 与下表，可以把业务指标异常快速映射到具体的硬件瓶颈：
+在如图 1 与图 2 所示的请求生命周期中，排队、Prefill（预填充）计算与解码步间 HBM（High Bandwidth Memory，高带宽显存）访存决定各阶段耗时[^vllm-metrics-doc]。下表将业务指标异常映射到对应的硬件瓶颈与核查目标：
 
 | 业务观测指标     | 主导硬件与调度瓶颈               | 首选核查观测目标                          |
 | ---------------- | -------------------------------- | ----------------------------------------- |
-| 首字延迟 TTFT    | 调度排队、Prefill 算力与分块配额 | 队列深度、前缀命中率与 Cube 利用率        |
+| 首字延迟 TTFT    | 调度排队、Prefill 算力与分块配额 | 队列深度、前缀命中率与 Tensor Core 利用率 |
 | 解码延迟 TPOT    | HBM 带宽、CPU 发射瓶颈与图回退   | 静态图分桶命中率、Host 发射间隔与同步等待 |
-| 有效吞吐 Goodput | SLO 约束下的并发混排与 KV 抢占   | 分块抢占次数与 DP 跨卡同步尾延迟          |
+| 有效吞吐 Goodput | SLO 约束下的并发混排与 KV 抢占   | KV 块抢占次数与数据并行跨卡同步尾延迟     |
 
-盲目拉大并发批大小虽能推高总 token 产出，一旦触发长块阻塞或抢占抖动让尾部延迟越过服务目标，有效吞吐 Goodput 反而明显滑落。
+单纯调大并发批大小能推高总 token 产出，但一旦触发长请求阻塞或 KV Cache 抢占抖动，尾部延迟就会越过 SLO，导致 Goodput 下降。
 
 ## Trace 采集工具链与开销控制
 
-把指标异常落实到算子时间线，需要借助平台剖析器采集 **Host（主机）**与 **Device（设备）**双轨 **Trace（执行时间线）**。在 NVIDIA GPU 上，vLLM 通过 `ProfilerConfig` 封装了 `torch`、`cuda` 与 Triton `proton` 三种采集模式[^vllm-profiler-cfg]。追求接近零开销的真实时序时，首选 `nsys profile` 配合图节点追踪参数，把调度线程、CUDA API 与静态图内部重放节点摊在同一时间轴上[^vllm-profiling-doc]。
+把指标异常定位到算子时间线，需要用平台剖析器采集 **Host（主机）**与 **Device（设备）**双轨 **Trace（执行时间线）**。在 NVIDIA GPU 上，vLLM 通过 `ProfilerConfig` 封装 `torch`、`cuda` 与 Triton `proton` 三种采集模式[^vllm-profiler-cfg]。
 
-在华为昇腾 **NPU（Neural Processing Unit，神经网络处理器）**上，`TorchNPUProfilerWrapper` 负责接入平台剖析能力。它调用 `torch_npu.profiler` 开启 `Level1` 与 `PipeUtilization` 管道指标[^ascend-profiler]。这样能同时导出 CPU 调度事件，以及 Cube、Vector 与 **MTE（Memory Transfer Engine，数据搬运引擎）**的利用率占比。昇腾侧剖析器与异常码深度排障见[vLLM-Ascend 第 6 章](../04-ascend-profiling-and-error-codes/)。
+启动 `nsys profile` 前将 `VLLM_WORKER_MULTIPROC_METHOD` 设为 `spawn`，避免默认的 `fork` 模式干扰采样。命令中需传入 `--trace-fork-before-exec=true` 与 `--cuda-graph-trace=node`，展开静态图内部节点[^vllm-profiling-doc]。
 
-采集性能时序 Trace 时，必须避开两个极易扭曲分析结论的配置陷阱。第一项是做延迟与吞吐归因时务必关闭 `with_stack=True`（昇腾侧对应 `with_modules`），即把配置里的栈追踪选项设为 `false`[^vllm-profiler-cfg][^ascend-profiler]。
+在华为昇腾 **NPU（Neural Processing Unit，神经网络处理器）**上，`TorchNPUProfilerWrapper` 封装 `torch_npu.profiler`[^ascend-profiler]。它默认开启 `Level1` 与 `PipeUtilization`，导出 Cube、Vector 与 **MTE（Memory Transfer Engine，数据搬运引擎）**利用率[^ascend-profiler]。昇腾侧配置与异步错误码见[04 昇腾性能剖析与异步错误码清单](../04-ascend-profiling-and-error-codes/)和[《vLLM-Ascend 插件底座》](../../vllm-ascend/)。
 
-`ProfilerConfig` 默认开启该选项以方便定位调用栈，但这会让 PyTorch 在每次算子发射时在主机侧现场回溯 Python 栈，给每次提交平添数微秒 CPU 开销。在健康的分段图或 Eager 单算子短区间上，这笔采集开销会把 Host 发射块拉得比 Device Kernel 还宽，人为制造出“CPU 发射跟不上硬件”的假象，误导排障方向。
+做延迟归因前，先设 `--profiler-config.torch_profiler_with_stack=false` 关闭栈回溯（昇腾对应 `with_modules`）[^vllm-profiler-cfg][^ascend-profiler]。该选项默认开启，会在每次算子发射时回溯 Python 调用栈并增加数微秒 CPU 开销。在分段图或 Eager 短算子区间上，栈回溯开销会把 Host 发射块拉得比 Device Kernel 更宽，制造出“CPU 发射跟不上硬件”的假象。
 
-第二项陷阱针对昇腾平台：`TorchNPUProfilerWrapper` 启用 `torch_npu.profiler` 时，严禁同时开启常驻监控守护进程 `msmonitor_use_daemon`[^ascend-profiler]。两者都会抢占底层 **CANN（Compute Architecture for Neural Networks，异构计算架构）**性能计数器与事件采集通道。并行开启不仅会导致数据损坏，Wrapper 初始化时也会直接检测到冲突并抛出异常中断启动。
+在昇腾平台上，启用 `torch_npu.profiler` 时禁止同时开启 `msmonitor_use_daemon`[^ascend-profiler]。两者会争抢底层 **CANN（Compute Architecture for Neural Networks，异构计算架构）**性能计数器与事件通道。因此 `TorchNPUProfilerWrapper` 初始化检测到冲突后会直接抛出 `RuntimeError` 中断启动[^ascend-profiler]。
 
 ## 五类 Profiler 性能异常模式
 
-获取可靠的 Trace 文件后，我们可以通过主机发射轨、设备计算轨与通信轨的相对形态，将大多数线上异常归类到五种时间线模式中。如图 3 所示，健康基线与四类故障模式在三轨上的时序特征对照如下。
+采集到无额外开销干扰的 Trace 后，对照主机发射轨、设备计算轨与通信轨，可将线上异常归入图 3 所示五种模式。
 
 ![nsys 与 torch_npu.profiler 五类线上时间线模式：健康静态图重放 (94%)、发射受限（Launch-bound）锯齿 (38%)、Host 隐式同步排空、DP 跨卡长尾 (58%) 与 Padding 尾部越界](./diagrams/08-profiler-five-signatures.drawio '图 3：nsys 与 torch_npu.profiler 五类故障模式诊断对照')
 
-健康重放基线呈现最紧凑的时序结构（图 3 模式 1）。Host Python 轨上只出现一根持续约 $0.08\text{ ms}$ 的单次图重放发射条（`cudaGraphLaunch` 或昇腾 `aclmdlRI` 重放实例），随后主机线程立刻进入下一轮步进元数据准备。设备轨上的 Norm、Attention、MoE 与 Head 等算子首尾紧贴，算力或带宽利用率稳定维持在 $90\%$ 以上，通信拷贝则藏在计算流重叠窗口内。
+健康重放基线对应图 3 模式 1。Host 轨仅出现一条约 $0.08\text{ ms}$ 的单次图重放指令（`cudaGraphLaunch` 或昇腾 `aclmdlRI`），主机随后立即准备下一步元数据。设备轨上 Norm、Attention、MoE 与 LM Head 算子紧密相连，计算或带宽利用率稳定在 $90\%$ 以上。
 
-发射受限（Launch-bound）锯齿模式暴露了静态图静默退回（图 3 模式 2）。确认已关闭 `with_stack=True` 后，若设备轨仍被大量空白切碎，主机轨排满比算子更宽的发射块，就说明请求绕过了静态图分桶。此时执行已退回逐算子 Eager 模式或 `CUDAGraphMode.NONE` 路径。常见诱因包括批大小超出最大捕获档位且未配置回退、注意力混合批能力受限触发降级，或 `splitting_ops` 遗漏导致编译失败。
+发射受限（Launch-bound）锯齿对应图 3 模式 2，反映静态图静默退回。关闭 `with_stack` 后若设备轨仍被空白切碎，说明请求绕过了静态图分桶，退回逐算子 Eager 或 `CUDAGraphMode.NONE` 路径。常见诱因是批大小超出最大捕获档位、混合批受限降级，或 `splitting_ops` 遗漏导致编译失败。
 
-主机隐式同步模式表现为突发性全流排空（图 3 模式 3）。当时间线出现长条阻塞调用（`cudaStreamSynchronize` 或 `aclrtSynchronizeStream`）并紧邻 $4$ 字节拷贝时，说明流已被打断。此时通常正在等待 **D2H（Device-to-Host，设备到主机）**传输，设备轨已算完并陷入大段空转。这几乎能断定热路径中混入了 `.item()`、`.cpu()` 或 `torch.nonzero()` 等同步读写操作，迫使异步发射流水线排空等待。
+主机隐式同步排空对应图 3 模式 3。时间线出现长条 `cudaStreamSynchronize` 或 `aclrtSynchronizeStream` 并紧邻 $4$ 字节传输时，设备轨会大段空转。该行为源自 **D2H（Device-to-Host，设备到主机）**阻塞等待，表明热路径混入了 `.item()`、`.cpu()` 或 `torch.nonzero()` 等同步读写。
 
-跨卡长尾等待模式常见于结合了 **DP（Data Parallelism，数据并行）**与 **EP（Expert Parallelism，专家并行）**的混合专家集群。对照图 3 模式 4，快卡（例如只处理少量短解码请求的 Rank 0）本地计算耗时极短，但进入 `NCCL` 或 `HCCL` 通信轨后却出现大段空等块。
+跨卡长尾等待对应图 3 模式 4，多见于同时开启 **DP（Data Parallelism，数据并行）**与 **EP（Expert Parallelism，专家并行）**的 MoE 集群。快卡（如 Rank 0）本地计算很快结束，却在 `NCCL` 或 `HCCL` 通信轨长时间停滞。
 
-根源通常是同组其他卡（如 Rank 1）承接了长上下文 Prefill，使注意力耗时成倍拉长。也可能是 `dispatch_cg_and_sync_dp` 未能收齐各卡负载，令快卡长期停在 `All-to-All` 屏障前空等[^vllm-dp-utils]。
+根源通常是同组慢卡（如 Rank 1）承接了长上下文 Prefill。即便经过 `dispatch_cg_and_sync_dp` 对齐批形状，各卡注意力计算量仍不均衡，快卡只能在 `All-to-All` 屏障前等待[^vllm-dp-utils]。
 
-最隐蔽的一类是 Padding 尾部越界覆写与异步内存错误（图 3 模式 5）。从时间线外观上看，主机仍只发射一条图重放指令，设备计算块也紧凑无空洞，但线上输出却间歇出现乱码，或在昇腾设备上于后续无关同步点触发异步错误码 507011。
+Padding 尾部越界与异步内存错误对应图 3 模式 5。其时间线外观与健康基线接近，但模型输出间歇乱码，或在昇腾后续无关同步点报异步错误码 507011。
 
-这类故障通常源于两个原因：要么批缩容时忘了把超出真实 token 数的尾部 `slot_mapping` 刷写为 `PAD_SLOT_ID = -1`，令重放 Kernel 覆写其他请求的 KV 物理块[^vllm-block-table][^vllm-attn-utils]。要么如[vLLM-Ascend 第 6 章](../04-ascend-profiling-and-error-codes/)与[《推理执行图》第 7 章](../../execgraph/07-acl-graph-fullstack-and-vllm-ascend/)所述，传入异步 `FULL` 图的持久缓冲（如 `sinks`）生命周期提前结束[^ascend-sparse-mla]。
+根因通常有两类：一是批缩容后未将尾部无效 `slot_mapping` 刷写为 `PAD_SLOT_ID = -1`，使重放 Kernel 覆写其他请求的 KV 块[^vllm-block-table][^vllm-attn-utils]。二是如[04 昇腾性能剖析与异步错误码清单](../04-ascend-profiling-and-error-codes/)与[07 vLLM-Ascend 执行图：NPU 适配与排障](../../execgraph/07-acl-graph-fullstack-and-vllm-ascend/)所述，传入异步 `FULL` 图的持久缓冲（如 `sinks`）提前释放[^ascend-sparse-mla]。
 
 ## 从指标异常到二分隔离与诊断开关
 
-面对复杂模型或新硬件驱动栈暴露出的混合故障，同时打开 `torch.compile`、静态图重放与异步调度会让根因难以拆解。把服务症状、四步二分隔离法与两端平台的诊断环境变量串联起来，就能沿唯一分支逐步剥离问题层，排障决策路径如图 4 所示。
+同时开启 `torch.compile`、静态图重放与异步调度时，混合故障的根因难以直接判断。按图 4 的四步二分隔离流程，结合诊断开关可逐层锁定问题源。
 
 ```mermaid caption="图 4：从指标异常到二分隔离与平台诊断开关排障树"
 flowchart TD
     S["指标异常 / 507011"] --> E["1. --enforce-eager 直跑"]
     E --> Q1{"Eager 报错?"}
     Q1 -->|是| F1["LAUNCH_BLOCKING=1<br/>定位越界算子"]
-    Q1 -->|否| C["2. cudagraph=NONE"]
+    Q1 -->|否| C["2. cudagraph_mode=NONE"]
     C --> Q2{"compile 正常?"}
-    Q2 -->|异常| F2["fail_on_recompile<br/>捉编译守卫"]
+    Q2 -->|异常| F2["fail_on_recompile<br/>拦截 Dynamo Guard"]
     Q2 -->|正常| G["3. 静态图 Trace"]
     G --> Q3{"异常表现?"}
-    Q3 -->|锯齿同步| F3["核对分桶与<br/>with_stack=False"]
-    Q3 -->|乱码越界| F4["4. DEBUG 查指针<br/>核对 -1 与 sinks"]
+    Q3 -->|锯齿同步| F3["核对分桶与<br/>with_stack=false"]
+    Q3 -->|乱码越界| F4["4. DEBUG 查指针<br/>核对 -1 槽与 sinks"]
 ```
 
-沿图 4 逐层下钻时，四组开关会逐级缩小排查范围。首先用 `--enforce-eager` 绕过全部编译与静态图封装。如果在 Eager 单算子直跑阶段依然报错或数值异常，就打开 `CUDA_LAUNCH_BLOCKING=1`（GPU）或 `ASCEND_LAUNCH_BLOCKING=1`（NPU）[^vllm-troubleshoot][^ascend-launch]。该开关强迫算子同步提交，能把异步越界错误直接定位到触发它的那一行算子。
-
-若 Eager 直跑正常，再放开 `VLLM_COMPILE` 并把 `cudagraph_mode` 设为 `NONE`。这一步专门隔离计算图分段与后端编译（Inductor 或 `npugraph_ex`）引入的错误。怀疑运行期因动态输入反复触发重新编译时，可用 `torch.compiler.set_stance("fail_on_recompile")` 拦截隐藏的编译守卫失败[^vllm-wrapper]。
-
-确认编译子图无误后再恢复静态图捕获，此时结合 `VLLM_LOGGING_LEVEL=DEBUG` 自动校对每次重放的输入张量 `data_ptr()` 是否漂移[^vllm-cudagraph-wrapper][^ascend-aclgraph]。同时配合 `VLLM_GPU_SYNC_CHECK` 抓出隐式同步点[^vllm-sync-debug]，最后核查 `PAD_SLOT_ID = -1` 尾部刷写与长效张量生命周期，绝大部分隐蔽问题都能查清。
+1. 开启 `--enforce-eager` 绕过编译与静态图。若仍报错或数值异常，设 `CUDA_LAUNCH_BLOCKING=1` 或 `ASCEND_LAUNCH_BLOCKING=1` 同步定位触发算子[^vllm-troubleshoot][^ascend-launch]。
+2. Eager 正常时设 `cudagraph_mode=NONE` 排查 `VLLM_COMPILE`，并用 `torch.compiler.set_stance("fail_on_recompile")` 拦截重新编译[^vllm-wrapper]。
+3. 编译子图正常后再恢复静态图，结合 `VLLM_LOGGING_LEVEL=DEBUG` 自动校验每次重放的输入 `data_ptr()` 是否漂移[^vllm-cudagraph-wrapper][^ascend-aclgraph]。
+4. 最后设 `VLLM_GPU_SYNC_CHECK=error` 抓出隐式同步点[^vllm-sync-debug]，并核查 `PAD_SLOT_ID = -1` 尾部刷写与持久张量生命周期。
 
 ## 跨请求数据污染复现与双仓对照
 
-为了直观验证第 5 类故障的破坏力，下面的自包含 Python 脚本仅用标准库 `math` 构造了一段跨请求 KV 缓存污染复现。物理 KV 池共有 8 个槽位，健康解码中的请求 Req B 占用物理块 `[4, 5]` 并拥有稳定的注意力输出基准。
+以下脚本仅用标准库 `math` 构造第 5 类跨请求 KV 缓存污染复现。物理 KV 池共 8 个槽位，健康解码的请求 Req B 占用物理块 `[4, 5]` 并具有稳定注意力输出基准。
 
-同一时刻，同批静态图（容量 $B_{\text{cap}} = 4$）上的请求 Req A 从上一步 $B = 4$（曾用槽 `[0, 1, 4, 5]`）缩容为本步 $B = 2$（仅用 `[0, 1]`），且第 3、4 槽填充位置带有垃圾激活。脚本对比了“未刷写尾部槽位导致覆写物理块 4 和 5”与“刷写 `PAD_SLOT_ID = -1` 并由掩码跳过写回”两种路径下，Req B 注意力输出余弦相似度与最大绝对误差的差异：
+同批静态图（容量 $B_{\text{cap}} = 4$）上的请求 Req A 从上一步 $B = 4$ 缩容为本步 $B = 2$，尾部两槽带有无效激活。脚本对比“未刷写尾部槽位覆写 `[4, 5]`”与“刷写 `PAD_SLOT_ID = -1` 跳过写回”两种路径下 Req B 的输出差异：
 
 ```python
 import math
@@ -144,7 +143,7 @@ def index_copy(pool_ext: list[list[float]], slots: list[int], rows: list[list[fl
     return out
 
 
-# 物理 KV 池末尾多挂 1 个 Padding 吸收槽（Sink slot），用于在固定形状下模拟核内 slot >= 0 跳过写回
+# 物理 KV 池末尾多挂 1 个 Padding 吸收槽（Sink slot），用于在固定形状下模拟 Kernel 内 slot >= 0 跳过写回
 kv_pool_ext = [[0.0] * 4 for _ in range(NUM_PHYSICAL_SLOTS + 1)]
 kv_pool_ext[4] = [1.0, 2.0, -1.0, 0.5]
 kv_pool_ext[5] = [-0.5, 1.5, 2.0, -1.0]
@@ -187,22 +186,24 @@ buggy_req_b: cos_sim=-0.891582, max_err=5.457450
 fixed_req_b: cos_sim=1.000000, max_err=0.000000
 ```
 
-在未刷写 $-1$ 槽位的情况下，仅两个填充位越界写入就让无关请求 Req B 的注意力输出方向反转，余弦相似度跌至 $-0.891582$，最大误差达 $5.457450$。加入 `PAD_SLOT_ID = -1` 擦除与 `slot >= 0` 掩码保护后，Req B 物理块保持完整，输出误差归零。下表归纳了双仓在观测工具、调试检查与越界隔离上的工程实现。
+未刷写 $-1$ 槽位时，仅两个填充位越界写入就让 Req B 输出方向反转，余弦相似度跌至 $-0.891582$，最大误差达 $5.457450$。刷写 `PAD_SLOT_ID = -1` 并经 `slot >= 0` 掩码保护后，误差归零。下表归纳双仓在观测与诊断上的对应实现：
 
-| 观测与诊断维度     | GPU（`vllm` `99b0b0b0`）              | 昇腾 NPU（`vllm-ascend` `b776261`）                |
-| ------------------ | ------------------------------------- | -------------------------------------------------- |
-| Profiler 引擎封装  | `ProfilerConfig`（cuda/torch）        | `TorchNPUProfilerWrapper`（Pipe 指标）             |
-| 地址与同步调试开关 | `VLLM_LOGGING_LEVEL=DEBUG` 配同步检查 | `ACLGraphWrapper` 指针断言配 `device_print`        |
-| 同步定位与异步错误 | `CUDA_LAUNCH_BLOCKING=1` 定位算子     | `ASCEND_LAUNCH_BLOCKING=1` 定位 207008/507011      |
-| 尾部越界写入防护   | `BlockTables` 擦除 $-1$ 槽位          | 复用 $-1$ 槽并校验持久 `sinks`[^ascend-sparse-mla] |
+| 观测与诊断维度     | GPU（`vllm` `99b0b0b0`）              | 昇腾 NPU（`vllm-ascend` `b776261`）                        |
+| ------------------ | ------------------------------------- | ---------------------------------------------------------- |
+| Profiler 引擎封装  | `ProfilerConfig`（`torch`/`cuda`）    | `TorchNPUProfilerWrapper`（`PipeUtilization`）             |
+| 地址与同步调试开关 | `VLLM_LOGGING_LEVEL=DEBUG` 配同步检查 | `ACLGraphWrapper` 指针断言配 `device_print`[^ascend-utils] |
+| 同步定位与异步错误 | `CUDA_LAUNCH_BLOCKING=1` 定位算子     | `ASCEND_LAUNCH_BLOCKING=1` 定位 207008/507011              |
+| 尾部越界写入防护   | `BlockTables` 擦除 $-1$ 槽位          | 复用 $-1$ 槽并校验持久 `sinks`[^ascend-sparse-mla]         |
 
-从批调度与跨步异步发射，到多卡协同、投机与结构化管线、启动调优，再到 Profiler 轨迹定位，这十一章构成了从服务指标到底层指令流的完整可验证链路。
+昇腾侧 `torch_npu.profiler` 配置细则与异步错误码（207008、507011、507057）的定位清单见[04 昇腾性能剖析与异步错误码清单](../04-ascend-profiling-and-error-codes/)。
 
-如需继续追踪硬件插件、自定义算子与昇腾剖析调优细节，请前往[vLLM-Ascend 昇腾插件与硬件拓展](../../vllm-ascend/)。深入编译器分段与静态图录制机制，可阅读[推理执行图：CUDA Graph 与 ACL Graph](../../execgraph/)。也可随时返回[《vLLM 引擎核心架构》](../../vllm/)，或查阅[《推理与异构硬件基础》](../../foundations/)、[《分布式并行与跨卡通信》](../../foundations/)与[《DeepSeek 架构演进》](../../deepseek/)。
+需追踪执行器与静态图实现，可查阅[《vLLM 引擎核心架构》](../../vllm/)、[《vLLM-Ascend 插件底座》](../../vllm-ascend/)与[《推理执行图：CUDA Graph 与 ACL Graph》](../../execgraph/)。硬件与模型背景见[《硬件、算子与分布式基础》](../../foundations/)与[《DeepSeek 模型架构演进》](../../deepseek/)。
+
+[^vllm-metrics-doc]: `vllm` 项目（commit `99b0b0b0`，Apache-2.0 协议），`docs/design/metrics.md` 与 [vLLM 性能指标设计文档](https://docs.vllm.ai/en/latest/design/metrics/)（`ARRIVED`/`QUEUED`/`SCHEDULED`/`TTFT`/`ITL` 区间定义）。
 
 [^vllm-profiler-cfg]: `vllm` 项目（commit `99b0b0b0`，Apache-2.0 协议），`vllm/config/profiler.py:65-160` 中的 `ProfilerConfig`（`torch` / `cuda` / `proton` 采集模式与默认开启的 `torch_profiler_with_stack`）及 `vllm/profiler/wrapper.py:229-320`。
 
-[^vllm-profiling-doc]: `vllm` 项目（commit `99b0b0b0`），`docs/contributing/profiling.md:1-30, 230-278`（Nsight Systems `nsys profile --trace-fork-before-exec=true --cuda-graph-trace=node` 与 PyTorch Profiler 开销说明）。
+[^vllm-profiling-doc]: `vllm` 项目（commit `99b0b0b0`），`docs/contributing/profiling.md:1-30, 230-278`（Nsight Systems `nsys profile --trace-fork-before-exec=true --cuda-graph-trace=node`、`VLLM_WORKER_MULTIPROC_METHOD=spawn` 与 PyTorch Profiler 开销说明）。
 
 [^ascend-profiler]: `vllm-ascend` 项目（commit `b776261`，Apache-2.0 协议），`vllm_ascend/profiler/torch_npu_profiler.py:29-86` 中的 `TorchNPUProfilerWrapper`（`ProfilerLevel.Level1`、`AiCMetrics.PipeUtilization`、`with_modules` 开销注释及与 `msmonitor_use_daemon` 的互斥异常）。
 
@@ -226,4 +227,4 @@ fixed_req_b: cos_sim=1.000000, max_err=0.000000
 
 [^vllm-sync-debug]: `vllm` 项目（commit `99b0b0b0`），`vllm/utils/gpu_sync_debug.py:30-83`（`VLLM_GPU_SYNC_CHECK` 主机-设备同步检测）。
 
-[^vllm-metrics-doc]: `vllm` 项目（commit `99b0b0b0`），`docs/design/metrics.md` 与 [vLLM 性能指标设计文档](https://docs.vllm.ai/en/latest/design/metrics/)（`ARRIVED`/`QUEUED`/`SCHEDULED`/`TTFT`/`ITL` 区间定义）。
+[^ascend-utils]: `vllm-ascend` 项目（commit `b776261`），`vllm_ascend/utils.py:332-400`（`register_device_print` 与 `device_print`）及 `vllm_ascend/worker/worker.py:593`。

@@ -1,30 +1,233 @@
 ---
 title: '04 昇腾性能剖析与异步错误码清单'
-description: '汇总 Ascend Profiler 管道采集方法，以及 207008、507011、507057 与 HCCL_BUFFSIZE 冲突等常见昇腾异步故障的二分定位步骤。'
+description: '昇腾推理开启图捕获与通算融合后，性能采集冲突与异步错误码常无法直接定位触发算子。本文整理 TorchNPUProfiler 采集步骤、运行期调试钩子、二分排障流程与错误码速查表。'
 series: { id: ops, order: 5 }
 pubDate: 2026-09-29
 draft: false
-tags: [vLLM-Ascend, Profiling, Debugging, '207008', '507011', HCCL]
+tags: [vLLM-Ascend, Profiling, Debugging, '207008', '507011', '507057', HCCL]
 category: AI Infra
 toc: true
 ---
 
-昇腾 NPU 启用图捕获与通算融合后，队列溢出、缓冲提前释放或通信尺寸不一致往往表现为异步错误码。本篇提供性能采集配置与常见故障的二分定位步骤。
+昇腾 NPU 服务开启 **ACL Graph（Ascend Compute Language Graph，昇腾静态计算图）**、异步调度与 `MegaMoe` 融合后，排障难度显著上升。采集开关冲突会直接阻断启动，内存越界与缓冲错配则常在后续无关同步点才报出异步错误码。
 
-## 剖析器入口与排查路径
+本篇基于 `vllm-ascend@b776261` 与 `cann-runtime@1954820` 核对源码，整理采集步骤、调试开关、二分定位流程与错误码速查表。底层原理见[第 3 章 GPU 观测](../03-profiling-and-gpu-debugging/)、[vLLM-Ascend 第 6 章](../../vllm-ascend/06-quantization-and-custom-ops/)、[执行图第 7 章](../../execgraph/07-acl-graph-fullstack-and-vllm-ascend/)与[双端实现第 6 章](../../implementations/06-ascend-megamoe/)。
 
-核心采集封装与图分桶校验位于以下源码位置，故障排查流程如图 1 所示：
+## 剖析与调试核心源码入口
+
+性能剖析封装、异步采样后校验、静态图资源异常捕获以及通算对称缓冲校验，分别落在以下源码文件中[^ascend-profiler][^ascend-hooks][^ascend-aclgraph]：
 
 ```text
-vllm_ascend/profiler.py
-vllm_ascend/compilation/acl_graph.py
+vllm_ascend/
+├── profiler/
+│   └── torch_npu_profiler.py          # TorchNPUProfilerWrapper（Level1 与 PipeUtilization）
+├── observability/runtime_guard/
+│   └── hooks.py                       # AscendAsyncOutput（D2H 裁剪后执行异常检测）
+├── compilation/
+│   └── acl_graph.py                   # ACLGraphWrapper（207008、Alloc sq cq fail 与地址断言）
+├── attention/
+│   └── sparse_flash_mla.py            # SparseFlashMla（507011 sinks 生命周期与 507015）
+├── ops/fused_moe/
+│   └── moe_comm_method.py             # FusedMC2CommImpl（507057 对称缓冲与休眠刷新）
+├── device_allocator/
+│   └── sleep_mem_optimized.py         # 休眠 teardown 与唤醒 HCCL 状态恢复
+└── utils.py                           # device_print、NZ 尺寸过滤与 mc2 缓冲旁路
 ```
 
-```mermaid caption="图 1：昇腾异步错误码二分定位流程"
-flowchart TB
-    ERR["NPU 运行期报错退出"] --> SYNC["开启同步执行定位算子"]
-    SYNC --> CODE{"错误码分类"}
-    CODE -->|"207008"| SQ["检查图分桶数与物理队列上限"]
-    CODE -->|"507011"| UAF["检查弱引用、工作区与生命周期"]
-    CODE -->|"507057"| MC2["核对各卡批上限与 HCCL_BUFFSIZE"]
+在 `vllm_ascend/worker/worker.py` 中，只要配置把剖析器设为 `"torch"` 且输出目录非空，工作进程就会实例化 `TorchNPUProfilerWrapper`[^ascend-worker-prof]。
+
+该封装固定启用 `ProfilerLevel.Level1`、`AiCMetrics.PipeUtilization` 与文本导出格式 `ExportType.Text`[^ascend-profiler]。它同时硬编码关闭 `with_stack`，并把 `torch_profiler_with_stack` 映射到 `with_modules` 参数[^ascend-profiler]。
+
+## 性能轨迹采集操作步骤
+
+### 采集前置条件
+
+启动在线性能剖析前，先按顺序核对以下四条前置约束[^ascend-profiler][^ascend-prof-guide]：
+
+1. 将 `--additional-config` 中的 `msmonitor_use_daemon` 保持为 `false`，并行启用会与剖析器争抢计数器并抛出 `RuntimeError`[^ascend-profiler]。
+2. 测量时延或吞吐时把 `torch_profiler_with_stack` 设为 `false`，避免 `with_modules` 在每次算子发射时引入主机栈回溯开销[^ascend-profiler]。
+3. 使用 `--profiler-config` 配置采集目录，不要继续使用已废弃的 `VLLM_TORCH_PROFILER_DIR` 环境变量[^ascend-prof-guide]。
+4. **PD 分离**场景下代理不转发剖析接口，需给 Prefill 与 Decode 节点配置独立目录并直连各自端口启停[^ascend-prof-guide]。
+
+### 启动、启停与离线解析
+
+满足前置条件后，按下面三步启动服务并采集算子级 Trace。以下 NPU 命令在无真机环境下均属`未实测`状态，执行前需替换为实际模型路径与端口[^ascend-prof-guide]：
+
+```bash
+# 未实测：启动在线服务并注册 /start_profile 与 /stop_profile 端点
+python3 -m vllm.entrypoints.openai.api_server \
+  --model /models/Qwen3-32B \
+  --port 8080 \
+  --tensor-parallel-size 4 \
+  --profiler-config '{"profiler":"torch","torch_profiler_dir":"./vllm_profile","torch_profiler_with_stack":false}' \
+  --additional-config '{"msmonitor_use_daemon":false}'
 ```
+
+服务预热稳定后，依次调用启动采集接口、发送推理请求并停止采集（`未实测`）[^ascend-prof-guide]：
+
+```bash
+# 未实测：开启采集 -> 发送业务请求 -> 停止采集落盘
+curl -X POST http://localhost:8080/start_profile
+curl http://localhost:8080/v1/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"/models/Qwen3-32B","prompt":"Hello Ascend","max_tokens":16,"temperature":0}'
+curl -X POST http://localhost:8080/stop_profile
+```
+
+停止采集后，`./vllm_profile` 下会生成以 `*ascend_pt` 结尾的原始目录。在 Python 中执行离线解析（`未实测`），即可输出 `ASCEND_PROFILER_OUTPUT` 目录[^ascend-prof-guide]：
+
+```python
+# 未实测：解析 ascend_pt 原始目录，生成 trace_view.json 与 kernel_details.csv
+from torch_npu.profiler.profiler import analyse
+
+analyse("./vllm_profile/localhost.localdomain_0_ascend_pt/")
+```
+
+解析结果中的 `trace_view.json` 可导入 MindStudio Insight 查看主机与设备时间线。`kernel_details.csv` 与 `op_statistic.csv` 给出 Cube、Vector 与 **MTE（Memory Transfer Engine，数据搬运引擎）**管道利用率。`step_trace_time.csv` 则用于排查步间发射空泡[^ascend-prof-guide]。
+
+## 运行期打印与异步校验钩子
+
+### 设备端打印与编译保序
+
+当 Eager 与静态图计算结果出现偏差时，可使用 `vllm_ascend/utils.py` 中的 `register_device_print` 与 `device_print` 在设备流中原位打印张量[^ascend-utils-print]。使用前先确认以下三条约束：
+
+1. 在图捕获或 `torch.compile` 前调用 `register_device_print()`，把打印算子注册为有序副作用算子，防止编译优化误删[^ascend-utils-print]。
+2. 调用 `device_print(x)` 时只传单个张量或标量常量，禁止对设备张量做 f-string 格式化拼接[^ascend-utils-print]。
+3. 定位完毕后立即移除热点路径调用；在 `torch.npu.graph` 重放模式下，回调载荷会常驻内存而不会自动回收[^ascend-utils-print]。
+
+底层自定义打印算子位于闭源 C++ 扩展层，本文核验止于 Python 注册与传参边界[^ascend-utils-print]。仓内用法可参考以下示例（`未实测`）[^ascend-print-demo]：
+
+```python
+# 未实测：来源 vllm-ascend examples/device_print_demo.py（节选）
+from vllm_ascend.utils import device_print, register_device_print
+
+register_device_print()
+y = torch.square(x) - torch.cos(x)
+device_print("device_print from current execution mode")
+device_print(y)  # 仅传单参数张量，勿用 f-string 格式化设备张量
+```
+
+### 异步采样后校验与指针检查
+
+ModelRunner V2 开启异步调度与运行时守卫时，`AscendAsyncOutput` 会在 TP0 节点封装上游 `AsyncOutput`[^ascend-hooks]。异步输出 `sampled_token_ids` 在 `get_output()` 完成 **D2H（Device-to-Host，设备到主机）**拷贝并裁剪前一直带有填充位。
+
+因此封装类先等待内层 `get_output()` 返回完整结果，再在软容错保护下执行采样后异常检测，避免诊断逻辑中断推理流[^ascend-hooks]。
+
+排查静态图重放乱码时，可设置 `VLLM_LOGGING_LEVEL=DEBUG`[^ascend-aclgraph]。`ACLGraphWrapper` 会在捕获阶段保存全部张量输入的 `data_ptr()` 地址，并在每次重放前断言输入指针没有发生漂移[^ascend-aclgraph]。
+
+### 布局过滤与通信缓冲旁路
+
+排查线性层形状异常或 MC2 通信错位时，需留意 `vllm_ascend/utils.py` 内的两道内置保护：
+
+1. 分形格式过滤：`SINGLETON_DIM_SIZE` 设为 $1$，当权重末两维任一维等于 $1$ 时跳过 `FRACTAL_NZ` 转换，规避 `aclnnMatmulWeightNZ` 形状报错[^ascend-utils-nz]。
+2. 通信组参数旁路：`get_hccl_config_for_pg_options` 识别到 `"mc2"` 组名时返回 `None`，避免和 `HCCL_BUFFSIZE` 划分逻辑冲突造成偏移错位[^ascend-utils-mc2]。
+
+其中 `aclnnMatmulWeightNZ` 属于闭源 CANN 算子，本文对其约束的核验止于 Python 守卫逻辑[^ascend-utils-nz]。
+
+## 异步错误码二分定位流程
+
+NPU 设备错误默认异步上报，栈回溯经常停在后续无关的流同步点。遇到报错退出或偶发乱码时，按图 1 的四级二分流程逐层剥离编译、图捕获、内存生命周期与多卡通信[^ascend-aclgraph][^ascend-sparse-mla][^ascend-moe-comm]：
+
+```mermaid caption="图 1：昇腾异步错误码与图重放故障二分定位流程"
+flowchart TD
+    S["NPU 报错退出或输出异常"] --> E["1. 加 --enforce-eager 直跑"]
+    E -->|"仍然报错"| SYNC["2. 设 ASCEND_LAUNCH_BLOCKING=1<br/>定位首个报错算子"]
+    SYNC --> OPS{"错误特征"}
+    OPS -->|"507015 / EZ0037"| SFA["核对稀疏索引与布局<br/>排查 PA_BBND 传参"]
+    OPS -->|"数值异常"| DP["插入 device_print<br/>对照 Eager 与编译输出"]
+    E -->|"切回后恢复"| CG["3. 置 cudagraph_mode=NONE<br/>隔离图编译与捕获"]
+    CG -->|"编译阶段报错"| COMP["排查 npugraph_ex<br/>或加 force_eager 旁路"]
+    CG -->|"编译正常"| CAP{"捕获还是重放报错?"}
+    CAP -->|"Alloc sq cq fail / 207008"| SQ["升级 HDK >= 25.5.1<br/>或缩减 capture_sizes"]
+    CAP -->|"507011 / 507057 / 乱码"| MEM["查 DEBUG 指针断言、sinks<br/>与 EP 对称缓冲对齐"]
+```
+
+实际排障按以下四步依次收窄范围，环境变量细节见[第 2 章昇腾启动配置](../02-ascend-launch-config-and-env/)：
+
+1. 启动参数追加 `--enforce-eager` 绕过图编译与静态图。若恢复正常，跳到第 3 步；若仍报错，进入第 2 步。
+2. 设置 `ASCEND_LAUNCH_BLOCKING=1` 强迫算子同步发射（`未实测`），从日志直接定位首个异常算子及输入形状。
+3. 去掉 `--enforce-eager`，通过 `--compilation-config` 设 `cudagraph_mode` 为 `NONE`，隔离 `npugraph_ex` 编译与静态图捕获。
+4. 仅在捕获或重放阶段复现时，开启 `VLLM_LOGGING_LEVEL=DEBUG` 检查指针漂移，并核对驱动版本、分桶数与通信配置。
+
+当 **EP（Expert Parallelism，专家并行）**启用 `MegaMoe` 融合算子并触发错误码 507057 时，重点核查图 2 展示的对称缓冲分配与休眠刷新链路[^ascend-moe-comm][^ascend-sleep]：
+
+```mermaid caption="图 2：MegaMoe 对称缓冲一致分配与休眠唤醒刷新链路"
+sequenceDiagram
+    participant TD as TokenDispatcherWithMC2
+    participant MC2 as FusedMC2CommImpl
+    participant SYMM as get_symm_buffer_for_mega_moe
+    participant SLP as Sleep/Wakeup 管理器
+    TD->>MC2: 读取编译期 rank-invariant 容量上限
+    MC2->>SYMM: 各 EP 卡以相同 num_max_tokens_per_rank 握手分配
+    Note over MC2,SYMM: 任一卡读动态批大小将触发 507057 通信中止
+    SLP->>MC2: sleep 前调用 prepare_hccl_teardown 标脏上下文
+    SLP->>MC2: wakeup 后调用 refresh_hccl_runtime_state
+    MC2->>SYMM: inference_mode 下 update_group 并执行 barrier
+```
+
+`get_symm_buffer_for_mega_moe` 会在 EP 通信组内发起集合握手分配[^ascend-moe-comm]。各卡传入的 `num_max_tokens_per_rank` 必须取自编译期 `global_bs // ep_world_size` 或调度上限，严禁读取动态步长[^ascend-moe-comm]。
+
+休眠销毁 HCCL 组前，系统先调 `prepare_hccl_teardown` 标记上下文过期[^ascend-moe-comm][^ascend-sleep]。唤醒重建组后必须通过 `refresh_hccl_runtime_state` 原地刷新 `update_group` 并跨卡同步，否则复用失效句柄同样会触发 507057[^ascend-moe-comm]。
+
+以下为二分隔离阶段的常用排查命令模板（均属`未实测`）：
+
+```bash
+# 未实测：Step 1 & 2 强同步单算子隔离（用于 507011 / 507015 / EZ0037）
+ASCEND_LAUNCH_BLOCKING=1 \
+vllm serve /models/DeepSeek-V3 \
+  -tp 8 \
+  --enforce-eager
+
+# 未实测：Step 4 开启 DEBUG 指针检查并调大 mc2 通信缓冲（用于重放异常与 507057）
+VLLM_LOGGING_LEVEL=DEBUG HCCL_BUFFSIZE=1024 \
+vllm serve /models/DeepSeek-V3 \
+  -dp 2 -tp 8 --enable-expert-parallel \
+  --additional-config '{"enable_fused_mc2":1,"mega_moe_max_tokens":0}'
+```
+
+## 昇腾高频错误码速查表
+
+下表汇总了 `vllm-ascend@b776261` 与 `cann-runtime@1954820` 源码中明确拦截或归因的高频错误码与异常签名[^cann-err][^ascend-aclgraph][^ascend-sparse-mla][^ascend-moe-comm]：
+
+| 错误码或异常签名                | CANN 定义与触发条件                                                          | 源码核对位置                                          | 处理与规避动作                                                                          |
+| :------------------------------ | :--------------------------------------------------------------------------- | :---------------------------------------------------- | :-------------------------------------------------------------------------------------- |
+| `Alloc sq cq fail`              | 旧版 Ascend HDK 捕获阶段分配队列失败                                         | `acl_graph.py:44, 242`                                | 升级 Ascend HDK 至 25.5.1 及以上并对齐 CANN                                             |
+| 207008                          | `ACL_ERROR_RT_NO_STREAM_RESOURCE`，物理 SQ/CQ 超出单卡 $1024$ 队列上限       | `acl_graph.py:39, 249`、`rt_error_codes.h:76`         | 缩减 `cudagraph_capture_sizes`、降 `max_cudagraph_capture_size` 或切 `FULL_DECODE_ONLY` |
+| 507011                          | `ACL_ERROR_RT_MODEL_EXECUTE`，图内 `sinks` 或工作区释放后重用（UAF）         | `sparse_flash_mla.py:63-78`、`rt_error_codes.h:102`   | 由调用方持有 `float32` `sinks` 长效张量，开 `ASCEND_LAUNCH_BLOCKING=1` 复现             |
+| 507015                          | `ACL_ERROR_RT_AICORE_EXCEPTION`，A5 DSpark 解码传入物理 `ori_sparse_indices` | `sparse_flash_mla.py:110-124`、`rt_error_codes.h:106` | Decode 路径剔除 `ori_sparse_indices` 改用窗口参数，仅 Vision Prefill 保留               |
+| `EZ0037`                        | `aclnnSparseFlashMla` 在 `PA_BBND` 分页布局下收到 `cu_seqlens` 参数          | `sparse_flash_mla.py:36-43`                           | 分页路径剔除 `cu_seqlens_ori_kv` 与 `cu_seqlens_cmp_kv`，仅 `TND` 传入                  |
+| 507057                          | `ACL_ERROR_RT_SUSPECT_REMOTE_ERROR`，EP 对称缓冲参数错配或休眠句柄未刷新     | `moe_comm_method.py:351-402`、`rt_error_codes.h:148`  | 对齐编译期 `num_max_tokens_per_rank`、唤醒刷新 `update_group`、调优 `HCCL_BUFFSIZE`     |
+| `msmonitor_use_daemon` 冲突     | `RuntimeError`，常驻监控与 `torch_npu.profiler` 抢占计数通道                 | `torch_npu_profiler.py:42-48`                         | 采集 Trace 前保持 `"msmonitor_use_daemon": false`                                       |
+| `Input addresses ... different` | `DEBUG` 模式下图重放输入张量 `data_ptr()` 与捕获期不一致                     | `acl_graph.py:289-296`                                | 检查静态缓冲复用路径，或切回 `--enforce-eager` 排查重分配来源                           |
+
+若打开 `ASCEND_LAUNCH_BLOCKING=1` 后异常仍落入闭源算子 `SparseFlashMla` 或 `MegaMoe` 内部，Python 侧需回到输入参数校验[^ascend-sparse-mla][^ascend-moe-comm]。
+
+重点核对输入形状、缓存布局（`PA_BBND` 与 `FRACTAL_NZ`）、`mega_moe_max_tokens` 上限与 `HCCL_BUFFSIZE` 边界[^ascend-sparse-mla][^ascend-moe-comm]。
+
+至此，《部署配置与故障排查手册》系列已覆盖 GPU 与昇腾 NPU 的启动调优、Trace 采集与异步排障主线。需要追溯底层配置与静态图原理时，可回查[第 1 章](../01-vllm-launch-config-and-tuning/)、[第 2 章](../02-ascend-launch-config-and-env/)、[第 3 章](../03-profiling-and-gpu-debugging/)以及[执行图第 7 章](../../execgraph/07-acl-graph-fullstack-and-vllm-ascend/)。
+
+[^ascend-profiler]: `vllm-ascend` 项目（commit `b776261`，Apache-2.0 协议），`vllm_ascend/profiler/torch_npu_profiler.py:29-86` 中的 `TorchNPUProfilerWrapper`（`ProfilerLevel.Level1`、`AiCMetrics.PipeUtilization`、`with_modules` 开销注释及 `msmonitor_use_daemon` 冲突校验）。
+
+[^ascend-hooks]: `vllm-ascend` 项目（commit `b776261`），`vllm_ascend/observability/runtime_guard/hooks.py:58-187, 319-350` 中的 `AscendAsyncOutput` 与守卫装饰器。
+
+[^ascend-aclgraph]: `vllm-ascend` 项目（commit `b776261`），`vllm_ascend/compilation/acl_graph.py:39-58, 123, 241-258, 289-296` 中的 `ACLGraphWrapper` 队列资源异常识别、HDK 25.5.1 提示与 `DEBUG` 输入地址校验。
+
+[^ascend-worker-prof]: `vllm-ascend` 项目（commit `b776261`），`vllm_ascend/worker/worker.py:1340-1361` 中对 `TorchNPUProfilerWrapper` 的实例化与启停调用。
+
+[^ascend-prof-guide]: `vllm-ascend` 项目（commit `b776261`），`docs/source/developer_guide/performance_and_debug/service_profiling_guide.md:32-135` 中的在线采集、`analyse()` 离线解析及 PD 分离直连约束。
+
+[^ascend-utils-print]: `vllm-ascend` 项目（commit `b776261`），`vllm_ascend/utils.py:332-401` 中的 `register_device_print` 与 `device_print` 实现（底层自定义打印算子核验止于 Python 注册与分发层）。
+
+[^ascend-print-demo]: `vllm-ascend` 项目（commit `b776261`），`examples/device_print_demo.py:1-56` 中的静态图打印验证示例。
+
+[^ascend-utils-nz]: `vllm-ascend` 项目（commit `b776261`），`vllm_ascend/utils.py:404-445` 中的 `SINGLETON_DIM_SIZE` 与 `FRACTAL_NZ` 转换守卫逻辑。
+
+[^ascend-utils-mc2]: `vllm-ascend` 项目（commit `b776261`），`vllm_ascend/utils.py:1294-1323` 中的 `get_hccl_config_for_pg_options` 对 `"mc2"` 通信组返回 `None` 的旁路逻辑。
+
+[^ascend-sparse-mla]: `vllm-ascend` 项目（commit `b776261`），`vllm_ascend/attention/sparse_flash_mla.py:36-43, 63-78, 97-131` 中的 `EZ0037`、507011 `sinks` 生命周期与 507015 A5 DSpark 索引过滤（闭源 `SparseFlashMla` 核验止于 Python 适配层）。
+
+[^ascend-moe-comm]: `vllm-ascend` 项目（commit `b776261`），`vllm_ascend/ops/fused_moe/moe_comm_method.py:333-498` 与 `vllm_ascend/ops/fused_moe/token_dispatcher.py:139-150` 中的 `FusedMC2CommImpl`、507057 对称缓冲参数校验与休眠刷新（闭源 `MegaMoe` 核验止于 Python 调用层）。
+
+[^ascend-sleep]: `vllm-ascend` 项目（commit `b776261`），`vllm_ascend/device_allocator/sleep_mem_optimized.py:260-302` 中的休眠卸载与唤醒恢复流程。
+
+[^cann-err]: `cann/runtime` 项目（commit 1954820，Apache-2.0 协议），`include/external/acl/error_codes/rt_error_codes.h:76, 102, 106, 148`（207008、507011、507015、507057 定义）与 `src/runtime/core/src/device/device_sq_cq_pool.hpp:23`（单卡 1024 物理队列上限）。
