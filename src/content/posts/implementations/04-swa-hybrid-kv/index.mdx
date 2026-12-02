@@ -1,6 +1,6 @@
 ---
 title: '04 SWA 滑动窗口与混合 KV 管理'
-description: '从混合 KV 分配器到双端注意力后端，拆解滑动窗口注意力在 vLLM 与 vLLM-Ascend 中的实现与图降级边界。'
+description: '全注意力与滑动窗口混排会打破统一显存池假设。本文对照 vLLM 与 vLLM-Ascend 源码，拆解混合块管理、双端算子适配与图降级边界。'
 series: { id: implementations, order: 5 }
 pubDate: 2026-10-11
 draft: false
@@ -9,19 +9,404 @@ category: AI Infra
 toc: true
 ---
 
-本篇对照 `vllm` 与 `vllm-ascend` 上游源码，梳理该模块在通用引擎与昇腾插件之间的调用链路与代际分支。
+> 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261`
 
-## 源码骨架与双端入口
+前置阅读建议结合[分页 KV 缓存池](../../vllm/03-paged-attention-and-block-kv-cache/)、[昇腾分形缓存](../../vllm-ascend/03-npu-worker-runner-and-kv-layout/)与[执行图模式](../../execgraph/04-vllm-cudagraph-modes/)，本文聚焦混合注意力在双端的代码落点与芯片分流。
 
-核心实现位于上游主干与昇腾插件对应目录，双端协同入口如图 1 所示：
+## 为什么混排层打破统一缓存池
+
+现代模型（如 Gemma 3/4、Step-3.5 与 Llama 4）常把全注意力层与 **SWA（Sliding Window Attention，滑动窗口注意力）** 交错编排。全注意力层必须保留全部历史 token 的缓存，SWA 层却只读最近 `sliding_window` 个 token。
+
+如果调度器仍按统一生命周期分配整网物理块，SWA 层在滑出窗口后无法回收旧块，显存节流随之失效。如果按注意力类型硬拆出两套独立物理内存池，又会重演跨池碎片浪费 **HBM（High Bandwidth Memory，高带宽显存）**。
+
+vLLM V1 的解法是把所有可复用的注意力层收拢进同一个 `BlockPool`，再把每组层拆成独立的 `KVCacheGroup` 与 `SingleTypeKVCacheManager`[^vllm-kv-iface]。双端核心源码分布如下：
 
 ```text
-vllm/v1/core/kv_cache_coordinator.py
+vllm@99b0b0b0/vllm/
+├── model_executor/layers/attention/attention.py   # 下发 SlidingWindowManager.layer_config
+└── v1/
+    ├── kv_cache_interface.py                      # KVCacheSpecKind、KVCacheGroup 定义
+    ├── core/
+    │   ├── kv_cache_planning.py                   # 分组切分、非整比填充与规格统一回退
+    │   ├── kv_cache_coordinator.py                # HybridKVCacheCoordinator 双向前缀命中
+    │   ├── single_type_kv_cache_manager.py        # SlidingWindowManager 驱逐与可达掩码
+    │   └── kv_cache_manager.py                    # allocate_slots 先释放滑出块再分配
+    ├── worker/gpu/block_table.py                  # GPU 前向表核函数按窗口屏蔽陈旧块
+    └── attention/backends/{flash_attn,flashinfer}.py
+
+vllm-ascend@b776261/vllm_ascend/
+├── platform.py                                    # support_hybrid_kv_cache 与查表路由
+├── patch/platform/patch_kv_cache_coordinator.py   # AscendHybridKVCacheCoordinator
+├── patch/worker/patch_block_table.py              # 替换为 int32 槽位 AscendBlockTables
+├── worker/worker.py                               # 多组预算缩放与共享池放行判断
+├── worker/v2/attn_utils.py                        # 共享池分配与混合页对齐校验
+├── worker/v2/aclgraph_utils.py                    # UpdatableGraph 与旧中继混合后端边界
+├── attention/attention_v1.py                      # FIA sparse_mode=4 与 SWA_INT_MAX
+└── _310p/attention/attention_v1.py                # 310P 兼容栈（未传滑窗参数）
 ```
 
-```mermaid caption="图 1：SWA 滑动窗口与混合 KV 管理双端调用骨架"
+挂载入口上，模型构造注意力层时会区分两类策略。带 `sliding_window` 的层返回 `SlidingWindowManager.layer_config`，其余层返回 `FullAttentionManager.layer_config`[^vllm-layer-cfg]。启动规划阶段再按最小层数切齐 `KVCacheGroup`，对齐物理页字节后交给协调器管理[^vllm-plan]。
+
+`vllm-ascend` 则通过三处插件钩子接入混合管理。`NPUPlatform.support_hybrid_kv_cache` 首先返回 `True`[^ascend-platform]。平台补丁随即将协调器替换为 `AscendHybridKVCacheCoordinator`[^ascend-coord]，Worker 补丁则将块表替换为 `AscendBlockTables`[^ascend-bt-patch]。双端挂载关系如图 1 所示。
+
+```mermaid caption="图 1：SWA 与全注意力混合缓存的双端挂载架构"
 flowchart TB
-    A["vLLM 配置与调度入口"] --> B["核心模型与算子分发"]
-    B --> C["GPU 后端实现"]
-    B --> D["vllm-ascend OOT 插件分支"]
+    L["Attention 层生成 KVCacheLayerConfig"] --> P["kv_cache_planning 对齐页大小与 KVCacheGroup"]
+    P --> G["vLLM GPU：HybridKVCacheCoordinator"]
+    P --> N["vLLM-Ascend：AscendHybridKVCacheCoordinator"]
+    G --> GB["BlockTables 按窗口屏蔽陈旧块 + FA / FlashInfer"]
+    N --> NB["AscendBlockTables + FIA sparse_mode=4 / UpdatableGraph"]
 ```
+
+## 单请求双组分配与回收推演
+
+为了看清混合池如何复用块编号，我们追踪一条请求在 16 块共享 `BlockPool` 中的生命周期。设定块大小 `block_size` 为 4，`sliding_window` 为 4。物理块 0 永久保留为只读零块 `null_block`，可用池初始为 1 至 15 号块。
+
+按 `SlidingWindowManager.sliding_window_reach` 定义，常规解码的向回保留距离为 `reach = sliding_window - 1 = 3`[^vllm-swa-reach]。调度器每次分配前先调用 `remove_skipped_blocks`，把早于 `processed - reach` 的整块释放并原地填 0[^vllm-alloc-slots][^vllm-remove-range]：
+
+- Step 0（Prefill 9 token）：两组各领 3 块，Full 得 `[1, 2, 3]`，SWA 得 `[4, 5, 6]`。
+- Step 1（已处理 9 token）：跳过长度 $9 - 3 = 6$ 折合 1 块，SWA 释放块 4 回池头并置 0 为 `[0, 5, 6]`。
+- Step 2（已处理 11 token）：跳过长度 $11 - 3 = 8$ 折合 2 块，SWA 释放块 5，页表缩为 `[0, 0, 6]`。
+- Step 3（累计 13 token）：需第 4 块，Full 从池头领走刚释放的块 5，SWA 领走块 4 变为 `[0, 0, 6, 4]`。
+
+整个过程中，SWA 组的物理块占用被压在 `max_admission_blocks` 上限以内。代入公式 $\lceil (\text{reach} + 1) / B_s \rceil + 1 = 2$，SWA 活跃块始终不超过 2 块[^vllm-admission]。被释放的物理块立即回流共享池供 Full 组接管，状态流转如图 2 所示。
+
+```mermaid caption="图 2：单请求 Full 与 SWA 双组共享池分配与回收时序"
+sequenceDiagram
+    participant S as Scheduler / KVCacheManager
+    participant F as FullAttentionManager
+    participant W as SlidingWindowManager
+    participant P as BlockPool (0=null, 1..15)
+    S->>P: Step 0 Prefill 9 tokens: 申请 3+3 块
+    P-->>F: full_bt = [1, 2, 3]
+    P-->>W: swa_bt = [4, 5, 6]
+    S->>W: Step 1 remove_skipped_blocks(9)
+    W->>P: 归还块 4 至队头，写 null 块 [0, 5, 6]
+    S->>W: Step 2 remove_skipped_blocks(11)
+    W->>P: 归还块 5 至队头，写 null 块 [0, 0, 6]
+    S->>P: Step 3 需第 4 块，复用队头 [5, 4]
+    P-->>F: full_bt = [1, 2, 3, 5]
+    P-->>W: swa_bt = [0, 0, 6, 4]
+```
+
+## vLLM GPU 主路径与图降级
+
+进入 GPU 执行链路，请求从调度协同、块表屏蔽、后端算子到静态图裁剪共经过四道关卡。
+
+先看前缀缓存读写协同。`HybridKVCacheCoordinator.find_longest_cache_hit` 将 Full 组排在最前，从左向右扫出最长上界[^vllm-coord]。随后 `SlidingWindowManager` 从右向左凑够 $\lceil (\text{sliding\_window} - 1) / B_s \rceil$ 个连续块并截断[^vllm-swa-hit]。写入侧靠 `reachable_block_mask` 跳过不可能命中的中间块[^vllm-swa-mask]。
+
+进入模型前向之前，`GPUModelRunner` 把各组的 `sliding_window_reach` 传入 `BlockTables`[^vllm-mr-bt]。收集批块表时，Triton Kernel 按请求首位置与保留距离算出需要置零的前缀块数。这一步把已滑出窗口但尚未被抹掉的陈旧物理号屏蔽为 0[^vllm-gpu-bt]。
+
+屏蔽陈旧块的目的是阻止 `NaN` 跨瓦片传播。当计算瓦片横跨滑窗左边界时，Kernel 仍会加载窗外已被其他请求复用的物理块。若该块写入了 `NaN`，事后置零掩码无法阻止 `NaN` 污染输出[^vllm-gpu-bt-nan]。核心逻辑如下：
+
+```python
+# vllm@99b0b0b0: vllm/v1/worker/gpu/block_table.py:332-348
+    num_null = 0
+    if MASK_SLIDING_WINDOW:
+        reach = tl.load(sliding_window_reach_ptr + group_id)
+        first_pos = tl.load(num_computed_tokens_ptr + req_idx)
+        block_size = tl.load(block_sizes_ptr + group_id)
+        num_null = tl.where(
+            reach > 0, tl.maximum(first_pos - reach, 0) // block_size, 0
+        )
+
+    for i in tl.range(0, num_blocks, BLOCK_SIZE):
+        offset = i + tl.arange(0, BLOCK_SIZE)
+        block_ids = tl.load(
+            src_row_ptr + offset,
+            mask=(offset >= num_null) & (offset < num_blocks),
+            other=0,
+        )
+        tl.store(dst_row_ptr + offset, block_ids, mask=offset < num_blocks)
+```
+
+来到算子分发与 NVIDIA 代际分流，GPU 端先调用 `supports_sliding_window()` 校验后端能力[^vllm-backend-base]，再按算力代际排定默认优先级[^vllm-cuda-prio]。
+
+在 SM100（Blackwell 数据中心）上，常规因果路径优先选 `FLASHINFER`，其次才是 `FLASH_ATTN`。开启上下文并行 `DCP` 时，trtllm-gen prefill 核要求 `window_left == -1`，此时不走该 SWA 路径[^vllm-fi-dcp]。
+
+在 SM80、SM89、SM90 与 SM120 上，系统默认优先选 `FLASH_ATTN`。`FlashAttentionImpl` 将因果 SWA 的窗口转为 `(sliding_window - 1, 0)`，全注意力保持 `(-1, -1)`[^vllm-fa-window]。当 FlashInfer 退回非 TRTLLM 的原生 wrapper 路径时，同一构建器内所有层必须拥有相同的 `window_left`，混排不同窗口会触发报错[^vllm-fi-same]。
+
+静态图裁剪由 `resolve_cudagraph_mode_and_sizes` 完成，它取全网各注意力组 `AttentionCGSupport` 的最小值[^vllm-cg-resolve]。FA3、FA4 与 `TritonAttention` 报告 `ALWAYS`，可保留全图[^vllm-fa-cg][^vllm-triton-cg]。
+
+FA2 与常规 `FlashInfer` 仅支持 `UNIFORM_BATCH`，会从 `FULL` 降级为 `FULL_AND_PIECEWISE` 或 `FULL_DECODE_ONLY`。开启 DCP 后则退至 `UNIFORM_SINGLE_TOKEN_DECODE`[^vllm-fi-cg]。
+
+## vLLM-Ascend 主路径与代际边界
+
+切换至华为昇腾插件 `vllm-ascend`，混合 KV 与 SWA 的适配沿着后端路由、预算共享、FIA 计算与 ACL Graph 更新四段展开。
+
+在后端选择层，`NPUPlatform.get_attn_backend_cls` 放弃了上游全量 22 维 `validate_configuration` 校验。它按三元组 `(use_mla, use_sparse, use_compress)` 查表，将标准 GQA 与 SWA 路由至 `AscendAttentionBackend`[^ascend-platform-sel]。
+
+选择阶段仅追加 `supported_kv_cache_dtypes` 检查[^ascend-platform-sel]。因此即便 `AscendAttentionBackend` 未重写 `supports_sliding_window()`，SWA 模型仍能正常准入。
+
+在显存预算与后备池分配上，昇腾默认每层独立申请缓存且不跨组重叠。面对多组混合模型，`NPUWorker` 会按 `bytes_per_block / sum_pages` 等比缩减可用内存预算[^ascend-budget]。
+
+只有满足 `can_share_full_and_sliding_kv_cache` 门控的模型才能放行全额预算。当前代码将其限定为 V2 Runner 下的 `gemma4_text` FP16/BF16 模型，且要求非 KV 传输、非上下文并行和同页无填充[^ascend-share-gate]。满足后由 `allocate_shared_attention_kv_cache` 从单一底池切分出各层 `[K | V]` 视图[^ascend-share-alloc]。
+
+块表实现上，`AscendBlockTables` 继承自 `BlockTables`，将槽位映射改为 32 位整型以适配 `npu_scatter_pa_kv_cache`[^ascend-bt]。该构造器目前未接收 `sliding_window_reach`，前向屏蔽改由算子侧带状掩码兜底。
+
+进入前向计算后，`AscendAttentionBackendImpl.forward_impl` 对 SWA 采取强制旁路。只要 `self.sliding_window` 非空，即使处于 `DecodeOnly` 状态也会跳过 `torch_npu._npu_paged_attention`。它统一调用 **FIA（Fused Infer Attention，融合推理注意力）** 算子[^ascend-fia-bypass]：
+
+```python
+# vllm-ascend@b776261: vllm_ascend/attention/attention_v1.py:635-663
+    def _get_fia_mask_params(
+        self, attn_metadata: AscendMetadata, device: torch.device
+    ) -> tuple[torch.Tensor | None, int, int, int]:
+        if not attn_metadata.causal:
+            if self.sliding_window is None:
+                return None, 0, SWA_INT_MAX, SWA_INT_MAX
+            if self._non_causal_swa_attn_mask is None:
+                self._non_causal_swa_attn_mask = AttentionMaskBuilder(device).get_splitfuse_attn_mask()
+            radius = self.sliding_window - 1
+            return self._non_causal_swa_attn_mask, 4, radius, radius
+        return (
+            attn_metadata.attn_mask,
+            4 if self.sliding_window else 3,
+            self.sliding_window or SWA_INT_MAX,
+            0 if self.sliding_window else SWA_INT_MAX,
+        )
+```
+
+按上述逻辑，因果 SWA 固定设置 `sparse_mode` 为 4、`pre_tokens` 为 `self.sliding_window` 且 `next_tokens` 为 0。全注意力则传 `sparse_mode` 为 3 与 `SWA_INT_MAX`（2147483647）[^ascend-swa-max]。
+
+ACL Graph 重放时，`FIAParamProvider` 只对全注意力单 token 解码关闭掩码，SWA 层始终保留捕获期带状掩码[^ascend-fia-provider]，整体分支如图 3 所示。
+
+```mermaid caption="图 3：vllm-ascend SWA 与混合 KV 注意力及静态图分流"
+flowchart TB
+    IN["NPUPlatform 查表路由 -> AscendAttentionBackend"] --> MEM{"是否满足共享池门控?"}
+    MEM -- "gemma4_text 且 V2 无填充" --> SH["allocate_shared_attention_kv_cache"]
+    MEM -- "其他混合模型" --> SC["NPUWorker 按比缩减预算"]
+    IN --> FWD{"self.sliding_window 是否非空?"}
+    FWD -- "非空: SWA 层" --> FIA["跳过 PA，统一走 FIA sparse_mode=4"]
+    FWD -- "None: 全注意力" --> PA["Decode 可走 PA 或无掩码 FIA"]
+    FIA --> CG{"UpdatableGraph 可用?"}
+    CG -- "是: 标准 FIA" --> UG["按 layer_name 独立更新任务"]
+    CG -- "否: 旧中继路径" --> LEG["仅取首组后端更新，混合存在 FIXME"]
+```
+
+昇腾芯片代际分流与不支持场景在源码中有明确边界：
+
+- **A2（910B）与 A3（910C）**：走标准 FIA 与 `UpdatableGraph`，图能力回报 `ALWAYS`[^ascend-cg-always][^ascend-updatable]。
+- **A5（950）**：虽开启分相优化，但 SWA 分支排在前面，仍走单次 `sparse_mode=4` 调用[^ascend-a5-split]。
+- **310P（Atlas 300I Duo）**：兼容栈 `AscendAttentionBackendImpl310` 未向底层算子传递滑窗参数[^ascend-310p]。
+- **量化与 KVPP**：`C8_MXFP` 遇 SWA 抛 `NotImplementedError`[^ascend-mxfp]；静态 INT8 与 KVPP 不支持混合 SWA[^ascend-c8][^ascend-kvpp]。
+
+`torch_npu.npu_fused_infer_attention_score` 与 `npu_scatter_pa_kv_cache` 属于 CANN 闭源算子。本次核验止步于 Python 调度与入参层，不涉及底层实现。此外，旧版图重放辅助分支仅更新首组后端，混合注意力需走 `UpdatableGraph`[^ascend-acl-fixme]。
+
+## 双端差异、防坑边界与验证路径
+
+| 对比维度         | `vLLM` GPU（`99b0b0b0`）                                | `vLLM-Ascend` NPU（`b776261`）                        |
+| :--------------- | :------------------------------------------------------ | :---------------------------------------------------- |
+| 后端准入与分发   | `validate_configuration` 校验 `supports_sliding_window` | `NPUPlatform` 查表直选 `AscendAttentionBackend`       |
+| 共享内存池与预算 | 默认共享，按页大小统一分组                              | 仅 `gemma4_text` V2 无填充共享，其余缩放预算          |
+| 窗口算子入参     | `window_size=(W-1, 0)`，FlashInfer 限组内同窗           | 解码跳过 PA，走 FIA `sparse_mode=4` 与 `pre_tokens=W` |
+| 越界与静态图边界 | `BlockTables` 按 `reach` 置零；FA2/FI 自动降级          | `FIAParamProvider` 留带状掩码；`UpdatableGraph` 全图  |
+| 芯片代际差异     | SM100 优先 `FLASHINFER`；其余优先 `FLASH_ATTN`          | A2/A3/A5 走 FIA；310P 未接滑窗；`C8_MXFP` 禁 SWA      |
+
+工程落地与改码时，有三处源码防护边界需要优先核对。
+
+第一是非整比层数或规格不兼容回退。加 `--disable-hybrid-kv-cache-manager` 可将分配策略回退为全注意力，算子计算仍保持滑窗[^vllm-unify]。昇腾混合 Mamba 路径也会校验未填充页字节整除性与 K/V 比例一致[^ascend-align]。
+
+第二是异步调度的安全释放边界。`allocate_slots` 先扣减 `num_in_flight_tokens`，再调用 `remove_skipped_blocks`，防止在途流水步读到刚被回收复用的物理块[^vllm-inflight-test]。
+
+第三是 EAGLE 协同与对齐粒度。`AscendHybridKVCacheCoordinator` 会将 `use_eagle` 同步到同规格兄弟组，并对齐读写掩码粒度，防止 SWA 尾块提前错位导致混合命中归零[^ascend-eagle-sync]。
+
+### 无卡 CPU 模拟验证
+
+下面这段 61 行纯 Python 脚本在 CPU 上复现了前文的 16 块共享池推演。它省略了链式前缀哈希与多请求调度，聚焦展示 SWA 的逆序释放、共享池头复用、`gather_block_tables` 置零保护以及 `max_admission_blocks` 占用上限：
+
+```python
+from dataclasses import dataclass, field
+
+
+@dataclass
+class HybridSwaSim:
+    num_blocks: int = 16
+    block_size: int = 4
+    sliding_window: int = 4
+    free_q: list[int] = field(init=False)
+    full_bt: list[int] = field(default_factory=list)
+    swa_bt: list[int] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.free_q = list(range(1, self.num_blocks))  # 0 保留为 null_block
+
+    @property
+    def reach(self) -> int:
+        return self.sliding_window - 1
+
+    def remove_skipped_blocks(self, processed_tokens: int) -> list[int]:
+        skipped = max(0, processed_tokens - self.reach) // self.block_size
+        freed: list[int] = []
+        for idx in range(min(skipped, len(self.swa_bt)) - 1, -1, -1):
+            bid = self.swa_bt[idx]
+            if bid == 0:
+                break
+            self.swa_bt[idx] = 0
+            freed.append(bid)
+        if freed:
+            self.free_q = freed + self.free_q
+        return freed
+
+    def alloc_step(self, num_tokens: int, processed_tokens: int) -> list[int]:
+        freed = self.remove_skipped_blocks(processed_tokens)
+        need = (num_tokens + self.block_size - 1) // self.block_size
+        for bt in (self.full_bt, self.swa_bt):
+            delta = max(0, need - len(bt))
+            if delta:
+                assert len(self.free_q) >= delta
+                bt.extend(self.free_q[:delta])
+                self.free_q = self.free_q[delta:]
+        return freed
+
+    def gather_forward_tables(self, first_pos: int) -> tuple[list[int], list[int]]:
+        num_null = max(first_pos - self.reach, 0) // self.block_size
+        swa_fwd = [0 if i < num_null else b for i, b in enumerate(self.swa_bt)]
+        return list(self.full_bt), swa_fwd
+
+
+sim = HybridSwaSim(num_blocks=16, block_size=4, sliding_window=4)
+sim.alloc_step(num_tokens=9, processed_tokens=0)
+print(f"step0 prefill(9): full={sim.full_bt}, swa={sim.swa_bt}, free={len(sim.free_q)}")
+freed1 = sim.alloc_step(num_tokens=10, processed_tokens=9)
+print(f"step1 decode(pos=9): freed={freed1}, full={sim.full_bt}, swa={sim.swa_bt}")
+freed2 = sim.alloc_step(num_tokens=12, processed_tokens=11)
+print(f"step2 decode(pos=11): freed={freed2}, full={sim.full_bt}, swa={sim.swa_bt}")
+freed3 = sim.alloc_step(num_tokens=13, processed_tokens=12)
+fwd_full, fwd_swa = sim.gather_forward_tables(first_pos=12)
+print(f"step3 decode(pos=12): full={fwd_full}, swa={fwd_swa}, free_head={sim.free_q[:4]}")
+max_cap = ((sim.reach + 1 + sim.block_size - 1) // sim.block_size) + 1
+print(f"swa_admission_cap(in_flight=1)={max_cap}, live_swa={sum(b != 0 for b in fwd_swa)}")
+assert fwd_full == [1, 2, 3, 5] and fwd_swa == [0, 0, 6, 4]
+assert sum(b != 0 for b in fwd_swa) <= max_cap
+```
+
+在本地执行上述脚本后，真实打印输出如下：
+
+```text
+step0 prefill(9): full=[1, 2, 3], swa=[4, 5, 6], free=9
+step1 decode(pos=9): freed=[4], full=[1, 2, 3], swa=[0, 5, 6]
+step2 decode(pos=11): freed=[5], full=[1, 2, 3], swa=[0, 0, 6]
+step3 decode(pos=12): full=[1, 2, 3, 5], swa=[0, 0, 6, 4], free_head=[7, 8, 9, 10]
+swa_admission_cap(in_flight=1)=2, live_swa=2
+```
+
+### 有卡测试与修改定位对照
+
+以下上游单元测试与端到端脚本可用于在真实 GPU 或 NPU 环境中验证 SWA 释放、正确性与混合共享池逻辑（本地无卡环境均**未实测**）：
+
+```bash
+# vLLM 仓：CPU 调度器窗口释放单测与 GPU SWA 正确性验证（未实测）
+pytest tests/v1/core/test_swa_inflight_window_free.py
+pytest tests/v1/e2e/general/test_correctness_sliding_window.py
+
+# vLLM-Ascend 仓：混合共享池预算单测与 FIA 关注掩码单测（未实测）
+pytest tests/ut/worker/test_full_sliding_kv_cache.py
+pytest tests/ut/attention/test_attention_v1.py
+```
+
+在 `test_swa_inflight_window_free.py` 中，可观察 `null_block` 数量随在途 token 结算滞后递增。在 `test_full_sliding_kv_cache.py` 中，则能校验 V2 Runner 下 `gemma4_text` 保留全额预算，未放行路径则保持按页比缩放。常见改码需求入口如下表：
+
+| 常见修改需求             | `vllm` 源码入口                                | `vllm-ascend` 源码入口                     | 核心符号与关联测试                                                      |
+| :----------------------- | :--------------------------------------------- | :----------------------------------------- | :---------------------------------------------------------------------- |
+| 调整 SWA 块保留与驱逐    | `vllm/v1/core/single_type_kv_cache_manager.py` | 复用上游 + `patch_kv_cache_coordinator.py` | `SlidingWindowManager` / `test_swa_inflight_window_free.py`             |
+| 修改混合分组与共享池准入 | `vllm/v1/core/kv_cache_planning.py`            | `vllm_ascend/worker/v2/attn_utils.py`      | `can_share_full_and_sliding_kv_cache` / `test_full_sliding_kv_cache.py` |
+| 改动滑窗掩码或量化支持   | `vllm/v1/attention/backends/flash_attn.py`     | `vllm_ascend/attention/attention_v1.py`    | `FIAParamProvider` / `test_attention_v1.py`                             |
+| 调整滑窗块表屏蔽与图更新 | `vllm/v1/worker/gpu/block_table.py`            | `vllm_ascend/worker/v2/aclgraph_utils.py`  | `BlockTables` / `ModelAclGraphManager`                                  |
+
+### 源码定位思考题
+
+1. 为什么释放块后，`BlockTables` 仍要在前向核里把早于 `first_pos - reach` 的表项置 0？（`block_table.py:183-190,332-348`）
+2. 为什么 `AscendAttentionBackend` 未写 `supports_sliding_window` 却能跑 SWA？（`platform.py:281`、`attention_v1.py:1340`）
+3. `vllm-ascend` 在何条件下才允许 Full 与 SWA 共享后备池而不按页缩减预算？（`worker.py:880-930`、`attn_utils.py:893-976`）
+
+解决单机注意力层之间的 KV 显存共享后，多卡并行下的计算与通信重叠成为下一道瓶颈。下一章[DeepSeekMoE 路由与 DeepEP 通信](../05-moe-routing-and-deepep/)将追踪混合专家的分组路由实现与跨卡异步通信缓冲。
+
+[^vllm-kv-iface]: `vllm@99b0b0b0`, `vllm/v1/kv_cache_interface.py:150-160,681-797`, `KVCacheSpecKind` 与 `KVCacheGroup` 定义 (Apache-2.0).
+
+[^vllm-layer-cfg]: `vllm@99b0b0b0`, `vllm/model_executor/layers/attention/attention.py:715-750`, `SlidingWindowManager.layer_config` 与 `FullAttentionManager.layer_config` (Apache-2.0).
+
+[^vllm-plan]: `vllm@99b0b0b0`, `vllm/v1/core/kv_cache_planning.py:403-535`, `_get_kv_cache_groups_uniform_page_size` 分组对齐策略 (Apache-2.0).
+
+[^ascend-platform]: `vllm-ascend@b776261`, `vllm_ascend/platform.py:188-190`, `NPUPlatform.support_hybrid_kv_cache` (Apache-2.0).
+
+[^ascend-coord]: `vllm-ascend@b776261`, `vllm_ascend/patch/platform/patch_kv_cache_coordinator.py:96-265,515-600`, `AscendHybridKVCacheCoordinator` 替换 `get_kv_cache_coordinator` (Apache-2.0).
+
+[^ascend-bt-patch]: `vllm-ascend@b776261`, `vllm_ascend/patch/worker/patch_block_table.py:24-36`, 将 `model_runner.BlockTables` 替换为 `AscendBlockTables` (Apache-2.0).
+
+[^vllm-swa-reach]: `vllm@99b0b0b0`, `vllm/v1/core/single_type_kv_cache_manager.py:1093-1096,1310-1342`, `SlidingWindowManager.sliding_window_reach` 与 `get_num_skipped_tokens` (Apache-2.0).
+
+[^vllm-alloc-slots]: `vllm@99b0b0b0`, `vllm/v1/core/kv_cache_manager.py:581-598`, `allocate_slots` 先调用 `remove_skipped_blocks` 再计算新块数 (Apache-2.0).
+
+[^vllm-remove-range]: `vllm@99b0b0b0`, `vllm/v1/core/single_type_kv_cache_manager.py:790-856`, `_remove_blocks_in_range` 逆序释放并填回 `null_block` (Apache-2.0).
+
+[^vllm-admission]: `vllm@99b0b0b0`, `vllm/v1/core/single_type_kv_cache_manager.py:1099-1125`, `SlidingWindowManager.max_admission_blocks` 准入块数上限 (Apache-2.0).
+
+[^vllm-coord]: `vllm@99b0b0b0`, `vllm/v1/core/kv_cache_coordinator.py:565-809`, `HybridKVCacheCoordinator.find_longest_cache_hit` (Apache-2.0).
+
+[^vllm-swa-hit]: `vllm@99b0b0b0`, `vllm/v1/core/single_type_kv_cache_manager.py:1150-1235`, `SlidingWindowManager.find_longest_cache_hit` 右向左匹配 (Apache-2.0).
+
+[^vllm-swa-mask]: `vllm@99b0b0b0`, `vllm/v1/core/single_type_kv_cache_manager.py:1238-1308`, `SlidingWindowManager.reachable_block_mask` 稀疏保留掩码 (Apache-2.0).
+
+[^vllm-mr-bt]: `vllm@99b0b0b0`, `vllm/v1/worker/gpu/model_runner.py:778-790`, 构造 `BlockTables` 时传入 `sliding_window_reach` (Apache-2.0).
+
+[^vllm-gpu-bt]: `vllm@99b0b0b0`, `vllm/v1/worker/gpu/block_table.py:330-349`, `_gather_block_tables_kernel` 按 `num_null` 置零 (Apache-2.0).
+
+[^vllm-gpu-bt-nan]: `vllm@99b0b0b0`, `vllm/v1/worker/gpu/block_table.py:181-190`, `gather_block_tables` 注释说明跨边界瓦片读取被回收块引发的 `NaN` 传播风险 (Apache-2.0).
+
+[^vllm-backend-base]: `vllm@99b0b0b0`, `vllm/v1/attention/backend.py:202-205,350-351`, `supports_sliding_window` 与 `validate_configuration` (Apache-2.0).
+
+[^vllm-cuda-prio]: `vllm@99b0b0b0`, `vllm/platforms/cuda.py:155-180,462-560`, `_get_backend_priorities` 与 `get_attn_backend_cls` (Apache-2.0).
+
+[^vllm-fi-dcp]: `vllm@99b0b0b0`, `vllm/v1/attention/backends/flashinfer.py:1243-1253`, `use_trtllm_dcp_prefill` 要求 `window_left == -1` (Apache-2.0).
+
+[^vllm-fa-window]: `vllm@99b0b0b0`, `vllm/v1/attention/backends/flash_attn.py:482-485,1179-1185,1421-1425`, `FlashAttentionImpl` 窗口转换 (Apache-2.0).
+
+[^vllm-fi-same]: `vllm@99b0b0b0`, `vllm/v1/attention/backends/flashinfer.py:1909-1920`, 非 TRTLLM 路径要求 `has_same_window_lefts` (Apache-2.0).
+
+[^vllm-cg-resolve]: `vllm@99b0b0b0`, `vllm/config/compilation.py:1592-1700`, `resolve_cudagraph_mode_and_sizes` 按最小 `AttentionCGSupport` 降级 (Apache-2.0).
+
+[^vllm-fa-cg]: `vllm@99b0b0b0`, `vllm/v1/attention/backends/flash_attn.py:715-729`, FA3/FA4 返回 `ALWAYS`，FA2 返回 `UNIFORM_BATCH` (Apache-2.0).
+
+[^vllm-triton-cg]: `vllm@99b0b0b0`, `vllm/v1/attention/backends/triton_attn.py:97,362-365`, `TritonAttention` 支持 `ALWAYS` 与滑窗 (Apache-2.0).
+
+[^vllm-fi-cg]: `vllm@99b0b0b0`, `vllm/v1/attention/backends/flashinfer.py:1402-1442`, `FlashInferMetadataBuilder.get_cudagraph_support` (Apache-2.0).
+
+[^ascend-platform-sel]: `vllm-ascend@b776261`, `vllm_ascend/platform.py:281-380`, `NPUPlatform.get_attn_backend_cls` 与 `_select_attn_backend_cls` 查表路由 (Apache-2.0).
+
+[^ascend-budget]: `vllm-ascend@b776261`, `vllm_ascend/worker/worker.py:880-930`, `NPUWorker` 多组 KV 预算缩放 (Apache-2.0).
+
+[^ascend-share-gate]: `vllm-ascend@b776261`, `vllm_ascend/worker/v2/attn_utils.py:893-928`, `can_share_full_and_sliding_kv_cache` 共享池放行条件 (Apache-2.0).
+
+[^ascend-share-alloc]: `vllm-ascend@b776261`, `vllm_ascend/worker/v2/attn_utils.py:931-976,1025-1029`, `allocate_shared_attention_kv_cache` (Apache-2.0).
+
+[^ascend-bt]: `vllm-ascend@b776261`, `vllm_ascend/worker/v2/block_table.py:29-127`, `AscendBlockTables` 输出 `int32` `slot_mappings` (Apache-2.0).
+
+[^ascend-fia-bypass]: `vllm-ascend@b776261`, `vllm_ascend/attention/attention_v1.py:1340-1348`, `self.sliding_window is None` 才走 `forward_paged_attention` (Apache-2.0).
+
+[^ascend-swa-max]: `vllm-ascend@b776261`, `vllm_ascend/attention/attention_v1.py:67,635-663,962-1036`, `SWA_INT_MAX` 与 `_get_fia_mask_params` 参数构造 (Apache-2.0).
+
+[^ascend-fia-provider]: `vllm-ascend@b776261`, `vllm_ascend/attention/attention_v1.py:476-509`, `FIAParamProvider.resolve` 保持 SWA 解码掩码 (Apache-2.0).
+
+[^ascend-cg-always]: `vllm-ascend@b776261`, `vllm_ascend/attention/attention_v1.py:279-286`, `AscendAttentionMetadataBuilder.get_cudagraph_support` 返回 `ALWAYS` (Apache-2.0).
+
+[^ascend-updatable]: `vllm-ascend@b776261`, `vllm_ascend/utils.py:2004-2017` 与 `vllm_ascend/worker/v2/aclgraph_utils.py:147-148`, `use_updatable_graph` (Apache-2.0).
+
+[^ascend-a5-split]: `vllm-ascend@b776261`, `vllm_ascend/device/hardware_profile.py:527` 与 `vllm_ascend/attention/attention_v1.py:1019-1057`, A5 分相在 SWA 分支之后 (Apache-2.0).
+
+[^ascend-310p]: `vllm-ascend@b776261`, `vllm_ascend/_310p/attention/attention_v1.py:120-361`, `AscendAttentionBackendImpl310` 未传滑窗参数 (Apache-2.0).
+
+[^ascend-mxfp]: `vllm-ascend@b776261`, `vllm_ascend/attention/attention_c8_mxfp.py:741-742`, `C8_MXFP` 拒绝 SWA (Apache-2.0).
+
+[^ascend-c8]: `vllm-ascend@b776261`, `vllm_ascend/attention/attention_v1.py:1718,1769,1834`, `AscendC8AttentionBackendImpl` 固定 `sparse_mode` (Apache-2.0).
+
+[^ascend-kvpp]: `vllm-ascend@b776261`, `vllm_ascend/ascend_config.py:116-117`, KVPP 限制非混合 MLA 模型 (Apache-2.0).
+
+[^ascend-acl-fixme]: `vllm-ascend@b776261`, `vllm_ascend/worker/v2/aclgraph_utils.py:68-81,180-188`, 旧版 `_graph_relay` 仅更新首组后端 (Apache-2.0).
+
+[^vllm-unify]: `vllm@99b0b0b0`, `vllm/v1/core/kv_cache_planning.py:736-860,1079`, `unify_hybrid_kv_cache_specs` 回退路径 (Apache-2.0).
+
+[^ascend-align]: `vllm-ascend@b776261`, `vllm_ascend/worker/v2/attn_utils.py:157-194`, `_align_hybrid_attention_page_sizes` 页对齐校验 (Apache-2.0).
+
+[^vllm-inflight-test]: `vllm@99b0b0b0`, `tests/v1/core/test_swa_inflight_window_free.py:1-100`, 异步调度在途 token 延迟释放测试 (Apache-2.0).
+
+[^ascend-eagle-sync]: `vllm-ascend@b776261`, `vllm_ascend/patch/platform/patch_kv_cache_coordinator.py:230-239,330-352`, `use_eagle` 同步与读写粒度对齐 (Apache-2.0).
