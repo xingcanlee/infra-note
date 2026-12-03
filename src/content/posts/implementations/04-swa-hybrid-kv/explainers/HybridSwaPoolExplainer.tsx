@@ -61,7 +61,7 @@ export function buildHybridSwaPoolSteps(): Step<HybridPoolStepState>[] {
 
   return [
     {
-      label: 'Step 0 预分配',
+      label: '预分配',
       state: {
         stepIndex: 0,
         totalComputed: 0,
@@ -69,10 +69,10 @@ export function buildHybridSwaPoolSteps(): Step<HybridPoolStepState>[] {
           '$B_s=4,\\; W=4 \\Rightarrow \\text{reach}=3,\\; \\text{need}=\\lceil 9/4\\rceil=3$',
       },
       caption:
-        '第 0 步（Prefill 9 个 token）：两组各从 BlockPool 领取 3 个物理块，Full 持有 1 至 3 号块，SWA 持有 4 至 6 号块，空闲队列从 7 号起排。',
+        '第 0 步（Prefill 9 个 token）：两组各领 3 个物理块（Full 持 1..3，SWA 持 4..6）；Prefill 一次性填满 3 块，进入单步 Decode 后再收紧至稳态上限 2。',
     },
     {
-      label: 'Step 1 滑出首块',
+      label: '滑出首块',
       state: {
         stepIndex: 1,
         totalComputed: 9,
@@ -83,7 +83,7 @@ export function buildHybridSwaPoolSteps(): Step<HybridPoolStepState>[] {
         '第 1 步（已计算 9 个 token）：同步调度下，跳过长度 6 整除块大小 4 得 1 块，SWA 立即归还块 4 至队头并置 0；切换到异步在途模式后，扣除 3 个在途 token，块 4 暂缓释放。',
     },
     {
-      label: 'Step 2 逆序续释',
+      label: '逆序续释',
       state: {
         stepIndex: 2,
         totalComputed: 11,
@@ -94,7 +94,7 @@ export function buildHybridSwaPoolSteps(): Step<HybridPoolStepState>[] {
         '第 2 步（已计算 11 个 token）：同步调度下，SWA 逆序扫描区间只释放新滑出的块 5 并归还队头，遇到第 1 步留下的块 0 立即跳出循环。',
     },
     {
-      label: 'Step 3 跨组复用',
+      label: '跨组复用',
       state: {
         stepIndex: 3,
         totalComputed: 12,
@@ -102,7 +102,7 @@ export function buildHybridSwaPoolSteps(): Step<HybridPoolStepState>[] {
           '$\\text{Full 复用块 5},\\; \\text{SWA 领回块 4} \\Rightarrow \\text{活跃 SWA 块} = 2$',
       },
       caption:
-        '第 3 步（累计 13 个 token，需第 4 块）：Full 从队头领走刚释放的块 5，SWA 领回块 4 变为 [0, 0, 6, 4]，活跃 SWA 物理块始终不超过上限 2。',
+        '第 3 步（累计 13 个 token，需第 4 块）：Full 从队头领走刚释放的块 5，SWA 领回块 4 变为 [0, 0, 6, 4]；进入稳态单步 Decode 后活跃 SWA 块始终不超过上限 2。',
     },
   ];
 }
@@ -185,7 +185,8 @@ export default function HybridSwaPoolExplainer({
                 {
                   label: 'SWA 活跃块数',
                   value: swaLive,
-                  suffix: isAsync ? ' (含在途保护)' : ' (上限 2)',
+                  suffix:
+                    idx === 0 ? ' (Prefill 峰值)' : isAsync ? ' (含在途保护)' : ' (Decode 上限 2)',
                   tone: isAsync && swaLive > 2 ? 'error' : 'v',
                 },
                 {

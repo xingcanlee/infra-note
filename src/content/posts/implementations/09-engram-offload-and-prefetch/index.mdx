@@ -1,446 +1,431 @@
 ---
 title: '09 Engram 哈希、分级卸载与 Prefetch'
-description: '百亿级 Engram 静态表无法全量驻留 HBM。本文对照 vLLM 与 vLLM-Ascend 源码，拆解跨块回溯哈希、分级卸载、异步 Prefetch 与 A3/A5 代际分支。'
+description: '千亿参数、约 200 GB 的 Engram 静态表无法全量驻留 HBM。本文沿一条图文分块请求的完整运行流程，对照 vLLM 与 vLLM-Ascend 的大页卸载、多卡共享、跨机池化与异构流同步。'
 series: { id: implementations, order: 10 }
-pubDate: 2026-10-06
+pubDate: 2026-09-24
 draft: false
-tags: [vLLM, vLLM-Ascend, DeepSeek, Engram, ExternalEvent, Ascend]
-category: AI Infra
+tags: [vLLM, vLLM-Ascend, DeepSeek, Engram, ACL Graph, Ascend]
 toc: true
 ---
 
-> 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261` ｜ 前置阅读：[08 Engram 条件记忆：用静态查表替 MoE 减负](../../deepseek/08-engram/)、[01 OOT 插件机制与双进程 Patch 体系](../../vllm-ascend/01-oot-plugin-and-patch-architecture/)（本文不重讲 N-gram 数学公式，重点拆解双端源码落地与芯片分支）。
+> 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261`
 
-在 DeepSeek-V4.1 中，Engram 仅挂载于第 1 层与第 14 层（L1 与 L14），却携带数十 GB 的静态词表权重。这些大表无法全部放进高带宽显存（HBM，High Bandwidth Memory），跨块推理还依赖前缀末尾的历史 token。
+前置阅读建议结合[08 Engram 条件记忆：用静态查表替 MoE 减负](../../deepseek/08-engram/)与[01 OOT 插件机制与双进程 Patch 体系](../../vllm-ascend/01-oot-plugin-and-patch-architecture/)。本文不复述 N-gram 数学推导，直接锁定 DeepSeek-V4.1-Flash 生产配置。它的 Engram 仅挂在 L1 与 L14，覆盖 2-gram 到 4-gram，每阶 8 头共 24 头，单头 256 维，单层约 3.84 亿行，两层合计约 196B 参数。
 
-因此双端引擎都把 N-gram 哈希计算前移到第 0 层之前，将静态表卸载到主机内存或外部池化存储，再用独立流做异步 Prefetch 掩盖访存延迟。该特性仅适用于声明了 `engram_layer_ids` 的模型，明确拒绝微批次 DBO（Dual-Batch Overlap）与弹性 EP 拓扑[^vllm-cfg-verify][^ascend-plat-val]。
+本文按执行生命周期分为四个阶段，同台对照 vLLM（GPU）与 vLLM-Ascend（NPU）的源码实现。前一段先看启动期如何把约 200 GB 静态表卸载到主机内存、做同机共享与跨机池化。从请求进入第 0 层前开始，再用一条图文分块 `Prefill` 样本追完跨块哈希、后台 `Prefetch` 与 L1/L14 注入，暂不展开跨机 RDMA 建链协议。
 
-## 配置挂载与引擎插件边界
+## 启动期：大表 CPU 卸载与多卡共享
 
-上游 `vllm` 通过 `EngramConfig` 声明存储与通信策略，默认开启 `cpu_offload` 并按并行拓扑自动启用同节点主机内存共享[^vllm-engram-cfg]。`VllmConfig` 在解析阶段会拦截不兼容组合，例如开启微批次的 DeepSeek-V4.1 会直接触发配置异常[^vllm-cfg-verify]。
+按每 32 维配 1 字节 `UE8M0` 缩放因子计算，DeepSeek-V4.1-Flash 的双层 FP8 静态表约占 200 GB，打包成 MXFP4 后仍达 104 GB（97 GiB）。如果把它们全量放进 **HBM（High Bandwidth Memory，高带宽显存）**，会挤占大量 KV Cache 空间。vLLM 与 vLLM-Ascend 因此默认在启动期把大表卸载到主机 CPU 内存。
 
-由于上游默认仅在 CUDA 平台自动补全配置，`vllm-ascend` 在平台启动和补丁阶段接入了三层扩展：
+进入内存分配前，vLLM 先通过 `VllmConfig._resolve_and_verify_engram_config` 统一收紧配置门禁[^vllm-cfg]。只要模型配置声明了 `engram_layer_ids`，它就会自动构造 `EngramConfig`，默认开启 `cpu_offload` 并在同节点多 DP 副本下开启 `dp_shared_memory`。
 
-1. 启动补丁 `patch_engram_config` 覆写并行校验，允许主机共享表跨越 `prefill_context_parallel_size` 副本[^ascend-patch-cfg]。
-2. 平台校验为无显式配置但含 Engram 层的 V4.1 自动补齐默认 `EngramConfig`，并限制 `TP` 仅取 1、2、4 或 8 且 `DCP` 等于 1[^ascend-plat-val]。
-3. `AscendConfig` 新增 `shared_engram` 池化配置与 `multistream_engram_overlap` 异步开关[^ascend-cfg]。
+同时该门禁拒绝 DeepSeek-V4.1 开启 **DBO（Dual-Batch Overlap，双批次重叠）**，遇到 `use_ubatching=True` 直接抛 `ValueError`[^vllm-cfg]。在这个通用门禁之上，vLLM-Ascend 还在三处扩展昇腾特有的拓扑校验与运行开关[^ascend-cfg]：
 
-在模型与运行态挂载上，`vllm-ascend` 通过 OOT（Out-of-Tree）注册表覆写模型入口。`DeepseekV41ForCausalLM` 会被映射到 `AscendDeepseekV41ForCausalLM`[^ascend-reg]。
+1. 放行 PCP 共享：vLLM 原生校验只认 `DP > 1`；补丁 `patch_engram_config` 放宽为 `DP > 1` 或 `PCP > 1`[^ascend-cfg]。
+2. 兜底与拓扑校验：兼容旧版 vLLM 跳过非 CUDA 自动配置的问题，禁用 `embedding_across_dp`，限定 TP 为 1、2、4 或 8 且 DCP 等于 1[^ascend-cfg]。
+3. 增加昇腾运行开关：`AscendConfig` 新增跨机池配置 `shared_engram` 与异步流开关 `multistream_engram_overlap`（仅 A5 所在硬件族默认开启）[^ascend-cfg]。
 
-同时，双端模型均暴露 `get_model_state_cls` 接口。运行器借此把状态管理器切换为 GPU 的 `DeepseekV41ModelState` 或昇腾的 `EngramModelState`[^vllm-state-cls][^ascend-model-cls]。
+模型入口方面，`vLLM-Ascend` 通过 **OOT（Out-of-Tree，硬件插件外挂）** 注册表将外层多模态入口 `DeepseekV41ForCausalLM` 覆盖为 `AscendDeepseekV41ForCausalLM`[^ascend-model]。两者的内层语言模型分别是 `DeepseekV41LLMForCausalLM` 与 `AscendDeepseekV41LLMForCausalLM`，再由 `get_model_state_cls` 切入各自的状态管理类。图 1 先给出核心类的继承、组合与存储后端关系，后文再沿单卡卸载、同机共享到跨机池化三级展开内存布局。
 
-```text
-vllm/                                            # vllm@99b0b0b0
-├── config/engram.py                             # EngramConfig 定义与拓扑校验
-├── distributed/engram_pool/                     # 跨引擎 EngramPool 与 EngramPrefetch
-└── models/deepseek_v41/
-    ├── common/engram.py                         # EngramLayout、NgramHashState、DPSharedEngramStorage、Engram
-    └── nvidia/
-        ├── model.py / model_state.py            # L1/L14 挂载、lookback_token_ids 回溯、图边界
-        ├── ops/engram_fabric_table.py           # cuMem FABRIC 2 MB 主机大页表导出与映射
-        ├── ops/engram_pool.py                   # PoolEngram 与 PoolEngramBatch MXFP8 解包
-        └── specialized_decode/engram/prefetch.py # Decode 阶段 WKV 侧流提前计算
-
-vllm_ascend/                                     # vllm-ascend@b776261
-├── patch/platform/patch_engram_config.py        # 放开 PCP 副本共享校验
-├── ascend_config.py / device/hardware_profile.py # multistream_engram_overlap 与 ENGRAM_* 能力开关
-├── ops/triton/engram_{hash,lookback,lookup,gate,gate_a3}.py # 拆段哈希、UVA 查表与 A3/A5 门控 Kernel
-└── models/deepseek_v41/
-    ├── model.py                                 # AscendDeepseekV41LLMForCausalLM 与 ExternalEvent 同步
-    └── engram/
-        ├── hash_state.py / model_state.py       # AscendEngramSlotCache、AscendNgramHashState、EngramModelState
-        ├── layer.py / embedding.py / npu.py     # AscendEngram、HostUvaBuffer、SharedUvaBuffer、ldexp 量化
-        ├── local_shared_vmm.py                  # A3 本地 Host VMM 共享映射
-        └── shared_host.py / shared_pool.py / shared_rdma.py # MemFabric 池化与 Hixl 远程读取
+```mermaid caption="图 1：vLLM 与 vLLM-Ascend 的 Engram 核心类图与存储后端层级"
+classDiagram
+  direction TB
+  class DeepseekV41LLMForCausalLM {
+    +DeepseekV4Model
+    +DeepseekV41ModelState
+  }
+  class NgramHashState {
+    +_hash_ids_kernel()
+  }
+  class Engram {
+    +prepare_embeddings()
+    +forward()
+  }
+  class ParallelEngramEmbedding {
+    +lookup()
+    +DPSharedStorage / Pool
+  }
+  class AscendDeepseekV41LLMForCausalLM {
+    +DeepseekV41Model (OOT)
+    +EngramModelState
+  }
+  class AscendNgramHashState {
+    +safe_pos / 独立二分
+  }
+  class AscendEngram {
+    +A3 / A5 门控分流
+  }
+  class AscendParallelEngramEmbedding {
+    +HostUva / SharedUva / VMM
+    +SharedPoolClient / RemoteReader
+  }
+  DeepseekV41LLMForCausalLM *-- NgramHashState
+  DeepseekV41LLMForCausalLM *-- Engram
+  Engram *-- ParallelEngramEmbedding
+  NgramHashState <|-- AscendNgramHashState
+  ParallelEngramEmbedding <|-- AscendParallelEngramEmbedding
+  AscendDeepseekV41LLMForCausalLM *-- AscendNgramHashState
+  AscendDeepseekV41LLMForCausalLM *-- AscendEngram
+  AscendEngram *-- AscendParallelEngramEmbedding
 ```
 
-`vllm` 上游将哈希、分级存储与层前向收拢在公共模块和 `nvidia/ops/` 中。而 `vllm-ascend` 则把 Triton 算子独立拆入 `ops/triton/` 目录，并围绕主机内存与图同步拆出 `engram/` 子包，双端依赖如图 1 所示。
+### 单卡主机卸载：2 MB 大页与昇腾 UVA 约束
 
-```mermaid caption="图 1：Engram 双端配置挂载与核心组件关系"
-flowchart TB
-    CFG["VllmConfig + EngramConfig"] --> PAT["patch_engram_config 放行 PCP"]
-    CFG --> GPU["vLLM GPU 主链路"]
-    PAT --> NPU["vllm-ascend OOT 模型包"]
-    GPU --> GH["NgramHashState + DPSharedEngramStorage"]
-    GPU --> GL["Engram + EngramPool"]
-    NPU --> NH["EngramModelState + AscendNgramHashState"]
-    NPU --> NL["AscendEngram + HostUva / VMM / Hixl"]
-    NH --> HW["HardwareProfile 代际分支"]
-    NL --> HW
-```
+把约 200 GB 大表放到普通 CPU 内存会立即撞上页表瓶颈。Linux 默认内存页只有 4 KB，按槽位随机跳着读时，CPU 与加速卡的 **TLB（Translation Lookaside Buffer，页表缓存）** 会频繁失效，导致查表延迟陡增。把页放大到 2 MB 的 **THP（Transparent Huge Pages，透明大页）**，页表项数量直接少 512 倍（图 2）。
 
-## 微型请求与跨块回溯布局
+![4 KB 常规分页在随机查表时导致 TLB 频繁失效，2 MB 透明大页将页表项减少 512 倍](./diagrams/09-engram-hugepage-tlb.drawio '图 2：4 KB 常规分页与 2 MB 透明大页的页表缓存命中对照')
 
-下面用 1 个微型 Chunked Prefill 请求贯穿全流程。设模型开启 2-gram 与 3-gram，即最大阶数为 3 且回溯深度为 2。每阶分配 4 个哈希头，总头数为 8，单头维为 256。
+单卡私有 CPU 卸载时，`vLLM` 只要开启 `use_thp`，先按大页申请连续 CPU 内存，加载完权重再调用 Linux 内核 `madvise(MADV_COLLAPSE)` 尽量合并成 2 MB 大页[^vllm-emb]。若操作系统不支持大页，则退回 PyTorch 的 `pin_memory=True`，即分配 `Pinned Memory（锁页内存）` 供 GPU 通过 DMA 直接读取[^vllm-emb]。
 
-该请求已完成位置 0、1、2（token ID 为 40、88、77），本步送入位置 3 与位置 4（`input_ids` 为 `[12, -1]`）。其中位置 4 是图像占位符 `DEAD_ID = -1`。计算位置 3 的 3-gram 必须越过分块边界，向前回溯读取位置 2 与位置 1。
+`vLLM-Ascend` 的单卡私有路径对应 `HostUvaBuffer`（**UVA，Unified Virtual Addressing，统一虚拟寻址**）。进程先用 `aclrtMallocHost` 申请主机内存，再调用 `aclrtHostRegisterV2` 与 `aclrtHostGetDevicePointer` 将其注册为 NPU 算子可直接读取的设备可见地址[^ascend-emb]。为了避开底层硬件与编译器限制，初始化代码还必须同时守住三道防线（图 3）[^ascend-emb]：
 
-| 关键数据结构         | 张量形状与精度                           | 创建者与生命周期                      | 核心工程作用                            |
-| :------------------- | :--------------------------------------- | :------------------------------------ | :-------------------------------------- |
-| `lookback_token_ids` | `[max_reqs, depth]`，`int32`             | `ModelState` 常驻分配，每步就地覆写   | 为当前分块左侧补齐 `depth` 个历史 token |
-| `engram_hashes`      | `[T, L, n_hash_cols]`，`int32`           | 第 0 层前按步生成，L1/L14 消费        | 保存每层每头的全局查表物理槽号          |
-| `staged_rows`        | `[T * dp, part_heads, dim]`，`bfloat16`  | `Engram` 预分配固定地址，跨图重放复用 | 承载侧流异步 Prefetch 落地向量          |
-| `engram_lookups`     | `{layer: [cap, cols * dim]}`，`bfloat16` | 昇腾 `DeepseekV41Model` 常驻缓冲      | 固定 ACL Graph 捕获与重放的读写地址     |
-
-在步前准备阶段，双端运行态都会从设备常驻的历史缓存读取前缀 token，并写入 `lookback_token_ids`[^vllm-lookback][^ascend-lookback]。
-
-进入 `NgramHashState.forward` 后，位置 3 回溯读到 77 与 88。随后算子逐层用奇乘子做滚动异或，对素数桶取模并加上各头偏移，算出 8 个全局槽号。
-
-轮到位置 4 时，图像掩码把 `blocked` 标志置为真，高阶 N-gram 统一坍缩到 `pad_id` 对应的默认槽位[^vllm-hash-kernel]。同时，反向布尔掩码 `engram_mask` 在该位置置为假，在门控阶段清零对应增量。
-
-## GPU 侧分级卸载与异步流
-
-算完 `engram_hashes` 后，`vllm` 在进入第 0 层之前触发全部 Engram 层的查表准备。这一步发生在 Sequence Parallel 切分 token 维度之前，使各卡持有完整的哈希索引并按需交换数据[^vllm-model-fwd]。
-
-针对不同集群规模，`ParallelEngramEmbedding` 按拓扑自动选择四种表存储路径[^vllm-emb]：
-
-1. 同节点 DP 共享表（`DPSharedEngramStorage`）：优先通过 `cuMem` 的 `FABRIC` 句柄共享 2 MB 大页；若不支持则回退到 `/dev/shm` 与 `cudaHostRegister`[^vllm-fabric][^vllm-dp-shared]。
-2. 私有主机大页（`use_thp`）：单副本申请透明大页并在加载权重后执行 `MADV_COLLAPSE`，未命中时回退 `pin_memory`[^vllm-emb-thp]。
-3. 跨节点池化（`PoolEngram`）：借助 `EngramPool` 按行切分大表到多机 GPU，支持 NVLink 或 RDMA 汇聚，并用默认 8 的在途上限控制 Prefill 拥塞[^vllm-pool-init][^vllm-pool-ops]。
-4. HBM 原位或对称内存：关闭 `cpu_offload` 时表驻留 HBM；全互联多卡则启用 `symm_mem` 对等直读[^vllm-emb-symm]。
-
-在底层算子与芯片代际分发上，`vllm` 的查表阈值函数与 lookup Kernel 针对 NVIDIA 四代微架构做了细粒度分化[^vllm-thresholds][^vllm-lookup]。
-
-Ampere（SM80/86）不支持原生 FP8，Triton 查表会开启软件 FP8 标志，用整数移位解码 E4M3 字节。该代际还会启用 `columns.py` 的 Lamport 列聚合，但明确禁止开启跨机 `peer_group_size`[^vllm-cfg-verify][^vllm-model-col]。
-
-Ada（SM89）与 Hopper（SM90）启用原生 FP8 加载。当 SM90 配合 `FlashInferCutedslMxfp8LinearKernel` 时，`EngramPrefetch` 会把整个 `wkv` 投影链一并放到侧流提前执行[^vllm-sd-prefetch]。
-
-Blackwell 数据中心卡（SM100）则启用了基于 GB200 实测的阈值切换。当待查行数达到 36864 时，系统先按表内行号排序再读取小页主机内存以提升 TLB 命中率；当总 token 数达到 4096 时，直接退回主流内联查表[^vllm-thresholds]。
-
-至于 Blackwell 工作站卡（SM120），它不匹配 SM100 族号，阈值函数返回双 `None`，沿用通用未排序异步流查表路径。
+![昇腾 HostUvaBuffer 按 64 KB 对齐起始地址并按 2 的 22 次方行切片，ptrs 注册为非持久化 buffer 并在 A5 只传 MAPPED](./diagrams/09-engram-host-storage.drawio '图 3：昇腾 HostUvaBuffer 内存对齐、指针表与标志位约束')
 
 ```python
-# vllm@99b0b0b0: vllm/models/deepseek_v41/common/engram.py:1808-1826
+# vllm_ascend/models/deepseek_v41/engram/npu.py:171-202 (HostUvaBuffer 64 KB 对齐与指针表持久化)
+alignment = 64 * 1024
+# ... 分配 size + alignment - 1 后对齐至 64 KB，避开 A3 / CANN 9.2 设备错读
+rc = self.lib.aclrtHostRegisterV2(self.pointer, size, DeviceOperator.host_register_flags())
+# ... 获取设备可见基址 address 后，按 CHUNK_ROWS = 2^22 切片防 32 位偏移溢出
+self.ptrs = torch.tensor(
+    [address.value + start * self.row_bytes for start in range(0, rows, CHUNK_ROWS)],
+    dtype=torch.int64,
+    device=device,
+)
+# 注册为非持久化 buffer，防止二级休眠唤醒只恢复 named_buffers() 时丢失地址表
+module.register_buffer(f"{buffer_name}_ptrs", self.ptrs, persistent=False)
+```
+
+其中 64 KB 起始对齐用于避开 A3 与 CANN 9.2 的设备错读，每 $2^{22}$ 行切片用于防止约 3.84 亿行溢出单个 Triton 分块的 32 位偏移。注册为非持久化 `buffer` 是为了在二级休眠唤醒只恢复 `named_buffers()` 时保住指针表。
+
+另外 `A5DeviceOperator` 会把 `host_register_flags` 覆写为纯 `ACL_HOST_REG_MAPPED`，因为 A5 运行时会拒绝冗余的 `PINNED` 标志并直接报 107000 错误[^ascend-emb]。
+
+### 同机多卡共享：从共享内存到 A3 专属 VMM
+
+单卡卸载解决了 HBM 容量问题，但同机多卡部署马上撞上第二个瓶颈。如果一台 8 卡服务器跑数据并行（DP），每张卡各自持有一份约 200 GB 静态表，主机内存占用就会膨胀到约 1.6 TB，16 卡节点更会超过 3 TB。为此 vLLM 与 vLLM-Ascend 在启动期各自实现了同机多卡共享（图 4）。
+
+在 vLLM 侧，`DPSharedEngramStorage` 避开了传统 `/dev/shm` 经 `cudaHostRegister` 映射时只能按 64 KB 分页导致 TLB 频繁失效的问题[^vllm-emb]。它优先通过 CUDA 虚拟内存（`cuMem`）在 0 号进程的本地 NUMA 节点申请物理内存并导出 FABRIC 句柄，让同机其他 GPU 按 2 MB 大页映射进来，仅在不支持时退回 `/dev/shm`[^vllm-emb]。若关闭 CPU 卸载且多卡 NVLink 全互联，则改用对称内存（`symm_mem`）直接跨总线读对端 HBM[^vllm-emb]。
+
+在 vLLM-Ascend 侧，同机共享分出通用方案 `SharedUvaBuffer` 与 A3 专属方案 `LocalSharedVmmBuffer`[^ascend-emb]。走通用方案时，0 号卡创建 Linux `/dev/shm` 共享内存段并广播名称，同组各卡附加后先尝试 `madvise(MADV_HUGEPAGE)`，再各自调用一次 `aclrtHostRegisterV2` 向 CANN 注册设备映射[^ascend-emb]。
+
+这套通用流程在常规 8 卡部署下可以跑通，但到了 **Atlas A3 双芯 16 卡**高密度节点跑 INT8 量化配置（如 `TP=1, DP=16`）就会撞上限。16 张卡都要为两层约 200 GB 大表的权重与缩放因子重复调用 `aclrtHostRegisterV2`，会耗尽设备驱动侧的页表映射资源。注册到第二张表的缩放因子时，驱动层 `remap_pfn_range` 返回 `-ENOMEM`，导致 `aclrtHostRegisterV2` 报 207001 错误失败[^ascend-emb]。
+
+为此 A3 的 `HardwareProfile` 专门启用 `ENGRAM_LOCAL_HOST_VMM` 能力位，让 INT8 共享路径优先走 `LocalSharedVmmBuffer`[^ascend-emb]。它通过 `libengram_host_vmm.so` 调用 CANN 底层 **VMM（Virtual Memory Management，虚拟内存管理）** 接口 `aclrtMallocPhysical`。
+
+分配物理内存时优先申请 1 GiB 大页（`ACL_MEM_P2P_HUGE1G`），不足时降级为 2 MB 大页。同一层的权重与 FP32 缩放因子合并成唯一物理块，再由 `aclrtMemExportToShareableHandleV2` 导出 FABRIC 句柄写入描述符[^ascend-emb]。
+
+同节点其余卡不再各自执行 `aclrtHostRegisterV2`，而是读取描述符并用 `aclrtMemImportFromShareableHandleV2` 与 `aclrtMapMem` 直接导入映射[^ascend-emb]。启动前全组先做一次 1 GiB 对齐探针，任一卡探测或分配失败便协同清理并回退到 `SharedUvaBuffer`。A2 常规节点较少触发 16 卡重复注册耗尽，而 A5 采用原生 MXFP8（`float8_e4m3fn` 与 E8M0 缩放），因此这条 INT8/FP32 专用 VMM 路径仅面向 A3 开放[^ascend-emb]。
+
+![同机多卡共享一份主机大表的三种方案：vLLM cuMem FABRIC、vLLM-Ascend SharedUvaBuffer 与 A3 LocalSharedVmmBuffer](./diagrams/09-engram-node-sharing.drawio '图 4：同机多卡共享一份主机大表的三种映射机制对照')
+
+### 跨机池化与远程查表的运行拓扑
+
+同机共享把主机内存压到每机一份约 200 GB；当单机主机内存仍吃紧，或 PD 分离集群希望把大表摊薄到多机共用时，vLLM 与 vLLM-Ascend 走出了两种不同的跨机池化拓扑（图 5）。
+
+![跨机池化两种拓扑：vLLM EngramPool 对称按行切分，vLLM-Ascend 由 SharedPoolOwner 托管并通过 MemFabric 或 Hixl 访问](./diagrams/09-engram-multinode-pool.drawio '图 5：vLLM 对称按行切分与 vLLM-Ascend 独立服务端托管的跨机池化拓扑')
+
+在 vLLM 侧，`EngramPool` 采用对称按行切分架构[^vllm-emb]。一个 `PeerGroup` 内的多机多卡把整张表按行号均匀切成多段 shard，每张卡各自持有自己那一段，可放 HBM 或主机内存。推理时算出槽号后，节点内有 NVLink 全互联就直接跨卡读取，跨节点则由各节点网卡并发做 RDMA Gather。同时 vLLM 用默认 `peer_group_rdma_inflight = 8` 限制每张网卡同时在途的大 Prefill 拉取数，防止堵死其他节点的 Decode 查表[^vllm-emb]。
+
+在 vLLM-Ascend 侧，跨机方案采用独立托管服务端架构，`SharedPoolOwner` 作为独立进程提前载入整张大表并通过 TCP 控制面发放租约[^ascend-emb]。当集群支持共享内存池映射时，推理进程由 `SharedPoolClient` 基于 MemFabric 直接映射，并在挂载前调用 `warmup_shared_engram_aicpu` 预热调度器以避开 `halMemBindSibling` 错误[^ascend-emb]。
+
+若无法建立共享映射，则改由 `RemoteReader` 通过 `libengram_hixl.so` 每步按槽号发起单边 RDMA 读，把命中的打包行拉回本地解包[^ascend-emb]。
+
+## 进入第 0 层前：跨块回溯与 N-gram 哈希
+
+静态表在启动期挂接完成后，推理请求正式进入前向。因为后续序列并行会按卡切分 token 维度，`vLLM` 与 `vLLM-Ascend` 都必须在进入第 0 层之前，一次性算出 L1 与 L14 的全部查表槽号[^vllm-hash]。图 6 先总览单步前向在各核心对象之间的端到端调用时序。
+
+```mermaid caption="图 6：单步前向端到端调用时序（从 lookback 写入、异步查表到 L1/L14 注入）"
+sequenceDiagram
+  participant MS as ModelState
+  participant M as Model 主干
+  participant PF as Prefetch 流
+  participant E as L1/L14
+  MS->>M: 1. lookback [77, 88]
+  M->>M: 2. 算 2x8 槽号与 mask
+  M--)PF: 3. 异步发起查表
+  par Layer 0 与 L1 重叠
+    M->>M: Layer 0 计算
+  and
+    PF->>PF: L1 读 2x8 向量
+  end
+  PF->>E: 4. wait Event
+  M->>E: 5. 拆 mhc_post
+  Note over E: L1 门控<br/>pos 3 注入 / pos 4 置 0
+  par L1..L13 与 L14 重叠
+    M->>M: L1..L13 计算
+  and
+    PF->>PF: L14 后台串行读
+  end
+  PF->>E: 6. wait + L14 注入
+  E-->>M: 7. mhc_pre 折叠返回
+```
+
+接下来从这里一直追到 L1 与 L14 注入，全程使用同一条图文混排的分块 `Prefill` 样本。为方便手算演示，这里按缩小尺寸配置两阶 N-gram（2-gram、3-gram）与每阶 4 头，共 8 头、回溯前 2 个 token。上一块 Chunk 0 已算完位置 0、1、2，对应 token ID 为 40、88、77；本步 Chunk 1 新送入 2 个 token，位置 3 为文本 12，位置 4 为图像占位符 `DEAD_ID = -1`。
+
+要算位置 3 的 3-gram，必须越过分块边界往回读位置 2（77）与位置 1（88）。每次前向开始前，双侧的 `ModelState` 先把历史结尾的 2 个 token 倒序写入常驻张量 `lookback_token_ids = [77, 88]`[^vllm-hash][^ascend-hash]。算到位置 3 时，算子拼出 `[88, 77, 12]`，用奇乘子滚动异或并对 8 个互异素数取模，产出 8 个有效槽号。
+
+轮到位置 4 时，算子读到图像占位符 `DEAD_ID = -1`，立刻把 `blocked` 设为 `True`，让所有高阶 N-gram **统一回退到 `pad_id` 默认槽位**，避免图片占位符污染文本记忆[^vllm-hash]。同时模型生成掩码 `engram_mask = [True, False]`（位置 3 保留、位置 4 清零），留到 L1 与 L14 过滤位置 4 的增量。这段计算流如图 7 所示。
+
+![Chunk 0 末尾 pos 1 与 pos 2 写入倒序 lookback_token_ids 后，pos 3 正常产出 8 个槽号，pos 4 遇到 DEAD_ID 将 blocked 设为 True 并把 engram_mask 设为 False](./diagrams/09-engram-lookback-hash.drawio '图 7：贯穿样本跨块回溯哈希与 DEAD_ID 屏蔽过程')
+
+这两步之后，本步请求携带的每层 `2 × 8 = 16` 个槽号（两层共 32 个）以及后续异步搬运用到的固定显存缓冲如下表所示：
+
+| 核心张量             | 张量形状与精度                           | 谁来分配与什么时候更新                | 在流程中的作用                          |
+| :------------------- | :--------------------------------------- | :------------------------------------ | :-------------------------------------- |
+| `lookback_token_ids` | `[max_reqs, depth]`，`int32`             | `ModelState` 分配；每步前向开始前更新 | 为当前分块左侧补齐 `depth` 个历史 token |
+| `engram_hashes`      | `[T, L, n_hash_cols]`，`int32`           | 第 0 层前按步产出；L1/L14 消费        | 保存本步 2 个 token 的 `[2, 2, 8]` 槽号 |
+| `staged_rows`        | `[T * dp, part_heads, dim]`，`bfloat16`  | GPU `Engram` 预分配固定显存地址       | 承载后台流从 CPU 搬回的查表向量         |
+| `engram_lookups`     | `{layer: [cap, cols * dim]}`，`bfloat16` | NPU `DeepseekV41Model` 预分配固定地址 | 固定 ACL Graph 捕获与重放读写位置       |
+
+在“根据 token 下标反查属于哪条请求”和“读历史数组”两处，vLLM 与 vLLM-Ascend 的 Triton Kernel 写出了明显分叉。vLLM 只需一个 `_hash_ids_kernel`，内部直接二分搜索 `query_start_loc` 找到请求边界并算出槽号[^vllm-hash]。
+
+vLLM-Ascend 则额外加了三道防错措施[^ascend-hash]。首先入口检查 `query_start_loc.numel() > 1`，拦住 DP 空闲卡的 Dummy Batch。因为空闲卡只有 1 个填充 token 而无真实请求（`query_start_loc` 长度为 1、块表为 0 行），直接二分搜索会把请求号钳成 `-1` 并越界读取块表前一行，触发 48 位 GM 地址报错[^ascend-hash]。
+
+其次回溯算子把负下标截断到 0（`safe_pos = tl.maximum(pos, 0)`），防止请求刚启动时掩码加载生成非法地址。最后把二分查找拆成独立前置算子 `_engram_req_index_kernel`，避开 `bishengir` 编译器在合并 Kernel 中触发的缓冲区释放崩溃[^ascend-hash]。
+
+```python
+# vllm/models/deepseek_v41/common/engram.py:322-360 (GPU 跨块读取 lookback_token_ids 与 DEAD_ID 屏蔽)
+for shift in tl.static_range(MAX_NGRAM):
+    lookback = position - shift
+    in_batch = lookback >= chunk_start
+    # ... 不在当前分块内时，按 col = chunk_start - 1 - lookback 读取 lookback_token_ids
+    blocked |= (lookback < 0) | (source == dead_id)
+    value = tl.where(blocked, pad_id, source)
+    rolling ^= value * tl.load(multipliers + layer * MAX_NGRAM + shift)
+
+# vllm_ascend/ops/triton/engram_lookback.py:30-42 (昇腾把负下标截断到 0 再加载)
+offs = tl.arange(0, BLOCK_DEPTH)
+pos = num_computed - 1 - offs
+valid = in_batch & (offs < DEPTH) & (pos >= 0)
+safe_pos = tl.maximum(pos, 0)
+ids = tl.load(all_token_ids_ptr + req_state_idx * all_token_ids_stride + safe_pos, mask=valid, other=-1)
+tl.store(lookback_ptr + batch_idx * DEPTH + offs, ids, mask=offs < DEPTH)
+```
+
+## 异步查表：后台 Prefetch 与静态图同步
+
+接续上面那条 2 token 样本，第 0 层前已为它算出每层 `2 × 8 = 16` 个槽号（两层共 32 个）。如果在主计算流原地等待主机内存搬回这些 256 维向量，第 0 层算子只能停下来等待。`vLLM` 与 `vLLM-Ascend` 因此都在第 0 层前把查表丢到后台流执行，用第 0 层掩盖 L1 查表，再用 L1 到 L13 掩盖同一后台流排队的 L14 查表，并把结果写进固定显存地址供静态图重放（图 8）[^vllm-prefetch][^ascend-graph]。
+
+![主计算流在 SP 切分前发出后台查表，Layer 0 掩盖只用一半 SM 的 L1 读 2×8 条向量并在 Event 汇合，L1 至 L13 窗口掩盖同一后台流串行的 L14 Prefetch](./diagrams/09-engram-prefetch-timeline.drawio '图 8：第 0 层与 L1–L13 窗口内的异步 Prefetch 掩盖时序')
+
+### GPU 侧限制 SM 占用、代际阈值与防死锁
+
+为了不让后台查表把主计算流的算力抢光，`vLLM` 的 `lookup(..., background=True)` 主动限制持久网格规模，**只用一半的 SM**（`num_sms // 2`）来跑后台拷贝[^vllm-prefetch]。同时，代码按 NVIDIA 显卡代际分出四条路[^vllm-prefetch]：
+
+- Ampere（SM80/86）没有原生 FP8 硬件指令，开启软件标志用整数移位解码 E4M3 字节，并禁用跨机 `peer_group_size`[^vllm-cfg][^vllm-prefetch]。
+- Ada（SM89）与 Hopper（SM90）使用原生 FP8 加载，SM90 配合 `FlashInferCutedslMxfp8LinearKernel` 时把 `wkv` 投影也推到侧流提前算[^vllm-prefetch]。
+- Blackwell 数据中心卡（SM100）设两条阈值：小页表满 36864 行先排序共享 TLB，满 4096 token 退回主流用满 SM；本步 2 token 走侧流[^vllm-prefetch]。
+- Blackwell 工作站卡（SM120）不匹配 SM100 族号，阈值函数返回双 `None`，沿用通用未排序异步查表[^vllm-prefetch]。
+
+开启 DP 分片后，`EngramBatch` 按阈值 128 切换跨卡交换路径：少于 128 token 时各卡查询行数极少，走对称内存点对点直读延迟更低；达到 128 token 后改用一次 `all_to_all_single` 集合通信吞吐更高[^vllm-batch]。其中接收缓冲必须调用 `torch.empty_like` 申请，确保它和发送缓冲来自同一个显存分配器，防止混用 cuMem 池与默认分配器导致 NCCL 死锁[^vllm-batch]。
+
+静态图边界上，后台发起与等待方法都标了 `@eager_break_during_capture`，在分段图重放时把是否内联的判断留到重放流再定：
+
+```python
+# vllm/models/deepseek_v41/common/engram.py:1803-1822 (_start_prefetch 阈值回退与侧流同步)
+num_tokens = hash_ids.shape[0]
+if is_forward_context_available() and (dp := get_forward_context().dp_metadata):
+    num_tokens = int(dp.num_tokens_across_dp_cpu.max())
+current = stream = torch.cuda.current_stream()
 _, inline_min_tokens = _engram_lookup_thresholds(hash_ids.device)
 if inline_min_tokens is not None and num_tokens >= inline_min_tokens:
     self.embed_tokens.lookup(hash_ids, rows)
 else:
     stream = self._prefetch_stream
-    assert stream is not None
     stream.wait_stream(current)
     hash_ids.record_stream(stream)
     with torch.cuda.stream(stream):
         self.embed_tokens.lookup(hash_ids, rows, background=True)
-assert self._prefetch_done is not None
 self._prefetch_done.record(stream)
 ```
 
-后台流执行时，`lookup(..., background=True)` 会把网格上限压半为 `num_sms // 2`[^vllm-lookup-grid]，为第 0 层到第 13 层的主流计算留出 SM 资源。若开启 DP 分片且融合了量化激活（`EngramBatch`），则按批长阈值 `ENGRAM_A2A_MIN_SLOT = 128` 在对称内存直读与 `all_to_all_single` 之间切换[^vllm-batch]。
+### 昇腾 E8M0 解码与 ACL Graph 三种同步路径
 
-到达 L1 与 L14 时，解码层主动拆开常规层的 `mhc_shifted_post_pre` 融合算子。它先等待后台 Prefetch 完成事件，再调用融合后置 Kernel，用 `Signed-Sqrt` 与 Sigmoid 计算门控并写回四流残差[^vllm-model-layer][^vllm-post-wkv]。上述 GPU Triton 算子与 `DeepEP` RDMA 内部实现仅核对到 Python 启动参数与调度分支。
+vLLM-Ascend 在解码查回的打包行时，有两处数值细节与 vLLM 不同。A2 与 A3 的 INT8 量化函数改用 `torch.ldexp` 构造二次幂缩放因子，因为 NPU 的 `exp2` 对精确二次幂可能偏小 1 ULP 并引发 ties-to-even 舍入码跳变[^ascend-emb]。
 
-## 昇腾 OOT 栈与代际分支
+而 A5 原生 MXFP8 查表在 Triton 算子里把 8 位 E8M0 缩放字节转成 `int32` 时，硬件会对 `>= 128` 的字节触发符号扩展。算子必须先按位与 `0xFF` 清零高位，再左移 23 位还原浮点数（图 9）[^ascend-graph]。
 
-`vllm-ascend` 在复用 `EngramLayout` 素数桶布局的同时，针对昇腾芯片硬件特性与 CANN 编译器约束重构了哈希、存储与同步链路。双端的数据流转与分支逻辑如图 2 所示。
+![E8M0 字节 128 若直接转 int32 触发符号扩展导致移位错乱，先与 0xFF 按位与清零高位再左移 23 位可准确还原 2.0](./diagrams/09-engram-e8m0-signext.drawio '图 9：昇腾 E8M0 缩放字节消除符号扩展偏差的位域还原')
 
-```mermaid caption="图 2：Engram 跨块回溯哈希、分级卸载与双端执行路径"
-flowchart LR
-    LB["lookback_token_ids 跨块回溯"] --> GH["GPU 单阶段 Triton 哈希"]
-    LB --> NH["NPU 两阶段 Triton 哈希"]
-    GH --> GS["cuMem FABRIC / shm / EngramPool"]
-    NH --> NS["HostUva / SharedVMM / MemFabric / Hixl"]
-    GS --> PRE["后台 Prefetch 流 + Event"]
-    NS --> NPRE["Prepare/Capture 流 + ExternalEvent"]
-    PRE --> GATE["L1 / L14 WKV 与 Signed-Sqrt 门控"]
-    NPRE --> GATE
-```
+静态图同步方面，`vLLM-Ascend` 无法靠装饰器在重放期切开流控制，而是按通信范围与图模式走三条同步路径（图 10）[^ascend-graph]：
 
-在哈希端，`AscendNgramHashState` 包装了 `AscendEngramSlotCache` 适配单元素列表形式的 SWA 缓存[^ascend-hash-state]。执行时，它把二分定位请求索引的逻辑拆为独立前置 Kernel，再启动主哈希 Kernel 计算多头槽号[^ascend-hash-kernel]。
+![路径 A 单卡在图内直接捕获辅助流；路径 B 含集合通信或远程池在 FULL 图下按批大小缓存 ExternalEvent；路径 C 分段图退回主流同步](./diagrams/09-engram-aclgraph-sync.drawio '图 10：昇腾 ACL Graph 三种同步路径与 ExternalEvent 缓存机制')
 
-在存储端，`AscendParallelEngramEmbedding` 依据运行模式和拓扑接入五种后备存储[^ascend-emb]：
+当模型是单卡、没有序列并行、也没有远程池且运行在 MRV2 无槽位模式时，`can_capture_engram_producer` 返回 `True`[^ascend-graph]。此时图内不含跨卡或远程依赖，`captured_engram_inputs` 直接在 ACL Graph 里同时捕获辅助流与普通 `Event`，重放时不需要 CPU 介入[^ascend-graph]。
 
-1. 私有主机表（`HostUvaBuffer`）：申请 64 KB 对齐的主机内存，经 CANN 接口按每 `2^22` 行切片注册设备指针表，绕过 32 位偏移溢出[^ascend-npu-uva]。
-2. 同节点共享内存（`SharedUvaBuffer`）：由 Leader 创建 POSIX 共享内存并建议透明大页，各卡注册后由 Leader 解除链接[^ascend-npu-shm]。
-3. 本地 Host VMM（`LocalSharedVmmBuffer`）：通过 `libengram_host_vmm.so` 让 0 号卡持有物理页，同节点其余卡直接导入设备地址[^ascend-vmm]。
-4. 跨卡池化（`SharedPoolClient`）：基于 MemFabric BM 建立租约，并在挂载前调用 `warmup_shared_engram_aicpu` 预绑定调度器[^ascend-pool][^ascend-aicpu]。
-5. 远程只读（`RemoteReader`）：通过 `libengram_hixl.so` 调用 Hixl 引擎从远端节点拉取打包行并本地解包[^ascend-rdma]。
+只要开了 DP/TP 集合通信或 Hixl 远程池，跨卡准备就无法放进单卡计算图，只能退回图外准备流[^ascend-graph]。在 `FULL` 图模式下，`vLLM-Ascend` 按静态图批大小 `padded_tokens` 分桶（bucket）缓存成对的 `ExternalEvent`，捕获期设 `prime=True` 提前记录一次，重放期写完缓冲后再触发。
 
-需要标明的是，`libascendcl.so`、`libengram_host_vmm.so`、`libengram_hixl.so` 及 `memfabric_hybrid` 均属底层 C++ 或闭源组件。本文仅核对到 Python 的 `ctypes` 绑定与参数契约，不臆测闭源内部实现。
-
-### A3 与 A5 芯片分支路由
-
-`vllm-ascend` 不在模型层硬编码芯片型号，而是通过 `HardwareProfile` 与 `HardwareCapability` 决定精度格式、内存后端与门控 Kernel[^ascend-hw-prof]：
-
-| 芯片代际               | 能力开关（`HardwareCapability`）               | 存储精度与主机注册策略                                         | 门控算子与默认异步策略                                         |
-| :--------------------- | :--------------------------------------------- | :------------------------------------------------------------- | :------------------------------------------------------------- |
-| **310P 与 A2（910B）** | 无专属 Engram 能力位                           | INT8/FP32 或 BF16；`HostUvaBuffer` 使用 `MAPPED \| PINNED`     | 回退 PyTorch `engram_gate`；默认关闭多流重叠                   |
-| **A3（910C 双芯）**    | `ENGRAM_LOCAL_HOST_VMM`、`ENGRAM_ROTATED_GATE` | 同节点共享走 `LocalSharedVmmBuffer`；64 KB 对齐防错读          | 先做 QuaRot 32 块逆旋转 MatMul，再进 `BLOCK=1024` 分块门控     |
-| **A5（950PR/DT）**     | `ENGRAM_MXFP8`、`ENGRAM_UNROTATED_GATE`        | 原生 bit-preserving FP8 + E8M0；注册仅传 `ACL_HOST_REG_MAPPED` | 原位融合 `fused_engram_gate`；`FP8_OPTIMIZED` 默认开启异步重叠 |
-
-A3 的特殊性在于检查点携带 QuaRot 旋转权重：残差流保持旋转基，但门控打分必须在原始基上计算。因此 `fused_engram_gate_a3` 先执行块长为 32 的逆旋转矩阵乘。随后算子按 `GATE_BLOCK_SIZE = 1024` 分块归约，防止超出片上 `UB（Unified Buffer）` 容量[^ascend-gate-a3]。
-
-A5 则把表存储与门控推向原生 MXFP8 路径。`AscendParallelEngramEmbedding` 直接拷贝 FP8 字节与 E8M0 指数，不再转成 INT8 量化存储[^ascend-emb]。
-
-查表算子在解码 E8M0 时，会先将字节与 `0xFF` 按位与，消除昇腾字节加载的符号扩展偏差[^ascend-lookup]。此外，`A5DeviceOperator` 将 `host_register_flags` 缩减为 `ACL_HOST_REG_MAPPED`，避开 A5 传入 `PINNED` 标志触发的 107000 错误[^ascend-devop]。
-
-### 异步事件与 ACL Graph 边界
-
-在静态图与多流调度上，昇腾区分三种图模式以规避追踪控制流算子引发的编译崩溃，同步时序如图 3 所示[^ascend-model-graph]。
-
-```mermaid caption="图 3：昇腾步前准备、ExternalEvent 跨流同步与 ACL Graph 捕获时序"
-sequenceDiagram
-    participant MS as EngramModelState
-    participant AUX as 辅助流
-    participant MAIN as 主计算流
-    participant L14 as L1/L14 门控
-    MS->>MAIN: 准备 lookback_token_ids
-    alt can_capture_engram_producer 为真
-        MAIN->>AUX: 图内派生 Stream + Event
-        AUX-->>L14: Event 汇合读取 engram_lookups
-    else FULL 图外置准备流 (DP/TP/远程)
-        MS->>AUX: 按桶键绑定 ExternalEvent
-        AUX-->>L14: record 后由 wait_lookup wait 并 reset
-    else PIECEWISE 或关闭重叠
-        MAIN->>MAIN: 主流同步查表后直连门控
-    end
-```
-
-当模型处于单卡、无 SP 且无远程池的 MRV2 无槽位模式时，`can_capture_engram_producer` 返回真[^ascend-capture]。此时模型通过 `captured_engram_inputs` 直接在 ACL Graph 内部捕获辅助流与普通 `Event`，无需任何主机侧介入。
-
-一旦涉及 DP/TP 集合通信或 Hixl 远程读取，图内无法包含外部准备通信，`DeepseekV41Model` 便退回外置准备流[^ascend-ext-event]。
-
-在 `CUDAGraphMode.FULL` 下，系统按输出 token 桶或批描述符绑定成对的 `torch.npu.ExternalEvent`。L1 与 L14 通过 `wait_lookup` 执行 `wait` 与 `reset`，异常退出时则由 `retire_engram_lookups` 强制重置事件，避免下一轮复用死锁[^ascend-wait-lookup]。
-
-至于 `PIECEWISE` 分段编译或未启用重叠的场景，`prepare_engram_inputs` 会主动关闭异步分支并清空 `engram_pending`，防止编译追踪区域遇到流控制算子报错[^ascend-model-fwd]。
-
-## 双端差异对照与工程防坑
-
-汇总双端在配置、内存、同步与代际实现上的核心差异：
-
-| 对比维度       | `vLLM` GPU（`99b0b0b0`）                                    | `vLLM-Ascend` NPU（`b776261`）                          |
-| :------------- | :---------------------------------------------------------- | :------------------------------------------------------ |
-| 挂载与图状态   | `EngramConfig` + `DeepseekV41ModelState`                    | 补丁放行 PCP + `AscendConfig` + `EngramModelState`      |
-| 显存布局与精度 | FP8/MXFP4 表 + E8M0 缩放；`EngramBatch` 解包 `F8_128x4`     | BF16、INT8/FP32（`ldexp` 量化）或 A5 原生 MXFP8         |
-| 多卡共享与池化 | `cuMem` FABRIC / `/dev/shm` / `symm_mem` / NVLink & RDMA 池 | `HostUva` / `SharedUva` / A3 VMM / MemFabric / Hixl     |
-| 异步与图边界   | `@eager_break_during_capture` 分段，SM100 按批长内联回退    | 图内流或外置流 + `ExternalEvent` 按 FULL 桶复用         |
-| 芯片代际分化   | SM80 软件 FP8；SM90 WKV 侧流；SM100 排序与内联阈值          | A2 基础；A3 Host VMM + QuaRot 分块；A5 MXFP8 + 单段门控 |
-
-源码中埋藏了五处关键工程防护，修改或重构时不可轻易删除：
-
-1. 同分配器防 NCCL 死锁：`EngramBatch` 申请接收缓冲 `exchanged_rows` 必须使用 `torch.empty_like`，混用 `cuMem` 与默认缓存分配器会导致 NCCL 挂死[^vllm-nccl-guard]。
-2. Dummy Batch 防 48 位 GM 越界：昇腾哈希入口必须校验 `query_start_loc.numel() > 1`，防止空闲 DP 副本在二分搜索后越界读取块表[^ascend-dummy-guard]。
-3. 带掩码钳位与哈希拆段：昇腾回溯算子用 `tl.maximum(pos, 0)` 防止生成非法 GM 地址[^ascend-lookback-guard]，并拆分二分定位与主哈希算子以避开 `bishengir` 编译器崩溃[^ascend-hash-kernel]。
-4. 量化精度与休眠保护：`quantize_engram_rows` 改用 `torch.ldexp` 消除 1 ULP 误差[^ascend-ldexp]；`HostUvaBuffer` 将地址表注册为模块 buffer，防止休眠唤醒后丢失指针或重建大表[^ascend-sleep-guard]。
-5. 重放窗口与固定槽位：末尾 `kv_source` 层之后若存在 Engram 层，双端会禁用 `decoder_replay_layers`[^vllm-replay-guard]；A5 重算调度跳过 DP 元数据同步时则按全局最大槽位对齐[^ascend-recompute-slot]。
-
-L1 与 L14 异步 Prefetch 的双流掩盖窗口（图 4）及主机 196B 内存池与双端总线接入路径（图 5）如下所示。
-
-![Main Stream 与后台 PCIe/HCCS Prefetch 流并发时序，利用第 0 层窗口掩盖 L1 查表并共享流串行服务 L14](./diagrams/08-engram-prefetch-timeline.drawio '图 4：第 0 层及 L1–L13 窗口内的异步 Prefetch 掩盖时序')
-
-![对照 Host DDR 196B 静态大表经 PCIe/NVLink/RDMA 接入 vLLM 分级卸载池与经 HCCS/Hixl 接入昇腾 UVA/VMM 存储栈](./diagrams/08-engram-dual-bus-storage.drawio '图 5：vLLM GPU 与 vllm-ascend NPU 双端存储与执行路径对照')
-
-## 验证路径与源码修改导航
-
-### CPU 逻辑自检与设备端测试
-
-本机无 PyTorch 与加速卡环境，下面使用标准库脚本复现三段核心逻辑：全局素数递增分配、跨块回溯哈希与 E8M0 解码和门控。脚本简化了词表规模、多核并行与硬件缩放融合。
+主计算流到 L1 与 L14 时，调用 `wait_lookup` 等待并重置事件；若某次前向异常退出，就由 `retire_engram_lookups` 强制重置事件，防止下一轮重放死锁[^ascend-graph]。遇到 `PIECEWISE` 分段图或关闭重叠时，TorchDynamo 编译追踪流控制算子会报错，因此 `prepare_engram_inputs` 会清空待等事件并退回主流同步查表[^ascend-graph]。
 
 ```python
-import math, struct
+# vllm_ascend/ops/triton/engram_lookup.py:9-17 (E8M0 消除符号扩展)
+exponent = scale.to(tl.int32) & 0xFF
+bits = exponent << 23
+bits = tl.where(exponent == 0, 0x00400000, bits)
+bits = tl.where(exponent == 255, 0x7FC00000, bits)
+return bits.to(tl.float32, bitcast=True)
 
-DEAD_ID, PAD_ID = -1, 0
-
-def next_prime(start, seen):
-    n = start + 1
-    while n < 2 or any(n % d == 0 for d in range(2, int(n**0.5) + 1)) or n in seen:
-        n += 1
-    seen.add(n)
-    return n
-
-seen, primes, offsets = set(), [], []
-for _ in range(2):
-    layer_p = [next_prime(10, seen) for _ in range(4)]
-    primes.append(layer_p)
-    off, acc = [], 0
-    for p in layer_p:
-        off.append(acc)
-        acc += p
-    offsets.append(off)
-
-input_ids, positions, chunk_start = [12, DEAD_ID], [3, 4], 3
-lookback = [8, 5]
-mults = [[3, 5, 7], [11, 13, 17]]
-
-for li, lname in enumerate(("L1", "L14")):
-    print(f"{lname} primes={primes[li]} offsets={offsets[li]}")
-    for tok in range(len(input_ids)):
-        blocked, rolling, out = False, 0, []
-        for shift in range(3):
-            lb = positions[tok] - shift
-            if lb >= chunk_start:
-                src = input_ids[tok - shift]
-            else:
-                col = chunk_start - 1 - lb
-                src = lookback[col] if 0 <= col < len(lookback) else PAD_ID
-            blocked |= (lb < 0) or (src == DEAD_ID)
-            rolling ^= (PAD_ID if blocked else src) * mults[li][shift]
-            if shift > 0:
-                for h in range(2):
-                    c = (shift - 1) * 2 + h
-                    out.append(rolling % primes[li][c] + offsets[li][c])
-        print(f"  pos={positions[tok]} raw={input_ids[tok]:>2} blocked={blocked} -> slots={out}")
-
-def decode_e8m0(byte_val):
-    exp = byte_val & 0xFF
-    bits = 0x00400000 if exp == 0 else (0x7FC00000 if exp == 255 else exp << 23)
-    return struct.unpack("!f", struct.pack("!I", bits))[0]
-
-for b in (0, 127, 128, 255):
-    print(f"E8M0 byte={b} (signed={b - 256 if b >= 128 else b}) -> {decode_e8m0(b)}")
-
-dot = -0.25
-mag = math.sqrt(max(abs(dot), 1e-6))
-gate = 1.0 / (1.0 + math.exp(-(-mag if dot < 0 else mag)))
-print(f"Signed-Sqrt gate(dot={dot}) = {gate:.6f}")
+# vllm_ascend/models/deepseek_v41/model.py:1748-1753 (V2 捕获期提前 record 绑定 ExternalEvent)
+buffers, mask_buffer = self._get_engram_input_buffers()
+result: dict[str, Any] = {"engram_lookups": buffers, "engram_mask": mask_buffer}
+if self._engram_overlap_enabled:
+    mask_ready, events = self._get_engram_external_events(padded_tokens, prime=True)
+    result.update(engram_pending=events, engram_mask_ready_event=mask_ready, engram_graph_events=True)
 ```
 
-通过 `uv run python` 在本地实跑上述脚本后，输出如下：
+## L1 与 L14 注入：拆开 mHC 融合与芯片门控差异
 
-```text
-L1 primes=[11, 13, 17, 19] offsets=[0, 11, 24, 41]
-  pos=3 raw=12 blocked=False -> slots=[1, 23, 37, 50]
-  pos=4 raw=-1 blocked=True -> slots=[0, 11, 24, 41]
-L14 primes=[23, 29, 31, 37] offsets=[0, 23, 52, 83]
-  pos=3 raw=12 blocked=False -> slots=[6, 27, 82, 83]
-  pos=4 raw=-1 blocked=True -> slots=[0, 23, 52, 83]
-E8M0 byte=0 (signed=0) -> 5.877471754111438e-39
-E8M0 byte=127 (signed=127) -> 1.0
-E8M0 byte=128 (signed=-128) -> 2.0
-E8M0 byte=255 (signed=-1) -> nan
-Signed-Sqrt gate(dot=-0.25) = 0.377541
+主计算流算完第 0 层走到 L1，或算完 L13 走到 L14 时，终于轮到消费前面后台搬回来的 `2 × 8` 条向量。模型先等对应层事件落地，再过一层 wkv 投影与 Signed-Sqrt 门控更新 `[2, 4, d]` 四流残差。回到贯穿样本：位置 3（文本 12）的四条流各自点积打分后写回增量，而位置 4（`DEAD_ID = -1`）因掩码置 `False` 被清零，保留原图像特征不被覆盖[^vllm-gate]。
+
+在 `vLLM`（GPU）端，普通解码层靠 `mhc_shifted_post_pre` 把上一层的残差写回与下一层的归一化前处理合并成一次计算。但 L1 与 L14 必须读到完整且最新的四流残差，否则 Engram 读到的就会是第 0 层 FFN 还没写回的旧残差[^vllm-gate]。因此 `vLLM` 在这两层显式拆开残差写回（`mhc_post_tilelang`）、Engram 门控与下层前处理（`mhc_pre`），图 11 对比了两种执行序。
+
+![左侧 GPU 常规层用 mhc_shifted_post_pre 一步融合，右侧 L1 与 L14 显式拆开 mhc_post_tilelang、四流残差门控注入与 mhc_pre](./diagrams/09-engram-mhc-unfuse.drawio '图 11：GPU 常规层延迟融合与 L1/L14 显式拆开四流残差注入对照')
+
+在 `vLLM-Ascend`（NPU）端，`AscendEngram.forward` 按 `HardwareProfile` 与 `HardwareCapability` 分发不同芯片的门控算子（图 12）[^ascend-gate]：
+
+| 昇腾代际               | 能力标志（`HardwareCapability`）               | 存储格式与注册策略                                         | 门控算子与默认异步策略                                         |
+| :--------------------- | :--------------------------------------------- | :--------------------------------------------------------- | :------------------------------------------------------------- |
+| **310P 与 A2（910B）** | 无专属 Engram 能力位                           | INT8/FP32 或 BF16；`HostUvaBuffer` 用 `MAPPED \| PINNED`   | 回退 PyTorch `engram_gate`；默认关闭多流重叠                   |
+| **A3（910C 双芯）**    | `ENGRAM_LOCAL_HOST_VMM`、`ENGRAM_ROTATED_GATE` | 同节点走 `LocalSharedVmmBuffer`；64 KB 对齐                | 先做 32 块 QuaRot 逆旋转，再按 `BLOCK=1024` 分块归约防超 UB    |
+| **A5（950PR/DT）**     | `ENGRAM_MXFP8`、`ENGRAM_UNROTATED_GATE`        | 原生 bit-preserving FP8 + E8M0；仅传 `ACL_HOST_REG_MAPPED` | 原位融合 `fused_engram_gate`；`FP8_OPTIMIZED` 默认开启异步重叠 |
+
+![上方昇腾 A3 先做 32 块 QuaRot 逆旋转再按 1024 分块归约，下方 A5 直接以 MXFP8 单段原位融合门控，310P 与 A2 回退 PyTorch](./diagrams/09-engram-ascend-gate-arch.drawio '图 12：昇腾 A3 逆旋转分块归约与 A5 原位融合门控对照')
+
+A3 与 A5 的门控差异来自量化带来的权重坐标系不同。A3 走 INT8 量化，需先对权重做 32 维分块 QuaRot 正交旋转以压平离群值。虽然 `wkv` 的 value 投影权重已吸收正向旋转，但门控点积会逐元素乘以 `q_weight` 与 `k_weight`、不具备旋转不变性[^ascend-gate]。因此 `fused_engram_gate_a3` 先把残差逆旋转回原始坐标系算出标量门控，再按 `GATE_BLOCK_SIZE = 1024` 分块归约避免超出片上 **UB（Unified Buffer，统一缓冲区）**，最后直接加回旋转残差[^ascend-gate]。A5 具备原生 MXFP8 算力，无需旋转坐标系，直接调用单段原位融合的 `fused_engram_gate` 即可[^ascend-gate]：
+
+```python
+# vllm/models/deepseek_v41/nvidia/model.py:686-700 (GPU L1/L14 显式拆开 mHC 延迟融合)
+assert isinstance(x, torch.Tensor)
+if self.fuse_mhc_all_reduce:
+    x = boundary_all_reduce(x)
+previous_post = mhc_post_tilelang(x, residual, post_mix, res_mix)
+residual = self.engram(previous_post, engram_hashes[:, self.engram.layer_hash_index], engram_mask)
+del previous_post
+post_mix, res_mix, x, attn_pre = mhc_pre(residual, self.hc_attn_fn, ...)
+
+# vllm_ascend/models/deepseek_v41/engram/layer.py:46-56 (昇腾按硬件能力分流门控)
+kv = self.wkv(rows)
+if hidden_states.device.type == "npu":
+    profile = get_current_hardware_profile()
+    if rotation is None and profile.supports(HardwareCapability.ENGRAM_UNROTATED_GATE):
+        return fused_engram_gate(hidden_states, kv, self.q_weight, self.k_weight, token_mask, self.eps)
+    if rotation is not None and profile.supports(HardwareCapability.ENGRAM_ROTATED_GATE):
+        return fused_engram_gate_a3(hidden_states, kv, self.q_weight, self.k_weight, rotation, token_mask, self.eps)
+key, value = kv.split([self.hc_mult * self.dim, self.dim], -1)
+return engram_gate(hidden_states, key.view(hidden_states.shape[0], self.hc_mult, self.dim), value, ...)
 ```
 
-在完整 GPU 或 NPU 环境中可运行对应单测验证哈希精度、多流事件与配置补丁（受限于本地无卡环境，以下命令均标为 `未实测`）：
+## vLLM 与 vLLM-Ascend 速查与源码导航
+
+把上面四个阶段连起来看，图 13 汇总了 Engram 在 `vLLM` 与 `vLLM-Ascend` 中从启动卸载、跨块哈希、异步查表到 L1/L14 注入的完整分叉路线。
+
+```mermaid caption="图 13：Engram 在 vLLM 与 vLLM-Ascend 的四阶段执行分叉总览"
+flowchart TB
+    CFG["启动校验 EngramConfig<br/>拒绝 DBO（双批次重叠）"] --> LB["第 0 层前写入 lookback_token_ids<br/>DEAD_ID 置零 engram_mask"]
+    LB --> GPU_H["vLLM GPU：单 Kernel 二分加哈希"]
+    LB --> NPU_H["vLLM-Ascend NPU：截断负下标 + 拆分二分 Kernel"]
+    GPU_H --> GPU_S["cuMem / THP / EngramPool<br/>只用一半 SM + SM100 阈值内联"]
+    NPU_H --> NPU_S["HostUva / VMM / MemFabric / Hixl<br/>E8M0 & 0xFF + ExternalEvent"]
+    GPU_S --> GPU_G["L1/L14 拆开 mhc_post_tilelang<br/>注入后再算 mhc_pre"]
+    NPU_S --> NPU_G["A3 QuaRot 逆旋转 / A5 原位融合<br/>310P 与 A2 回退 PyTorch"]
+```
+
+下表将 `vLLM` 与 `vLLM-Ascend` 全链路的实现差异收敛到 5 个对照维度：
+
+| 对照维度       | `vLLM`（GPU）                                               | `vLLM-Ascend`（NPU）                                     |
+| :------------- | :---------------------------------------------------------- | :------------------------------------------------------- |
+| 配置与拓扑门禁 | 默认开 `cpu_offload`；拒绝 DBO（双批次重叠）                | 补丁放行 PCP 共享；限 TP 1/2/4/8 且 DCP 等于 1           |
+| 哈希与越界防护 | `_hash_ids_kernel` 单 Kernel 二分与哈希                     | 拆独立定位 Kernel 避 `bishengir`；`safe_pos` 截断负下标  |
+| CPU 卸载与池化 | `cuMem FABRIC` / `THP` / `symm_mem` / `EngramPool` 按行切片 | `HostUva`（64 KB 对齐 + `ptrs`）/ VMM / MemFabric / Hixl |
+| 异步与图边界   | `@eager_break_during_capture`；SM100 按 4096 token 内联     | 图内捕获 / `ExternalEvent` 分桶缓存 / 分段图退回同步     |
+| 门控与残差衔接 | L1/L14 打断 `mhc_shifted_post_pre`；SM90 侧流提前算 `wkv`   | A3 QuaRot 逆旋转 + 1024 分块；A5 MXFP8 原位融合          |
+
+### 互斥条件、重放限制与闭源边界
+
+> [!NOTE] 运行互斥、重放约束与黑盒边界
+>
+> 1. **特性互斥与有界重放禁用**：DeepSeek-V4.1 含 Engram 层时强制拒绝开启 `use_ubatching` 的 DBO（双批次重叠）调度[^vllm-cfg]；若末尾 KV 源层之后挂有 Engram 层，`vLLM` 与 `vLLM-Ascend` 都会关闭 `decoder_replay_layers` 尾窗裁剪，避免重放状态丢失查表上下文[^compat-edges]。
+> 2. **PD 重算槽位固定**：`vLLM-Ascend` 的 PD 分离重算调度跳过 DP 元数据同步时，`parallel.py` 强制按全局最大槽位对齐通信形状，防止各卡切分不一致引发挂起[^compat-edges]。
+> 3. **闭源组件核验边界**：`csrc/engram_vmm/native.cpp` 的本地 VMM 绑定代码已在仓库开源并经实读核验，而 `libascendcl.so`、CANN 驱动层 `remap_pfn_range`、`memfabric_hybrid` 底层、`libengram_hixl.so` 与 GPU DeepEP 的 RDMA 内部实现属闭源或底层 C++ 组件，本文核验止步于调用接口与入参契约。
+
+### 上游单测与验证关注点
+
+在配备对应加速卡的仓库根目录下，可运行下列上游单测核对哈希精度、主机共享页生命周期与 `ExternalEvent` 分桶缓存契约（受本地无卡环境限制，以下命令均**未实测**）：
 
 ```bash
 # vLLM GPU 端 Engram Kernel 与 DP 分片单测（未实测）
 pytest tests/kernels/test_engram.py tests/distributed/test_engram_dp_shard.py
 
-# vLLM-Ascend 端配置补丁、多流 ExternalEvent 与 V2 ModelState 单测（未实测）
+# vLLM-Ascend 端配置补丁、多流 ExternalEvent 与 VMM 生命周期单测（未实测）
 pytest tests/ut/patch/platform/test_patch_engram_config.py \
        tests/ut/models/test_engram_multistream.py \
-       tests/ut/models/test_engram_v2_model_state.py
+       tests/ut/models/test_engram_local_vmm_lifecycle.py
 ```
 
-在预期断言中，`test_engram.py` 校对哈希与门控在 FP8 和 BF16 下的数值等价性。`test_engram_multistream.py` 则断言 `ExternalEvent` 仅在 `FULL` 图模式下触发等待和重置，在 `NONE` 或异常路径中退回普通事件或清理逻辑。
+其中，`test_engram.py` 核对哈希槽号与 FP8/BF16 门控输出等价性。多流测试 `test_engram_multistream.py` 断言仅在 `FULL` 图下触发等待和重置，在 `NONE` 或异常路径自动退回普通事件或清理逻辑[^ascend-graph]。
 
-### 常见修改入口对照
+### 源码目录与修改对照
 
-| 修改需求                   | `vllm` 入口                                                        | `vllm-ascend` 入口                                                            | 关注符号与关联测试                                                              |
-| :------------------------- | :----------------------------------------------------------------- | :---------------------------------------------------------------------------- | :------------------------------------------------------------------------------ |
-| 调整压缩词表与哈希逻辑     | `models/deepseek_v41/common/engram.py`                             | `models/deepseek_v41/engram/hash_state.py`、`ops/triton/engram_hash.py`       | `NgramHashState` / `test_engram.py`                                             |
-| 修改主机卸载与内存池       | `common/engram.py`、`nvidia/ops/engram_fabric_table.py`            | `engram/embedding.py`、`npu.py`、`local_shared_vmm.py`                        | `DPSharedEngramStorage`、`HostUvaBuffer` / `test_engram_local_vmm_lifecycle.py` |
-| 调整异步 Prefetch 与图同步 | `common/engram.py`、`nvidia/specialized_decode/engram/prefetch.py` | `models/deepseek_v41/model.py`、`engram/model_state.py`                       | `EngramPrefetch`、`ExternalEvent` / `test_engram_multistream.py`                |
-| 新增芯片代际分支或量化格式 | `common/engram.py`                                                 | `device/hardware_profile.py`、`engram/layer.py`、`ops/triton/engram_gate*.py` | `HardwareCapability` / `test_engram_unified_dispatch.py`                        |
+下列核心目录树与改码影响面表供定位具体源码文件时速查：
 
-### 源码定位思考题
+```text
+vllm/
+├── config/engram.py                              # EngramConfig 默认策略与拓扑校验
+├── distributed/engram_pool/                      # 跨节点 EngramPool 与 NVLink/RDMA 池
+└── models/deepseek_v41/
+    ├── common/engram.py                          # NgramHashState、大页卸载与查表/门控 Kernel
+    └── nvidia/
+        ├── model.py / model_state.py             # L1/L14 拆开 mHC 融合与 lookback_token_ids
+        ├── ops/engram_fabric_table.py            # cuMem FABRIC 2 MB 主机大页共享
+        ├── ops/engram_pool.py                    # PoolEngramBatch 与 MXFP8 解包
+        └── specialized_decode/engram/prefetch.py # SM90 WKV 侧流提前计算
 
-1. 为什么昇腾要把请求定位从主哈希算子拆出？（查看 `vllm-ascend engram_hash.py:17-24` 与 `vllm common/engram.py:300-315`）
-2. 为何 `EngramBatch` 申请 `exchanged_rows` 需紧跟 `empty_like`？（查看 `vllm common/engram.py:1573-1583`）
-3. 为什么 A3 门控要做分块归约并在 `HostUvaBuffer` 中强制 64 KB 对齐？（查看 `vllm-ascend engram_gate_a3.py:8-16` 与 `engram/npu.py:169-172`）
+vllm_ascend/
+├── csrc/engram_vmm/native.cpp                    # A3 Host VMM 物理页分配与 FABRIC 导入导出
+├── patch/platform/patch_engram_config.py         # 放行 PCP 副本主机共享表校验
+├── ascend_config.py / device/hardware_profile.py # multistream_engram_overlap 与 ENGRAM_* 能力位
+├── ops/triton/engram_{hash,lookback,lookup,gate,gate_a3}.py
+└── models/deepseek_v41/
+    ├── model.py                                  # 图内捕获与 ExternalEvent 分桶管理
+    └── engram/
+        ├── hash_state.py / model_state.py        # AscendEngramSlotCache 与 EngramModelState
+        ├── layer.py / embedding.py / npu.py      # AscendEngram、HostUvaBuffer 与 ldexp 量化
+        ├── local_shared_vmm.py                   # A3 LocalSharedVmmBuffer 同节点页导入
+        └── shared_{host,pool,rdma}.py            # MemFabric 租约池与 Hixl 远程读取
+```
 
-弄清 L1/L14 静态查表如何靠跨块回溯与多流 Prefetch 藏进主干计算之后，下一步就该看解码器末端的投机验证如何接管长输出吞吐。我们将在[10 投机解码落地：MTP 与 DSpark](../10-mtp-and-dspark-spec-decode/)中继续追踪 Draft 前向与校验树执行链路。
+| 修改目标                   | `vllm` 核心文件                                                    | `vllm-ascend` 核心文件                                             | 重点联动校验或关注符号                     |
+| :------------------------- | :----------------------------------------------------------------- | :----------------------------------------------------------------- | :----------------------------------------- |
+| 调整哈希阶数或占位掩码     | `common/engram.py`                                                 | `engram/hash_state.py`、`ops/triton/engram_hash.py`                | `NgramHashState`、确保 `DEAD_ID` 同步屏蔽  |
+| 修改主机卸载或共享内存池   | `common/engram.py`、`nvidia/ops/engram_fabric_table.py`            | `engram/embedding.py`、`npu.py`、`local_shared_vmm.py`             | `HostUvaBuffer` 64 KB 对齐与休眠唤醒恢复   |
+| 变更异步流或静态图事件契约 | `common/engram.py`、`nvidia/specialized_decode/engram/prefetch.py` | `models/deepseek_v41/model.py`、`engram/model_state.py`            | `ExternalEvent` 分桶对齐与异常路径 `reset` |
+| 新增芯片代际分支或量化格式 | `common/engram.py`                                                 | `device/hardware_profile.py`、`engram/layer.py`、`engram_gate*.py` | `HardwareCapability` 与 UB `BLOCK` 上限    |
 
-[^vllm-cfg-verify]: `vllm@99b0b0b0`：`vllm/config/vllm.py:1532-1582`（Apache-2.0），`_resolve_and_verify_engram_config` 自动构造 `EngramConfig` 并拒绝 `use_ubatching=True` 的 DBO 组合。
+弄清 L1 与 L14 的静态查表如何靠跨块回溯、CPU 大页卸载与多流 Prefetch 藏进主干计算之后，下一步该看解码器末端的投机解码如何降低逐 token 读取大权重带宽的瓶颈。我们将在[10 投机解码落地：MTP 与 DSpark](../10-mtp-and-dspark-spec-decode/)中继续追踪 Draft 前向与校验执行链路。
 
-[^ascend-plat-val]: `vllm-ascend@b776261`：`vllm_ascend/platform.py:679, 2127-2175`（Apache-2.0），`_validate_engram_config` 为非 CUDA 的 DeepSeek-V4.1 补齐默认配置并校验 TP/DCP 拓扑。
+[^vllm-cfg]: `vllm/config/vllm.py:1532-1582` 与 `vllm/config/engram.py:42-256`（Apache-2.0），`_resolve_and_verify_engram_config` 构造默认配置并拒绝 `use_ubatching=True` 的 DBO（双批次重叠）组合；`vllm/models/deepseek_v41/nvidia/model.py:1054-1060, 1546-1577` 配置 SM80/SM90 列聚合。
 
-[^vllm-engram-cfg]: `vllm@99b0b0b0`：`vllm/config/engram.py:42-256`（Apache-2.0），定义 `EngramConfig` 字段默认值、`resolve_dp_shared_memory` 与 `verify_parallel_config`。
+[^ascend-cfg]: `vllm_ascend/patch/platform/patch_engram_config.py:22-39`、`vllm_ascend/platform.py:2127-2175` 与 `vllm_ascend/ascend_config.py:688-697`（Apache-2.0），放行 PCP 共享表、校验 TP/DCP 拓扑并定义 `shared_engram` 与 `multistream_engram_overlap`。
 
-[^ascend-patch-cfg]: `vllm-ascend@b776261`：`vllm_ascend/patch/platform/patch_engram_config.py:22-39` 与 `vllm_ascend/patch/platform/__init__.py:52`（Apache-2.0），覆写 `verify_parallel_config` 以支持 `prefill_context_parallel_size > 1`。
+[^ascend-model]: `vllm_ascend/models/__init__.py:58-61`、`vllm_ascend/models/deepseek_v41/model.py:2126-2130` 与 `vllm/models/deepseek_v41/nvidia/model.py:1983-1998`（Apache-2.0），OOT 注册覆盖与 `get_model_state_cls` 挂载。
 
-[^ascend-cfg]: `vllm-ascend@b776261`：`vllm_ascend/ascend_config.py:688-697`（Apache-2.0），定义 `shared_engram` 与默认仅对 `FP8_OPTIMIZED` 开启的 `multistream_engram_overlap`。
+[^vllm-emb]: `vllm/models/deepseek_v41/common/engram.py:770-930, 994-1236`、`vllm/models/deepseek_v41/nvidia/ops/engram_fabric_table.py:31-248` 与 `vllm/distributed/engram_pool/__init__.py:108-327`（Apache-2.0），THP 合并、`cuMem FABRIC` 共享与 `EngramPool` 按行切分池化。
 
-[^ascend-reg]: `vllm-ascend@b776261`：`vllm_ascend/models/__init__.py:89-91`（Apache-2.0），将 `DeepseekV41ForCausalLM` 注册为 `AscendDeepseekV41ForCausalLM`。
+[^ascend-emb]: `vllm_ascend/models/deepseek_v41/engram/embedding.py:104-324`、`npu.py:29, 56-61, 156-384`、`local_shared_vmm.py:31-346`、`csrc/engram_vmm/native.cpp:202-359`、`shared_pool.py:83-299`、`common.py:22-60`、`shared_rdma.py:166-380` 与 `vllm_ascend/device/device_op.py:1212-1216`（Apache-2.0），五类存储路径、`HostUvaBuffer` 64 KB 对齐与 buffer 持久化、`ldexp` 量化及 A5 注册标志。
 
-[^vllm-state-cls]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/nvidia/model.py:1983-1998` 与 `vllm/v1/worker/gpu/model_states/__init__.py:32-33`（Apache-2.0），模型自定义运行态入口。
+[^vllm-hash]: `vllm/models/deepseek_v41/nvidia/model.py:1241-1293`、`nvidia/model_state.py:41-70, 244-250, 351-367` 与 `common/engram.py:260-370, 443-496`（Apache-2.0），进入第 0 层与 SP 切分前执行 `_gather_lookback_kernel` 与 `_hash_ids_kernel`。
 
-[^ascend-model-cls]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/model.py:2126-2130`（Apache-2.0），`get_model_state_cls` 返回 `EngramModelState`。
+[^ascend-hash]: `vllm_ascend/models/deepseek_v41/model.py:1469-1481`、`engram/model_state.py:102-115, 257-287`、`engram/hash_state.py:35-186`、`ops/triton/engram_lookback.py:9-42` 与 `ops/triton/engram_hash.py:8-154`（Apache-2.0），Dummy Batch 校验、`safe_pos` 截断负下标及拆分独立二分 Kernel 避 `bishengir` 异常。
 
-[^vllm-lookback]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/nvidia/model_state.py:41-70, 244-250, 351-367`（Apache-2.0），`_gather_lookback_kernel` 与 `DeepseekV41ModelState._fill_lookback`。
+[^vllm-prefetch]: `vllm/models/deepseek_v41/common/engram.py:77-90, 549-688, 1274-1336, 1799-1827` 与 `nvidia/specialized_decode/engram/prefetch.py:32-150`（Apache-2.0），SM100 排序/内联阈值、`num_sms // 2` 限制 SM 占用、`@eager_break_during_capture` 与 SM90 WKV 侧流。
 
-[^ascend-lookback]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/engram/model_state.py:102-115, 257-287`（Apache-2.0），`EngramModelState.prepare_engram_inputs` 填充设备端历史窗口。
+[^vllm-batch]: `vllm/models/deepseek_v41/common/engram.py:71, 1563-1681`（Apache-2.0），`EngramBatch` 按 `ENGRAM_A2A_MIN_SLOT = 128` 切换交换路线并强制 `torch.empty_like` 同分配器申请防 NCCL 死锁。
 
-[^vllm-hash-kernel]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/common/engram.py:260-370, 443-496`（Apache-2.0），`_hash_ids_kernel` 与 `NgramHashState.forward` 执行单阶段请求定位与滚动异或哈希。
+[^ascend-graph]: `vllm_ascend/ops/triton/engram_lookup.py:9-45`、`models/deepseek_v41/model.py:1616-1910` 与 `engram/embedding.py:565-573`（Apache-2.0），E8M0 `& 0xFF` 解包、图内捕获、外置 `ExternalEvent` 分桶缓存、`wait_lookup` 与 `retire_engram_lookups`。
 
-[^vllm-model-fwd]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/nvidia/model.py:1241-1293`（Apache-2.0），在进入解码层和 SP 切分前发起全量哈希与异步准备。
+[^vllm-gate]: `vllm/models/deepseek_v41/nvidia/model.py:660-715` 与 `common/engram.py:1358-1446, 1902-1949`（Apache-2.0），L1/L14 显式拆开 `mhc_post_tilelang` 与 `mhc_pre`，并执行 `Signed-Sqrt` 门控与四流写回。
 
-[^vllm-emb]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/common/engram.py:994-1214`（Apache-2.0），`ParallelEngramEmbedding._allocate_weights` 分流四种存储模式。
+[^ascend-gate]: `vllm_ascend/device/hardware_profile.py:101-107, 405-416, 420-534`、`engram/layer.py:20-64` 与 `ops/triton/engram_gate_a3.py:8-108`（Apache-2.0），A3 32 块逆旋转与 1024 分块归约及 A5 原位融合门控。
 
-[^vllm-fabric]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/nvidia/ops/engram_fabric_table.py:31-248`（Apache-2.0），`share_host_table` 通过 `CU_MEM_HANDLE_TYPE_FABRIC` 分配并共享 2 MB NUMA 主机大页。
-
-[^vllm-dp-shared]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/common/engram.py:770-930`（Apache-2.0），`DPSharedEngramStorage` 优先使用 `cuMem` 并在不支持时回退 `/dev/shm` 与 `mbind(MPOL_LOCAL)`。
-
-[^vllm-emb-thp]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/common/engram.py:1188-1236` 与 `nvidia/model.py:2044-2056`（Apache-2.0），透明大页分配与权重加载后的 `MADV_COLLAPSE`。
-
-[^vllm-pool-init]: `vllm@99b0b0b0`：`vllm/distributed/engram_pool/__init__.py:108-327`（Apache-2.0），`EngramPool` 与 `EngramPrefetch` 管理 NVLink 与 RDMA 池化搬运。
-
-[^vllm-pool-ops]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/nvidia/ops/engram_pool.py:119-296`（Apache-2.0），`PoolEngram` 与 `PoolEngramBatch` 对接跨引擎池化与 MXFP8 解包。
-
-[^vllm-emb-symm]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/common/engram.py:1045-1066, 1151-1173`（Apache-2.0），全互联多卡通过 `torch.distributed._symmetric_memory` 直接建立对等指针表。
-
-[^vllm-thresholds]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/common/engram.py:77-90`（Apache-2.0），`_engram_lookup_thresholds` 设定 SM100 排序阈值 36864 行与内联阈值 4096 token。
-
-[^vllm-lookup]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/common/engram.py:549-688, 1274-1336`（Apache-2.0），`_engram_lookup_kernel` 包含 `SORTED`、`PACKED_FP4` 与 `< SM89` 的 `SOFTWARE_FP8` 分支。
-
-[^vllm-model-col]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/nvidia/model.py:1054-1060, 1546-1577`（Apache-2.0），Ampere 与 Hopper 下开启 `columns.py` 的 Lamport 列聚合。
-
-[^vllm-sd-prefetch]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/nvidia/specialized_decode/engram/prefetch.py:32-150`（Apache-2.0），`EngramPrefetch` 在 `FlashInferCutedslMxfp8LinearKernel` 下于侧流提前算完 WKV。
-
-[^vllm-lookup-grid]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/common/engram.py:1290-1292`（Apache-2.0），后台查表把持久网格限制为 `self._num_sms // 2`。
-
-[^vllm-batch]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/common/engram.py:71, 1563-1681`（Apache-2.0），`EngramBatch` 按 `ENGRAM_A2A_MIN_SLOT = 128` 切换对等交换与 `all_to_all_single`。
-
-[^vllm-model-layer]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/nvidia/model.py:660-715`（Apache-2.0），L1 与 L14 的 `self.engram` 注入点避开 `mhc_shifted_post_pre` 融合。
-
-[^vllm-post-wkv]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/common/engram.py:1358-1446, 1902-1949`（Apache-2.0），`_fused_engram_post_wkv_kernel` 执行 `Signed-Sqrt` 门控与残差写回。
-
-[^ascend-hash-state]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/engram/hash_state.py:35-186`（Apache-2.0），`AscendEngramSlotCache` 与 `AscendNgramHashState`。
-
-[^ascend-hash-kernel]: `vllm-ascend@b776261`：`vllm_ascend/ops/triton/engram_hash.py:8-154`（Apache-2.0），拆分 `_engram_req_index_kernel` 与 `_hash_ids_kernel` 规避 `bishengir` 编译器异常。
-
-[^ascend-emb]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/engram/embedding.py:104-324`（Apache-2.0），`AscendParallelEngramEmbedding` 分发本地设备、UVA、VMM、MemFabric 池与远程 Hixl 后端。
-
-[^ascend-npu-uva]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/engram/npu.py:29, 156-211`（Apache-2.0），`HostUvaBuffer` 进行 64 KB 对齐并按 `CHUNK_ROWS = 1 << 22` 分块保存设备指针。
-
-[^ascend-npu-shm]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/engram/npu.py:32-37, 296-384`（Apache-2.0），`SharedUvaBuffer` 使用共享内存与 `MADV_HUGEPAGE`。
-
-[^ascend-vmm]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/engram/local_shared_vmm.py:31-346`（Apache-2.0），`LocalSharedVmmBuffer` 通过 `libengram_host_vmm.so` 共享主机物理页并实现协同回滚。
-
-[^ascend-pool]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/engram/shared_host.py:24-220` 与 `shared_pool.py:83-299`（Apache-2.0），`SharedPoolClient` 对接 MemFabric BM 租约管理。
-
-[^ascend-aicpu]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/engram/common.py:22-60`（Apache-2.0），`warmup_shared_engram_aicpu` 提前绑定 AICPU 调度器防止 `halMemBindSibling` 错误。
-
-[^ascend-rdma]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/engram/shared_rdma.py:166-380`（Apache-2.0），`HixlEngine` 与 `RemoteReader` 通过 `libengram_hixl.so` 拉取远端切片。
-
-[^ascend-hw-prof]: `vllm-ascend@b776261`：`vllm_ascend/device/hardware_profile.py:101-107, 405-416, 420-534`（Apache-2.0），定义 A3 与 A5 的 `ENGRAM_*` 能力标志。
-
-[^ascend-gate-a3]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/engram/layer.py:49-64` 与 `ops/triton/engram_gate_a3.py:8-108`（Apache-2.0），A3 先逆旋转再分块归约门控。
-
-[^ascend-lookup]: `vllm-ascend@b776261`：`vllm_ascend/ops/triton/engram_lookup.py:9-164`（Apache-2.0），`_decode_e8m0` 用 `0xFF` 掩码防止符号扩展。
-
-[^ascend-devop]: `vllm-ascend@b776261`：`vllm_ascend/device/device_op.py:202-207, 1213-1216`（Apache-2.0），A5 覆盖 `host_register_flags` 为 `ACL_HOST_REG_MAPPED`。
-
-[^ascend-model-graph]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/model.py:1604-1866`（Apache-2.0），区分图内捕获、外置 `ExternalEvent` 与同步回退路径。
-
-[^ascend-capture]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/model.py:1616-1680`（Apache-2.0），`can_capture_engram_producer` 与 `captured_engram_inputs`。
-
-[^ascend-ext-event]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/model.py:1717-1799, 1861-1865`（Apache-2.0），按桶大小或批描述符绑定 `torch.npu.ExternalEvent`。
-
-[^ascend-wait-lookup]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/engram/embedding.py:565-572` 与 `model.py:1682-1693`（Apache-2.0），`wait_lookup` 等待并重置外部事件，`retire_engram_lookups` 清理异常残留。
-
-[^ascend-model-fwd]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/model.py:1899-1986`（Apache-2.0），非 `FULL` 模式下清空 `engram_pending` 并保护编译区域。
-
-[^vllm-nccl-guard]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/common/engram.py:1581-1583`（Apache-2.0），`exchanged_rows` 与 `packed_rows` 同源分配防 NCCL 死锁。
-
-[^ascend-dummy-guard]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/model.py:1469-1481`（Apache-2.0），校验 `query_start_loc.numel() > 1` 拦截空闲 DP 越界访问。
-
-[^ascend-lookback-guard]: `vllm-ascend@b776261`：`vllm_ascend/ops/triton/engram_lookback.py:33-41`（Apache-2.0），`safe_pos = tl.maximum(pos, 0)` 防止带掩码指令形成非法 GM 地址。
-
-[^ascend-ldexp]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/engram/npu.py:56-61`（Apache-2.0），使用 `torch.ldexp` 构造二次幂缩放因子以消除 1 ULP 误差。
-
-[^ascend-sleep-guard]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/engram/npu.py:196-202` 与 `embedding.py:69-97`（Apache-2.0），注册地址表 buffer 并绑定原主机存储以应对休眠唤醒与逐层重载。
-
-[^vllm-replay-guard]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/nvidia/model.py:1598` 与 `vllm-ascend@b776261`：`decoder_replay_layers.py:170, 179`（Apache-2.0），存在位于末端 `kv_source` 之后的 Engram 层时关闭尾窗裁剪重放。
-
-[^ascend-recompute-slot]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/engram/parallel.py:32-58`（Apache-2.0），PD 分离重算调度下保留固定槽位以对齐各卡通信形状。
+[^compat-edges]: `vllm/models/deepseek_v41/nvidia/model.py:1598`、`vllm_ascend/models/deepseek_v41/decoder_replay_layers.py:170, 179` 与 `engram/parallel.py:32-58`（Apache-2.0），特定 Engram 层位置关闭有界重放与 PD 重算固定槽位对齐。

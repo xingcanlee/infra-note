@@ -107,7 +107,7 @@ export function buildMoeRoutingAlignSteps(): Step<MoeRoutingAlignState>[] {
         blockStat: '$[-0.24, +0.22]$',
       },
       caption:
-        '无辅损路由仅在 Top-2 选路阶段叠加偏置 $s_{i,t}+b_i$（对 $E_0$ 降权、抬升 $E_3$），但门控权重 $g_{i,t}$ 仍只用原始分数 $s_{i,t}$ 归一化。',
+        '无辅助损失路由仅在 Top-2 选路阶段叠加偏置 $s_{i,t}+b_i$（对 $E_0$ 降权、抬升 $E_3$），但门控权重 $g_{i,t}$ 仍只用原始分数 $s_{i,t}$ 归一化。',
     },
     {
       label: '符号反馈均衡',
@@ -142,7 +142,7 @@ export function buildMoeRoutingAlignSteps(): Step<MoeRoutingAlignState>[] {
         stepIndex: 3,
         phaseLabel: 'Step 4 · 按专家编号重排并对齐分块',
         formulaTex:
-          '$M_{\\text{pad}} = 6 \\times 4 = 24\\text{ 槽} \\quad (8\\text{ 有效} + 16\\text{ PAD},-1\\text{ 哨兵})$',
+          '$M_{\\text{pad}} = 6 \\times 4 = 24\\text{ 槽} \\quad (8\\text{ 有效} + 16\\text{ PAD, numel 哨兵})$',
         scoresRaw: BASE_SCORES,
         bias: [-0.14, -0.07, 0.11, 0.18, 0.12, 0.17],
         selectedExperts: [0, 3],
@@ -161,13 +161,13 @@ export function buildMoeRoutingAlignSteps(): Step<MoeRoutingAlignState>[] {
         blockStat: '块大小 4',
       },
       caption:
-        '按专家编号聚拢 8 条有效路由，并用 $-1$（PAD）补齐到分块大小 4；4 个 token 与 6 个专家共形成 6 块 24 槽，每块仅包含单一专家。',
+        '按专家编号聚拢 8 条有效路由，并用越界哨兵 numel（PAD）补齐到分块大小 4；4 个 token 与 6 个专家共形成 6 块 24 槽。',
     },
   ];
 }
 
 export default function MoeRoutingAlignExplainer({
-  title = '图 3：DeepSeekMoE 无辅损偏置路由与块对齐机制',
+  title = '图 3：DeepSeekMoE 无辅助损失偏置路由与块对齐机制',
 }: {
   title?: string;
 }) {
@@ -209,7 +209,7 @@ export default function MoeRoutingAlignExplainer({
           <>
             <div className="wisp-grid-2">
               <StageBlock
-                title="无辅损偏置打分与专家负载"
+                title="无辅助损失偏置打分与专家负载"
                 badge={s.stepIndex === 0 ? '分组热点拥堵' : '偏置选路 $s+b$'}
                 tone={isRouter ? (s.stepIndex === 0 ? 'highlight' : 'active') : 'neutral'}
               >
@@ -409,9 +409,7 @@ export default function MoeRoutingAlignExplainer({
                             style={{ padding: '0.25rem 0.15rem' }}
                           >
                             <div className="wisp-slot__label">PAD</div>
-                            <div className="wisp-slot__sub">
-                              <RichText text={'$-1$'} />
-                            </div>
+                            <div className="wisp-slot__sub">numel</div>
                           </div>
                         ))}
                       </div>

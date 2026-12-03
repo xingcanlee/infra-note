@@ -125,13 +125,13 @@ export default function EngramLookupExplainer({ title }: EngramLookupExplainerPr
     {
       id: 'gate-a',
       title: '语境 A',
-      subtitle: '中国的首',
+      subtitle: `中国的首 · α = ${res.demoGateA.toFixed(2)}`,
       blocks: [
         {
           id: 'bar-a',
           start: 0,
           dur: res.demoGateA,
-          label: `α = ${res.demoGateA.toFixed(2)}`,
+          label: res.demoGateA >= 0.15 ? `α = ${res.demoGateA.toFixed(2)}` : '',
           tone: res.demoGateA >= 0.5 ? 'done' : 'active',
           active: scenarioId === 'contextA',
           dimmed: scenarioId !== 'contextA',
@@ -141,13 +141,13 @@ export default function EngramLookupExplainer({ title }: EngramLookupExplainerPr
     {
       id: 'gate-b',
       title: '语境 B',
-      subtitle: '新任的首',
+      subtitle: `新任的首 · α = ${res.demoGateB.toFixed(2)}`,
       blocks: [
         {
           id: 'bar-b',
           start: 0,
           dur: res.demoGateB,
-          label: `α = ${res.demoGateB.toFixed(2)}`,
+          label: res.demoGateB >= 0.15 ? `α = ${res.demoGateB.toFixed(2)}` : '',
           tone: 'highlight',
           kind: res.demoGateB < 0.1 && pos === 4 ? 'bubble' : 'op',
           active: scenarioId === 'contextB',

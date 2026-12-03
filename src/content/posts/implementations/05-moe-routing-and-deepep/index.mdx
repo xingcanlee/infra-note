@@ -1,421 +1,289 @@
 ---
 title: '05 DeepSeekMoE 路由与 DeepEP 通信'
-description: '稀疏 MoE 的跨卡通信与静态图形状对齐决定集群吞吐上限。本文对照 vLLM GPU 与 vLLM-Ascend，拆解分组选路、模块化执行器、DeepEP 与昇腾基础通信流。'
+description: '稀疏 MoE 的跨卡通信与静态图形状对齐决定集群吞吐。本文对照 vLLM GPU 与 vLLM-Ascend 源码，拆解分组选路、DeepEP v2 缩放打包、昇腾通信策略分流与双流重叠。'
 series: { id: implementations, order: 6 }
-pubDate: 2026-10-10
+pubDate: 2026-09-20
 draft: false
-tags: [vLLM, vLLM-Ascend, DeepSeek, MoE, DeepEP, MC2, NVIDIA, Ascend]
-category: AI Infra
+tags: [vLLM, vLLM-Ascend, DeepSeek, MoE, DeepEP, MC2]
 toc: true
 ---
 
-> 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261` ｜ `DeepEP@f6aa38f` ｜ 前置阅读：[06 DeepSeekMoE 路由与负载均衡](../../deepseek/06-moe/) 与 [09 MoE 跨卡通信：DeepEP、MC2 与 DBO](../../foundations/09-moe-comm-and-overlap/)（本文承接原理推导，聚焦双端源码入口、张量流转与硬件代际分流；单算子融合与动态均衡分别见[06 昇腾 MegaMoE 单算子通算融合](../06-ascend-megamoe/)与[07 动态 EPLB 热点监控与权重迁移](../07-dynamic-eplb/)）
+> 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261` ｜ 前置阅读：[06 DeepSeekMoE 路由与负载均衡](../../deepseek/06-moe/) 与 [09 MoE 跨卡通信：DeepEP、MC2 与 DBO](../../foundations/09-moe-comm-and-overlap/)（本文聚焦双端基础通信架构与硬件分流；单算子通算融合与动态权重迁移分别见[06 昇腾 MegaMoE 单算子通算融合](../06-ascend-megamoe/)与[07 动态 EPLB 热点监控与权重迁移](../07-dynamic-eplb/)）
 
-稀疏 MoE（Mixture-of-Experts，混合专家架构）大幅降低了单 token 的有效乘加量，却把性能瓶颈转移到专家选路、跨卡通信与不规则分组矩阵乘上。每次前向都要解决变长分发形状破坏静态计算图、通信与计算串行等待、以及量化缩放因子跨节点搬运三个工程矛盾。
+稀疏 **MoE**（Mixture-of-Experts，混合专家架构）大幅压低了单 token 的有效计算量，却把工程瓶颈转移到路由选路、跨卡分发与不规则矩阵乘。每次前向都必须解决静态图形状对齐、缩放因子搬运和通算重叠三个难题[^vllm-modular][^vllm-deepep2]。
 
-上游 `vllm` 通过模块化执行器与 `DeepEP` 统一通信缓冲拆解这条链路[^vllm-modular][^vllm-deepep2]。昇腾 `vllm-ascend` 则通过 OOT（Out-of-Tree，树外扩展）插件接管执行器，并按硬件画像在 `AllGather`、`AllToAll` 与 `MC2` 之间动态切换[^ascend-utils][^ascend-ctx]。
+上层模型构建阶段，`DeepseekV2MoE` 会先实例化门控层与可选共享专家，再经 `FusedMoEFactory` 统一装配路由器和执行器（图 1）[^vllm-v2]。双端围绕同一工厂完成分流后，在运行期走出两条迥异的通信演进路线[^ascend-utils][^ascend-ctx]。
 
-## 挂入引擎：配置开关与插件入口
+## 双端挂载入口与配置开关
 
-模型层在装配期就决定了双端的分流起点。以标准模型入口 `DeepseekV2MoE` 为例，它先构建门控线性层 `GateLinear` 与可选共享专家，再统一调用 `FusedMoEFactory`[^vllm-v2]。
+在 GPU 主干中，`FusedMoEFactory` 先从路由器构建函数实例化分组路由，并用可插拔层 `RoutedExperts` 承接权重。外层 `MoERunner` 则向编译图注册自定义算子[^vllm-v2]。
 
-在 GPU 主干中，`FusedMoEFactory` 依次装配三类对象[^vllm-layer]。路由器由 `create_fused_moe_router` 构建，权重容器由可插拔层 `RoutedExperts` 担任[^vllm-layer]。外层调度则交给 `MoERunner`，它向编译图注册自定义算子[^vllm-runner]。
+昇腾侧在初始化阶段通过 **OOT**（Out-of-Tree，外挂硬件插件）注册表将 runner 和权重层替换为 `AscendMoERunner` 与 `AscendRoutedExperts`，并用补丁 `patch_fused_moe.py` 接管路由器装配[^ascend-utils]。
 
-昇腾侧从两个入口切入主链路。扩展注册表在初始化阶段通过 `CustomOp.register_oot` 把 `MoERunner` 替换为 `AscendMoERunner`。同时，它把 `RoutedExperts` 替换为 `AscendRoutedExperts`[^ascend-utils]。
-
-此外，启动补丁文件 `patch_fused_moe.py` 会拦截 `FusedMoEFactory`。它会把路由器构造转交 `create_ascend_fused_moe_router`[^ascend-patch]。
-
-```mermaid caption="图 1：DeepSeekMoE 在 vLLM GPU 与 vLLM-Ascend NPU 的挂载与分发入口"
-flowchart TB
-    M["DeepseekV2MoE"] --> F["FusedMoEFactory"]
-    F -->|"GPU 主干"| R1["GroupedTopKRouter / dsv4_topk"]
-    F -->|"GPU 主干"| K1["MoERunner + FusedMoEKernelModularImpl"]
-    K1 --> D1["DeepEP HT / LL / v2"]
-    F -->|"Ascend 补丁"| R2["AscendFusedTopKRouter"]
-    F -->|"Ascend OOT 替换"| K2["AscendMoERunner + AscendRoutedExperts"]
-    K2 --> D2["AllGather / AlltoAll / MC2"]
+```mermaid caption="图 1：DeepSeekMoE 双端核心挂载类结构对照"
+classDiagram
+    direction TB
+    class FusedMoEFactory
+    class MoERunner {
+        +GroupedTopKRouter router
+    }
+    class FusedMoEKernelModularImpl {
+        +DeepEPV2PrepareFinalize ep
+    }
+    class AscendMoERunner {
+        +AscendRoutedExperts experts
+    }
+    class MoECommMethod {
+        +TokenDispatcherWithMC2 mc2
+    }
+    FusedMoEFactory --> MoERunner
+    MoERunner *-- FusedMoEKernelModularImpl
+    MoERunner <|-- AscendMoERunner
+    AscendMoERunner *-- MoECommMethod
 ```
 
-两端的运行期行为受多组配置开关约束。在 GPU 侧，并行配置字段 `all2all_backend` 默认为 `"auto"`，会按硬件条件解析为单边 NVLink 或 AllGather 策略[^vllm-parallel]。用户也可以手动指定 `deepep_high_throughput`、`deepep_low_latency` 或 `deepep_v2`[^vllm-a2a]。
+运行期控制策略依赖少量核心开关，其中 `VLLM_MOE_SKIP_PADDING` 是极少数同时生效于 GPU 主干与昇腾 `vllm-ascend` 的跨栈环境变量[^vllm-router][^ascend-pf]：
 
-| 配置项或环境变量                  | 默认取值 | 归属仓库      | 控制语义                                      |
+| 配置项或环境变量                  | 默认取值 | 归属仓库      | 核心控制语义                                  |
 | :-------------------------------- | :------- | :------------ | :-------------------------------------------- |
-| `all2all_backend`                 | `"auto"` | `vllm`        | 选择 DeepEP 或其他 EP 通信后端                |
-| `VLLM_USE_FUSED_MOE_GROUPED_TOPK` | `True`   | `vllm`        | 启用 CUDA 融合分组选路 Kernel                 |
-| `VLLM_MOE_SKIP_PADDING`           | 环境开关 | 双端共用      | 将图填充行置为 `-1` 跳过计算                  |
-| `enable_prefill_mc2`              | `False`  | `vllm-ascend` | 允许 Prefill（预填充）阶段启用 MC2            |
-| `enable_fused_mc2`                | $0$      | `vllm-ascend` | 开启 `dispatch_ffn_combine` 或 MegaMoE        |
+| `all2all_backend`                 | `"auto"` | `vllm`        | 解析单边 NVLink、AllGather 或 DeepEP v2 后端  |
+| `VLLM_USE_FUSED_MOE_GROUPED_TOPK` | `True`   | `vllm`        | 启用融合分组选路 Triton / CUDA 算子           |
+| `VLLM_MOE_SKIP_PADDING`           | 环境开关 | 双端共用      | 将静态图补齐行标志位清为 `-1` 并跳过空乘      |
+| `enable_prefill_mc2`              | `False`  | `vllm-ascend` | 允许首轮输入计算阶段切入 MC2 融合通信         |
+| `enable_fused_mc2`                | 0        | `vllm-ascend` | 启用通算融合或 A5 MegaMoE 单算子通道          |
 | `mc2_comm_alg`                    | `""`     | `vllm-ascend` | 指定 `fullmesh`、`hierarchy` 或 `fullmesh_v2` |
 
-## 目录树与单步 EP 张量流
+## 运行示例与跨卡生命周期
 
-为了看清文件边界，我们先对齐双端只与路由及基础 EP 通信相关的核心源码树。这里略去只在第 06 章展开的 `MegaMoE` 载荷细节与第 07 章展开的 `EPLB` 后台迁移线程。
+下面用一个具体的微型批处理贯穿后文所有环节。设单卡输入 $T=4$ 个解码 token、隐状态宽度 $d=7168$，其中索引 3 为静态图补齐的填充行；全集群共 $E=8$ 个路由专家均分到 $EP=2$ 张卡（每卡 4 个专家），每个 token 激活 $K=2$ 个专家。
 
-```text
-vllm/ (@99b0b0b0)
-├── config/parallel.py                              # all2all_backend 默认解析
-├── model_executor/models/deepseek_v2.py            # DeepseekV2MoE 装配与 SP 切分
-└── model_executor/layers/fused_moe/
-    ├── layer.py                                    # FusedMoEFactory 工厂入口
-    ├── runner/moe_runner.py                        # MoERunner 与 custom op 包装
-    ├── modular_kernel.py                           # FusedMoEKernelModularImpl 四阶段调度
-    ├── all2all_utils.py                            # maybe_make_prepare_finalize 后端映射
-    ├── moe_align_block_size.py                     # 分块对齐与非本地专家屏蔽
-    ├── router/grouped_topk_router.py               # GroupedTopKRouter 与无偏权重回查
-    ├── router/dsv4_topk.py                         # DeepSeek-V4.1 sqrt+softplus 六选路
-    ├── prepare_finalize/deepep_ht.py               # DeepEP HT 高吞吐分发
-    ├── prepare_finalize/deepep_ll.py               # DeepEP LL 低延迟批式分发
-    ├── prepare_finalize/deepep_v2.py               # DeepEPV2PrepareAndFinalize 统一底座
-    └── oracle/{fp8,nvfp4,mxfp4,int_wna16,unquantized}.py
+| 流水阶段   | GPU `DeepEP v2` 形状与精度                 | 昇腾 `MC2` 形状与精度             | 生命周期与内存归属            |
+| :--------- | :----------------------------------------- | :-------------------------------- | :---------------------------- |
+| 层输入     | `[4, 7168]`（BF16）                        | `[4, 7168]`（BF16）               | 上层残差输出原地传参          |
+| 路由输出   | `ids [4, 2]`（INT64），第 4 行为 `-1`      | `ids [4, 2]`（INT32）+ 掩码       | 当步路由器输出临时张量        |
+| 通信前量化 | `a1q [4, 7168]` FP8 + `[4, 56]` INT32 缩放 | 可选通信前量化传 `y_dtype`        | 随前向释放或复用弹性槽位      |
+| 接收端缓冲 | `recv_x`（`PaddedStandard` 桶对齐）        | `expand_x`（伴 `ep_recv_counts`） | `ElasticBuffer` / HCCL 缓冲区 |
+| 合并回传   | 强制转为 BF16 `[4, 7168]`                  | `npu_moe_distribute_combine_v2`   | 直接累加回主干 `output`       |
 
-vllm-ascend/ (@b776261)
-└── vllm_ascend/
-    ├── utils.py                                    # REGISTERED_ASCEND_OPS OOT 替换
-    ├── ascend_config.py                            # MC2 / FusedMC2 参数校验
-    ├── ascend_forward_context.py                   # MoECommPolicy 与 select_moe_comm_method
-    ├── device/hardware_profile.py                  # 310P / A2 / A3 / A5 能力档案
-    ├── patch/platform/patch_fused_moe.py           # 拦截 FusedMoEFactory 挂载路由器
-    └── ops/fused_moe/
-        ├── fused_moe.py                            # AscendMoERunner 与共享流里程碑
-        ├── routed_experts.py                       # AscendRoutedExperts 执行入口
-        ├── moe_comm_method.py                      # AllGather / AlltoAll / MC2 实现
-        ├── prepare_finalize.py                     # SP/DP 填充切片与 mc2_mask 掩码
-        ├── token_dispatcher.py                     # AllGather / All2AllV / MC2 分发算子
-        └── router/{router_factory,fused_topk_router,grouped_topk_router}.py
-```
+在单步前向时序里，双端都要先完成分组选路与补齐行屏蔽，再根据硬件通信图走完“分发—本地分组乘—合并回传”（图 2）。
 
-接下来，我们用 1 个贯穿全篇的微型批处理来追踪张量形状变化。设单卡输入包含 $T=4$ 个 Decode token，其中第 4 行为静态图填充行，隐状态宽度为 $7168$。全局共 $8$ 个专家分布在 $2$ 张 EP 卡上，每卡负责 $4$ 个本地专家，每 token 选 $K=2$ 个专家。
-
-| 流水阶段   | GPU `DeepEP v2` 形状与精度                      | 昇腾 `MC2` 形状与精度             | 缓冲区归属与释放时机          |
-| :--------- | :---------------------------------------------- | :-------------------------------- | :---------------------------- |
-| 层输入     | `[4, 7168]`（BF16）                             | `[4, 7168]`（BF16）               | 上层残差输出                  |
-| 路由输出   | `ids [4, 2]`（INT64），填充行 `-1`              | `ids [4, 2]`（INT32），掩码配合   | 路由器当步临时分配            |
-| 通信前量化 | `a1q [4, 7168]`（FP8）+ `scale [4, 56]`（FP32） | 可选通信时量化，MXFP 传 `y_dtype` | 随前向释放或复用              |
-| 接收端缓冲 | `recv_x [N_max, 7168]`（`PaddedStandard`）      | `expand_x`（含 `ep_recv_counts`） | `ElasticBuffer` / HCCL 缓冲区 |
-| 合并回传   | 必须转为 BF16 `[4, 7168]`                       | `npu_moe_distribute_combine_v2`   | 写回调用方 `output`           |
-
-当采用 MXFP8（$1\times 32$ 分块缩放）时，量化器会产出形状为 `[4, 224]` 的无符号 8 位缩放张量。由于 `DeepEP v2` 只按 $4$ 字节整型单元搬运缩放因子，发送前先将每 $4$ 字节打包为 `[4, 56]` 的 `int32`。到达接收端后，适配器再解包并按需要重排为 `F8_128x4` 布局[^vllm-deepep2]。
-
-```mermaid caption="图 2：4 个 token 在 GPU DeepEP v2 与昇腾 MC2 上的单步 EP 张量流转"
+```mermaid caption="图 2：T=4 样本在 GPU DeepEP v2 与昇腾 MC2 上的单步 EP 时序"
 sequenceDiagram
-    participant Runner as MoERunner / AscendMoERunner
-    participant Router as 路由器与图掩码
-    participant Comm as DeepEP v2 / MC2 Dispatch
-    participant GEMM as 本地专家 Grouped GEMM
-    Runner->>Router: 输入 [4, 7168] 计算路由分数
-    Router->>Comm: 产出 topk_ids [4, 2] 与 topk_weights [4, 2]
-    Comm->>Comm: 通信前量化与跨卡分发 (附带 psum 或 mc2_mask)
-    Comm->>GEMM: 接收缓冲按块对齐并跳过非本卡或 -1 槽位
-    GEMM->>Comm: 算完 SwiGLU 与下投影，发起 Combine
-    Comm-->>Runner: 加权还原为 [4, 7168] BF16 并合并共享专家
+    participant IN as 输入向量
+    participant RT as 分组选路
+    participant COMM as 跨卡通信
+    participant EXP as 局部专家
+    IN->>RT: BF16 隐状态与填充
+    RT->>RT: 第 4 行置 -1 跳过
+    RT->>COMM: 打包 int32 或配掩码
+    COMM->>EXP: 按目标卡重排激活
+    EXP->>COMM: 计算 4 个本地专家
+    COMM->>IN: 转 BF16 或直接归并
 ```
 
-## GPU 主路径与显卡代际分流
+## 分组选路、哨兵切换与填充跳过
 
-### 分组路由与 V4.1 开方门控
+请求进入路由器后，GPU 与昇腾面对的第一个工程差异发生在选路核与补齐行处理（图 3）。GPU 标准模型走 `GroupedTopKRouter`，在带偏置排序选出头部专家后，回查原始无偏得分完成归一化[^vllm-router]。昇腾侧 `AscendFusedTopKRouter` 则分流向 `npu_moe_gating_top_k` 与基于哈希分桶的算子[^ascend-router]。
 
-在 DeepSeek-V3 等模型中，`GroupedTopKRouter` 将所有专家划分为 $G$ 个组，每组先取前两项得分之和作为组分数，选出前 `topk_group` 个组后才在组内挑选最终专家[^vllm-router]。
+![GroupedTopKRouter 与 dsv4_topk 执行软加权与图像哨兵偏置切换，第 4 行填充位直接置为 -1 脱离下游计算](./diagrams/05-moe-dsv4-routing-and-mask.drawio '图 3：分组选路激活变体、V4.1 图像偏置切换与填充行跳过机制')
 
-无辅助损失负载均衡引入了偏置 `e_score_correction_bias`。选路时把偏置加到激活得分上用于抑制热点，但选完编号后必须回到未加偏置的 `original_scores` 抽回真实权重。随后代码再做重归一化，并乘上 `routed_scaling_factor`[^vllm-router]。
+到 DeepSeek-V4.1 架构，`vllm` 在 `dsv4_topk.py` 与 `routed_expert_front_cute.py` 引入了全新选路规则。算子把激活函数替换为 $\sqrt{\mathrm{softplus}(x)}$，并通过 **CuTe DSL**（NVIDIA 张量布局描述语言）生成的 PTX 汇编实现浮点位级一致[^vllm-dsv4topk]。
 
-静态计算图填充会引入无效占位行，路由器通过 `get_moe_padding_mask` 获取布尔掩码。在 CUDA 上开启融合核或原生分支后，填充行的权重会被清成 $0$，专家编号则置为 `-1`[^vllm-router]。
-
-面向 DeepSeek-V4.1 时，上游在 `dsv4_topk.py` 新增了独立的 Triton 选路核[^vllm-dsv4topk]。它不再用 Softmax，而是对大于 $20.0$ 的输入线性直通，其余按平方根加 Softplus 计算得分并固定选 $6$ 个专家。遇到多模态图像哨兵 token 时，核内还会切换为视觉专用偏置 `bias_vl`[^vllm-dsv4topk]。
+如果检测到 `input_ids` 命中连续 5 个多模态图像占位区 `[image_sentinel_lo, image_sentinel_lo + 5)`，算子就实时改用图像专属偏置 `bias_vl` 进行排位[^vllm-dsv4topk]。
 
 ```python
-# vllm/model_executor/layers/fused_moe/router/dsv4_topk.py:85-103 (vllm@99b0b0b0)
+# vllm/model_executor/layers/fused_moe/router/dsv4_topk.py:68-88, 111-114
+token_id = tl.load(input_ids_ptr + row).to(tl.int64)
+bias_vl = tl.load(bias_vl_ptr + expert_offsets, mask=expert_mask, other=0.0).to(tl.float32)
+is_image = (token_id >= image_sentinel_lo) & (token_id < image_sentinel_lo + 5)
+bias = tl.where(is_image, bias_vl, bias)
+...
 weights = tl.sqrt(tl.where(logits > 20.0, logits, tl.log(1.0 + tl.exp(logits))))
 current = tl.where(expert_mask, weights + bias, -float("inf"))
 current = tl.where(current == current, current, -1e30)
-for slot in tl.static_range(6):
-    max_value = tl.max(current, axis=0)
-    candidate = tl.where(current == max_value, expert_offsets, NUM_EXPERTS)
-    expert_id = tl.min(candidate, axis=0).to(tl.int32)
+...
+if HAS_PADDING:
+    is_padding = tl.load(is_padding_ptr + row)
+    selected_weights = tl.where(is_padding, 0.0, selected_weights)
+    selected_ids = tl.where(is_padding, -1, selected_ids)
 ```
 
-在 Blackwell（SM100）低批量 Decode 路径中，上游进一步提供 CuTe DSL 内联 PTX 算子 `RoutedExpertFront`[^vllm-v41cute]。该算子把开方 Softplus 选六、MXFP8 量化与路由记录合并为单次启动，利用集群分布式共享内存（DSMEM）与指令级对齐确保与 Triton 版本逐比特一致[^vllm-v41cute]。
+对于示例中的第 4 行补齐样本，GPU 在跳过补齐开启时把输出置零并将 ID 设为 `-1`；在昇腾侧，开启 `VLLM_MOE_SKIP_PADDING` 的融合分发与模型前向模块会将空行移出有效计算范围，跳过第 4 行的无效乘加[^vllm-router][^ascend-pf]。
 
-### 模块化核与 DeepEP 缓冲生命周期
+## 三态激活格式与 MXFP8 缩放打包
 
-路由器给出编号后，`MoERunner` 调用 `torch.ops.vllm.moe_forward` 或 `moe_forward_shared` 进入执行层[^vllm-runner]。真正的四段流水由 `FusedMoEKernelModularImpl.apply` 协调：先分发量化，再申请公共工作区运行局部专家，最后在异步回传窗口内重叠共享专家[^vllm-modular]。
+解决好静态图里的无效行之后，双端接着要面对动态路由导致的张量尺寸不规则问题。`vllm` 在 `FusedMoEKernelModularImpl` 内部把跨卡收发的激活载体拆成三种模式，其中 `DeepEP v2` 利用 `ElasticBuffer` 将变长输入贴合到固定二次幂容量桶中（图 4）[^vllm-modular][^vllm-deepep2]。
 
-`DeepEP` 在 vLLM 源码中保留了三种 `PrepareAndFinalize` 适配器，各自对应不同的激活格式（`FusedMoEActivationFormat`）与图捕获约束[^vllm-modular]：
+![Standard、BatchedExperts 与 PaddedStandard 三类激活格式对比，以及 MXFP8 四字节 int32 缩放打包与 F8_128x4 重排](./diagrams/05-moe-activation-formats-and-scale.drawio '图 4：DeepEP 三态激活载体与 MXFP8 缩放因子跨卡打包重排流程')
 
-1. `DeepEPHTPrepareAndFinalize` 输出 `Standard` 格式，隐维度按 $512$ 字节对齐，会把专家计数回拷到 CPU[^vllm-ht]。
-2. `DeepEPLLPrepareAndFinalize` 输出三维 `BatchedExperts` 格式，限定隐维度在 $2048$ 到 $8192$ 之间，兼容 CUDA Graph[^vllm-ll]。
-3. `DeepEPV2PrepareAndFinalize` 复用 `ElasticBuffer` 输出 `PaddedStandard` 格式，单接口同时覆盖 Prefill 与 Decode[^vllm-deepep2]。
+当示例进入 `MXFP8` 量化前向时，$d=7168$ 维宽度对应 224 个 32 维分组缩放因子，产出的 `[4, 224]` `uint8` **UE8M0**（8 位无符号纯指数缩放格式）不能直接送入按 4 字节整型传输的 `DeepEP v2`[^vllm-deepep2]。
 
-`PaddedStandard` 把接收行数上限绑定到 DP 组最大 token 数的向上取整二次幂，避免长度微调触发 JIT 重新编译[^vllm-deepep2]。静态图下禁止把接收长度拷回 CPU，因此接收端会启动 Triton 算子直接读取设备端前缀和尾元素，把越界行与非本卡专家标为 `-1`[^vllm-deepep2]。
+为此适配器在发送前通过零拷贝视图将它折叠成 `[4, 56]` 的 `int32` 发送（`_pack_mxfp8_scale`）；对端收包后再还原形状，并依据下游核要求决定维持行主序或转置重排为 F8_128x4 跨 token 交错布局（`_unpack_mxfp8_scale`）[^vllm-deepep2]。
 
 ```python
-# vllm/model_executor/layers/fused_moe/prepare_finalize/deepep_v2.py:468-475 (vllm@99b0b0b0)
-num_recv = tl.load(psum_ptr + P - 1)
-val = tl.load(topk_idx_ptr + offs, mask=mask, other=-1)
-g = val + rank_expert_offset
-row = offs // topk
-valid = (val >= 0) & (g < num_experts) & (row < num_recv)
-tl.store(topk_idx_ptr + offs, tl.where(valid, g, -1), mask=mask)
+# vllm/model_executor/layers/fused_moe/prepare_finalize/deepep_v2.py:42-70
+def _pack_mxfp8_scale(scale: torch.Tensor) -> torch.Tensor:
+    assert scale.dtype == torch.uint8 and scale.ndim == 2
+    assert scale.size(1) % 4 == 0
+    return scale.contiguous().view(torch.int32)
+
+
+def _unpack_mxfp8_scale(
+    scale: torch.Tensor, hidden_size: int, is_scale_swizzled: bool
+) -> torch.Tensor:
+    scale = scale.contiguous().view(torch.uint8)
+    if is_scale_swizzled:
+        scale = swizzle_mxfp8_scale(scale, M=scale.size(0), K=hidden_size)
+    return scale
 ```
 
-需要指出分析边界：`deep_ep.Buffer` 与 `ElasticBuffer` 底层涉及 NVSHMEM、IBGDA 门铃直写以及 `DeepGEMM` 的 PTX 实现。这些底层 C++ 与 CUDA 源码不在本次逐行核对范围内，本文只核对至 Python 缓冲管理与传参边界[^vllm-deepep2]。
+## 昇腾代际通信策略与双流重叠
 
-### 显卡 SM 代际的算子核选择
+在跨卡传输层的后端选型上，GPU 侧由 `all2all_utils.py` 配合硬件 **Oracle**（算子核选型评估器）决定使用 TRTLLM、CUTLASS 或 DeepGEMM 核[^vllm-a2a]。
 
-拿到本地专家输入后，vLLM 通过 `oracle` 策略模块按量化格式与算力代际（SM）筛选最优专家算子核。挑选前系统还会校验 `activation_format().is_superset(...)` 是否兼容[^vllm-modular]。
+昇腾 `vllm-ascend` 则读取硬件档案中的 `MoECommPolicy`，在每次前向动态挑出 AllGather、AlltoAll、MC2 或 FUSED_MC2 通道（图 5）[^ascend-ctx]。
 
-| GPU 算力代际        | BF16 / Unquantized             | FP8（1x128 分块）                                | MXFP8 / NVFP4                             | 关键分流依据与回退                                                 |
-| :------------------ | :----------------------------- | :----------------------------------------------- | :---------------------------------------- | :----------------------------------------------------------------- |
-| SM80（A100/A800）   | `TritonExperts`                | 不支持原生 FP8                                   | `MarlinExperts` 模拟/W4A16                | `Marlin` 支持能力 7.5+[^vllm-marlin]                               |
-| SM89（L40S/4090）   | `TritonExperts`                | `TritonExperts` / `CUTLASS`                      | `Marlin` / Emulation                      | 缺 WGMMA 与 TMA 指令                                               |
-| SM90（H100/H800）   | `FlashInferCuteDSLSm90Experts` | `FlashInferExperts`（EP）/ `Triton` / `DeepGEMM` | Emulation 或回退                          | `oracle/unquantized.py` 与 `oracle/fp8.py`[^vllm-unq][^vllm-fp8]   |
-| SM100（B200/GB200） | `TrtLlmBf16Experts`            | `TrtLlmFp8Experts`（配 DeepEP v2 优先）          | `DeepGemmFP4` / `TrtLlmNvFp4` / `CuteDSL` | Tile 级跳过填充行[^vllm-fp8]                                       |
-| SM120（RTX 5090）   | `FlashInferExperts` / `Triton` | `FlashInferExperts` / `Triton`                   | `Cutlass` / `FlashInfer`                  | 不走 SM100 专属 TRTLLM 与 MXFP8 `DeepGEMM`[^vllm-dgemm][^vllm-trt] |
+![Ascend 310P、A2、A3 与 A5 在 select_moe_comm_method 内的专家密度、单卡容量与量化白名单分层路线](./diagrams/05-ascend-comm-policy-branches.drawio '图 5：昇腾四代硬件架构在 select_moe_comm_method 中的策略判定树')
 
-以 `oracle/fp8.py` 为例，在 SM100 上只要启用了 `DeepEP v2`，策略就会把 `FLASHINFER_TRTLLM` 提到最高优先级。原因在于它的 Tile 级跳过逻辑能直接忽略 `PaddedStandard` 末尾的无效行[^vllm-fp8]。而在 SM90 上，启用 EP 时优先走 `FlashInferExperts`，单卡 TP 则优先 `TritonExperts`[^vllm-fp8]。
+具体的硬件门槛边界写死在 `ascend_forward_context.py` 的三大分流分支内，单卡 `MC2` 容量常量 `_MC2_TOKENS_PER_RANK_LIMIT` 固定为 512[^ascend-ctx]。
 
-## 昇腾 NPU 主路径与通信策略
+在 A2 架构下，未走 `FUSED_MC2` 时算子严格检查专家密度与集群规模。只有单卡专家不超 24 个、`EP >= 16` 且未超单卡容量上限时才进 MC2 摊平固定缓冲开销，否则回退 AllGather[^ascend-ctx]。
 
-### 策略分流与三种基础调度器
+到了 A3 架构，双芯卡高带宽互连放宽了专家密度限制。只要当前输入行数不大于单卡容量上限即直接走 MC2，超限才切入点对点 AlltoAll[^ascend-ctx]。
 
-在 `vllm-ascend` 中，路由器由 `create_ascend_fused_moe_router` 统一创建[^ascend-rf]。在不走 310P 兼容栈且满足分组整除条件时，系统实例化 `AscendFusedTopKRouter`。它会调用 `torch_npu.npu_moe_gating_top_k` 完成 Softmax 或 Sigmoid 分组选路[^ascend-router]。
+在 A5 架构开启 `enable_fused_mc2` 后，MTP Draft 层还会校验自身权重是否在 `A5_SUPPORT_MEGA_MOE_QUANT_TYPES` 内，未命中则回落常规分流。进入超容量分支时，由于 `EP <= TopK` 意味着单 token 几乎命中全部卡，因此直接选 AllGather 省去变长分发开销，其余情况进入 AlltoAll[^ascend-ctx]。
 
-遇到 DeepSeek-V4 的 `sqrtsoftplus` 路由时，路由器转调自定义算子 `moe_gating_top_k_hash`（`norm_type` 为 $2$、`renorm` 为 $0$）。该算子支持 `tid2eid` 查表与图像偏置，前提不满足时则退回 `AscendGroupedTopKRouter`[^ascend-router]。
+```python
+# vllm_ascend/ascend_forward_context.py:395-420
+if get_ascend_config().enable_fused_mc2 == 1:
+    if is_mega_moe_supported():
+        if is_draft_model and draft_moe_quant_type not in A5_SUPPORT_MEGA_MOE_QUANT_TYPES:
+            pass
+        else:
+            return MoECommType.FUSED_MC2
+...
+ep_world_size = (
+    vllm_config.parallel_config.world_size_across_dp // vllm_config.parallel_config.pipeline_parallel_size
+)
+if (num_tokens is None or num_tokens <= mc2_tokens_capacity) and ep_world_size > 1:
+    return MoECommType.MC2
+if ep_world_size <= num_experts_per_tok:
+    return MoECommType.ALLGATHER
+return MoECommType.ALLTOALL
+```
 
-执行侧的通信策略不在层内写死，而是在每次前向进入 `set_ascend_forward_context` 时由 `select_moe_comm_method` 实时判定[^ascend-ctx]。它结合当前批大小、`mc2_tokens_capacity`（常规 MC2 单卡上限 $512$ 个 token）与 `HardwareProfile.moe_comm_policy` 四步分流[^ascend-ctx][^ascend-hw]。
+为了掩盖跨卡分发的通信延迟，双端都在路由专家主干之外拆出了一套共享专家并发轨道（图 6）。
 
-```mermaid caption="图 3：vllm-ascend 按硬件代际与容量阈值的 MoE 通信分流"
+![GPU 利用 finalize_async 与共享分支掩盖 combine，昇腾通过三段事件里程碑编排 Shared 流和主 EP 流](./diagrams/05-shared-expert-dual-stream-overlap.drawio '图 6：GPU 模块化执行器与昇腾双流里程碑共享专家通算重叠机制')
+
+GPU 侧 `FusedMoEKernelModularImpl` 借助 `combine_async` 与 `finalize_async` 分离通信发射和归约等待，让共享专家分支在回传空窗期内同步完成计算[^vllm-modular]。
+
+昇腾 `AscendMoERunner` 则是先发 `router_output_ready` 事件立即启动 Gate-Up 算子，再经三道里程碑事件与主 EP 流卡点对齐，若无共享分支则将输出保留为空指针[^ascend-moe]。
+
+- 三道里程碑依次为 `before_dispatch_evt`、`before_gmm2_evt` 与 `before_combine_evt`。
+
+## 静态图与零同步防线
+
+在执行层面的最后一道关口，双端共同面对的是：**CUDA Graph** 与 **ACL Graph** 静态捕获期严禁主机与设备同步，也不能触发缓冲区动态重分配（图 7）[^vllm-deepep2][^ascend-td]。
+
+![GPU DeepEP 依赖 psum[-1] 设备端清零与 BF16 归还约束，昇腾则严守 global_bs 互斥掩码、Pinned Memory 异步计数中转与设备显存 resize_(0) 释放](./diagrams/05-moe-static-graph-constraints.drawio '图 7：GPU 零同步尾部哨兵保护与昇腾静态图 MC2/All2AllV 合约')
+
+GPU 侧遇到变长分片时，不在核外读取设备计数，而是直接在核函数内把超出有效前缀和 `psum_ptr[-1]` 的陈旧索引清为 `-1`。同时用 `masked_amax_scale` 屏蔽空行的极值污染，并在回传前统一转回 BF16 对接残差[^vllm-deepep2]。
+
+昇腾侧 `TokenDispatcherWithMC2` 严格限制全局批量尺寸与掩码互斥规则。当静态配置下 `global_bs == 0` 时前向必须传入 `mc2_mask`，而当 `global_bs > 0` 手工对齐固定批大小时严禁再传该掩码[^ascend-td]。
+
+另一条路径 `TokenDispatcherWithAll2AllV` 复用两块 CPU `Pinned Memory`（锁页内存）做异步 D2H 分片计数拷贝避免同步阻塞，并在 `async_all_to_all` 等待完成后立即对临时 NPU 发送张量调用 `resize_(0)` 释放设备显存[^ascend-td]。
+
+```mermaid caption="图 8：DeepSeekMoE 双端工程流转与硬件约束汇总"
 flowchart TB
-    IN["select_moe_comm_method(num_tokens)"] --> G1{"EP=1 或 310P?"}
-    G1 -->|"是"| AG["AllGatherCommImpl"]
-    G1 -->|"否, 启用 LoRA"| A2A["AlltoAllCommImpl"]
-    G1 -->|"A2: CAPACITY_AND_EXPERT_DENSITY"| P2{"每卡专家<=24 且 EP>=16 且 <=容量?"}
-    P2 -->|"是"| MC2["MC2CommImpl"]
-    P2 -->|"否"| AG
-    G1 -->|"A3: FUSED_OR_CAPACITY"| P3{"开 FusedMC2 且可融合?"}
-    P3 -->|"是"| FMC2["FusedMC2CommImpl (见第 06 章)"]
-    P3 -->|"否, 判定容量"| P3B{"<=容量 -> MC2; 否则 -> AlltoAll"}
-    G1 -->|"A5: CAPACITY_AND_WORLD_SIZE"| P5{"开 FusedMC2 且支持量化?"}
-    P5 -->|"是"| FMC2
-    P5 -->|"否, 判定容量与 EP<=TopK"| P5B{"<=容量 -> MC2; EP<=TopK -> AllGather; 否则 -> AlltoAll"}
+    IN(["层输入 [4, 7168] 与路由 Logits"]) --> SKIP{"VLLM_MOE_SKIP_PADDING"}
+    SKIP -->|"第 4 行置 -1 掩码"| SPLIT["双端后端分发"]
+
+    subgraph GPU_MOE["vLLM GPU 路径"]
+        G1["dsv4_topk / GroupedTopK"] --> G2["MXFP8 view(int32) 4B 打包"]
+        G2 --> G3["DeepEP v2 ElasticBuffer 收发"]
+        G3 --> G4["psum[-1] 清零与 BF16 回传"]
+    end
+
+    subgraph NPU_MOE["vLLM-Ascend NPU 路径"]
+        A1["A2 / A3 / A5 政策表决策"] --> A2["ALLGATHER / ALLTOALL / MC2"]
+        A2 --> A3["三段 Event 里程碑交错共享流"]
+        A3 --> A4["global_bs 互斥掩码与 resize(0)"]
+    end
+
+    SPLIT -->|"CUDA"| G1
+    SPLIT -->|"Ascend"| A1
 ```
 
-四代昇腾硬件档案在 `hardware_profile.py` 中对应不同的策略阈值[^ascend-hw]。Ascend 310P 绑定 `MoECommPolicy.ALLGATHER` 与 `FORCE_NZ` 策略，并加载 `AscendMoERunner310` 兼容栈，全程禁用 MC2[^ascend-hw][^ascend-utils]。Ascend 910B（A2）采用 `CAPACITY_AND_EXPERT_DENSITY`，仅当每卡专家数不超过 $24$、EP 不少于 $16$ 且在容量内时才切入 `MC2`[^ascend-ctx]。
+## 工程验证与源码定位索引
 
-Ascend 910C（A3）切换到 `FUSED_OR_CAPACITY`，超出容量即回退 `AlltoAll`，同时新增 `MC2_FULLMESH_V2_COMM` 与扩展分发参数[^ascend-hw]。
-
-Ascend 950（A5）采用 `CAPACITY_AND_WORLD_SIZE` 并放行原生 FP8 与 MXFP 格式（MXFP 走 `quant_mode=4` 与 `y_dtype`）。只有当 EP 大于每 token 激活专家数时，A5 才从 `AllGather` 切往 `AlltoAll`[^ascend-ctx][^ascend-td]。
-
-本章聚焦三种基础调度实现[^ascend-comm][^ascend-td]。`AllGatherCommImpl` 先用 `npu_moe_init_routing` 按本地专家范围过滤，再用 `npu_moe_token_unpermute` 还原。`AlltoAllCommImpl` 则配合 `npu_moe_token_permute` 与非对称 `async_all_to_all` 跨卡交换。
-
-`MC2CommImpl` 直接调用 `npu_moe_distribute_dispatch_v2` 和 `npu_moe_distribute_combine_v2` 完成通算融合[^ascend-td]。
-
-### 共享专家流水重叠与闭源边界
-
-与 GPU 在 `finalize_async` 回传等待期运行共享专家不同，`AscendMoERunner` 把共享专家提前到了路由门控结束的瞬间[^ascend-moe]。`AscendMoERunner` 先记录 `router_output_ready` 事件，随即在辅助流提交共享专家的 Gate-Up 矩阵乘，用共享算力遮盖随后路由专家的 TopK 与跨卡分发耗时[^ascend-moe]。
-
-接着，`MoECommMethod.fused_experts` 会在分发前后、第二次分组矩阵乘前与 Combine 前分别打下里程碑事件[^ascend-comm][^ascend-re]。这三类事件分别是 `before_dispatch_evt`、`before_gmm2_evt` 与 `before_combine_evt`，用于驱动共享专家的激活与下投影接力[^ascend-comm]。最后由 `torch._foreach_add` 合并共享输出与路由输出[^ascend-moe]。
-
-在底层算子核验边界上，上述 `npu_moe_distribute_*` 与 `moe_gating_top_k_hash` 等均属闭源 CANN 二进制算子。本文源码分析仅核对至 Python 传参、事件编排与张量生命周期层，不推断算子内部片上排布。
-
-## 双端差异与源码防坑边界
-
-综合主路径源码，我们可以把双端核心差异收拢在下表中。
-
-| 对比维度       | `vLLM` GPU（`99b0b0b0`）                | `vLLM-Ascend` NPU（`b776261`）                      |
-| :------------- | :-------------------------------------- | :-------------------------------------------------- |
-| 挂载或分发入口 | `FusedMoEFactory` + `MoERunner`         | `CustomOp.register_oot` + `patch_fused_moe.py`      |
-| 路由器算子     | `GroupedTopKRouter` / `dsv4_topk`       | `AscendFusedTopKRouter`（`npu_moe_gating_top_k`）   |
-| EP 分发抽象    | `FusedMoEKernelModularImpl` + `DeepEP`  | `MoECommMethod`（`AllGather` / `AlltoAll` / `MC2`） |
-| 共享专家重叠   | `finalize_async` 回传期间并发计算       | 门控后立刻发射 Gate-Up，沿里程碑事件接力            |
-| 芯片代际分化   | SM80/89/90/100/120 按 `oracle` 选专家核 | 310P/A2/A3/A5 按 `moe_comm_policy` 选通信           |
-
-阅读双端代码时，有五处防坑设计直接决定了静态图稳定性与显存安全。
-
-第一处是禁止主机同步的设备端边界屏蔽。`DeepEP v2` 与静态图兼容的前提是 `do_cpu_sync=False`，否则把长度拉回 CPU 会中断静态图捕获。因此接收端靠 Triton 算子直接读取 `psum_ptr` 尾元素，再原地写入 `-1` 掩码[^vllm-deepep2]。
-
-第二处是动态量化排除陈旧缓冲区。`DeepEP LL` 与 `v2` 的接收缓冲区按容量上限预分配，尾部或超额槽位可能残留上一轮旧数据。因此全张量缩放在调用 `masked_amax_scale` 时必须传入 `expert_num_tokens` 或 `psum_recv_per_rank`，屏蔽无效行避免拉高缩放刻度[^vllm-ll][^vllm-deepep2]。
-
-第三处是 `AlltoAll` 中间张量显式归零释放。`TokenDispatcherWithAll2AllV` 等待 `async_all_to_all` 完成后，立即对发送张量与缩放张量调用 `untyped_storage().resize_(0)`。这一动作在吞吐并发下及时归还显存给后续矩阵乘[^ascend-td]。
-
-第四处是 MC2 均匀批量开关与掩码联动。在 `TokenDispatcherWithMC2` 中，只有当 DP 组各卡输入长度对齐时才传入 `global_bs=0` 并附带 `mc2_mask`。一旦跳过 DP 对齐同步，必须切换为真实的全局批量上限，且不再传入 `x_active_mask`[^ascend-td]。
-
-第五处是自定义算子假实现与 Dynamo 分支固化。在 `AscendMoERunner` 中，当单算子融合开启时必须在 Python 侧再次强制把 `shared_output` 置为 `None`。因为自定义算子假实现声明返回双张量，若不显式置空，Dynamo 会把加法固化进编译图并在重放时触发类型错误[^ascend-moe]。
-
-## 无卡验证与修改导航
-
-### 1. 无卡 CPU 数值核对
-
-下面的独立 PyTorch 脚本（$73$ 行）以微缩维度运行，输入为 $4$ 个 token、$8$ 个专家分 $2$ 组、$2$ 张 EP 卡与分块大小 $4$。它分别验证 V3 偏置选路与权重回查、填充行 `-1` 掩码、V4.1 开方 Softplus 选路以及设备端越界屏蔽和分块对齐，省去真实多卡通信与分组矩阵乘。
-
-```python
-import torch
-
-def grouped_topk_ref(logits, bias, n_group, topk_group, top_k, scale, is_pad):
-    scores = torch.sigmoid(logits)
-    biased = scores + bias.unsqueeze(0)
-    g_scores = biased.view(logits.size(0), n_group, -1).topk(2, dim=-1).values.sum(-1)
-    g_idx = g_scores.topk(topk_group, dim=-1).indices
-    g_mask = torch.zeros_like(g_scores).scatter_(1, g_idx, 1.0)
-    mask = g_mask.unsqueeze(-1).expand(-1, n_group, logits.size(-1) // n_group).reshape_as(scores)
-    masked = biased.masked_fill(~mask.bool(), float("-inf"))
-    topk_ids = masked.topk(top_k, dim=-1).indices.to(torch.int32)
-    topk_w = scores.gather(1, topk_ids.long())
-    topk_w = (topk_w / topk_w.sum(dim=-1, keepdim=True)) * scale
-    topk_w = topk_w.masked_fill(is_pad.unsqueeze(1), 0.0)
-    topk_ids = topk_ids.masked_fill(is_pad.unsqueeze(1), -1)
-    return topk_w, topk_ids
-
-def dsv4_sqrt_softplus_ref(logits, bias, top_k, scale):
-    sp = torch.where(logits > 20.0, logits, torch.log1p(torch.exp(logits)))
-    scores = torch.sqrt(sp)
-    topk_ids = (scores + bias.unsqueeze(0)).topk(top_k, dim=-1).indices
-    topk_w = scores.gather(1, topk_ids)
-    topk_w = topk_w * (scale / topk_w.sum(dim=-1, keepdim=True).clamp_min(1e-12))
-    return topk_w, topk_ids.to(torch.int32)
-
-def globalize_recv(recv_local_ids, psum_recv, offset, num_experts):
-    num_recv = int(psum_recv[-1].item())
-    rows = torch.arange(recv_local_ids.size(0)).unsqueeze(1)
-    g = recv_local_ids + offset
-    valid = (recv_local_ids >= 0) & (g < num_experts) & (rows < num_recv)
-    return torch.where(valid, g, -1)
-
-def align_blocks(topk_ids, expert_map, block_size):
-    flat = topk_ids.reshape(-1)
-    sentinel = flat.numel()
-    blocks, ids = [], []
-    for gid in range(expert_map.numel()):
-        if expert_map[gid] < 0:
-            continue
-        pos = torch.nonzero(flat == gid, as_tuple=False).flatten()
-        if pos.numel() == 0:
-            continue
-        pad = (-pos.numel()) % block_size
-        padded = torch.cat([pos, torch.full((pad,), sentinel, dtype=torch.long)])
-        for i in range(0, padded.numel(), block_size):
-            ids.append(padded[i : i + block_size])
-            blocks.append(int(expert_map[gid].item()))
-    return torch.cat(ids), torch.tensor(blocks, dtype=torch.int32)
-
-logits = torch.tensor([
-    [1.2, 0.4, -0.5, 0.1, 2.0, -1.0, 0.3, 0.2],
-    [0.8, 1.5, 0.2, -0.3, -0.4, 0.5, 0.1, 0.0],
-    [0.1, 0.3, 1.4, 0.9, -0.8, 0.2, 1.1, 0.4],
-    [3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0],
-])
-bias = torch.tensor([0.2, -0.1, 0.1, 0.0, -0.8, 0.0, 0.0, 0.0])
-is_pad = torch.tensor([False, False, False, True])
-
-w, ids = grouped_topk_ref(logits, bias, n_group=2, topk_group=1, top_k=2, scale=2.5, is_pad=is_pad)
-print("v3 topk_ids:", ids.tolist())
-print("v3 topk_weights:", [[round(v, 4) for v in row] for row in w.tolist()])
-
-w4, ids4 = dsv4_sqrt_softplus_ref(logits[:2], bias, top_k=2, scale=2.5)
-print("v4 topk_ids:", ids4.tolist())
-print("v4 topk_weights:", [[round(v, 4) for v in row] for row in w4.tolist()])
-
-recv_local = torch.tensor([[0, 1], [-1, 1], [2, 3], [0, 2]], dtype=torch.int32)
-psum = torch.tensor([2, 3], dtype=torch.int32)
-global_ids = globalize_recv(recv_local, psum, offset=0, num_experts=8)
-print("globalized recv_topk_idx:", global_ids.tolist())
-
-expert_map = torch.tensor([0, 1, 2, 3, -1, -1, -1, -1], dtype=torch.int32)
-sorted_ids, block_experts = align_blocks(global_ids, expert_map, block_size=4)
-print("aligned local_expert_per_block:", block_experts.tolist())
-print("aligned sorted_token_ids:", sorted_ids.tolist())
-```
-
-在 CPU 环境实测运行上述脚本后，标准输出如下。从第 1 行结果可见，偏置使专家 $0$ 排在专家 $1$ 之前，但回查无偏得分后专家 $1$ 的权重 $1.3558$ 反而高于专家 $0$ 的 $1.1442$。第 3 行的填充行全被清零屏蔽，而 `globalized recv_topk_idx` 也把超出 `psum[-1]=3` 的陈旧第 3 行屏蔽为 `-1`。
-
-```text
-v3 topk_ids: [[0, 3], [0, 1], [2, 0], [-1, -1]]
-v3 topk_weights: [[1.4854, 1.0146], [1.1442, 1.3558], [1.5111, 0.9889], [0.0, 0.0]]
-v4 topk_ids: [[0, 6], [0, 1]]
-v4 topk_weights: [[1.4171, 1.0829], [1.1336, 1.3664]]
-globalized recv_topk_idx: [[0, 1], [-1, 1], [2, 3], [-1, -1]]
-aligned local_expert_per_block: [0, 1, 2, 3]
-aligned sorted_token_ids: [0, 8, 8, 8, 1, 3, 8, 8, 4, 8, 8, 8, 5, 8, 8, 8]
-```
-
-### 2. 有卡测试命令（未实测）
-
-无硬件环境下，以下设备端单测与多卡测试命令均未实测，读者可在对应仓库根目录触发验证：
+当前基于仓库源码的静态约束已核对完毕。无 GPU 或 NPU 硬件环境下，以下仓库单测均未实测，可在对应根目录触发核验：
 
 ```bash
-# vLLM GPU（未实测）：验证分组路由、DeepEP v2 异步回传与多卡通信
+# vLLM GPU（未实测）：验证分组选路、DeepEP v2 缩放重排与异步回传
 pytest tests/kernels/moe/test_grouped_topk.py tests/kernels/moe/test_deepep_v2_moe.py
 
-# vLLM-Ascend NPU（未实测）：验证通信策略分流、硬件档案与 MoE 前向
+# vLLM-Ascend NPU（未实测）：验证通道选择器、硬件档案与前向分发
 pytest tests/ut/ops/test_moe_comm_method.py tests/ut/test_ascend_forward_context.py
 ```
 
-在 GPU 侧可打开调试日志观察 `DeepEPV2PrepareAndFinalize` 与 `TrtLlmFp8Experts` 的选型输出。在昇腾侧则可搜索 `MoE comm method selected` 日志，确认当前批次落入 `ALLGATHER`、`ALLTOALL` 还是 `MC2`。
+在调试定位时，GPU 侧可检查调试日志核对选中的后端类与核实现；昇腾侧则在启动与执行日志中直接搜索 `MoE comm method selected` 字样，核对当前样本真实落入了 `ALLGATHER`、`ALLTOALL`、`MC2` 还是 `FUSED_MC2`。
 
-### 3. 修改对照与定位自检
+| 调优或排查目标           | `vllm` 核心模块                                       | `vllm-ascend` 核心模块                      | 关键符号与关联单测                                          |
+| :----------------------- | :---------------------------------------------------- | :------------------------------------------ | :---------------------------------------------------------- |
+| 调整分组路由或 V4.1 激活 | `fused_moe/router/{grouped_topk_router,dsv4_topk}.py` | `ops/fused_moe/router/fused_topk_router.py` | `dsv4_topk` / `AscendFusedTopKRouter`                       |
+| 修改 EP 通信后端选型     | `fused_moe/all2all_utils.py`                          | `ascend_forward_context.py`                 | `select_moe_comm_method` / `test_ascend_forward_context.py` |
+| 调整缩放因子打包与重排   | `fused_moe/prepare_finalize/deepep_v2.py`             | `ops/fused_moe/token_dispatcher.py`         | `_pack_mxfp8_scale` / `global_bs`                           |
+| 更改共享专家异步重叠     | `fused_moe/modular_kernel.py`                         | `ops/fused_moe/fused_moe.py`                | `FusedMoEKernelModularImpl` / `AscendMoERunner`             |
+| 调整 SM 或代际核优先级   | `fused_moe/oracle/{fp8,unquantized}.py`               | `device/hardware_profile.py`                | `MoECommPolicy` / `test_hardware_profile.py`                |
 
-| 如果你想改什么           | `vllm` 入口                         | `vllm-ascend` 入口            | 关注符号与关联测试                                             |
-| :----------------------- | :---------------------------------- | :---------------------------- | :------------------------------------------------------------- |
-| 调整分组路由或 V4.1 激活 | `router/grouped_topk_router.py`     | `router/fused_topk_router.py` | `GroupedTopKRouter` / `dsv4_topk`                              |
-| 修改 EP 通信后端选型     | `all2all_utils.py`                  | `ascend_forward_context.py`   | `maybe_make_prepare_finalize` / `select_moe_comm_method`       |
-| 更改共享专家异步重叠     | `modular_kernel.py`                 | `ops/fused_moe/fused_moe.py`  | `FusedMoEKernelModularImpl` / `AscendMoERunner`                |
-| 调整 SM 或代际核优先级   | `oracle/{fp8,nvfp4,unquantized}.py` | `device/hardware_profile.py`  | `HardwareProfile.moe_comm_policy` / `test_hardware_profile.py` |
+```text
+vllm/
+├── config/parallel.py                                 # all2all_backend 默认解析
+├── model_executor/models/deepseek_v2.py               # DeepseekV2MoE 工厂装配
+└── model_executor/layers/fused_moe/
+    ├── layer.py                                       # FusedMoEFactory 工厂入口
+    ├── runner/moe_runner.py                           # MoERunner 自定义算子注册
+    ├── modular_kernel.py                              # FusedMoEKernelModularImpl 四阶段重叠
+    ├── all2all_utils.py                               # maybe_make_prepare_finalize 适配器构造
+    ├── router/{grouped_topk_router,dsv4_topk}.py      # 分组选路与 V4.1 sqrt+softplus
+    ├── prepare_finalize/{deepep_ht,deepep_ll,deepep_v2}.py
+    └── oracle/{fp8,nvfp4,mxfp4,unquantized}.py        # SM 硬件核评估选择
+vllm-ascend/vllm_ascend/
+├── utils.py                                           # REGISTERED_ASCEND_OPS OOT 替换
+├── ascend_forward_context.py                          # select_moe_comm_method 策略判定
+├── device/hardware_profile.py                         # 310P / A2 / A3 / A5 能力档案
+├── patch/platform/patch_fused_moe.py                  # FusedMoEFactory 路由器挂载拦截
+└── ops/fused_moe/
+    ├── fused_moe.py                                   # AscendMoERunner 与三段事件里程碑
+    ├── routed_experts.py                              # AscendRoutedExperts 执行体
+    ├── moe_comm_method.py                             # AllGather / AlltoAll / MC2 实现
+    ├── prepare_finalize.py                            # VLLM_MOE_SKIP_PADDING 切片与掩码
+    └── token_dispatcher.py                            # global_bs 互斥约束、Pinned Memory 计数中转与 resize_(0)
+```
 
-读完后可对照以下三个问题定位源码行号：
+看清路由器与基础跨卡通信如何通过缓冲对齐护住静态图后，单步前向在昇腾集群内还能走得更极致——直接把 `dispatch`、分组矩阵乘与 `combine` 三合一焊进单一超大算子。下一篇 [06 昇腾 MegaMoE 单算子通算融合](../06-ascend-megamoe/) 沿着 `enable_fused_mc2` 深入单算子融合内部与 GPU `DeepGemm` 对照链路。
 
-1. 为什么在 `DeepEP v2` 启用 MXFP8 时，缩放因子发送前打包为 `int32`，接收解包后才执行重排？（`deepep_v2.py:42-70`）
-2. 为什么昇腾 `AlltoAllCommImpl` 建分片缓存要设 `pin_memory=True`，并在等待后调用 `resize_(0)`？（`token_dispatcher.py:515-583`）
-3. 同开 EP 且未超容量时，为什么 A2 遇到每卡 $32$ 个专家不进 `MC2`，而 A3 与 A5 会进 `MC2`？（`ascend_forward_context.py:342-421`）
+[^vllm-modular]: `vllm` 仓库：`vllm/model_executor/layers/fused_moe/modular_kernel.py:91-141, 1226-1744`（`FusedMoEActivationFormat` 与 `finalize_async` 异步重叠）。
 
-[^vllm-modular]: `vllm@99b0b0b0`：`vllm/model_executor/layers/fused_moe/modular_kernel.py:91-141`（`FusedMoEActivationFormat`）与 `:1226-1744`（`FusedMoEKernelModularImpl` 缓冲复用、异步分发与合并）。
+[^vllm-deepep2]: `vllm` 仓库：`vllm/model_executor/layers/fused_moe/prepare_finalize/deepep_v2.py:42-70, 156-263, 380-498`（MXFP8 4 字节打包、容量桶与 `psum[-1]` 清零保护）。
 
-[^vllm-deepep2]: `vllm@99b0b0b0`：`vllm/model_executor/layers/fused_moe/prepare_finalize/deepep_v2.py:42-70`（MXFP8 缩放打包/解包）、`:156-263`（二次幂容量桶与 `masked_amax_scale`）与 `:380-498`（BF16 归还约束与 `_globalize_recv_topk_idx_kernel`）。
+[^vllm-v2]: `vllm` 仓库：`vllm/model_executor/models/deepseek_v2.py:294-437`、`fused_moe/layer.py:95-490` 与 `runner/moe_runner.py:240-341`（`DeepseekV2MoE`、`FusedMoEFactory` 与 `MoERunner`）。
 
-[^ascend-utils]: `vllm-ascend@b776261`：`vllm_ascend/utils.py:963-1013`（`REGISTERED_ASCEND_OPS` 注册 `AscendMoERunner`、`AscendRoutedExperts` 与 310P 兼容替换）。
+[^vllm-a2a]: `vllm` 仓库：`vllm/model_executor/layers/fused_moe/all2all_utils.py:192-505` 与 `oracle/fp8.py:129-149`（通信适配器与核选型评估）。
 
-[^ascend-ctx]: `vllm-ascend@b776261`：`vllm_ascend/ascend_forward_context.py:53-55`（容量常量）、`:260-320`（`set_mc2_tokens_capacity`）与 `:342-482`（`select_moe_comm_method` 按策略分流）。
+[^vllm-router]: `vllm` 仓库：`vllm/model_executor/layers/fused_moe/router/grouped_topk_router.py:31-178, 263-380`（无偏权重回查与填充掩码）。
 
-[^vllm-v2]: `vllm@99b0b0b0`：`vllm/model_executor/models/deepseek_v2.py:294-437`（`DeepseekV2MoE` 装配 `GateLinear`、`shared_experts` 与 `FusedMoEFactory`）。
+[^vllm-dsv4topk]: `vllm` 仓库：`vllm/model_executor/layers/fused_moe/router/dsv4_topk.py:15-169` 与 `routed_expert_front_cute.py:27-180`（`sqrt(softplus)`、`bias_vl` 哨兵与 PTX 对齐）。
 
-[^vllm-layer]: `vllm@99b0b0b0`：`vllm/model_executor/layers/fused_moe/layer.py:95-490`（`FusedMoEFactory` 创建路由器、`RoutedExperts` 与 `MoERunner`）与 `routed_experts.py:72`（`PluggableLayer` 注册）。
+[^ascend-utils]: `vllm-ascend` 仓库：`vllm_ascend/utils.py:963-1013` 与 `patch/platform/patch_fused_moe.py:187-205`（`REGISTERED_ASCEND_OPS` OOT 替换与路由器拦截）。
 
-[^vllm-runner]: `vllm@99b0b0b0`：`vllm/model_executor/layers/fused_moe/runner/moe_runner.py:240-341`（`MoERunner` 与 `torch.ops.vllm.moe_forward` 分派）。
+[^ascend-ctx]: `vllm-ascend` 仓库：`vllm_ascend/ascend_forward_context.py:53-55, 260-482` 与 `device/hardware_profile.py:282-289, 418-568`（`MoECommPolicy`、512 限制与 `select_moe_comm_method`）。
 
-[^ascend-patch]: `vllm-ascend@b776261`：`vllm_ascend/patch/platform/patch_fused_moe.py:187-205`（拦截 `FusedMoEFactory` 并转交 `create_ascend_fused_moe_router`）。
+[^ascend-pf]: `vllm-ascend` 仓库：`vllm_ascend/ops/fused_moe/prepare_finalize.py:260-310`、`models/deepseek_v41/model.py:1915` 与 `dspark.py:288`（`VLLM_MOE_SKIP_PADDING` 与空行剥离）。
 
-[^vllm-parallel]: `vllm@99b0b0b0`：`vllm/config/parallel.py:128-167`（`_resolve_all2all_backend` 解析 `"auto"` 为 `flashinfer_nvlink_one_sided` 或 `allgather_reducescatter`）。
+[^ascend-router]: `vllm-ascend` 仓库：`vllm_ascend/ops/fused_moe/router/fused_topk_router.py:81-274`（`AscendFusedTopKRouter` 分流路线）。
 
-[^vllm-a2a]: `vllm@99b0b0b0`：`vllm/model_executor/layers/fused_moe/all2all_utils.py:192-505`（`maybe_make_prepare_finalize` 构造 DeepEP HT/LL/v2 等适配器）。
+[^ascend-td]: `vllm-ascend` 仓库：`vllm_ascend/ops/fused_moe/token_dispatcher.py:110-355, 473-799`（`global_bs` 掩码互斥约束与 `pin_memory` 暂存释放）。
 
-[^vllm-router]: `vllm@99b0b0b0`：`vllm/model_executor/layers/fused_moe/router/grouped_topk_router.py:31-178`（`fused_grouped_topk`、`grouped_topk` 与 `original_scores` 回查）及 `:263-380`（`GroupedTopKRouter` 填充掩码）。
-
-[^vllm-dsv4topk]: `vllm@99b0b0b0`：`vllm/model_executor/layers/fused_moe/router/dsv4_topk.py:15-169`（`can_use_dsv4_topk`、`_dsv4_topk_kernel` 的 `sqrt(softplus)` 计算及 `bias_vl` 哨兵切换）。
-
-[^vllm-v41cute]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/nvidia/specialized_decode/moe/routed_expert_front_cute.py:27-180`（`RoutedExpertFront` 融合选六、MXFP8 量化与路由记录）。
-
-[^vllm-ht]: `vllm@99b0b0b0`：`vllm/model_executor/layers/fused_moe/prepare_finalize/deepep_ht.py:47-260`（`DeepEPHTPrepareAndFinalize` 512 字节对齐与 `-1` 映射）。
-
-[^vllm-ll]: `vllm@99b0b0b0`：`vllm/model_executor/layers/fused_moe/prepare_finalize/deepep_ll.py:51-220`（`DeepEPLLPrepareAndFinalize` 隐藏维白名单、`BatchedExperts` 与 `masked_amax_scale`）。
-
-[^vllm-marlin]: `vllm@99b0b0b0`：`vllm/model_executor/layers/fused_moe/experts/marlin_moe.py:539-541`（`MarlinExperts._supports_current_device`）。
-
-[^vllm-unq]: `vllm@99b0b0b0`：`vllm/model_executor/layers/fused_moe/oracle/unquantized.py:72-99`（SM90 优先 `FLASHINFER_CUTEDSL`）。
-
-[^vllm-fp8]: `vllm@99b0b0b0`：`vllm/model_executor/layers/fused_moe/oracle/fp8.py:129-149`（SM100 `DeepEP v2` 优先 `FLASHINFER_TRTLLM`，SM90 区分 EP 与 TP 优先顺序）。
-
-[^vllm-dgemm]: `vllm@99b0b0b0`：`vllm/model_executor/layers/fused_moe/experts/deep_gemm_moe.py:170-188`（MXFP8 限定 SM100）与 `:470-476`（W4A16/FP4 支持 SM100 与 SM120）。
-
-[^vllm-trt]: `vllm@99b0b0b0`：`vllm/model_executor/layers/fused_moe/experts/trtllm_fp8_moe.py:174-180`（仅支持 SM100 家族）。
-
-[^ascend-rf]: `vllm-ascend@b776261`：`vllm_ascend/ops/fused_moe/router/router_factory.py:36-117`（`create_ascend_fused_moe_router` 分发 310P、融合与原生分组路由器）。
-
-[^ascend-router]: `vllm-ascend@b776261`：`vllm_ascend/ops/fused_moe/router/fused_topk_router.py:81-274`（`AscendFusedTopKRouter` 调用 `npu_moe_gating_top_k` 与 `moe_gating_top_k_hash`）与 `grouped_topk_router.py:11-127`。
-
-[^ascend-hw]: `vllm-ascend@b776261`：`vllm_ascend/device/hardware_profile.py:282-289`（`MoECommPolicy`）与 `:418-568`（310P / A2 / A3 / A5 能力映射）。
-
-[^ascend-td]: `vllm-ascend@b776261`：`vllm_ascend/ops/fused_moe/token_dispatcher.py:110-355`（`TokenDispatcherWithMC2` 与 `global_bs`）、`:357-470`（`TokenDispatcherWithAllGather`）与 `:473-799`（`TokenDispatcherWithAll2AllV`、`pin_memory` 暂存与 `resize_(0)`）。
-
-[^ascend-comm]: `vllm-ascend@b776261`：`vllm_ascend/ops/fused_moe/moe_comm_method.py:68-273`（`setup_moe_comm_method`、`MoECommMethod.fused_experts` 事件记录与三大基础实现）。
-
-[^ascend-moe]: `vllm-ascend@b776261`：`vllm_ascend/ops/fused_moe/fused_moe.py:86-288`（`AscendMoERunner` 与 `shared_output = None` 防护）与 `:506-615`（门控后立即发射共享 Gate-Up 与里程碑串联）。
-
-[^ascend-re]: `vllm-ascend@b776261`：`vllm_ascend/ops/fused_moe/routed_experts.py:698-820`（`AscendRoutedExperts.forward_impl` 与 `RoutedMoEMilestones`）。
+[^ascend-moe]: `vllm-ascend` 仓库：`vllm_ascend/ops/fused_moe/fused_moe.py:86-288, 506-615`（`AscendMoERunner` 三段事件里程碑与空分支防错）。

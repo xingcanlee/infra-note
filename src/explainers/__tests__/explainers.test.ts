@@ -449,4 +449,16 @@ describe('two-tier explainer kit primitives', () => {
       }
     }
   });
+
+  it('StepExplainer tab labels omit redundant numeric / Step prefixes (Explainer renders 01..0N)', () => {
+    for (const entry of ALL_EXPLAINERS) {
+      if (entry.kind !== 'step' || !entry.buildSteps) continue;
+      for (const step of entry.buildSteps()) {
+        if (!step.label) continue;
+        expect(step.label, `Redundant prefix in ${entry.name}`).not.toMatch(
+          /^(?:Step\s*\d+|步骤\s*\d+|\d+\s+)/i,
+        );
+      }
+    }
+  });
 });

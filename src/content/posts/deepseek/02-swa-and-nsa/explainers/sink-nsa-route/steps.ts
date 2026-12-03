@@ -16,9 +16,6 @@ export interface SinkNsaState {
 export const BASE_REST_LOGITS: readonly number[] = [0.2, 0.1, 0.0, 1.0, 1.2, 1.5, 2.0];
 export const RAW_LOGITS_Q7: readonly number[] = [6.0, ...BASE_REST_LOGITS];
 
-/** NSA 中段关键事实位于 t_2（logit = 4.0），其余 8 槽共享同一 8-token 尺度 */
-export const MID_FACT_LOGIT_T2 = 4.0;
-
 export function softmaxMasked(logits: readonly number[], mask: readonly boolean[]): number[] {
   const exps = logits.map((v, i) => (mask[i] ? Math.exp(v) : 0));
   const sum = exps.reduce((a, b) => a + b, 0) || 1;
@@ -126,8 +123,8 @@ export function computeSinkNsaSnapshot(mode: SinkNsaMode, z0: number): SinkNsaSn
     };
   }
 
-  // nsa_3branch：单尺度 8-token 三分支门控融合（cmp 粗块 + slc 中段召回 + win 局部滑窗）
-  const nsaLogits = [z0, 0.2, MID_FACT_LOGIT_T2, 0.0, 1.0, 1.2, 1.5, 2.0];
+  // nsa_3branch：同一组 8-token 输入的三分支门控融合（cmp 粗块 + slc 中段召回 + win 局部滑窗）
+  const nsaLogits = logits;
   const pairScores = [
     Math.max(nsaLogits[0], nsaLogits[1]),
     Math.max(nsaLogits[2], nsaLogits[3]),

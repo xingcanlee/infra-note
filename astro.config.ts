@@ -44,7 +44,7 @@ export default defineConfig({
       mermaid: { strict: false },
       rss: { fullText: true },
       taxonomy: { slugMap: {} },
-      routes: { about: false },
+      routes: { about: false, categories: false },
       components: {
         Base: './src/components/Base.astro',
         BrandMark: './src/components/BrandMark.astro',

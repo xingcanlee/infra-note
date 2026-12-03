@@ -2,10 +2,9 @@
 title: '06 异步执行模型与 CPU 发射瓶颈'
 description: '小批量解码时算子在硬件上只跑几微秒，CPU 主机逐个下发指令却跟不上消费。本文通过异步 FIFO 时序模型定位 CPU 发射瓶颈，并拆解 vLLM V1 跨步异步占位与 AsyncOutput 延迟同步。'
 series: { id: vllm, order: 7 }
-pubDate: 2026-10-31
+pubDate: 2026-10-18
 draft: false
-tags: [vLLM, Async, PyTorch, Roofline, Profiling]
-category: AI Infra
+tags: [vLLM, Architecture, PyTorch, Roofline, Profiling]
 toc: true
 ---
 
@@ -36,7 +35,7 @@ $$
 
 由这组递推式可知，异步入队在不同负载比例下会呈现两种形态。第一种情况是 **Compute-bound（计算或访存主导，$t_{\text{dev}} \ge t_{\text{cpu}}$）**，常见于较大批量的 **Prefill（预填充）** 阶段。取等比例缩放参数 $t_{\text{cpu}} = 0.6\text{ ms} < t_{\text{dev}} = 0.8\text{ ms}$，第 1 个算子在 $0.60\text{ ms}$ 入队后，CPU 在 $3.00\text{ ms}$ 就把全部 $5$ 个算子填进队列，而硬件需要运行到 $0.6 + 5 \times 0.8 = 4.60\text{ ms}$。
 
-队列提前积攒出排队库存，把除首算子外的启动延迟全部掩盖，设备利用率升至 $87.0\%$（扩展到 $60$ 个算子时达 $98.8\%$）。但只要代码在结尾处调用一次 `.item()`、`.cpu()` 或 `torch.nonzero()`，主机就必须阻塞 $1.60\text{ ms}$ 等整条队列排空，已攒出的异步缓冲随之清零。
+队列提前积攒出排队库存，把除首算子外的启动延迟全部掩盖，设备利用率升至 $87.0\%$（扩展到 $60$ 个算子时达 $98.8\%$）。但只要代码在 `op3` 处调用一次 `.item()`、`.cpu()` 或 `torch.nonzero()`，主机就必须阻塞 $1.20\text{ ms}$ 等前序队列排空，总耗时升至 $5.20\text{ ms}$。若在结尾 `op5` 处同步，主机同样要阻塞 $1.60\text{ ms}$ 等队列清空，已攒出的异步缓冲随之清零。
 
 第二种情况是 **Launch-bound（发射主导，$t_{\text{cpu}} > t_{\text{dev}}$）**，对应小批量解码场景。取 $t_{\text{cpu}} = 0.8\text{ ms} > t_{\text{dev}} = 0.6\text{ ms}$（对应实机 5–15 μs 下发耗时对比 2–3 μs 小批量算子），设备在 $1.40\text{ ms}$ 算完第 1 个算子时，CPU 要等到 $1.60\text{ ms}$ 才提交完第 2 个算子。
 
@@ -71,7 +70,7 @@ flowchart TB
 
 在连续推理步之间，调度会遇到一个数据依赖。自回归生成时，Step $N+1$ 的模型输入就是 Step $N$ 刚采样出的新 token。如果 CPU 不等设备把采样结果经 **D2H（Device-to-Host，设备到主机拷贝）** 传回主机，调度器如何提前编排并提交 Step $N+1$ 的前向计算？
 
-vLLM V1 靠三部分协作消除这层等待：调度器提前占位、设备侧显存原地衔接以及独立拷贝流延迟同步[^vllm-async-core][^vllm-async-sched][^vllm-mrv2-runner]。在核心调度循环 `step_with_batch_queue` 中，引擎维护长度为 `batch_queue_size` 的在途批队列，允许 CPU 领先设备向前推进[^vllm-async-core]。
+vLLM V1 靠三部分协作消除这层等待：调度器提前占位、设备侧显存原地衔接以及独立拷贝流延迟同步[^vllm-async-core][^vllm-async-sched][^vllm-mrv2-runner]。在核心调度循环 `step_with_batch_queue` 中，EngineCore 维护长度为 `batch_queue_size` 的在途批队列，允许 CPU 领先设备向前推进[^vllm-async-core]。
 
 启用异步调度后，`AsyncScheduler` 在 Step $N$ 结束时为解码请求预先递增 `num_output_placeholders` 输出占位计数[^vllm-async-sched]。若开启投机解码，它还会预留占位 Draft 槽位，只在结构化输出语法掩码未就绪或请求到达 `max_tokens` 上限时暂缓占位。
 
@@ -94,7 +93,7 @@ flowchart TD
     C1 -->|"延迟同步"| C2["AsyncOutput.get_output()<br/>消费前等待 copy_event"]
 ```
 
-CPU 在后台 **DMA（Direct Memory Access，直接内存访问）** 引擎搬运 Step $N$ 采样结果的同时，已经开始组织并提交 Step $N+1$ 的计算任务。直到引擎必须读取真实 token 序列检查停止符或返回客户端时，才调用 `get_output()` 执行 `copy_event.synchronize()` 完成同步[^vllm-async-output]。图 5 与图 6 展示了调度器、Worker CPU 与设备执行三条时间线的交错流水。
+CPU 在后台 **DMA（Direct Memory Access，直接内存访问）** 引擎搬运 Step $N$ 采样结果的同时，已经开始组织并提交 Step $N+1$ 的计算任务。直到 EngineCore 必须读取真实 token 序列检查停止符或返回客户端时，才调用 `get_output()` 执行 `copy_event.synchronize()` 完成同步[^vllm-async-output]。图 5 与图 6 展示了调度器、Worker CPU 与设备执行三条时间线的交错流水。
 
 ![vLLM 跨步异步调度时间线重叠官方示意](./images/vllm-async-sched-timeline.png '图 5：Scheduler、Worker CPU 与 GPU 三条时间线在 Async Scheduling 下的流水重叠（来源 vLLM 官方文档，Apache-2.0）')
 
@@ -110,7 +109,7 @@ flowchart TD
 
 ## 异步调度与输出封装源码结构
 
-跨步异步调度的代码分布在引擎循环、调度器、模型运行器与异步拷贝模块中。顺着单步请求流转，可以在下面这组文件里查到在途批队列、占位状态、设备侧拼装与延迟同步封装：
+跨步异步调度的代码分布在 EngineCore 循环、调度器、模型运行器与异步拷贝模块中。顺着单步请求流转，可以在下面这组文件里查到在途批队列、占位状态、设备侧拼装与延迟同步封装：
 
 ```text
 vllm/v1/
@@ -147,7 +146,7 @@ with stream(copy_stream, main_stream):
     copy_stream.wait_stream(main_stream)
     self.sampled_token_ids = async_copy_to_np(sampler_output.sampled_token_ids)
     self.copy_event.record(copy_stream)
-# 在需要消费数据时才触发同步:
+# 在 get_output() 消费数据时才触发同步:
 self.copy_event.synchronize()
 
 # Upstream: vllm_ascend/observability/runtime_guard/hooks.py:332-346 (vllm-ascend@b776261)

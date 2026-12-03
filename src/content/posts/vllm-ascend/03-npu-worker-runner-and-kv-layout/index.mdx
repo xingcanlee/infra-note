@@ -2,10 +2,9 @@
 title: '03 NPUWorker、分形缓存与 KV 层并行'
 description: '部署推理执行栈到昇腾硬件时，会遇到查询边界对齐、分形缓存与多卡容量冗余问题。这里对照源码拆解 NPUWorker 适配、PA_NZ 排布、后端路由与 KVPP 层并行。'
 series: { id: vllm-ascend, order: 4 }
-pubDate: 2026-10-23
+pubDate: 2026-10-08
 draft: false
-tags: [vLLM-Ascend, NPUWorker, PA_NZ, KVPP, FIA, MLA]
-category: AI Infra
+tags: [vLLM-Ascend, Architecture, KV Cache, Attention, MLA]
 toc: true
 ---
 
@@ -59,7 +58,7 @@ classDiagram
 
 运行期适配主要围绕 **FIA（Fused Infer Attention，融合推理注意力）** 布局、块表精度与静态图同步四处约束展开：
 
-- **查询边界填充**：FIA 要求首维对齐累积查询长，`query_start_loc` 补齐 0 号块 `Padding` 槽位[^fia-tnd-pad][^fia-pad-loc]。
+- **查询边界填充**：FIA 要求首维对齐累积查询长，同步补齐 `seq_lens` 与块表 0 号 `Padding` 槽位防 561002 报错[^fia-tnd-pad][^fia-pad-loc]。
 - **块表与槽位分离**：`AscendBlockTables` 维持调度粒度并设 `int32` 槽位，`310P` 则在 CPU 端展开物理块[^ascend-block-table][^block-table-310p][^attn-utils-ratio]。
 - **专用参数更新流**：ACLGraph 重放前在独立 `update_stream` 同步更新变长分块参数[^aclgraph-update-stream]。
 - **异步守卫延迟**：`AscendAsyncOutput` 拦截 `get_output()`，待裁剪填充后再校验采样异常[^ascend-async-output]。
@@ -68,7 +67,7 @@ classDiagram
 
 ## 注意力后端路由与分形缓存
 
-昇腾线上支持 **GQA（Grouped-Query Attention，分组查询注意力）** 与 `MLA` 等多种结构。它也兼容 **SFA（Sparse Flash Attention，稀疏 FlashAttention）** 及 DeepSeek V4 系列变体，并在平台层集中完成静态路由，决策树如图 3 所示。
+vLLM-Ascend 支持 **GQA（Grouped-Query Attention，分组查询注意力）** 与 `MLA` 等多种结构。它同时兼容 **SFA（Sparse Flash Attention，稀疏 FlashAttention）** 及 DeepSeek V4 系列变体，并在平台层集中完成静态路由，决策树如图 3 所示。
 
 ```mermaid caption="图 3：NPUPlatform 注意力后端静态路由决策树"
 flowchart TB
@@ -89,7 +88,7 @@ flowchart TB
 
 若硬件属于 `310P` 兼容家族，则转入 `AscendAttentionBackend310`，采用对齐 $16$ 的五维缓存与 `[128, 64]` 块尺寸[^backend-310p]。其余主流 NPU 依据三元组 `(use_mla, use_sparse, use_compress)` 查表分发，默认 GQA 走 `FIA` 后端[^platform-select-backend]。
 
-标准与稀疏潜变量分别进入 `AscendMLABackend` 与 `AscendSFABackend`。压缩缓存则进入 `AscendDSABackend` 及 `AscendDSAV41Impl`[^dsa-v41-impl]。对于 DeepSeek V4 与 V4.1，`update_block_size_for_backend` 会保留已协商的物理页尺寸，避免被逻辑块大小覆盖[^platform-block-size]。
+标准与稀疏潜变量分别进入 `AscendMLABackend` 与 `AscendSFABackend`。压缩缓存则进入 `AscendDSABackend` 及 `AscendDSAV41Impl`[^dsa-v41-impl]。对于 DeepSeek V4 与 V4.1，`update_block_size_for_backend` 直接保留已协商的物理页尺寸[^platform-block-size]：若沿用父类回推，V4 压缩后端返回逻辑块大小 4096、V4.1 返回默认 16，都会错配已分配缓存的物理页几何坐标。
 
 路由确定后，解码阶段的访存效率由 `PA_NZ` 分形排布保障。标准四维 `PA` 按 `(num_blocks, num_kv_heads, block_size, D)` 存储，每个 token 的 $D$ 维向量连续摆放。昇腾 Cube 单元按 $16 \times 16$ 或 $16 \times 32$ 分形小块取数，沿 `block_size` 方向读取多个 token 时会跨越大步长 $D$。
 
@@ -97,13 +96,13 @@ flowchart TB
 
 $$(B_n,\; N_{\text{kv}},\; B_s,\; D) \;\longrightarrow\; \left(B_n,\; N_{\text{kv}},\; \frac{D}{z},\; B_s,\; z\right)$$
 
-其中 $B_n$ 为物理块数，$N_{\text{kv}}$ 为 KV 头数，$B_s$ 为单块 token 数[^mla-nz-view][^attn-nz-view]。非稀疏 `MLA` 默认取尾维 $z = 16$，量化层下 `k_nope` 取 $32$[^mla-nz-view]；`GQA` 静态 INT8 缓存同样取 $z = 32$[^attn-nz-view]。
+其中 $B_n$ 为物理块数，$N_{\text{kv}}$ 为 KV 头数，$B_s$ 为单块 token 数[^mla-nz-view][^attn-nz-view]。昇腾 Cube 单元分形块按 $32\text{ B}$ 行宽对齐，因此 FP16 或 BF16 非稀疏 `MLA` 默认取尾维 $z = 16$，而 INT8 量化层 `k_nope` 与 `GQA` 静态 INT8 缓存取 $z = 32$[^mla-nz-view][^attn-nz-view]。
 
 写入阶段，`MLA` 调用融合算子 `npu_kv_rmsnorm_rope_cache` 配合 `"PA_NZ"` 模式一次完成归一、位置编码与写入[^mla-kv-write]。`GQA` 则先构造五维视图，再经 `npu_scatter_pa_kv_cache` 按槽位离散写入缓存[^attn-nz-write]。
 
 解码读取时，`MLA` 将输入布局从 `"BNSD_NBSD"` 切为 `"BSND_NBSD"`，并在 `mla_prolog` 中启用 `"PA_NZ"` 模式[^mla-nz-read]。
 
-`npu_kv_rmsnorm_rope_cache`、`npu_scatter_pa_kv_cache` 与 `mla_prolog` 属于 CANN 二进制算子。本文源码核验止步于 Python 分发与传参层。
+`torch_npu.npu_kv_rmsnorm_rope_cache`、`torch_npu.npu_scatter_pa_kv_cache` 与 `mla_prolog` 底层调用 CANN 闭源二进制算子，`csrc/torch_binding.cpp` 另有一路开源 `aclnnScatterPaKvCache` 透传封装。本文源码核验止步于 Python 与 C++ 绑定分发层。
 
 配置校验限定 `enable_kv_nz` 目前仅用于非稀疏 `MLA` 模型的 PD 分离 Decode 节点（`is_kv_consumer`）[^ascend-config-nz]。这样可避免 Prefill 节点与跨机传输前增加额外格式转换。
 
@@ -119,7 +118,7 @@ $$(B_n,\; N_{\text{kv}},\; B_s,\; D) \;\longrightarrow\; \left(B_n,\; N_{\text{k
 
 除了序列分片，在 `TP` 与 `PCP` 部署下，`MLA` 与 `SFA` 只有 $1$ 个潜变量头，无法按头切分，全组只能重复保存相同的历史缓存[^kvpp-doc]。
 
-**KVPP** 用片间通信换取持久化显存空间。系统在每个流水线阶段内按 `kvpp_size = PCP * TP` 将目标层均匀分配给各卡持有[^kvpp-placement]。遇到非本卡持有的层时，源卡通过 **HCCS（Huawei Cache Coherence System，华为高速片间互联）** 广播缓存。跨机部署则改走 **RDMA（Remote Direct Memory Access，远程直接内存访问）** 执行全层广播[^kvpp-doc]。
+**KVPP** 用片间通信换取持久化显存空间。`vllm-ascend` 在每个流水线阶段内按 `kvpp_size = PCP * TP` 将目标层均匀分配给各卡持有[^kvpp-placement]。遇到非本卡持有的层时，源卡通过 **HCCS（Huawei Cache Coherence System，华为高速片间互联）** 广播缓存。跨机部署则改走 **RDMA（Remote Direct Memory Access，远程直接内存访问）** 执行全层广播[^kvpp-doc]。
 
 运行时通过三项机制把通信延迟隐藏在计算流水内，双流重叠泳道如图 5 所示[^kvpp-placement][^kvpp-cache][^kvpp-runtime][^kvpp-transport]：
 
@@ -149,7 +148,7 @@ $$B_{\text{kvpp}} = B_{\text{owned}} + B_{\text{draft}} + 2 \cdot B_{\max}, \qua
 
 ## 块表映射、分形坐标与 KVPP 验证
 
-下面这段 $53$ 行纯 Python 脚本在 CPU 上复现上述玩具尺寸的块表映射、`PA_NZ` 坐标与 `KVPP` 预算计算。脚本省略了多流事件同步与真实 NPU 算子调用，真机端到端行为未实测。
+下面这段 $53$ 行纯 Python 脚本在 CPU 上复现上述缩小样本尺寸的块表映射、`PA_NZ` 坐标与 `KVPP` 预算计算。脚本省略了多流事件同步与真实 NPU 算子调用，真机端到端行为未实测。
 
 ```python
 def expand_kernel_blocks(logical_blocks: list[int], sched_bs: int, kernel_bs: int) -> list[int]:

@@ -2,45 +2,31 @@
 title: '04 序列压缩注意力（上）：V4 CSA 与 HCA'
 description: 'DSA 省下主注意力算力却仍保留全长 KV 缓存；本文按数据流逐算子拆解 DeepSeek-V4 CSA 与 HCA 的重叠压缩、Partial RoPE、Shared K=V MQA 与输出逆旋转。'
 series: { id: deepseek, order: 5 }
-pubDate: 2026-11-07
-tags: [DeepSeek, Sparse Attention, CSA, MLA, KV Cache, vLLM, Ascend]
-category: AI Infra
+pubDate: 2026-10-26
+tags: [DeepSeek, Sparse Attention, CSA, MLA, KV Cache, vLLM]
 toc: true
 ---
 
-import Figure from 'astro-wisp/components/Figure.astro';
-import paperFig2V4Arch from './images/paper-fig2-v4-arch.svg';
-import paperFig3Csa from './images/paper-fig3-csa.svg';
-import paperFig4Hca from './images/paper-fig4-hca.svg';
-import paperFig6KvCache from './images/paper-fig6-kv-cache.svg';
-
-在[03 DSA 稀疏注意力](../03-dsa/)中，Lightning Indexer 把主注意力的单步计算量压到了 $O(Lk)$，却没有从显存里删掉任何历史条目。按 `fp8_ds_mla` 格式计，每个 token 在每层仍占 656 B 主缓存与 132 B 索引键。放到百万 token 上下文（$L = 10^6$）与高并发批处理场景下，线性增长的 $O(L)$ 容量依然会迅速耗尽 HBM（High Bandwidth Memory，高带宽显存）。
+[03 DSA 稀疏注意力](../03-dsa/) 中，Lightning Indexer 把主注意力单步计算量压到了 $O(Lk)$，却没有从显存里删掉任何历史条目。按 `fp8_ds_mla` 格式计，每个 token 在每层仍占 656 B 主缓存与 132 B 索引键。放到百万 token 上下文（$L = 10^6$）与高并发批处理场景下，线性增长的 $O(L)$ 容量依然会迅速耗尽 HBM（High Bandwidth Memory，高带宽显存）。
 
 既然 MLA 已经把单条潜向量的宽度压缩到极限，继续打破长文本显存墙的下一步就是直接压缩**序列长度 $L$**。
 
 DeepSeek-V4 交错部署两类互补的序列压缩层。第一类是 **CSA（Compressed Sparse Attention，压缩稀疏注意力）**，第二类是 **HCA（Heavily Compressed Attention，重度压缩注意力）**。配合 584 B 混合精度缓存，DeepSeek-V4-Flash 在 1M 上下文下的 KV 占用降至 V3.2 的 7%，单 token 推理计算量降至 10%[^dsv4-paper]。
 
-下文统一使用列向量，整体缓存矩阵按行堆叠，并全部采用 0-based 位置索引 $t \in \{0, 1, \dots, L-1\}$，核心符号约定如下：
+下文统一使用列向量，整体缓存矩阵按行堆叠，并全部采用 0-based 位置索引 $t \in \{0, 1, \dots, L-1\}$。核心符号与双规格维度如下：
 
-| 符号                                                                 | 含义                                                  | 典型维度 / 取值域                                                       |
-| :------------------------------------------------------------------- | :---------------------------------------------------- | :---------------------------------------------------------------------- |
-| $L,\; D,\; n_h$                                                      | 序列长度、模型隐藏维度、主注意力查询头数              | V4 生产 $n_h=128$，$d_c=512,\; d_r=64$                                  |
-| $m,\; m',\; W$                                                       | CSA 压缩步长、HCA 非重叠步长、SWA 滑窗宽度            | CSA $m=4$（窗宽 $2m=8$）、HCA $m'=128$、$W=128$                         |
-| $N,\; p_s$                                                           | 压缩块总数、第 $s$ 块在原序列上的固定锚点坐标         | $N = L/m$，$p_s = ms + \delta$                                          |
-| $d_q,\; d_I,\; d_r^I,\; n_h^I$                                       | 共享 Q 瓶颈维、索引键维、索引 RoPE 维、索引头数       | $d_q=1536,\; n_h^I=64,\; d_I=128,\; d_r^I=64$；Flash $k=512$            |
-| $\mathbf{C}^{\text{Comp}},\; \hat{\mathbf{C}}^{\text{Comp}}$         | 压缩器原始输出、施加 RMSNorm 与 Partial RoPE 后主缓存 | $\mathbb{R}^{N\times d_c}$（584 B/条，既当 Key 又当 Value）             |
-| $\hat{\mathbf{K}}^{\text{IComp}},\; \hat{\mathbf{C}}_t^{\text{SWA}}$ | 索引器 Key 缓存、近期未压缩 SWA KV 缓存               | $\mathbb{R}^{N\times d_I}$、$\mathbb{R}^{W\times d_c}$                  |
-| $\mathbf{R}(p),\; \mathbf{R}(-t)$                                    | 位置 $p$ 的平面旋转块、输出端消除绝对位置的逆旋转     | 仅作用末 $d_r=64$ 维，$\mathbf{R}(-t)\mathbf{R}(p_u)=\mathbf{R}(p_u-t)$ |
+| 符号                                                                 | 含义                                       | V4-Flash 取值                                          | V4-Pro 取值                                            |
+| :------------------------------------------------------------------- | :----------------------------------------- | :----------------------------------------------------- | :----------------------------------------------------- |
+| $L,\; D,\; n_h$                                                      | 序列长度、隐藏维度、主查询头数             | $L=43$ 层，$D=4096,\; n_h=64$                          | $L=61$ 层，$D=7168,\; n_h=128$                         |
+| $d_q,\; g,\; d_g,\; k$                                               | 共享 Q 瓶颈、输出分组与每组维、Top-$k$     | $d_q=1024,\; g=8,\; d_g=1024,\; k=512$                 | $d_q=1536,\; g=16,\; d_g=1024,\; k=1024$               |
+| $m,\; m',\; W$                                                       | CSA 压缩步长、HCA 非重叠步长、SWA 滑窗宽度 | $m=4$（窗宽 $2m=8$）、$m'=128$、$W=128$                | $m=4$（窗宽 $2m=8$）、$m'=128$、$W=128$                |
+| $d_c,\; d_r,\; n_h^I,\; d_I$                                         | 主 KV 潜维、RoPE 维、索引头数与键维        | $d_c=512,\; d_r=64,\; n_h^I=64,\; d_I=128$             | $d_c=512,\; d_r=64,\; n_h^I=64,\; d_I=128$             |
+| $\mathbf{C}^{\text{Comp}},\; \hat{\mathbf{C}}^{\text{Comp}}$         | 压缩器原始输出、Partial RoPE 后主缓存      | $\mathbb{R}^{N\times d_c}$（584 B/条，K=V）            | $\mathbb{R}^{N\times d_c}$（584 B/条，K=V）            |
+| $\hat{\mathbf{K}}^{\text{IComp}},\; \hat{\mathbf{C}}_t^{\text{SWA}}$ | 索引器 Key 缓存、近期未压缩 SWA KV 缓存    | $\mathbb{R}^{N\times d_I}$、$\mathbb{R}^{W\times d_c}$ | $\mathbb{R}^{N\times d_I}$、$\mathbb{R}^{W\times d_c}$ |
 
-图 1 展示了 DeepSeek-V4 的总体框架。其残差流升级为 [mHC（第 07 篇详解）](../07-mhc/)，主干交替堆叠 CSA 与 HCA。FFN（Feed-Forward Network，前馈网络）沿用 DeepSeekMoE，并在前序层采用 Hash 路由[^dsv4-paper]。下面沿数据流拆解 CSA 与 HCA 的协同机制。
+与第 01 篇记作 $d_c'$ 不同，V4 论文将共享 Q 瓶颈记为 $d_q$，同时位置编码与归一化也从 V3.2 的前 64 维 NeoX 配 `LayerNorm` 切回末 64 维 GPT-J 配 `RMSNorm`。DeepSeek-V4 将残差流升级为 [mHC（第 07 篇详解）](../07-mhc/)，主干交替堆叠 CSA 与 HCA，FFN（Feed-Forward Network，前馈网络）沿用 DeepSeekMoE[^dsv4-paper]。下面沿数据流拆解 CSA 与 HCA 的协同机制。
 
-<Figure
-  src={paperFig2V4Arch}
-  alt="论文图 2：DeepSeek-V4 总体架构，包含 mHC 残差流、CSA 与 HCA 混合注意力及 DeepSeekMoE"
-  caption="图 1：DeepSeek-V4 总体架构：mHC 残差连接、CSA/HCA 混合注意力与 DeepSeekMoE（DeepSeek-V4 论文图 2）"
-/>
-
-## CSA 第一阶段：沿序列维把 KV 压缩 4 倍
+## 序列维重叠压缩与四组投影
 
 ### 从非重叠分块的边界问题说起
 
@@ -49,11 +35,11 @@ DeepSeek-V4 交错部署两类互补的序列压缩层。第一类是 **CSA（Co
 - **关键特征被稀释**：把 4 个词等权相加除 4，会让“1974”、“asthma”这类稀疏关键词信息量缩成 1/4。
 - **跨界短语被割裂**：`born | in` 横跨 `3:born` 与 `4:in`，按固定边界切分会让相邻两块各只看到半截。
 
-为保住关键信息，DeepSeek-V4 改用**逐通道可学习 Softmax 加权压缩**（图 2）。为保住跨界短语，CSA（步长 $m=4$）改为每次同时覆盖相邻两段共 $2m = 8$ 个词，即当前 4 词配上紧邻的前驱 4 词，在保持 4 倍压缩率的同时消除块边界割裂[^dsv4-paper]。
+为保住关键信息，DeepSeek-V4 改用**逐通道可学习 Softmax 加权压缩**（图 1）。为保住跨界短语，CSA（步长 $m=4$）改为每次同时覆盖相邻两段共 $2m = 8$ 个词，即当前 4 词配上紧邻的前驱 4 词，在保持 4 倍压缩率的同时消除块边界割裂[^dsv4-paper]。
 
-![DeepSeek-V4 CSA 非重叠 4 词压缩导致跨界短语 born 与 in 被固定边界切分进不同压缩条目](./diagrams/04-csa-nonoverlap-problem.drawio '图 2：非重叠 4 词分组的边界割裂问题（12 词独立拆块与逐通道加权压缩）')
+![DeepSeek-V4 CSA 非重叠 4 词压缩导致跨界短语 born 与 in 被固定边界切分进不同压缩条目](./diagrams/04-csa-nonoverlap-problem.drawio '图 1：非重叠 4 词分组的边界割裂问题（12 词独立拆块与逐通道加权压缩）')
 
-### 四组投影如何区分当前与前驱
+### 四组投影与重叠窗口 Softmax 压缩
 
 进入窗口加权之前，token 级压缩器先对原始输入隐藏状态 $\mathbf{H} \in \mathbb{R}^{L \times D}$（第 $j$ 行对应词向量 $\mathbf{h}_j^\top$）做四次独立的线性投影，分别算出**内容矩阵** $\mathbf{C}^a, \mathbf{C}^b$ 与**门控打分矩阵** $\mathbf{Z}^a, \mathbf{Z}^b$[^dsv4-paper]：
 
@@ -64,11 +50,7 @@ $$
 \end{aligned}
 $$
 
-如图 3 所示，四个投影矩阵 $\mathbf{W}^{aKV}, \mathbf{W}^{bKV}, \mathbf{W}^{aZ}, \mathbf{W}^{bZ}$ 均属于 $\mathbb{R}^{D \times d_c}$。当 `[4..7]` 作为块 1 的当前窗口时走 $a$ 分支权重，当它作为块 2 的前驱窗口时改走 $b$ 分支权重，让同一批词在不同局部角色下拥有独立的特征表达与门控权重[^dsv4-paper]。
-
-![DeepSeek-V4 CSA 四组独立投影分别将前驱 4 词与当前 4 词映射为 4×dc 内容矩阵 C 与打分矩阵 Z](./diagrams/04-csa-proj-cz.drawio '图 3：从 Prev 4 与 Curr 4 生成双角色内容矩阵 C 与打分矩阵 Z')
-
-### 重叠窗口的逐通道 Softmax 压缩
+四个投影矩阵 $\mathbf{W}^{aKV}, \mathbf{W}^{bKV}, \mathbf{W}^{aZ}, \mathbf{W}^{bZ}$ 均属于 $\mathbb{R}^{D \times d_c}$。当 `[4..7]` 作为块 1 的当前窗口时走 $a$ 分支权重，当它作为块 2 的前驱窗口时改走 $b$ 分支权重，让同一批词在不同局部角色下拥有独立的特征表达与门控权重（图 2）[^dsv4-paper]。
 
 拿到 $\mathbf{C}^a, \mathbf{C}^b, \mathbf{Z}^a, \mathbf{Z}^b$ 后，给第 $s$ 个压缩块（$s \in \{0, \dots, N-1\}$，$N = L/m$）切出当前段 $[ms, m(s+1)-1]$ 的 $a$ 切片与前驱段 $[m(s-1), ms-1]$ 的 $b$ 切片。随后叠加块内可学习相对位置偏置 $\mathbf{B}^a, \mathbf{B}^b \in \mathbb{R}^{m \times d_c}$，沿 $2m$ 行维度对所有 $d_c$ 个通道分别做 Softmax 归一并按元素加权求和[^dsv4-paper]：
 
@@ -80,19 +62,13 @@ $$
 \mathbf{c}_s^{\text{Comp}} = \sum_{j=ms}^{m(s+1)-1} \mathbf{S}_j^a \odot \mathbf{C}_j^a + \sum_{j=m(s-1)}^{ms-1} \mathbf{S}_j^b \odot \mathbf{C}_j^b \in \mathbb{R}^{d_c}
 $$
 
-当 $s = 0$ 时，前驱负下标处的打分填入 $-\infty$、内容填入 $\mathbf{0}$。回到 12 词示例追踪第 1 块 $\mathbf{c}_1^{\text{Comp}}$（覆盖 $0\to 7$，图 4）：设某一特征通道上 `born(3)` 与 `in(4)` 的加权打分分别为 $3.0$ 与 $2.8$，其余 6 个普通词打分为 $0.0$。经过 8 行 Softmax 归一后，`born` 与 `in` 分得约 $0.53$ 与 $0.43$（合计占 $96\%$），既避开平均池化把关键信息稀释成 $1/4$，又完整保住跨界短语“born in”。
+当 $s = 0$ 时，前驱负下标处的打分填入 $-\infty$、内容填入 $\mathbf{0}$。回到 12 词示例追踪第 1 块 $\mathbf{c}_1^{\text{Comp}}$（覆盖 $0\to 7$，图 2）：设某一特征通道上 `born(3)` 与 `in(4)` 的加权打分分别为 $3.0$ 与 $2.8$，其余 6 个普通词打分为 $0.0$。经过 8 行 Softmax 归一后，`born` 与 `in` 分得约 $0.53$ 与 $0.43$（合计占 $96\%$），既避开平均池化把关键信息稀释成 $1/4$，又完整保住跨界短语“born in”。
 
-![DeepSeek-V4 CSA 12 词独立分块重叠窗口压缩与 4×4 逐通道门控求和](./diagrams/04-csa-ring-fold.drawio '图 4：重叠窗口经 4×4 逐通道 Softmax 聚合并保住跨界短语 born in')
+![DeepSeek-V4 CSA 12 词独立分块重叠窗口压缩与 4×4 逐通道门控求和](./diagrams/04-csa-ring-fold.drawio '图 2：从双角色投影到重叠窗口 4×4 逐通道 Softmax 聚合，完整保住跨界短语 born in')
 
-由于前一块的当前段正是后一块的前驱段，全序列 12 个 token 以步长 $m=4$ 滑动后仅输出 3 条压缩条目 $\mathbf{C}^{\text{Comp}} \in \mathbb{R}^{N \times d_c}$。图 5 概览了这些压缩条目在进入核心注意力前的完整路径：接下来需要先对齐全序列位置，再由 Lightning Indexer 挑选出 Top-$k$ 相关块，最后拼接近邻滑动窗口完成计算。
+由于前一块的当前段正是后一块的前驱段，全序列 12 个 token 以步长 $m=4$ 滑动后仅输出 3 条压缩条目 $\mathbf{C}^{\text{Comp}} \in \mathbb{R}^{N \times d_c}$。接下来需要先对齐全序列位置，再由 Lightning Indexer 挑选出 Top-$k$ 相关块，最后拼接近邻滑动窗口完成计算。
 
-<Figure
-  src={paperFig3Csa}
-  alt="论文图 3：CSA 核心架构，序列压缩至 1/m 后经 Lightning Indexer 挑选 Top-k 并与 SWA 局部窗口协同"
-  caption="图 5：CSA 核心架构：序列压缩 1/m 后经 Lightning Indexer 稀疏筛选并结合局部 SWA（DeepSeek-V4 论文图 3）"
-/>
-
-## CSA 第二阶段：位置对齐与稀疏检索
+## Partial RoPE 对齐与索引筛选
 
 ### Partial RoPE 与三份缓存的坐标对齐
 
@@ -116,7 +92,7 @@ $$
 \mathbf{x} = \begin{bmatrix} \mathbf{x}_{\text{nope}} \\ \mathbf{x}_{\text{rope}} \end{bmatrix} \xrightarrow{\text{PartialRoPE}(\mathbf{x},\; p)} \begin{bmatrix} \mathbf{x}_{\text{nope}} \\ \mathbf{R}(p)\,\mathbf{x}_{\text{rope}} \end{bmatrix} \in \mathbb{R}^{d_c}
 $$
 
-用这个算子，CSA 构造 3 份共享**原始位置坐标 $\{0, 1, \dots, L-1\}$** 的缓存（图 6）：
+用这个算子，CSA 构造 3 份共享**原始位置坐标 $\{0, 1, \dots, L-1\}$** 的缓存（图 3）：
 
 #### 主压缩 KV 缓存
 
@@ -154,7 +130,7 @@ $$
 
 推理时仅保留最近 $W = 128$ 个位置（$j \in \{\max(0, t-W+1), \dots, t\}$），组成定长矩阵 $\hat{\mathbf{C}}_t^{\text{SWA}} \in \mathbb{R}^{W \times d_c}$。
 
-![DeepSeek-V4 CSA 共享原始位置坐标、远距块锚点与近邻 SWA 位置对齐及 584 B 缓存布局](./diagrams/04-csa-coord-ruler.drawio '图 6：DeepSeek-V4 CSA 共享原始位置坐标与 584 B 混合缓存布局')
+![DeepSeek-V4 CSA 共享原始位置坐标、远距块锚点与近邻 SWA 位置对齐及 584 B 缓存布局](./diagrams/04-csa-coord-ruler.drawio '图 3：DeepSeek-V4 CSA 共享原始位置坐标与 584 B 混合缓存布局')
 
 ### Query 共享瓶颈与索引器 Top-k 筛选
 
@@ -164,9 +140,9 @@ $$
 - **Lightning Indexer Query**：从 $\mathbf{c}_t^Q$ 投影 $\mathbf{W}^{IUQ}\mathbf{c}_t^Q$ 拆为 $n_h^I$ 头，对后 64 维施 Partial RoPE 得 $\hat{\mathbf{Q}}_t^I$。
 - **索引器动态头权重**：直接从 $\mathbf{h}_t$ 线性投影生成每头标量权重 $\mathbf{w}_t^I = \mathbf{W}^{Iw}\mathbf{h}_t \in \mathbb{R}^{n_h^I}$（`vLLM` FP8 核内将 Q 量化缩放一并合入该权重[^vllm-fused]）。
 
-接着，Lightning Indexer 按 4 个原子步骤从历史压缩块里选出最相关的 $k$ 条下标（图 7）：
+接着，Lightning Indexer 按 4 个原子步骤从历史压缩块里选出最相关的 $k$ 条下标（图 4）：
 
-1. **确定因果合法范围**：第 $s$ 条块最晚融合到 $m(s+1) - 1$。位置 $t$ 的合法集合为 $\mathcal{S}_{\text{valid}}(t) = \{s \mid m(s+1)-1 \le t\}$（共 $N_{\text{valid}}$ 块，其余置 $-\infty$）。
+1. **确定因果合法范围**：第 $s$ 块最晚融合 $m(s+1)-1$，取闭合集 $\mathcal{S}_{\text{valid}}(t)=\{s\mid m(s+1)-1\le t\}$，共 $(t+1)//m$ 块[^vllm-comp41]。
 2. **多头点积与相对位置消元**：对每个头 $h$ 与合法块 $s$ 做内积，按 $\mathbf{R}(t)^\top\mathbf{R}(p_s) = \mathbf{R}(p_s - t)$ 把绝对坐标消成相对距离：
 
 $$
@@ -176,14 +152,16 @@ $$
 3. **逐元素 ReLU 与按头加权求和**：对得分矩阵 $\mathbf{R}_t \in \mathbb{R}^{n_h^I \times N_{\text{valid}}}$ 先做 $\operatorname{ReLU}(x) = \max(0, x)$ 丢弃负相关，再用动态头权重 $\mathbf{w}_t^I$ 压掉头维：
 
 $$
-I_{t,s} = \sum_{h=1}^{n_h^I} w_{t,h}^I \cdot \max(0,\; r_{t,h,s}), \qquad \mathbf{I}_t = (\mathbf{w}_t^I)^\top \operatorname{ReLU}(\mathbf{R}_t) \in \mathbb{R}^{1 \times N_{\text{valid}}}
+I_{t,s} = \sum_{h=0}^{n_h^I-1} w_{t,h}^I \cdot \max(0,\; r_{t,h,s}), \qquad \mathbf{I}_t = (\mathbf{w}_t^I)^\top \operatorname{ReLU}(\mathbf{R}_t) \in \mathbb{R}^{1 \times N_{\text{valid}}}
 $$
 
 4. **Top-$k$ Gather**：从 $\mathbf{I}_t$ 选出得分最高的 $k$ 个下标 $\mathcal{I}_t$（Flash 取 512、Pro 取 1024），按索引从主压缩缓存中抽出 $\hat{\mathbf{C}}_t^{\text{SprsComp}} \in \mathbb{R}^{k \times d_c}$。
 
-![DeepSeek-V4 CSA Lightning Indexer 复用共享瓶颈查询、动态权重求和与柱状 Top-K 筛选](./diagrams/04-csa-indexer-gating.drawio '图 7：Lightning Indexer 查询门控加权与 Top-k 柱状筛选机制')
+注：上述闭合范围与 `vLLM` 实现一致，而 V4 论文式 (23) 正文写作严格不等式 $s < \lfloor t/m \rfloor$[^dsv4-paper]。
 
-## CSA 第三阶段：注意力聚合与输出修正
+![DeepSeek-V4 CSA Lightning Indexer 复用共享瓶颈查询、动态权重求和与柱状 Top-K 筛选](./diagrams/04-csa-indexer-gating.drawio '图 4：Lightning Indexer 查询门控加权与 Top-k 柱状筛选机制')
+
+## Shared K=V 聚合与输出逆旋转
 
 ### 拼接远近缓存与 Shared K=V 聚合
 
@@ -207,9 +185,9 @@ $$
 \mathbf{o}_{t,h}^{\text{rot}} = \sum_{u \in \mathcal{U}_t} \alpha_{t,h,u}\,\hat{\mathbf{c}}_u = \begin{bmatrix} \mathbf{o}_{t,h,\text{nope}} \\[4pt] \mathbf{o}_{t,h,\text{rope}}^{\text{rot}} \end{bmatrix} = \begin{bmatrix} \displaystyle\sum_{u \in \mathcal{U}_t} \alpha_{t,h,u}\,\bar{\mathbf{c}}_{u,\text{nope}} \\[12pt] \displaystyle\sum_{u \in \mathcal{U}_t} \alpha_{t,h,u}\,\mathbf{R}(p_u)\,\bar{\mathbf{c}}_{u,\text{rope}} \end{bmatrix}
 $$
 
-到这里出现了一个关键副作用（图 8）。计算 Key 点积时，Query 的 $\mathbf{R}(t)$ 已将绝对位置消成相对位置。直接复用已旋转过 $\mathbf{R}(p_u)$ 的 $\hat{\mathbf{c}}_u$ 当 Value 时，输出末 64 维却残留了**绝对位置旋转矩阵 $\mathbf{R}(p_u)$**。
+到这里出现了一个关键副作用（图 5）。计算 Key 点积时，Query 的 $\mathbf{R}(t)$ 已将绝对位置消成相对位置。直接复用已旋转过 $\mathbf{R}(p_u)$ 的 $\hat{\mathbf{c}}_u$ 当 Value 时，输出末 64 维却残留了**绝对位置旋转矩阵 $\mathbf{R}(p_u)$**。
 
-![DeepSeek-V4 CSA 远近 KV 拼接与 Shared K=V 双路复用结构](./diagrams/04-csa-concat-shared-kv.drawio '图 8：DeepSeek-V4 CSA 远近 KV 拼接与 Shared K=V 复用链路')
+![DeepSeek-V4 CSA 远近 KV 拼接与 Shared K=V 双路复用结构](./diagrams/04-csa-concat-shared-kv.drawio '图 5：DeepSeek-V4 CSA 远近 KV 拼接与 Shared K=V 复用链路')
 
 ### 输出端反向 RoPE 恢复相对位置
 
@@ -226,17 +204,17 @@ $$
 \end{aligned}
 $$
 
-再与前 448 维拼回，得到相对化单头输出 $\mathbf{o}_{t,h} = [\mathbf{o}_{t,h,\text{nope}};\; \mathbf{o}_{t,h,\text{rope}}] \in \mathbb{R}^{d_c}$。检验平移不变性：若整段文本位置整体后移 $+C$ 格（$t \to t + C$，所有 $p_u \to p_u + C$），那么 $(p_u + C) - (t + C) = p_u - t$ 保持完全不变。反例中两个位置都会统一恢复为 $\mathbf{R}(-4)$（图 9）。
+再与前 448 维拼回，得到相对化单头输出 $\mathbf{o}_{t,h} = [\mathbf{o}_{t,h,\text{nope}};\; \mathbf{o}_{t,h,\text{rope}}] \in \mathbb{R}^{d_c}$。检验平移不变性：若整段文本位置整体后移 $+C$ 格（$t \to t + C$，所有 $p_u \to p_u + C$），那么 $(p_u + C) - (t + C) = p_u - t$ 保持完全不变。反例中两个位置都会统一恢复为 $\mathbf{R}(-4)$（图 6）。
 
-![DeepSeek-V4 CSA Partial RoPE 向量切片、长文本外推反例与输出端逆旋转消元双车道几何](./diagrams/04-csa-partial-rope-inv-rope.drawio '图 9：DeepSeek-V4 CSA 长文本反例、Partial RoPE 切片与输出端逆旋转')
+![DeepSeek-V4 CSA Partial RoPE 向量切片、长文本外推反例与输出端逆旋转消元双车道几何](./diagrams/04-csa-partial-rope-inv-rope.drawio '图 6：DeepSeek-V4 CSA 长文本反例、Partial RoPE 切片与输出端逆旋转')
 
 ### 用分组输出投影降低大维度开销
 
-拿到所有头的输出 $\mathbf{O}_t \in \mathbb{R}^{n_h \times d_c}$ 后，还剩最后一道瓶颈。在单头高维配置下，$n_h = 128$ 个 512 维输出头直接拼接出 $65{,}536$ 维长向量。如果直接乘以稠密投影矩阵 $\mathbf{W}^O \in \mathbb{R}^{65{,}536 \times 7{,}168}$，单层仅输出投影就吞下 $469.8\text{M}$ 参数。
+拿到所有头的输出 $\mathbf{O}_t \in \mathbb{R}^{n_h \times d_c}$ 后，还剩最后一道瓶颈。以 V4-Pro 规格（$n_h = 128,\; D = 7168$）为例，将 128 个 512 维输出头拼成列向量 $\mathbf{o}_t^{\text{cat}} \in \mathbb{R}^{65{,}536}$ 后，若直接左乘稠密矩阵 $\mathbf{W}^O \in \mathbb{R}^{7{,}168 \times 65{,}536}$（等价行向量右乘 $65{,}536 \times 7{,}168$），单层仅输出投影就吞下 $469.8\text{M}$ 参数。
 
-为此 DeepSeek-V4 设计了**分组输出投影 `GroupedWoA`**（图 10），将 $n_h$ 个头均分为 $g$ 组（V4-Flash 取 $g=8$）。每组经独立矩阵 $\mathbf{W}_{O_a}^{(r)}$ 先压至中间宽度 $d_g = 1024$ 后拼接，再乘窄矩阵 $\mathbf{W}_{O_b} \in \mathbb{R}^{D \times g d_g}$ 映回隐藏维度 $D$，从而大幅压低输出投影参数与访存开销[^dsv4-paper][^vllm-fused]。
+为此 DeepSeek-V4 设计了**分组输出投影 `GroupedWoA`**（图 7）。V4-Pro 把 128 头分为 $g = 16$ 组，每组 8 头各自经 $\mathbf{W}_{O_a}^{(r)}$ 压至中间宽度 $d_g = 1024$（V4-Flash 为 $n_h=64,\; D=4096$，取 $g = 8$ 组），拼接后再乘窄矩阵 $\mathbf{W}_{O_b} \in \mathbb{R}^{D \times g d_g}$ 映回隐藏维度 $D$，大幅压低参数与访存开销[^dsv4-paper][^vllm-fused]。
 
-![DeepSeek-V4 CSA 469.8M 稠密输出瓶颈与 GroupedWoA 分组低秩投影对照](./diagrams/04-csa-grouped-woa.drawio '图 10：469.8M 稠密输出瓶颈与 GroupedWoA 分组低秩解法')
+![DeepSeek-V4 CSA 469.8M 稠密输出瓶颈与 GroupedWoA 分组低秩投影对照](./diagrams/04-csa-grouped-woa.drawio '图 7：469.8M 稠密输出瓶颈与 GroupedWoA 分组低秩解法')
 
 ### CSA 全流程张量形状汇总
 
@@ -256,7 +234,7 @@ $$
 
 跑完一条完整的 CSA 层后，再来看与它交替堆叠的 **HCA（Heavily Compressed Attention，重度压缩注意力）**。两者共享同一套下游底座，包含 RMSNorm、Partial RoPE、近邻 SWA、Shared K=V MQA、输出逆旋转与 `GroupedWoA`。同时两者都仅在单层内压缩序列（跨层复用属于下一篇 V4.1 CSA2）[^dsv4-paper]。
 
-区别只在前端压缩与稀疏策略上（图 11 与图 12）：HCA 取消了重叠窗口与双分支权重，仅由两个投影矩阵生成单路内容与打分 $\mathbf{C} = \mathbf{H}\mathbf{W}^{KV},\; \mathbf{Z} = \mathbf{H}\mathbf{W}^Z \in \mathbb{R}^{L \times d_c}$，配合单块偏置 $\mathbf{B} \in \mathbb{R}^{m' \times d_c}$ 将压缩步长拉大到非重叠的 $m' = 128$：
+区别只在前端压缩与稀疏策略上（图 8）：HCA 取消了重叠窗口与双分支权重，仅由两个投影矩阵生成单路内容与打分 $\mathbf{C} = \mathbf{H}\mathbf{W}^{KV},\; \mathbf{Z} = \mathbf{H}\mathbf{W}^Z \in \mathbb{R}^{L \times d_c}$，配合单块偏置 $\mathbf{B} \in \mathbb{R}^{m' \times d_c}$ 将压缩步长拉大到非重叠的 $m' = 128$：
 
 $$
 \mathbf{S}_{m's:m'(s+1)-1} = \operatorname{Softmax}_{\text{row}}\!\big(\mathbf{Z}_{m's:m'(s+1)-1} + \mathbf{B}\big), \qquad \mathbf{c}_s^{\text{Comp}} = \sum_{j=m's}^{m'(s+1)-1} \mathbf{S}_j \odot \mathbf{C}_j
@@ -264,13 +242,13 @@ $$
 
 经过 128 倍压缩后，1M 上下文历史只剩约 7,812 条 KV，单步稠密扫描的计算与访存代价已经足够低。因此 HCA 直接省去 Lightning Indexer，把全部合法压缩块 $\hat{\mathbf{C}}_{\le t}^{\text{Comp}}$ 与近期 SWA 拼接做全块稠密注意力。
 
-<Figure
-  src={paperFig4Hca}
-  alt="论文图 4：HCA 核心架构，以非重叠大步长 m'=128 极重压缩全局 KV 并省去稀疏索引器，搭配 SWA 保持局部细粒度依赖"
-  caption="图 11：HCA 核心架构：非重叠 m'=128 重度压缩省去索引器，并配对 SWA 保留近邻细节（DeepSeek-V4 论文图 4）"
-/>
-
-![DeepSeek-V4 CSA 与 HCA 混合注意力结构对比：4 倍压缩稀疏筛选配对 128 倍重度压缩](./diagrams/04-csa-vs-hca-hybrid.drawio '图 12：CSA（4 倍压缩 + 稀疏筛选）与 HCA（128 倍重度压缩）双模式对照')
+```mermaid caption="图 8：CSA（4 倍重叠压缩 + Indexer 稀疏筛选）与 HCA（128 倍非重叠稠密压缩）结构对照"
+flowchart LR
+    H["输入隐藏状态 H"] --> CSA["CSA 分支（m=4 重叠压缩）<br/>4× 压缩 + Lightning Indexer Top-k"]
+    H --> HCA["HCA 分支（m'=128 非重叠）<br/>128× 压缩，无 Indexer 全块扫描"]
+    CSA --> Base["共享底座：Partial RoPE + SWA(W=128)<br/>Shared K=V MQA + 逆 R(-t) + GroupedWoA"]
+    HCA --> Base
+```
 
 DeepSeek-V4-Flash 采用 43 层交错配置（前 2 层纯 SWA 配后 41 层 CSA/HCA）。这一配置把 1M 上下文推理计算量降至 V3.2 的 10%、KV 显存降至 7%。DeepSeek-V4-Pro（61 层）则分别降至 27% 与 10%，仅为 BF16 GQA-8 基线的约 2%[^dsv4-paper]。
 
@@ -278,19 +256,18 @@ DeepSeek-V4-Flash 采用 43 层交错配置（前 2 层纯 SWA 配后 41 层 CSA
 
 将上述压缩算子落到逐 token 流式解码时，会遇到窗口对齐约束。当新 token 走到 0-based 位置 $p = 13$（余数 1）时，当前 $m = 4$ 窗口尚未凑满，不能提前压缩写入主缓存。如果把未闭合的中间特征提前量化成 FP8，跨边界累加时量化误差会被放大。
 
-为此，DeepSeek-V4 引入请求级定长 FP32 状态缓存。未凑满 $m = 4$ 的尾部 token 先以 FP32 精度暂存其中，当前隐状态同步写入 SWA 滑窗保障近邻计算。只有跨过边界 $p \bmod m = m - 1$ 时，模型才合并前驱与当前窗口做加权压缩，写回主缓存并复用尾部槽位[^dsv4-paper]。
+为此，DeepSeek-V4 工程实现引入请求级定长 FP32 状态缓存[^vllm-comp41]。未凑满 $m = 4$ 的尾部 token 先以 FP32 精度暂存其中，当前隐状态同步写入 SWA 滑窗保障近邻计算。只有跨过边界 $p \bmod m = m - 1$ 时，模型才合并前驱与当前窗口做加权压缩，写回主缓存并复用尾部槽位。
 
-在分页缓存中混布 CSA（$m = 4$）与 HCA（$m' = 128$）时，页块粒度须按最小公倍数 $\mathrm{lcm}(m, m')$ 对齐经典缓存，而状态缓存集中托管近期 SWA 与未闭合尾部（图 13）[^dsv4-paper]。
+在分页缓存中混布 CSA（$m = 4$）与 HCA（$m' = 128$）时，经典压缩页块按最小公倍数 $\mathrm{lcm}(m, m')$ 对齐，而状态缓存集中托管近期 SWA 与未闭合尾部，形成如图 9 所示的异构分页布局[^dsv4-paper][^vllm-comp41]。
 
-<Figure
-  src={paperFig6KvCache}
-  alt="论文图 6：DeepSeek-V4 异构 KV 缓存布局，分为按 lcm(m,m') 分块的经典 KV 缓存与托管 SWA 及未闭合尾部状态的 State Cache"
-  caption="图 13：经典分页缓存按 lcm(m,m') 对齐，State Cache 托管 SWA 与未闭合尾部（DeepSeek-V4 论文图 6）"
-/>
+```mermaid caption="图 9：lcm(m, m') 压缩分页缓存与环形 FP32 状态缓存协同布局"
+flowchart TB
+    Tok["流式解码新 token (p mod m)"] --> State["环形 FP32 State Cache<br/>暂存未闭合尾部 + 近期 128 步 SWA"]
+    State -->|"凑满 m 步窗口 boundary"| Comp["触发压缩与 Partial RoPE"]
+    Comp --> Paged["经典压缩 Paged KV Pool<br/>按 lcm(m=4, m'=128) = 128 对齐写回"]
+```
 
-## vLLM 与 vLLM-Ascend 实现
-
-本文聚焦 CSA 与 HCA 的数学推导及参考验证。`vLLM` 与 `vllm-ascend` 中的环形状态缓存、C128A 元数据核与 Triton 同步实现，见 [03 稀疏注意力：DSA、CSA 与 CED](../../implementations/03-sparse-attention-dsa-csa-ced/)。
+本文聚焦 CSA 与 HCA 的数学推导及参考验证，`vLLM` 与 `vllm-ascend` 中的环形状态缓存、C128A 元数据核与 Triton 同步实现见[03 稀疏注意力：DSA、CSA 与 CED](../../implementations/03-sparse-attention-dsa-csa-ced/)。
 
 ## PyTorch 参考实现与数值核验
 
@@ -381,7 +358,7 @@ out_shape=(16,) shift_invariance_err=2.22e-16
 
 部署这套架构时，$m' = 128$ 的重度压缩层难以单独保住细粒度事实细节，必须与 CSA 和 SWA 交错互补[^dsv4-paper]。
 
-DeepSeek-V4 只压缩了“条目宽度 × 序列长度”两个维度，网络每一层依然各自独立写入并扫描索引。在多轮对话前缀复用场景中，未压缩 SWA 缓存每层占 $W \times d_c$（约为 4 倍压缩全局缓存的 8 倍），且仅影响近邻窗口、很快随新词过期。若直接把 SWA 存入长周期 SSD 池会占用大量磁盘；若放弃持久化 SWA，每次命中前缀仍需跨全部网络层重放末尾 $43 \times 128 = 5{,}504$ 个 token（以 V4-Flash 为例）[^dsv4-paper]。
+DeepSeek-V4 只压缩了“条目宽度 × 序列长度”两个维度，网络每一层依然各自独立写入并扫描索引。在多轮对话前缀复用场景中，未压缩 SWA 缓存存在于每一层，全量持久化体积约为 CSA 与 HCA 交替压缩全局缓存的 8 倍，且仅在近邻窗口生效、很快随新词过期。若把全部 SWA 存入长周期 SSD 池会占用大量磁盘；若采用零 SWA 缓存方案，每次命中前缀仍需跨全部网络层重放末尾 $43 \times 128 = 5{,}504$ 个 token（以 V4-Flash 为例）[^dsv4-paper]。
 
 怎样沿着**网络层数维度**继续复用缓存与索引，并把跨层 SWA 重放压低到有界常数，就是下一篇 [05 序列压缩注意力（下）：V4.1 CSA2 与 CED](../05-csa2-and-ced/)的主线。
 

@@ -1,200 +1,169 @@
 ---
 title: '01 模型注册、目录骨架与权重加载'
-description: 'DeepSeek 系列模型跨代演进后无法继续堆在单文件中。本文对照 vLLM 与 vLLM-Ascend 的注册路径、OOT 与 Patch 边界及两阶段权重加载流程。'
+description: 'DeepSeek 系列模型跨代演进后无法继续堆在单文件中。本文沿注册覆盖、两阶段权重流转与硬件后处理生命周期，对照 vLLM GPU 与 vLLM-Ascend 的双端实现。'
 series: { id: implementations, order: 2 }
-pubDate: 2026-10-14
+pubDate: 2026-09-16
 draft: false
-tags: [vLLM, vLLM-Ascend, DeepSeek, OOT, Patch, ModelLoader]
-category: AI Infra
+tags: [vLLM, vLLM-Ascend, DeepSeek, OOT, ModelLoader]
 toc: true
 ---
 
-> 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261` ｜ 前置阅读：[01 OOT 插件机制与双进程 Patch 体系](../../vllm-ascend/01-oot-plugin-and-patch-architecture/)、[02 昇腾芯片抽象、CPU 亲和性与显存](../../vllm-ascend/02-hardware-abstraction-cpu-binding-and-memory/)、[05 Worker 与 ModelRunner V2](../../vllm/05-worker-and-model-runner-v2/)。
+> 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261`
 
-从 DeepSeek-V2 到 DeepSeek-V4.1，模型先后引入多头潜注意力、稀疏索引、四流超连接以及跨层缓存共享，单文件架构已无法承载不同加速卡的专属算子路径。
+前置阅读建议结合[01 OOT 插件机制与双进程 Patch 体系](../../vllm-ascend/01-oot-plugin-and-patch-architecture/)与[05 Worker 与 ModelRunner V2](../../vllm/05-worker-and-model-runner-v2/)。从 DeepSeek-V2 到 DeepSeek-V4.1，模型陆续加入潜空间注意力、稀疏索引与四流超连接，单文件架构已无法承载不同加速卡的专属算子路径。
 
-上游 `vllm` 因此拆分出硬件隔离的模型包目录，而 `vllm-ascend` 则按模型代数在“复用上游加补丁”和“Out-of-Tree 整类覆盖”之间划分边界。
+下文沿着插件注册、第一阶段分片堆叠、第二阶段硬件重排到芯片代际边界的生命线，同台对照 `vLLM` 与 `vLLM-Ascend` 如何把磁盘上的 Safetensors 权重变成可执行的设备布局。
 
-## 从单文件到硬件隔离包的目录演进
+## 模型注册演化与双端插件接管
 
-早期的 `DeepseekForCausalLM` 与 `DeepseekV2ForCausalLM` 等类全部落在 `deepseek_v2.py` 内[^vllm-registry-legacy]。注册表按模块短名拼接默认包路径后，即可加载这三个版本。
+早期的 `DeepseekForCausalLM` 与 `DeepseekV2ForCausalLM` 全部写在 `deepseek_v2.py` 里[^vllm-registry]。注册解析器只要看到短模块名，就按默认包路径导入。从 DeepSeek-V3.2 开始，只要注册表路径以 `vllm.` 开头，解析器就直接定位到独立的 `vllm/models/` 硬件隔离包[^vllm-registry]。
 
-从 DeepSeek-V3.2 开始，这一组织方式发生转变。当模块路径以 `vllm.` 开头时，注册解析器将其视为完整包路径，把 V3.2、V4 与 V4.1 迁入独立的 `vllm/models/` 子树[^vllm-registry-resolve]。
+| 模型架构名               | `vllm` 注册模块与类        | `vllm-ascend` 接入方式               | 目标运行时类                   |
+| :----------------------- | :------------------------- | :----------------------------------- | :----------------------------- |
+| `DeepseekV2ForCausalLM`  | `deepseek_v2`              | 复用上游模型加 Worker 补丁           | `DeepseekV2ForCausalLM`        |
+| `DeepseekV3ForCausalLM`  | `deepseek_v2`              | 复用上游模型加 Worker 补丁           | `DeepseekV3ForCausalLM`        |
+| `DeepseekV32ForCausalLM` | `vllm.models.deepseek_v32` | 非 CUDA/ROCm 回退 `deepseek_v2` 补丁 | `DeepseekV3ForCausalLM`        |
+| `DeepseekV4ForCausalLM`  | `vllm.models.deepseek_v4`  | `ModelRegistry` OOT 覆盖             | `AscendDeepseekV4ForCausalLM`  |
+| `DeepseekV41ForCausalLM` | `vllm.models.deepseek_v41` | `ModelRegistry` OOT 覆盖             | `AscendDeepseekV41ForCausalLM` |
+| `DSparkV41DraftModel`    | `vllm.models.deepseek_v41` | 按 `DeepseekV41DSparkModel` 注册覆盖 | `DSparkDeepseekV41ForCausalLM` |
 
-| 模型架构名               | `vllm` 注册模块与类        | `vllm-ascend` 接入方式                 | 目标运行时类                   |
-| :----------------------- | :------------------------- | :------------------------------------- | :----------------------------- |
-| `DeepseekV2ForCausalLM`  | `deepseek_v2`              | 复用上游模型加 Worker 补丁             | `DeepseekV2ForCausalLM`        |
-| `DeepseekV3ForCausalLM`  | `deepseek_v2`              | 复用上游模型加 Worker 补丁             | `DeepseekV3ForCausalLM`        |
-| `DeepseekV32ForCausalLM` | `vllm.models.deepseek_v32` | 非 CUDA/ROCm 回退 `deepseek_v2` 加补丁 | `DeepseekV3ForCausalLM`        |
-| `DeepseekV4ForCausalLM`  | `vllm.models.deepseek_v4`  | OOT 覆盖 `ModelRegistry`               | `AscendDeepseekV4ForCausalLM`  |
-| `DeepseekV41ForCausalLM` | `vllm.models.deepseek_v41` | OOT 覆盖 `ModelRegistry`               | `AscendDeepseekV41ForCausalLM` |
-| `DeepSeekV4MTPModel`     | `vllm.models.deepseek_v4`  | OOT 覆盖 `ModelRegistry`               | `DeepSeekV4MTP`                |
+两套仓库的加载入口与核心类关系如图 1 所示。V3.2 在非 GPU 环境下会回退导入 `DeepseekV3ForCausalLM`，由昇腾在 Worker 进程打补丁适配。到了 V4 与 V4.1，双方彻底拆出独立包：GPU 选用 `nvidia/` 子包，昇腾则通过 **OOT**（Out-of-Tree，外挂硬件插件）整类替换为 `AscendDeepseekV41ForCausalLM`[^vllm-reg-v41][^ascend-reg]。
 
-在 `vllm/models/deepseek_v32/__init__.py` 中，非 CUDA 且非 ROCm 的平台直接回退导入 `DeepseekV3ForCausalLM`[^vllm-dsv32-init]。因此昇腾 NPU 运行 V3.2 时仍走通用路径，再由 `patch_deepseek_v2.py` 注入补丁。
-
-到了 V4 与 V4.1，`vllm` 在包入口按平台导入 `nvidia/` 或 `amd/` 子包[^vllm-dsv41-init]。与此同时，`vllm-ascend` 在 `vllm_ascend/models/__init__.py` 调用 `ModelRegistry.register_model` 覆盖上游同名条目[^ascend-models-reg]。
-
-```text
-vllm/models/deepseek_v41/                  # vllm@99b0b0b0 硬件隔离包
-├── __init__.py                            # 按 current_platform.is_rocm() 导出 nvidia/ 或 amd/
-├── attention.py / compressor.py           # 共享注意力骨架与 C1/C2 压缩器逻辑
-├── sparse_mla.py / quant_config.py        # 稀疏 MLA 后端与 DeepseekV4FP8Config
-├── common/                                # 跨后端共享：engram.py、rope.py、mm_preprocess.py
-└── nvidia/                                # NVIDIA 专属：model.py、vl_model.py、quantization.py、specialized_decode/
-
-vllm_ascend/models/deepseek_v41/           # vllm-ascend@b776261 昇腾 OOT 模型包
-├── __init__.py
-├── model.py / vl_model.py                 # AscendDeepseekV41LLMForCausalLM 与多模态外包壳
-├── cache_config.py / indexer.py           # A5 紧凑缓存契约与 QLI/QSLI 索引器
-├── compressor.py / mixed_quant_attention.py
-└── engram/                                # Host UVA、Local VMM 与外部事件同步实现
+```mermaid caption="图 1：DeepSeek-V4.1 在 vLLM 与 vLLM-Ascend 的核心注册类关系"
+classDiagram
+  direction TB
+  class ModelRegistry {
+    +register_model()
+    +resolve_model_cls()
+  }
+  class DeepseekV41ForCausalLM {
+    +DeepseekV41LLMForCausalLM language_model
+    +load_weights()
+  }
+  class AscendDeepseekV41ForCausalLM {
+    +AscendDeepseekV41LLMForCausalLM language_model
+    +HardwareProfile
+  }
+  class BaseModelLoader {
+    +load_model()
+    +process_weights_after_loading()
+  }
+  ModelRegistry --> DeepseekV41ForCausalLM : GPU 主干
+  ModelRegistry --> AscendDeepseekV41ForCausalLM : NPU OOT
+  BaseModelLoader ..> ModelRegistry : 解析入口
 ```
 
-对比两棵目录树可以看到，V4.1 的多模态和文本主干已被合并到入口类 `DeepseekV41ForCausalLM` 下[^vllm-dsv41-vl]。即使仅做纯文本推理，加载器也先进入 `vl_model.py`，再委托内部的语言模型子类执行。
-
-```mermaid caption="图 1：DeepSeek 各代模型在 vLLM 与 vLLM-Ascend 的注册与分发路径"
-flowchart TB
-    ARCH["HF config.architectures"] --> REG["vLLM ModelRegistry"]
-    REG -->|"V2 / V3"| DV2["deepseek_v2.py"]
-    REG -->|"V3.2 非 CUDA/ROCm"| DV2
-    DV2 --> PATCH["patch_deepseek_v2.py 运行时补丁"]
-    REG -->|"V3.2 CUDA / ROCm"| DV32["vllm/models/deepseek_v32"]
-    REG -->|"V4 / V4.1 GPU"| DV41["vllm/models/deepseek_v41"]
-    REG -->|"V4 / V4.1 NPU OOT"| OOT["vllm_ascend.models.register_model 覆盖"]
-    OOT --> ASC["vllm_ascend/models/deepseek_v41"]
-```
-
-这种双轨机制如图 1 所示。成熟稳定的 V2 与 V3 系列继续复用上游代码并打局部补丁，而拓扑变动剧烈的 V4 与 V4.1 则整体交给 OOT 模型包独立演进。
-
-## 引擎挂载与 OOT 补丁边界
-
-插件加载依赖 `setup.py` 声明的两组 `entry_points` 入口[^ascend-setup]。平台插件组注册 `NPUPlatform`，通用插件组则挂载 `ascend_model` 与 `ascend_model_loader` 等四个入口。
-
-当主进程或子进程加载通用插件时，`ascend_model` 会触发 `register_model` 改写注册表[^ascend-init]。同时，`ascend_model_loader` 会先执行全局补丁幂等保护，确保平台级补丁在单进程内只注入一次。
-
-在配置阶段，`NPUPlatform.pre_register_and_update` 先注入全局平台补丁[^ascend-platform-pre]。该方法还会注册 `"ascend"` 量化方式及自定义 KV Cache 数据类型，随后将 `--additional-config` 解析为 `AscendConfig`。
-
-模型相关的高频参数包含三个开关[^ascend-config]。`weight_nz_mode`（默认 1）控制权重分形转换，`enable_kv_nz`（默认 `False`）控制 PD 分离解码节点缓存布局，`mix_placement` 控制共享专家并入路由专家。
+在插件加载时序上，`setup.py` 通过两组 `entry_points` 挂入 vLLM 初始化[^ascend-plugin]：
 
 ```python
-# vllm-ascend@b776261: vllm_ascend/models/__init__.py:51-61, 75-78
-    ModelRegistry.register_model(
-        "DeepseekV4ForCausalLM", "vllm_ascend.models.deepseek_v4.model:AscendDeepseekV4ForCausalLM"
-    )
-    ModelRegistry.register_model(
-        "DeepseekV4ForConditionalGeneration",
-        "vllm_ascend.models.deepseek_v4.vl_model:AscendDeepseekV4ForConditionalGeneration",
-    )
+# vllm_ascend/setup.py:506-515 & vllm_ascend/models/__init__.py:58-61 (插件入口与 OOT 注册)
+    entry_points={
+        "vllm.platform_plugins": ["ascend = vllm_ascend:register"],
+        "vllm.general_plugins": [
+            "ascend_kv_connector = vllm_ascend:register_connector",
+            "ascend_model_loader = vllm_ascend:register_model_loader",
+            "ascend_service_profiling = vllm_ascend:register_service_profiling",
+            "ascend_model = vllm_ascend:register_model",
+        ],
+    },
+# ...
     ModelRegistry.register_model(
         "DeepseekV41ForCausalLM",
         "vllm_ascend.models.deepseek_v41.vl_model:AscendDeepseekV41ForCausalLM",
     )
+```
+
+主进程启动时，`ascend` 先把 `NPUPlatform` 注册进来，随后由 `pre_register_and_update` 在构造模型前注入 `patch/platform/` 配置补丁（例如放行主机表共享的 **PCP**（Prefill Context Parallelism，预填充上下文并行））[^ascend-plugin]。
+
+进入 Worker 进程后，`ascend_model` 注册 OOT 整类替换，同时按幂等标记保护，仅让 V2/V3/V3.2 这类复用上游的模型执行 `patch/worker/` 补丁（图 2）。
+
+![从 setup.py entry_points 到主进程平台补丁、OOT 覆盖与 Worker 进程补丁的三阶段启动时序](./diagrams/01-plugin-patch-timeline.drawio '图 2：vLLM-Ascend 插件挂载与双进程补丁边界时序')
+
+配置开关方面，昇腾在 `AscendConfig` 中挂了三个影响后续权重流转的高频参数[^ascend-cfg]。参数 `weight_nz_mode` 默认为 1，仅对量化权重开启分形转换。`enable_kv_nz` 默认为 `False`，而 `mix_placement` 控制是否把共享专家拼进路由专家末尾。
+
+另外需要核对一点：V4.1 投机模型在 `vllm` 注册名是 `DSparkV41DraftModel`，在昇腾插件里则注册为 `DeepseekV41DSparkModel`[^vllm-reg-v41][^ascend-reg]。
+
+## 权重两阶段加载：Stage 1 分片堆叠与字节保真
+
+注册完成后，`BaseModelLoader.load_model` 严格分两步把权重送上设备：先执行 `load_weights` 读取并切片，等全部分片就绪后再统一执行 `process_weights_after_loading`[^vllm-loader]。完整加载到后处理的端到端调用时序如图 3 所示。
+
+```mermaid caption="图 3：BaseModelLoader 两阶段权重加载与后处理调用时序"
+sequenceDiagram
+  participant L as BaseModelLoader
+  participant V as VL 外层
+  participant M as 语言主干
+  participant P as Quant / MLA
+  L->>V: load_weights 分流视觉塔
+  V->>M: 传入文本权重分片
+  Note over V,M: GPU Mapper / NPU 改名
+  L->>P: process_weights_after_loading
+  P->>M: 拆 kv_b_proj + 反量化 / NZ
+```
+
+即便仅跑纯文本推理，V4.1 加载器也先进入外层多模态包装类 `DeepseekV41ForCausalLM` 或 `AscendDeepseekV41ForCausalLM`，分离视觉塔与对齐器后再委托内部语言主干 `language_model` 执行。
+
+为了跟踪完整流转，我们锁定四组样本权重：`wq_a` 与 `wkv`、`kv_b_proj`、`experts.0.w1.scale`，以及 `attn_sink` 与 `shared_experts`。
+
+![四组代表权重在 Stage 1 的映射、堆叠与尾插差异](./diagrams/01-v41-weight-stack-map.drawio '图 4：GPU WeightsMapper 堆叠与昇腾字符串改名及 mix_placement 尾插对照')
+
+如图 4 所示，在第一阶段中，GPU 端先用 `hf_to_vllm_mapper` 改写前缀与缩放名。
+
+随后加载器依赖 `stacked_params_mapping` 把注意力分支 `wq_a` 与 `wkv` 合并进 `fused_wqa_wkv`，再把门控和上投影权重合并进 `gate_up_proj`[^vllm-v41-load]。
+
+对于采用 `fp4` 专家精度的模型，Checkpoint 里的 `experts.0.w1.scale` 使用 `float8_e8m0fnu` 格式（8 位无符号纯指数字节）。GPU 加载前先执行 `.view(torch.uint8)`，防止写入 `uint8` 参数时触发数值截断把小于 1 的指数（如 `0x78`，对应 $2^{-7}$）直接抹成 0[^vllm-v41-load]，如图 5 所示。
+
+![float8_e8m0fnu 字节 0x78 经 .view(torch.uint8) 保留原比特串，而数值类型转换会把它截断为 0](./diagrams/01-e8m0-bit-preserve.drawio '图 5：E8M0 缩放因子字节视图保真与数值截断对比')
+
+昇腾端在内部语言主干 `AscendDeepseekV41LLMForCausalLM` 中直接用循环替换字符串，把 `.ffn.` 前缀改为 `.mlp.`，把门控与上投影拆成独立参数名[^ascend-v41-load]。
+
+它同时做三件事：保留图像专用的 `.gate.bias_vl`，把 `attn_sink` 切分后经 `weight_loader` 写入以兼容 RL 热更新，以及在开启 `mix_placement` 时把共享专家切分并追加到路由专家末尾槽位。以下截取 GPU Stage 1 堆叠与 E8M0 视图保真的核心源码[^vllm-v41-load]：
+
+```python
+# vllm/models/deepseek_v41/nvidia/model.py:1615-1623, 1677-1687 (Stage 1 堆叠与 E8M0 保真)
+        stacked_params_mapping = [
+            ("gate_up_proj", "w1", 0),
+            ("gate_up_proj", "w3", 1),
+            ("attn.fused_wqa_wkv", "attn.wq_a", 0),
+            ("attn.fused_wqa_wkv", "attn.wkv", 1),
+        ]
 # ...
-    ModelRegistry.register_model(
-        "DeepseekV41DSparkModel",
-        "vllm_ascend.models.deepseek_v41.dspark:DSparkDeepseekV41ForCausalLM",
-    )
+                if ".experts." in name:
+                    if (
+                        "weight_scale" in name
+                        and loaded_weight.dtype == torch.float8_e8m0fnu
+                    ):
+                        loaded_weight = loaded_weight.view(torch.uint8)
 ```
 
-上游 `vllm` 注册表中 V4.1 投机模型键名为 `DSparkV41DraftModel`[^vllm-registry-dspark]，而 `vllm-ascend` 在上述代码里注册的是 `DeepseekV41DSparkModel`。两者对齐时需核对权重 `config.json` 的架构字段。
+## Stage 2 后处理：吸收拆解、反量化与分形重排
 
-既然 V4.1 已经整类覆盖，`vllm_ascend/patch/` 下仍保留部分模型与配置补丁，原因在于加载时序与上游复用范围不同：
+Stage 1 读完所有分片后，`process_weights_after_loading` 触发量化方法重排与模块级收尾钩子，把同一份设备权重改成双端各自算子期望的内存排布（图 6）[^vllm-loader]。
 
-- `patch/platform/patch_engram_config.py` 在模型构造前改写并行校验，放行 `dp_shared_memory` 与 PCP 拓扑[^ascend-patch-engram]。
-- `patch/worker/patch_deepseek_v2.py` 在 Worker 进程修正 `deepseek_v2.py` 的共享 `Indexer`、PP Embedding 与 TopK 传输[^ascend-patch-dsv2]。
+![Stage 2 后处理对照：MLA 原地拆出 W_UK_T/W_UV、GPU SM80/90 MXFP8 双副本与昇腾 16x16 分形](./diagrams/01-stage2-layout-transform.drawio '图 6：Stage 2 权重吸收拆解、GPU 量化副本与昇腾 FRACTAL_NZ 转换')
 
-两条路径的边界很明确：配置校验早于模型构造走 `patch/platform/`，复用上游模型的局部修正走 `patch/worker/`，全新拓扑整网重写则走 `ModelRegistry` OOT 覆盖。
+第一项共性后处理是 `kv_b_proj` 吸收拆解。双端都在后处理阶段把权重切成 `W_UK_T` `[N, P, L]` 与 `W_UV` `[N, L, V]`[^vllm-mla][^ascend-mla]。两者都必须调用 `replace_parameter` 原地刷新参数地址：如果图捕获或 RL 热重载期间新建张量替换引用，静态图内固化的指针就会指向失效内存。
 
-## 权重加载与后处理两阶段流转
+第二项后处理针对 NVIDIA GPU 的 SM80 与 SM90[^vllm-v41-quant]。这两代卡在 Decode 阶段跑 Marlin 等 MXFP8 算子反而慢于 BF16 cuBLAS，因此加载后通过 `mxfp8_linear_as_bf16` 把权重反量化回 BF16。同时算子额外打包一份 FP8 副本专供不超过 24 行的 Decode GEMV，以减半的权重量在极小批量下压低延时。
 
-无论是 GPU 还是 NPU，权重都不会在加载阶段直接转换成硬件计算布局。`BaseModelLoader.load_model` 严格分成两个阶段推进：先调用 `load_weights` 读取并切分张量，再统一执行 `process_weights_after_loading`[^vllm-base-loader]。
+在 SM90 单卡（`TP = 1`）跑 `DeepSeek-V4.1-Flash` 时，保留双副本会多占 12.4 GiB 显存而仅覆盖约 1% 解码耗时。因此源码只在多卡 TP 下开启反量化，SM100 与 SM120 具备原生低精度算力则保留量化权重。此外，mHC 边界也在此步调用 `prepare_boundary_weight` 对齐 **CuTe DSL**（CUTLASS Python 领域描述语言）布局。
 
-我们追踪 DeepSeek-V4.1 的三组代表权重。它们分别是门控上投影 `w1` 与 `w3`、注意力投影 `wq_a` 与 `wkv`，以及专家缩放因子 `experts.0.w1.scale`。
-
-### 第一阶段：分片映射与参数堆叠
-
-在 `vllm` GPU 端，`DeepseekV41ForCausalLM.load_weights` 先调用 `hf_to_vllm_mapper` 改写名称与后缀[^vllm-v41-vl-load]。它会把点号 scale 后缀转为标准缩放参数名，并过滤视觉与投机层权重。
-
-进入 `DeepseekV4Model.load_weights` 后，加载器按 `stacked_params_mapping` 做张量堆叠[^vllm-v41-load]。其中 `w1` 与 `w3` 写入 `gate_up_proj` 槽位，注意力分支则堆叠进 `fused_wqa_wkv`。
-
-当 `expert_dtype="fp4"` 时，Checkpoint 中的专家缩放因子采用 `torch.float8_e8m0fnu` 格式。GPU 加载器先执行 `.view(torch.uint8)`，再交给 `expert_mapping` 路由至对应 EP Rank[^vllm-v41-load]。
-
-在 `vllm-ascend` NPU 端，`AscendDeepseekV41ForCausalLM.load_weights` 采取手动分流[^ascend-v41-vl-load]。它先截留视觉塔与对齐器权重，再把其余权重流式传给 `AscendDeepseekV41LLMForCausalLM`。
-
-文本主干直接在加载循环内做字符串替换[^ascend-v41-load]。它会把 `w1`、`w2` 与 `w3` 改写为标准投影名。同时把 `ffn` 前缀改为 `mlp`，并将路由器偏置映射为 `e_score_correction_bias`。
+第三项后处理是昇腾专属的 **FRACTAL_NZ**（16×16 Z 字形分形矩阵格式，用于匹配昇腾 Cube 矩阵核的块读取步幅）重排[^ascend-mla][^ascend-utils]。昇腾量化后端先将二维权重从 `(out, in)` 转置为 `(in, out)`，随后调用 `maybe_trans_nz` 执行转换。下面合并展示 `AscendMLAImpl` 原地保址拆解与 `_should_trans_nz` 分形门控核心逻辑：
 
 ```python
-# vllm-ascend@b776261: vllm_ascend/models/deepseek_v41/model.py:2325-2354
-            if ".gate.bias_vl" in name:
-                # The parameter keeps the checkpoint name on Ascend. It is
-                # passed to the hash router as its vision-only correction
-                # bias, while text rows continue to use tid2eid.
-                pass
-            elif ".gate.bias" in name:
-                name = name.replace(".gate.bias", ".gate.e_score_correction_bias")
-
-            if name.endswith(".gate.e_score_correction_bias") and name not in params_dict:
-                continue
-
-            if "sink" in name:
-                if is_pp_missing_parameter(name, self):
-                    continue
-                param = params_dict[name]
-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                # Handle attention sinks (distributed across ranks)
-                narrow_weight = loaded_weight.narrow(0, head_start, heads_per_rank)
-                weight_loader(param, narrow_weight)
-                loaded_params.add(name)
-                continue
-```
-
-上述代码还包含两项昇腾专属逻辑：哈希路由层会保留 `.gate.bias_vl` 供图像路由使用。此外，`attn_sink` 按 TP 切片后必须经过 `weight_loader` 写入，以兼容强化学习在线热更新。
-
-当 `AscendConfig.mix_placement` 开启时，昇腾加载器还会沿中间维度切分 `mlp.shared_experts`[^ascend-v41-load]。切分后的张量被拼接到路由专家数组的末尾槽位 `mlp.experts.{n_routed_experts + j}`，统一参与分组矩阵乘。
-
-### 第二阶段：吸收拆解、量化与分形重排
-
-所有分片读取完毕并清理缓存后，引擎调用 `process_weights_after_loading` 遍历各个模块[^vllm-loader-post]。该流程先触发 `quant_method.process_weights_after_loading`，再执行模型级的收尾钩子。
-
-```mermaid caption="图 2：从分片权重加载到后处理重排的双端两阶段流水线"
-flowchart LR
-    CKPT["Safetensors 分片"] -->|"GPU WeightsMapper / NPU 字符串改写"| MAP["参数名映射与堆叠"]
-    MAP -->|"TP / EP 切片写入"| LOAD["Device 原始 ND 权重"]
-    LOAD --> POST["process_weights_after_loading"]
-    POST -->|"GPU SM80/90 MXFP8"| DEQUANT["反量化 BF16 + GEMV 打包"]
-    POST -->|"MLA 注意力"| ABSORB["kv_b_proj 拆解 W_UK_T 与 W_UV"]
-    POST -->|"NPU 算子准备"| NZ["transpose + npu_format_cast 至 FRACTAL_NZ"]
-```
-
-如图 2 所示，第二阶段主要完成三类布局改造，前两类双端共用，第三类为昇腾特有。
-
-首先看 MLA 吸收权重拆解。在 `MLAAttention` 与 `AscendMLAImpl` 中，`kv_b_proj` 会被拆分为 `W_UK_T` 与 `W_UV`[^vllm-mla-post][^ascend-mla-post]。两者的形状分别为 $[N, P, L]$ 与 $[N, L, V]$，并原地更新以保持静态图指针不变。
-
-其次看模型级边界权重整理。在 `vllm` V4.1 中，mHC 模块调用 `prepare_boundary_weight` 对齐 CuTe DSL 布局，Engram 模块在开启 THP 时折叠大页[^vllm-v41-post]。若运行在 SM80 或 SM90 上，MXFP8 线性层还会在此步反量化为 BF16 并打包 GEMV 副本[^vllm-v41-quant]。
-
-最后看昇腾 `FRACTAL_NZ` 分形转换。昇腾量化方法会把 `(out, in)` 权重转置为 `(in, out)`，并重排缩放张量[^ascend-mxfp8-post][^ascend-mxfp4-post]。随后 `maybe_trans_nz` 调用 `torch_npu.npu_format_cast` 转为编号 29 的分形格式。
-
-下面这段 `vllm_ascend/utils.py` 的策略函数，决定了某个 NPU 张量是否真正转换到 `FRACTAL_NZ` 分形格式：
-
-```python
-# vllm-ascend@b776261: vllm_ascend/utils.py:410-444
-def _should_trans_nz(weight: torch.Tensor) -> bool:
-    if weight.dtype == torch.float32:
-        return False
-    if weight.is_meta:
-        return False
-
-    # aclnnMatmulWeightNZ does not support matrices with k=1 or n=1.
+# vllm_ascend/attention/mla_v1.py:1302-1315 & utils.py:422-444 (原地更新与分形门控)
+        W_UK, W_UV = kv_b_proj_weight.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
+        w_uv = W_UV.transpose(0, 1).contiguous()
+        w_uk_t = W_UK.permute(1, 2, 0).contiguous()
+        replace_parameter(self, "W_UV", w_uv)
+        replace_parameter(self, "W_UK_T", w_uk_t)
+# ... _should_trans_nz 核心判断：
     if weight.ndim >= MIN_MATMUL_WEIGHT_NDIMS and (
         weight.shape[-1] == SINGLETON_DIM_SIZE or weight.shape[-2] == SINGLETON_DIM_SIZE
     ):
         return False
-
     if get_current_hardware_profile().weight_layout_policy is WeightLayoutPolicy.FORCE_NZ:
         return True
-
-    config = get_ascend_config()
-    nz_mode = config.weight_nz_mode
+    nz_mode = get_ascend_config().weight_nz_mode
     if not nz_mode:
         return False
     if weight.dtype in {torch.bfloat16, torch.float16}:
@@ -202,251 +171,125 @@ def _should_trans_nz(weight: torch.Tensor) -> bool:
     return True
 ```
 
-默认 `weight_nz_mode` 为 1 时，INT8/INT4/MXFP8/MXFP4 等量化权重自动转为 `FRACTAL_NZ`，而 BF16/FP16 权重保持 `FRACTAL_ND`。只有将 `weight_nz_mode` 设为 2 或芯片处于 `FORCE_NZ` 策略时，半精度稠密权重才会一起转换。
+有两处边界必须留意。第一，强化学习在线热更新时，分形格式会破坏远端参数同步对齐，因此 `RlConfig.apply` 强制把 `weight_nz_mode` 覆写成 0[^ascend-cfg]。第二，分形转换还会生成 `FRACTAL_NZ_C0_16` 等细分子格式，动态 EPLB 重建专家张量时统一由 `NzCastSpec` 管理规格[^ascend-nz]。
 
-关于分析边界，本文对 `torch_npu.npu_format_cast` 及 `cann_ops_transformer` 算子的核对止步于 `vllm-ascend` 的 Python 调度与传参层。底层 CANN 闭源 C++ 算子内部的分形搬运指令不在本次核对范围内。
+此外，量化方法里还收纳了三项保护：跳过 `meta` 占位设备张量，过滤 `k=1` 或 `n=1` 退化矩阵防止 `aclnnMatmulWeightNZ` 报错，以及在重载时先转回 `uint8` 做堆叠再还原 E8M0。
 
-## 芯片代际分流与工程防坑边界
+需要交代分析边界：`torch_npu.npu_format_cast` 仅在开源 `torch_npu` 仓暴露适配绑定，其底层 CANN 格式转换 Kernel 与 `cann_ops_transformer` 内部实现属闭源二进制，本文源码核对止步于 Python 调度与规格参数层。
 
-在权重格式与算子准备上，NVIDIA GPU 通过 `current_platform` 提供的能力接口按 SM 代际分流[^vllm-cuda-cap]。昇腾 NPU 则映射到不可变的 `HardwareProfile`，由业务代码统一调用 `profile.supports()` 查询能力契约[^ascend-hw-profile]。
+## 双端速查、代际分支与源码定位导航
 
-```mermaid caption="图 3：NVIDIA SM 代际与昇腾四代芯片的权重格式及加载后处理分流"
+双端从芯片能力查询到权重格式的分流总览如图 7 与下表所示[^vllm-cuda][^ascend-hw]。
+
+```mermaid caption="图 7：Stage 2 后处理按 NVIDIA SM 与昇腾 HardwareProfile 的硬件分流总览"
 flowchart TB
-    GPU["NVIDIA GPU"] --> SM80["SM80 / SM89"]
-    GPU --> SM90["SM90 Hopper"]
-    GPU --> SM100["SM100 / SM120 Blackwell"]
-    SM80 -->|"SM80 BF16 反量化 + GEMV; SM89 原生 FP8"| G_OUT["Marlin MXFP4 / Engram FP8"]
-    SM90 -->|"TP 大于 1 反量化 BF16 + Humming/Marlin"| G_OUT
-    SM100 -->|"SM100 MegaAttn + NVFP4; SM120 FlashInfer"| G_OUT2["原生 MXFP8 / NVFP4"]
-
-    NPU["Ascend HardwareProfile"] --> P310["310P: FORCE_NZ + NPUWorker310"]
-    NPU --> A2A3["A2 910B / A3 910C: BF16/INT8/INT4"]
-    NPU --> A5["A5 950: 原生 FP8/HIF8/MXFP8/MXFP4"]
-    A5 -->|"DSV41_PACKED_CACHE"| A5_OUT["混合量化缓存 + 取消编译回退"]
+  W["Stage 1 已分片 ND 权重"] --> GPU["NVIDIA CUDA 家族"]
+  W --> NPU["昇腾 HardwareProfile"]
+  subgraph G["vLLM GPU 路线"]
+    G1["SM80/90: MXFP8→BF16 + GEMV"] --> G2["SM100/120: NVFP4 / FlashInfer"]
+  end
+  subgraph N["vLLM-Ascend 路线"]
+    N1["310P FORCE_NZ · A2/A3 按 mode 转"] --> N2["A5: FP8/MXFP4 + Packed Cache"]
+  end
+  GPU --> G1
+  NPU --> N1
 ```
 
-结合图 3，我们可以按厂商代际逐一对齐各代芯片的权重与核函数路由逻辑。
+| 对比维度     | `vLLM` GPU                                    | `vLLM-Ascend` NPU                            |
+| :----------- | :-------------------------------------------- | :------------------------------------------- |
+| 模型挂载方式 | `vllm/models/deepseek_v41/` 按平台选包        | `ModelRegistry.register_model` OOT 覆盖      |
+| 权重名称映射 | `WeightsMapper` + `stacked_params_mapping`    | 字符串改名 + `mix_placement` 尾部并入        |
+| 缩放因子保护 | E8M0 先转 `.view(torch.uint8)` 防抹零         | 重载按 `uint8` 堆叠后再转回 E8M0             |
+| 量化与格式   | `SM80/90` 按需反量化 BF16 + FP8 GEMV 副本     | 转置 `(in, out)` + `NzCastSpec` 转 NZ        |
+| 热更新保址   | `replace_parameter` 保持 `W_UK_T`/`W_UV` 地址 | `weight_loader` + RL 强制 `weight_nz_mode=0` |
 
-### NVIDIA SM80 至 SM120 分支
+在具体硬件代际上，NVIDIA 通过 `current_platform` 区分算力家族，昇腾则通过 `HardwareProfile.supports()` 查询能力标志位：
 
-SM80（A100）没有原生 FP8 算力。`mxfp8_linear_as_bf16()` 在加载后将 MXFP8 权重反量化为 BF16 供 cuBLAS 计算，并额外打包一份 FP8 副本服务不超过 24 行的 Decode GEMV[^vllm-v41-quant]。SM89（L40S）则在 Engram 查找中通过 `has_device_capability(89)` 关闭软件 FP8 解码[^vllm-engram-fp8]。
+| 芯片代际         | 权重与缓存格式                     | Stage 2 后处理与边缘边界                               |
+| :--------------- | :--------------------------------- | :----------------------------------------------------- |
+| SM80 (A100)      | `BF16` + Marlin `MXFP4`（64 对齐） | 无原生 FP8，`mxfp8_linear_as_bf16` 转双副本            |
+| SM89 (L40S)      | 原生 `FP8`                         | Triton 支持原生 FP8，Engram 关闭软件解码               |
+| SM90 (H100)      | `BF16` / `FP8` / Marlin `MXFP4`    | `TP > 1` 转双副本，`TP = 1` 跳过省 `12.4 GiB`          |
+| SM100 (B200)     | 原生 `MXFP8` / `NVFP4`             | 启用 MegaAttn 与融合 Q RoPE                            |
+| SM120 (RTX 5090) | 原生 `FP8` / `NVFP4`               | MegaAttn 仅限 SM100，路由至 `FlashInferSM120`          |
+| 昇腾 310P        | 强制 `FORCE_NZ`                    | 切入 `NPUWorker310` 与兼容配置栈，不载标准 Worker 补丁 |
+| 昇腾 A2 / A3     | `BF16` / `FP16` / `INT8` / `W4A8`  | A3 独享 `ENGRAM_LOCAL_HOST_VMM` 与共享专家融合         |
+| 昇腾 A5 (950)    | 原生 `FP8` / `HIF8` / `MXFP8/4`    | 开启 `DSV41_PACKED_CACHE`，非图态设未编译回退          |
 
-SM90（H100）在 TP 大于 1 时同样启用 MXFP8 反量化加小批量 FP8 GEMV，而在 TP 等于 1 时为了节省 12.4 GiB 显存保留原生路径[^vllm-v41-quant]。同时，Marlin MXFP4 专家在 SM80 与 SM90 上将每卡中间维度对齐到 64 而非 128。
+### 上游单测与运行时日志信号
 
-SM100（B200）默认启用融合 Q RoPE 与 NVFP4 紧凑缓存的 `DeepseekV4MegaAttnAttention`。SM120（RTX 5090）因集群与共享内存规格不同，判定 `major == 12` 后会绕开 MegaAttn，改走 `DeepseekV4FlashInferSM120Attention`[^vllm-v41-attn-sel]。
-
-### 昇腾 310P、A2、A3 与 A5 分支
-
-昇腾 310P（SoC 编号 200 至 205）映射为兼容型 `HardwareProfile`[^ascend-hw-id]。它强制开启 `WeightLayoutPolicy.FORCE_NZ`、切换 `NPUWorker310` 与 `AscendModelSlimConfig310`，且不加载标准 Worker 补丁包[^ascend-hw-profile]。
-
-A2（910B）与 A3（910C）支持 BF16、FP16、INT8 与 INT4（W4A8），遵循 `weight_nz_mode` 配置[^ascend-hw-profile]。其中 A3 额外开放 `ENGRAM_LOCAL_HOST_VMM`、`ENGRAM_ROTATED_GATE` 与共享专家融合能力位。
-
-A5（950）新增 FP8、HIF8、MXFP8 与 MXFP4 支持，并开启 `DSV41_PACKED_CACHE` 契约[^ascend-hw-profile][^ascend-v41-cache]。检测到 A5 紧凑缓存算子可用时，模型设置 `requires_uncompiled_fallback = True`，让 `NONE` 模式直接绕过分段编译[^ascend-v41-a5-fallback]。
-
-| 对比维度     | `vLLM` GPU（`99b0b0b0`）                    | `vLLM-Ascend` NPU（`b776261`）          |
-| :----------- | :------------------------------------------ | :-------------------------------------- |
-| 模型挂载方式 | `vllm/models/deepseek_v41/` 按平台选包      | `ModelRegistry.register_model` OOT 覆盖 |
-| 权重名称映射 | `WeightsMapper` 集中正则与前缀重写          | 外层拆视觉塔，内层字符串替换与切片      |
-| 量化后处理   | `process_weights_after_loading` 解包/反量化 | 维度转置、缩放重排与 `FRACTAL_NZ` 转换  |
-| 芯片代际分化 | SM80/89/90/100/120 按算力族分流             | 310P/A2/A3/A5 查 `HardwareProfile`      |
-
-### 三个工程防坑设计
-
-第一处防护是 E8M0 缩放因子的字节保真。Checkpoint 中的 `float8_e8m0fnu` 存储无符号指数，数值可能小于 1（如 `0x78` 表示 $2^{-7}$）。GPU 加载前必须先转为 `uint8` 视图，因为直接 `copy_()` 到 `uint8` 参数会触发数值截断导致 $2^{-7}$ 归零[^vllm-v41-load]。
-
-第二处防护面向静态图指针稳定与 RL 热更新。图捕获会固化张量指针，因此昇腾 `W_UK_T`、MXFP8 缓存和 `attn_sink` 重载时必须原地拷贝或走 `weight_loader`[^ascend-mla-post]。同时 `RlConfig` 会强制将 `weight_nz_mode` 置为 0[^ascend-rl-nz]，避免分形存储破坏远程权重同步。
-
-第三处防护针对 `FRACTAL_NZ` 子变体与退化维数。`npu_format_cast` 会生成 `FRACTAL_NZ_C0_16` 等变体，EPLB 重建权重必须共用 `NzCastSpec` 规格[^ascend-nz-recipe]。遇到维数为 1 的矩阵时，函数还会跳过转换以防算子失败[^ascend-nz-check]。
-
-## 验证路径、修改入口与源码定位
-
-在没有 GPU 或 NPU 的开发机上，可以用标准库脚本核对 DeepSeek-V4.1 的双端名称映射规则以及 E8M0 字节截断现象。
-
-### 无卡验证与上游测试命令
-
-以下脚本模型复现了 `WeightsMapper`（`expert_dtype="fp4"`）与昇腾 `load_weights` 的名称改写顺序，并对比了 E8M0 字节视图与数值截断的差异：
-
-```python
-import re
-
-def vllm_gpu_map(name: str, expert_dtype: str = "fp4") -> str | None:
-    if any(k in name for k in ("mtp.", "vision.", "aligner.", "image_")):
-        return None
-    for src, dst in (("layers.", "model.layers."), ("embed.", "model.embed.")):
-        if name.startswith(src):
-            name = dst + name[len(src):]
-            break
-    if name.endswith(".ffn.gate.bias"):
-        name = name[:-len(".ffn.gate.bias")] + ".ffn.gate.e_score_correction_bias"
-    elif name.endswith("embed.weight"):
-        name = name[:-len("embed.weight")] + "embed_tokens.weight"
-    if expert_dtype == "fp4":
-        name = re.sub(r"(\.experts\.\d+\.w[123])\.scale$", r"\1.weight_scale", name)
-    name = re.sub(r"(engram\.embed)\.scale$", r"\1_tokens.weight_scale_inv", name)
-    name = re.sub(r"\.scale$", ".weight_scale", name)
-    for param, shard in (("gate_up_proj", "w1"), ("gate_up_proj", "w3"), ("attn.fused_wqa_wkv", "attn.wq_a")):
-        if ".experts." not in name and shard in name:
-            name = name.replace(shard, param)
-            break
-    return name
-
-def ascend_npu_map(name: str) -> str | None:
-    if name.startswith(("aligner.", "vision.", "image_", "mtp.")):
-        return None
-    if not name.startswith("model"):
-        name = f"model.{name}"
-    for src, dst in ((".w1.", ".gate_proj."), (".w2.", ".down_proj."), (".w3.", ".up_proj.")):
-        name = name.replace(src, dst)
-    name = name.replace(".attn.", ".self_attn.").replace(".ffn.", ".mlp.")
-    if name.endswith(".engram.embed.scale"):
-        name = name.removesuffix(".scale") + ".weight_scale_inv"
-    elif name.endswith(".scale"):
-        name = name.removesuffix(".scale") + ".weight_scale"
-    if not name.endswith(".gate.bias_vl") and name.endswith(".gate.bias"):
-        name = name.replace(".gate.bias", ".gate.e_score_correction_bias")
-    for shard in ("gate_proj", "up_proj"):
-        if ".mlp.experts." not in name and shard in name:
-            name = name.replace(shard, "gate_up_proj")
-            break
-    return name
-
-samples = [
-    "layers.0.attn.wq_a.weight",
-    "layers.0.ffn.w1.weight",
-    "layers.0.ffn.experts.0.w1.scale",
-    "layers.0.ffn.gate.bias",
-    "layers.0.ffn.gate.bias_vl",
-    "layers.1.engram.embed.scale",
-]
-for s in samples:
-    print(f"{s}\n  GPU: {vllm_gpu_map(s)}\n  NPU: {ascend_npu_map(s)}")
-
-raw_byte = 0x78
-val = 2.0 ** (raw_byte - 127)
-print(f"E8M0 0x{raw_byte:02x} ({val}): view_uint8={raw_byte}, numeric_cast_uint8={int(val)}")
-```
-
-通过 `uv run python` 在本地实跑上述脚本后，输出如下：
-
-```text
-layers.0.attn.wq_a.weight
-  GPU: model.layers.0.attn.fused_wqa_wkv.weight
-  NPU: model.layers.0.self_attn.wq_a.weight
-layers.0.ffn.w1.weight
-  GPU: model.layers.0.ffn.gate_up_proj.weight
-  NPU: model.layers.0.mlp.gate_up_proj.weight
-layers.0.ffn.experts.0.w1.scale
-  GPU: model.layers.0.ffn.experts.0.w1.weight_scale
-  NPU: model.layers.0.mlp.experts.0.gate_proj.weight_scale
-layers.0.ffn.gate.bias
-  GPU: model.layers.0.ffn.gate.e_score_correction_bias
-  NPU: model.layers.0.mlp.gate.e_score_correction_bias
-layers.0.ffn.gate.bias_vl
-  GPU: model.layers.0.ffn.gate.bias_vl
-  NPU: model.layers.0.mlp.gate.bias_vl
-layers.1.engram.embed.scale
-  GPU: model.layers.1.engram.embed_tokens.weight_scale_inv
-  NPU: model.layers.1.engram.embed.weight_scale_inv
-E8M0 0x78 (0.0078125): view_uint8=120, numeric_cast_uint8=0
-```
-
-若要在完整 `vllm` 或 `vllm-ascend` 环境中运行上游单测，可执行以下两条命令（受限于本地无 PyTorch 与 NPU 环境，均标为 `未实测`）：
+在具备对应硬件或测试依赖的环境里，可通过以下真实单元测试入口验证注册覆盖、E8M0 加载与 `FRACTAL_NZ` 策略（当前无卡环境均**未实测**）：
 
 ```bash
-# vLLM 上游注册表与 V4.1 映射单测（未实测）
-pytest tests/models/test_registry.py tests/quantization/test_fp8.py -k "DeepseekV41"
+# vLLM 仓库（未实测）
+pytest tests/models/test_registry.py tests/model_executor/model_loader/test_stacked_shard_tracking.py \
+       tests/models/deepseek_v41/nvidia/test_quantization.py
 
-# vLLM-Ascend 注册、硬件能力配置与 Sink 重载单测（未实测）
-pytest tests/ut/models/test_deepseek_v41_registration.py \
-       tests/ut/models/test_deepseek_v4_weight_loader_reload.py \
-       tests/ut/device/test_hardware_profile.py
+# vllm-ascend 仓库（未实测）
+pytest tests/ut/models/test_deepseek_v41_registration.py tests/ut/ops/test_mla_weight_processing.py \
+       tests/ut/ops/test_linear.py -k "nz"
 ```
 
-在预期断言中，`test_deepseek_v41_registration.py` 验证 OOT 注册表覆盖了 `DeepseekV41ForCausalLM`。而 `test_deepseek_v4_weight_loader_reload.py` 则断言 TP 切片必须发生在 `weight_loader` 调用前，否则热更新会在 `meta` 设备路径丢分片。
+服务启动时，可通过三条源码日志判断路径是否命中。模型被 OOT 插件覆盖时输出 DEBUG 日志 `"Model architecture %s is already registered, and will be overwritten..."`，加载结束记录 INFO 耗时 `"Initializing model took %.6f seconds"`。若处于 RL 模式，平台则会打印 WARNING 日志 `"RL config requires weight_nz_mode=0..."`。
 
-### 常见修改入口对照
+### 源码目录树与改码导航
 
-| 修改需求                 | `vllm` 入口                                | `vllm-ascend` 入口                         | 关注符号与关联测试                                                   |
-| :----------------------- | :----------------------------------------- | :----------------------------------------- | :------------------------------------------------------------------- |
-| 新增模型架构映射         | `vllm/model_executor/models/registry.py`   | `vllm_ascend/models/__init__.py`           | `ModelRegistry.register_model` / `test_deepseek_v41_registration.py` |
-| 调整 Checkpoint 名称映射 | `vllm/models/deepseek_v41/nvidia/model.py` | `vllm_ascend/models/deepseek_v41/model.py` | `WeightsMapper` / `load_weights`                                     |
-| 更改 NPU 权重分形策略    | —                                          | `vllm_ascend/utils.py`、`ascend_config.py` | `maybe_trans_nz`、`weight_nz_mode`                                   |
-| 增删芯片代际能力开关     | `vllm/platforms/cuda.py`                   | `vllm_ascend/device/hardware_profile.py`   | `HardwareProfile` / `test_hardware_profile.py`                       |
+```text
+vllm/
+├── model_executor/
+│   ├── models/registry.py                 # ModelRegistry 与 DeepseekV41 映射入口
+│   ├── model_loader/base_loader.py        # load_weights -> process_weights_after_loading
+│   └── layers/attention/mla_attention.py  # split_kv_b_proj 与 replace_parameter
+└── models/deepseek_v41/
+    ├── __init__.py                        # 按 GPU/ROCm 导出子包
+    └── nvidia/
+        ├── vl_model.py / model.py         # stacked_params_mapping 与 E8M0 view(uint8)
+        └── quantization.py                # mxfp8_linear_as_bf16 与 12.4 GiB TP1 判断
 
-### 源码定位思考题
+vllm_ascend/
+├── setup.py / __init__.py                 # entry_points 与幂等全局补丁
+├── platform.py / ascend_config.py         # pre_register_and_update、weight_nz_mode、RL 覆写
+├── models/__init__.py                     # OOT 覆盖 register_model
+├── patch/platform/ & patch/worker/        # 前置配置补丁与 V2/V3 复用模型补丁
+├── quantization/nz.py & utils.py          # NzCastSpec 与 _should_trans_nz
+└── models/deepseek_v41/model.py           # mix_placement、gate.bias_vl、attn_sink 切片
+```
 
-1. 为何昇腾模型注册表没有登记 `DeepseekV32ForCausalLM`？（看 `deepseek_v32/__init__.py:28-33` 与 `patch_deepseek_v2.py:294`）
-2. 为何 `DeepseekV4FP8Config` 不在 `__init__` 里立即读取 `hf_config`？（看 `deepseek_v41/quant_config.py:76-113`）
-3. 昇腾热更新时直接覆写 `attn_sink.data` 或重绑 `W_UK_T` 会导致什么故障？（看 `model.py:2343-2353` 与 `mla_v1.py:1305-1315`）
+| 修改需求              | `vllm` 入口                                       | `vllm-ascend` 入口                           | 关注符号与关联测试                                                   |
+| :-------------------- | :------------------------------------------------ | :------------------------------------------- | :------------------------------------------------------------------- |
+| 新增或覆盖模型入口类  | `vllm/model_executor/models/registry.py`          | `vllm_ascend/models/__init__.py`             | `ModelRegistry.register_model` / `test_deepseek_v41_registration.py` |
+| 调整 Safetensors 映射 | `vllm/models/deepseek_v41/nvidia/model.py`        | `vllm_ascend/models/deepseek_v41/model.py`   | `stacked_params_mapping` / `load_weights`                            |
+| 修改 Stage 2 分形策略 | `vllm/models/deepseek_v41/nvidia/quantization.py` | `vllm_ascend/utils.py`、`quantization/nz.py` | `_should_trans_nz`、`NzCastSpec` / `test_linear.py`                  |
+| 改动芯片代际能力开关  | `vllm/platforms/cuda.py`                          | `vllm_ascend/device/hardware_profile.py`     | `HardwareProfile` / `test_hardware_profile.py`                       |
 
-理清模型如何注册进引擎以及分片如何转为硬件布局之后，下一步便能沿前向计算图往下追踪。我们将在[02 MLA 双端实现全追踪](../02-mla-dual-backend/)中，继续看 `W_UK_T`、`W_UV` 与 `PA_NZ` 缓存如何在 `FlashMLABackend` 和 `AscendMLAImpl` 内完成计算。
+权重在 Stage 2 各就各位后，接下来便真正进入前向注意力算子。下一篇[02 MLA 双端实现全追踪](../02-mla-dual-backend/)将承接这里原地拆出的 `W_UK_T` 与 `W_UV`，拆解潜空间缓存视图、Hopper 寄存器 Seesaw 与昇腾 `UpdatableGraph`。
 
-[^vllm-registry-legacy]: `vllm@99b0b0b0`：`vllm/model_executor/models/registry.py:93-100`（Apache-2.0），登记 `DeepseekForCausalLM`、`DeepseekV2ForCausalLM` 与 `DeepseekV3ForCausalLM` 指向 `deepseek_v2`。
+[^vllm-registry]: `vllm` 仓库：`vllm/model_executor/models/registry.py:93-100, 383-390, 1308-1313` 及 `vllm/models/deepseek_v32/__init__.py:17-34`（Apache-2.0）。
 
-[^vllm-registry-resolve]: `vllm@99b0b0b0`：`vllm/model_executor/models/registry.py:383-390, 1644-1661`（Apache-2.0），`_resolve_module_name` 识别 `vllm.` 前缀，将 V3.2/V4/V4.1 指向 `vllm.models.*` 包路径。
+[^vllm-reg-v41]: `vllm` 仓库：`vllm/models/deepseek_v41/__init__.py:9-15`、`vllm/models/deepseek_v41/nvidia/vl_model.py:121-208` 与 `vllm/model_executor/models/registry.py:714-718`（`DSparkV41DraftModel`），Apache-2.0。
 
-[^vllm-dsv32-init]: `vllm@99b0b0b0`：`vllm/models/deepseek_v32/__init__.py:17-34`（Apache-2.0），CUDA/ROCm 走独立包，其余平台回退到 `vllm.model_executor.models.deepseek_v2`。
+[^ascend-reg]: `vllm-ascend` 仓库：`vllm_ascend/models/__init__.py:4, 51-78`（`AscendDeepseekV41ForCausalLM` 与 `DeepseekV41DSparkModel` 注册），Apache-2.0。
 
-[^vllm-dsv41-init]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/__init__.py:9-15`（Apache-2.0），按 `current_platform.is_rocm()` 导出 `amd` 或 `nvidia` 子包的 `DeepseekV41ForCausalLM`。
+[^ascend-plugin]: `vllm-ascend` 仓库：`setup.py:506-517`、`vllm_ascend/__init__.py:52-120`、`vllm_ascend/platform.py:398-441` 及 `patch/platform/patch_engram_config.py` / `patch/worker/patch_deepseek_v2.py`（Apache-2.0）。
 
-[^ascend-models-reg]: `vllm-ascend@b776261`：`vllm_ascend/models/__init__.py:4, 51-78`（Apache-2.0），`register_model()` 通过 `ModelRegistry.register_model` 覆盖 V4 与 V4.1 架构入口。
+[^ascend-cfg]: `vllm-ascend` 仓库：`vllm_ascend/ascend_config.py:380-401`（`RlConfig.apply` 强制 `weight_nz_mode=0`）与 `:740-796, 1009-1020`（Apache-2.0）。
 
-[^vllm-dsv41-vl]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/nvidia/vl_model.py:121-208`（Apache-2.0），`DeepseekV41ForCausalLM` 封装视觉塔并通过 `language_model` 委托 `DeepseekV41LLMForCausalLM`。
+[^vllm-loader]: `vllm` 仓库：`vllm/model_executor/model_loader/base_loader.py:149-180` 与 `utils.py:148-221`（两阶段加载与耗时日志），Apache-2.0。
 
-[^ascend-setup]: `vllm-ascend@b776261`：`setup.py:506-516`（Apache-2.0），声明 `vllm.platform_plugins`（`NPUPlatform`）与 4 个 `vllm.general_plugins` 入口。
+[^vllm-v41-load]: `vllm` 仓库：`vllm/models/deepseek_v41/nvidia/vl_model.py:333-335` 与 `nvidia/model.py:1615-1734, 1808-1862`（`stacked_params_mapping` 与 E8M0 `.view(torch.uint8)`），Apache-2.0。
 
-[^ascend-init]: `vllm-ascend@b776261`：`vllm_ascend/__init__.py:52-120`（Apache-2.0），`_ensure_global_patch()` 用 `_GLOBAL_PATCH_APPLIED` 防重入，`register_model()` 注册 OOT 模型类。
+[^ascend-v41-load]: `vllm-ascend` 仓库：`vllm_ascend/models/deepseek_v41/vl_model.py:322-347` 与 `model.py:2193-2495`（字符串重写、`gate.bias_vl`、`attn_sink` 与 `mix_placement`），Apache-2.0。
 
-[^ascend-platform-pre]: `vllm-ascend@b776261`：`vllm_ascend/platform.py:398-441`（Apache-2.0），`pre_register_and_update` 注入全局补丁、注册量化后端及 KV Cache 类型。
+[^vllm-mla]: `vllm` 仓库：`vllm/model_executor/layers/attention/mla_attention.py:429-444, 1574-1698`（`split_kv_b_proj` 与 `replace_parameter`），Apache-2.0。
 
-[^ascend-config]: `vllm-ascend@b776261`：`vllm_ascend/ascend_config.py:740-750, 795-796, 1009-1020`（Apache-2.0），定义 `weight_nz_mode`、`enable_kv_nz` 与 `mix_placement` 默认值与校验约束。
+[^ascend-mla]: `vllm-ascend` 仓库：`vllm_ascend/attention/mla_v1.py:1282-1359`（`FRACTAL_ND` 拆解与 `W_UK_T` / `W_UV` 原地更新），Apache-2.0。
 
-[^vllm-registry-dspark]: `vllm@99b0b0b0`：`vllm/model_executor/models/registry.py:714-718`（Apache-2.0），上游 V4.1 DSpark 模型注册键为 `DSparkV41DraftModel`。
+[^vllm-v41-quant]: `vllm` 仓库：`vllm/models/deepseek_v41/nvidia/quantization.py:55-156, 333-386`（`mxfp8_linear_as_bf16` 的 `12.4 GiB` 说明与 `GEMV_MAX_ROWS=24`）及 `nvidia/model.py:266-310`（Apache-2.0）。
 
-[^ascend-patch-engram]: `vllm-ascend@b776261`：`vllm_ascend/patch/platform/patch_engram_config.py:22-39`（Apache-2.0），重写 `EngramConfig.verify_parallel_config` 以支持 DP 与 PCP 并行。
+[^ascend-utils]: `vllm-ascend` 仓库：`vllm_ascend/utils.py:405-476`（`_should_trans_nz` 与 `maybe_trans_nz`）及 `quantization/methods/w8a8/w8a8_mxfp8.py:570-696`（Apache-2.0）。
 
-[^ascend-patch-dsv2]: `vllm-ascend@b776261`：`vllm_ascend/patch/worker/patch_deepseek_v2.py:51-68, 294, 309-364, 457`（Apache-2.0），补丁化 `DeepseekV2MLAAttention.__init__`、`DeepseekV2Model.__init__` 与 `forward`。
+[^ascend-nz]: `vllm-ascend` 仓库：`vllm_ascend/quantization/nz.py:29-88`（`NzCastSpec` 工厂规格），Apache-2.0。
 
-[^vllm-base-loader]: `vllm@99b0b0b0`：`vllm/model_executor/model_loader/base_loader.py:158-180`（Apache-2.0），依次调用 `self.load_weights(...)` 与 `process_weights_after_loading(...)`。
+[^vllm-cuda]: `vllm` 仓库：`vllm/platforms/cuda.py:594-826` 与 `interface.py:528-596`（NVIDIA SM 代际判断），Apache-2.0。
 
-[^vllm-v41-vl-load]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/nvidia/vl_model.py:333-335` 与 `nvidia/model.py:1808-1862`（Apache-2.0），构造 `_make_deepseek_v4_weights_mapper` 处理前缀、缩放后缀与字段过滤。
-
-[^vllm-v41-load]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/nvidia/model.py:1614-1734`（Apache-2.0），堆叠 `gate_up_proj` / `fused_wqa_wkv` / `fused_wkv_wgate`，并将 `float8_e8m0fnu` 转为 `uint8` 视图。
-
-[^ascend-v41-vl-load]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/vl_model.py:322-347`（Apache-2.0），先分流视觉塔与对齐器权重，再调用 `self.language_model.load_weights`。
-
-[^ascend-v41-load]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/model.py:2193-2205, 2260-2495`（Apache-2.0），`_load_model_weights` 完成字段重命名、`gate.bias_vl` 保留、`attn_sink` 切片及 `mix_placement` 共享专家拆分。
-
-[^vllm-loader-post]: `vllm@99b0b0b0`：`vllm/model_executor/model_loader/utils.py:148-221`（Apache-2.0），遍历模型子模块执行 `quant_method.process_weights_after_loading(module)` 与 `finalize_model_weights`。
-
-[^vllm-mla-post]: `vllm@99b0b0b0`：`vllm/model_executor/layers/attention/mla_attention.py:1574-1698`（Apache-2.0），拆解 `kv_b_proj` 并通过 `replace_parameter` 写入 `W_UV` 与 `W_UK_T`。
-
-[^ascend-mla-post]: `vllm-ascend@b776261`：`vllm_ascend/attention/mla_v1.py:1282-1350`（Apache-2.0），将 `kv_b_proj` 转回 `FRACTAL_ND` 后拆出 `W_UV` 与 `W_UK_T`，再按需转 `FRACTAL_NZ`。
-
-[^vllm-v41-post]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/nvidia/model.py:582-590, 2041-2056`（Apache-2.0），完成 mHC 边界权重整理与 Engram 大页折叠。
-
-[^vllm-v41-quant]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/nvidia/quantization.py:55-156, 333-386`（Apache-2.0），SM80/SM90 下 `mxfp8_linear_as_bf16` 反量化并发起 `GEMV_MAX_ROWS=24` 打包，`MarlinMxfp4MoEMethod` 按 64 对齐专家维度。
-
-[^ascend-mxfp8-post]: `vllm-ascend@b776261`：`vllm_ascend/quantization/methods/w8a8/w8a8_mxfp8.py:223-308`（Apache-2.0），转置权重、重排缩放因子并缓存固定指针的 `FRACTAL_NZ` 缓冲区。
-
-[^ascend-mxfp4-post]: `vllm-ascend@b776261`：`vllm_ascend/quantization/methods/w4a8/w4a8_mxfp4.py:309-375`（Apache-2.0），在普通 GMM 与 MegaMoe 专家列表两种路径下重排 MXFP4 权重与缩放因子。
-
-[^vllm-cuda-cap]: `vllm@99b0b0b0`：`vllm/platforms/cuda.py:594, 645, 826` 与 `vllm/platforms/interface.py:528-596`（Apache-2.0），提供 `get_device_capability` 与 `is_device_capability_family` 判定 SM 代际。
-
-[^ascend-hw-profile]: `vllm-ascend@b776261`：`vllm_ascend/device/hardware_profile.py:40-240, 298-353, 418-586`（Apache-2.0），定义 `_310P`、`A2`、`A3`、`A5` 的 `HardwareProfile`、`WeightFormat` 与 `HardwareCapability`。
-
-[^vllm-engram-fp8]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/common/engram.py:1305-1309`（Apache-2.0），根据 `has_device_capability(89)` 决定是否启用软件 FP8 解码。
-
-[^vllm-v41-attn-sel]: `vllm@99b0b0b0`：`vllm/models/deepseek_v41/nvidia/model.py:266-310`（Apache-2.0），区分 SM90 Hopper、SM100 MegaAttn 与 SM120 FlashInfer 注意力实现。
-
-[^ascend-hw-id]: `vllm-ascend@b776261`：`vllm_ascend/device/hardware.py:16-76`（Apache-2.0），映射 `soc_version` 字符串与运行期数字编号到 `AscendDeviceType`。
-
-[^ascend-v41-a5-fallback]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/model.py:2058`（Apache-2.0），`DeviceOperator.get_dsv41_packed_cache_ops() is not None` 时设置 `requires_uncompiled_fallback`。
-
-[^ascend-v41-cache]: `vllm-ascend@b776261`：`vllm_ascend/models/deepseek_v41/cache_config.py:41-64`（Apache-2.0），A5 `DSV41_PACKED_CACHE` 切换 `a5_mxfp8_bf16_scale` 混合量化缓存契约。
-
-[^ascend-rl-nz]: `vllm-ascend@b776261`：`vllm_ascend/ascend_config.py:392-401`（Apache-2.0），`RlConfig.apply` 强制将 `weight_nz_mode` 置 0。
-
-[^ascend-nz-recipe]: `vllm-ascend@b776261`：`vllm_ascend/quantization/nz.py:29-88`（Apache-2.0），`NzCastSpec` 统一管理 `customize_dtype` 与 `input_dtype`，避免 `FRACTAL_NZ_C0_16` 描述不匹配。
-
-[^ascend-nz-check]: `vllm-ascend@b776261`：`vllm_ascend/utils.py:404-444`（Apache-2.0），`_should_trans_nz` 过滤 FP32、meta 张量以及 `k=1`/`n=1` 退化矩阵。
+[^ascend-hw]: `vllm-ascend` 仓库：`vllm_ascend/device/hardware_profile.py:40-586` 与 `models/deepseek_v41/cache_config.py:41-64`（310P/A2/A3/A5 配置契约），Apache-2.0。

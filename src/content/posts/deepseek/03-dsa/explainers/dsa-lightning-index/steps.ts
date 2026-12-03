@@ -63,7 +63,7 @@ export function buildDsaLightningIndexSteps(): Step<DsaIndexState>[] {
         selectedSlots: [],
       },
       caption:
-        '两个索引头共享同一套 8 槽历史键，各自算得原始点积打分，其中负相关槽位 $s_0, s_4, s_6$ 位于零线以下。',
+        '两个索引头共享同一套 8 槽历史键，各自算得原始点积打分，其中 $s_0, s_4$ 在两头均为负值，而 $s_2$ 与 $s_6$ 各有 1 个头低于零线。',
     },
     {
       label: 'ReLU 负分归零',
@@ -96,7 +96,7 @@ export function buildDsaLightningIndexSteps(): Step<DsaIndexState>[] {
         selectedSlots: TOPK_3_SLOTS,
       },
       caption:
-        '对 8 槽索引分排序后，主注意力只沿选中槽位拉取数据；切换下方分段控件可对比 Top-2、Top-3 与全量读取路径。',
+        '对 8 槽索引分排序后，主注意力只沿选中槽位拉取数据，可在上方对照 Top-2、Top-3 与全量读取路径的访存覆盖范围。',
     },
   ];
 }

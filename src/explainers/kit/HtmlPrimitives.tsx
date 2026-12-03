@@ -2,7 +2,7 @@ import { RichText } from 'astro-wisp/explainers';
 import { motion } from 'motion/react';
 import type { ReactNode } from 'react';
 import { AnimatedNumber, useExplainerReplay } from './ExplainerShell';
-import { SPRING, type AnyTone } from './tokens';
+import { SPRING, useIsClient, type AnyTone } from './tokens';
 
 export interface StageBlockProps {
   title?: string;
@@ -238,6 +238,7 @@ export function SlotStrip({
   columns,
   compact = false,
 }: SlotStripProps) {
+  const isClient = useIsClient();
   const { reducedMotion } = useExplainerReplay();
 
   return (
@@ -269,7 +270,7 @@ export function SlotStrip({
             data-dimmed={item.dimmed ? 'true' : undefined}
             data-dashed={item.dashed ? 'true' : undefined}
           >
-            {focusLayoutId && item.active && (
+            {isClient && focusLayoutId && item.active && (
               <motion.span
                 layoutId={focusLayoutId}
                 className="wisp-slot__focus"
@@ -387,7 +388,9 @@ export function TimelineGantt({
                 return (
                   <motion.div
                     key={`${blk.id ?? `${blk.label}-${bi}`}-${replayKey}`}
-                    initial={reducedMotion ? false : { scaleX: 0, opacity: 0.35 }}
+                    initial={
+                      replayKey === 0 || reducedMotion ? false : { scaleX: 0, opacity: 0.35 }
+                    }
                     animate={{
                       left: `${leftPct}%`,
                       width: `${widthPct}%`,

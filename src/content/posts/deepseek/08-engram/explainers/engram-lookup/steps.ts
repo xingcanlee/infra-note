@@ -200,7 +200,7 @@ export function buildEngramLookupSteps(): Step<EngramLookupStepState>[] {
     {
       label: '碰撞隔离与门控',
       caption:
-        '语境 B 在头 3 同时冲突到槽 $24$，但头 2 错开到槽 $18$；随后语境门控在语境 A 放行（$0.95$）并在语境 B 抑制噪声（$0.05$）。',
+        '语境 B 在头 3 触发局部哈希冲突，落入同一槽 $24$，但头 2 错开到槽 $18$；随后语境门控在语境 A 放行（$0.95$）并在语境 B 抑制噪声（$0.05$）。',
       state: {
         phase: 'gate',
         formulaTex: '$\\alpha_4^A \\approx 0.95,\\; \\alpha_4^B \\approx 0.05$',

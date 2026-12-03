@@ -1,438 +1,337 @@
 ---
 title: '03 稀疏注意力：DSA、CSA 与 CED'
-description: '稀疏检索、流式压缩与半程重放横跨模型层、环形状态和静态图边界。本文对照 vLLM 与 vLLM-Ascend 源码，拆解双端调度入口、代际分支与越界防护。'
+description: '稀疏检索、流式压缩与半程重放横跨模型层、环形状态和静态图边界。本文对照 vLLM 与 vLLM-Ascend 源码，拆解双端挂载、字节布局、代际分支与越界防护。'
 series: { id: implementations, order: 4 }
-pubDate: 2026-10-12
+pubDate: 2026-09-18
 draft: false
-tags: [vLLM, vLLM-Ascend, DeepSeek, DSA, CSA, CED, Sparse Attention]
-category: AI Infra
+tags: [vLLM, vLLM-Ascend, DeepSeek, DSA, CSA, CED]
 toc: true
 ---
 
-源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261e`
+> 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261` ｜ 前置阅读：[03 DSA](../../deepseek/03-dsa/)、[04 V4 CSA 与 HCA](../../deepseek/04-csa-and-hca/) 与 [05 V4.1 CSA2 与 CED](../../deepseek/05-csa2-and-ced/)（本文聚焦双端工程落地与代际分流；环形队列和 SWA 分页协同见[04 SWA 滑动窗口与混合 KV 管理](../04-swa-hybrid-kv/)）
 
-- 前置阅读：[03 DSA](../../deepseek/03-dsa/)、[04 V4 CSA 与 HCA](../../deepseek/04-csa-and-hca/)、[05 V4.1 CSA2 与 CED](../../deepseek/05-csa2-and-ced/)（本文重在双端工程挂载与代际实现）。
+长文本推理面临算力与显存两道墙。全序列注意力带来平方级矩阵乘开销，全量保留 KV 又把显存容量快速耗尽。
 
-## 推理瓶颈、配置开关与双端挂载
+`DeepSeek-V3.2` 引入 **DSA**（DeepSeek Sparse Attention，稀疏注意力），把主计算量压到受控的 Top-$k$ 集合[^vllm-v32]。
 
-百万上下文推理面临两道墙。全序列注意力的平方级计算是第一道，逐 token 增长的 `KV Cache` 显存占用是第二道。
+在此之上，`DeepSeek-V4` 与 `V4.1` 叠加了 **CSA**（Compressed Sparse Attention，压缩稀疏注意力）。随后又引入 **HSI**（Hierarchical Sparse Indexer，分层稀疏索引）与 **CED**（Causal Encoder-Decoder，因果编码-解码）有界重放[^vllm-v41]。三者把稀疏检索、跨层 KV 复用与后半段裁剪串成一条完整链路，任何一层参数错位都可能直接击穿静态图指针[^vllm-replay][^ascend-replay]。
 
-`DeepSeek-V3.2` 用 `DSA（DeepSeek Sparse Attention，稀疏注意力）` 把主计算压到 $O(Lk)$。`DeepSeek-V4` 再用 `CSA` 与 `HCA（重度压缩注意力）` 缩短历史序列。
+## 双端挂载入口与禁用护栏
 
-到了 `DeepSeek-V4.1`，框架叠加 `CSA2` 跨层复用、`HSI` 分层索引与 `CED` 有界重放。三者协同压低全局缓存与 `Prefill（预填充）` 算力[^vllm_v41][^ascend_v41]。
+模型装配阶段首先确定每层角色，并筛选当前硬件和并行配置能否承载全套特性（图 1）。DeepSeek-V4.1 通过配置里的 `compress_ratios`、`kv_source_layer_ids`、`index_source_layer_ids` 与 `candidate_source_layer_id` 划分压缩源层和共享层[^vllm-v41][^ascend-v41]。
 
-这套机制在部分并行与硬件组合下会自动禁用或回退。GPU `SM80` 不支持 `FlashMLA`、`DeepGEMM` 与 `PCP（预填充上下文并行）`，只能走独立算子[^vllm_cuda_model]。
-
-开启 `SP（Sequence Parallelism，序列并行）` 或微批调度时，双端均关闭 `CED` 有界重放。`cut` 层之后存在 `Engram` 层，或投机解码 `Draft` 滑窗大于目标窗口，同样会触发禁用[^vllm_cuda_model][^ascend_replay]。
-
-昇腾 `310P` 落入 `AttentionBackendFamily.COMPATIBILITY` 兼容栈，当前不支持 `MLA` 与稀疏注意力路线[^ascend_platform]。
-
-构图与调度配置方面，模型通过模型配置划分每层角色。压缩与源层由 `compress_ratios`、`kv_source_layer_ids` 与 `index_source_layer_ids` 指定。候选检索则由 `candidate_source_layer_id` 与 `index_topk` 控制[^vllm_v41]。
-
-`vllm` 主干先在 `vllm/platforms/cuda.py` 按算力排序通用后端。`DeepSeek-V4.1` 则绕开通用选择器，直接由 `deepseek_v41/nvidia/model.py` 按架构和 `attention_config.backend` 指定注意力类[^vllm_cuda_plat][^vllm_cuda_model]。
-
-`vllm-ascend` 在 `vllm_ascend/models/__init__.py` 注册模型。随后 `NPUPlatform` 按三元组 `(use_mla, use_sparse, use_compress)` 路由到 `AscendSFABackend` 或 `AscendDSABackend`[^ascend_platform]。
-
-```text
-vllm/
-├── platforms/cuda.py                              # SM90/100/120 后端优先级列表
-├── models/deepseek_v32/attention.py               # V3.2 DeepseekV32Indexer 与稀疏分发
-├── models/deepseek_v4/compressor.py               # V4 m=4/128 环形 StateCache 与元数据
-├── models/deepseek_v41/
-│   ├── attention.py                               # V4.1 DeepseekV4Attention 与 HSI 索引器
-│   ├── compressor.py                              # CompressorStateCache 与 PCP 尾部链接
-│   ├── sparse_mla.py                              # FlashMLAMegaAttnBackend 与 SM90/100 规格
-│   ├── decoder_replay_layers.py                   # DecoderReplayLayers 裁剪与图中断包装
-│   └── nvidia/
-│       ├── model.py                               # SM80/90/100/120 注意力类与 CED 开关
-│       ├── flash_mla_mega_attn.py                 # SM100 单次发射 Mega 算子与 Swap-AB
-│       └── flashinfer_sparse.py                   # SM120 FlashInfer 稀疏解码适配
-vllm-ascend/vllm_ascend/
-├── platform.py                                    # NPUPlatform 注意力后端路由表
-├── ascend_config.py                               # enable_sparse_li_c8/c4 与量化过滤
-├── device/hardware_profile.py                     # 310P/A2/A3/A5 能力矩阵分流
-├── attention/
-│   ├── sfa_v1.py                                  # SparseMLAMetadataState 与 sinks 缓冲
-│   ├── sparse_flash_mla.py                        # 507011 sinks 校验与 507015 索引剥离
-│   └── dsa_v41.py                                 # AscendDSAV41Impl 与 SWA 可见长度夹紧
-└── models/deepseek_v41/
-    ├── model.py                                   # build_layer_plan 与 DeepseekV41Topology
-    ├── cache_config.py                            # A5 打包缓存 ABI 与 STATE_RING_ROWS=32
-    ├── compressor.py                              # DeepseekV41Compressor 三段 Triton 调度
-    ├── indexer.py                                 # DeepseekV41Indexer 与 QLI V3 路由
-    ├── mixed_quant_attention.py                   # A5 MXFP4/NVFP4/MXFP8 打包算子分发
-    ├── decoder_replay_layers.py                   # AscendDecoderReplayLayers 自定义算子
-    └── decoder_replay_state.py                    # Dummy Batch 校验与跨 DP 协同
+```mermaid caption="图 1：DeepSeek-V4.1 稀疏注意力双端核心类关系"
+classDiagram
+    direction TB
+    class DeepseekV4Attention {
+        +CompressorStateCache ring
+    }
+    class DeepseekV4FlashMLAAttention
+    class DeepseekV4MegaAttnAttention {
+        +Swap-AB / Mega
+    }
+    class DecoderReplayLayers
+    class DeepseekV41Topology {
+        +build_layer_plan()
+    }
+    class AscendDSAV41Impl {
+        +MixedQuantPackedCacheOps
+    }
+    class AscendDecoderReplayLayers
+    DeepseekV4Attention <|-- DeepseekV4FlashMLAAttention
+    DeepseekV4FlashMLAAttention <|-- DeepseekV4MegaAttnAttention
+    DecoderReplayLayers o-- DeepseekV4Attention
+    DeepseekV4Attention ..> DeepseekV41Topology : 对等规划
+    DeepseekV41Topology o-- AscendDSAV41Impl
+    AscendDecoderReplayLayers o-- AscendDSAV41Impl
 ```
 
-## 请求生命周期与核心状态结构
+GPU 主干先在 `cuda.py` 为通用模型排序后端优先级[^vllm-cuda-plat]。轮到 `DeepSeek-V4.1` 时，模型层绕过通用选择器，改由 `_select_dsv4_attn_cls` 按 **SM**（Streaming Multiprocessor，流式多处理器）算力直接指定类[^vllm-cuda-model]。
 
-下面用 1 条具体的 `DeepSeek-V4.1` 请求追踪主路径。设编码层 `L2` 压缩步长 $m=2$、`STATE_RING_ROWS` 为 32。解码首层 `L20` 步长 $m=1$，且 `candidate_source_layer_id` 为 20，滑窗为 128，`index_topk` 为 512。
+昇腾侧由 `NPUPlatform` 读取硬件档案与配置开关，按三元组进入 `AscendSFABackend` 或 `AscendDSABackend`[^ascend-plat]。模型层内部再由 `build_layer_plan` 构造拓扑规划 `DeepseekV41Topology`，协调压缩器、索引器与混合量化打包算子[^ascend-v41]。
 
-分块 `Prefill` 第一块输入位置 0、1、2 到达 `L2`。索引 0 和 1 闭合为第 0 组压缩条目，未成对的尾部位置 2 写入 `FP32` 环形槽。第二块位置 3、4、5 到达时，算子读回位置 2 的残差闭合第 1 组。
+![V4.1 配置在 GPU 直接旁路通用选择器并在昇腾通过 NPUPlatform 路由到不同稀疏实现，低代际卡走回退分支](./diagrams/03-dual-backend-mount.drawio '图 2：DeepSeek-V4.1 稀疏注意力双端挂载路径与硬件回退护栏')
 
-请求走到 `L20` 时，历史 16,384 个 token 经分块 `Max Pooling` 生成候选块，写入 `DeepseekV41SharedAttentionState`。跨过末 KV 源层 `cut` 后，重放包装器先写全批 KV，再将长 `Prefill` 裁成末尾 128 行送入后半段。
+多种并行策略或架构限制会主动关闭部分能力（图 2）。GPU SM80 缺乏 `FlashMLA`、`DeepGEMM` 与 **PCP**（Prefill Context Parallelism，预填充上下文并行）支持，需退回独立压缩算子[^vllm-cuda-model]。昇腾 310P 落入 `COMPATIBILITY` 兼容家族，当前不支持稀疏 MLA 主路径[^ascend-plat]。
 
-| 核心对象                          | 缓存布局与精度                            | 创建者与挂载位置                               | 生命周期与释放时机                   |
-| :-------------------------------- | :---------------------------------------- | :--------------------------------------------- | :----------------------------------- |
-| `CompressorStateCache`            | `FP32` 环形槽（`2*head_dim` 宽）          | `DeepseekCompressor` / `DeepseekV41Compressor` | 静态上下文注册，随请求块回收覆写     |
-| `DeepseekV41SharedAttentionState` | `topk_indices` 与 `candidates`（`INT32`） | 模型层外共享分配                               | 跨层复用固定地址，保障静态图稳定性   |
-| `SparseMLAMetadataState`          | `sinks`（`FP32`）与元数据工作区           | `AscendSFABackend` 元数据构建器                | 与引擎生命周期绑定，防重放悬垂读取   |
-| `DecoderReplayLayers`             | 裁剪后 `rows` 与临时 `ForwardContext`     | `make_decoder_replay` / `model.py`             | 仅在 `Prefill` 跨 `cut` 层时临时生效 |
+开启序列并行、**DBO**（Dual-Batch Overlap，双批次重叠）、末源层后存在 `Engram` 层，或投机解码 Draft 滑窗越界时，双端都会统一关闭 `CED` 有界重放[^vllm-cuda-model][^ascend-replay]。
 
-图 1 串起了请求从输入分块进入环形缓冲、经过索引候选池、再到达末层有界重放的状态流转。
+## 运行示例与请求生命周期
 
-```mermaid caption="图 1：DeepSeek-V4.1 稀疏注意力请求状态与有界重放流转"
+为了贯穿后文的每一步计算，这里设定 1 个具体请求样本。设前段编码层 L2 压缩步长 $m=2$、环形缓存 `STATE_RING_ROWS` 上限为 32 行。首解码源层 L20 步长 $m=1$，其候选源层 `candidate_source_layer_id` 为 20、SWA 滑窗为 128、Top-k 上限为 512。
+
+| 核心状态对象                      | 底层布局与精度                            | 创建与持有方                                   | 生命周期与回收策略                 |
+| :-------------------------------- | :---------------------------------------- | :--------------------------------------------- | :--------------------------------- |
+| `CompressorStateCache`            | `FP32` 环形槽（`2*head_dim` 宽）          | `DeepseekCompressor` / `DeepseekV41Compressor` | 初始化按容量分配，随槽位覆写       |
+| `DeepseekV41SharedAttentionState` | `topk_indices` 与 `candidates`（`INT32`） | `vllm-ascend` 共享状态容器                     | 跨层复用固定地址，保障静态图稳定性 |
+| `SparseMLAMetadataState`          | `sinks`（`FP32`）与分页视图缓冲           | `AscendSFABackend` 元数据构造器                | 绑定 SFA 元数据构造器，防悬垂读取  |
+| `DecoderReplayLayers`             | 裁剪后末尾 128 行与临时重放上下文         | `make_decoder_replay` 包装器                   | 仅在跨过 `cut` 层的长批处理内生效  |
+
+分块计算先向 `L2` 喂入第 1 块位置 0..2：位置 0 与 1 闭合输出第 0 组，尾部残差位置 2 暂存环形槽。第 2 块位置 3..5 随后到达时读回残差，闭合第 1 组[^vllm-comp][^ascend-comp]。
+
+样本到达 `L20` 后，长历史先经块级池化粗选出 16,384 槽共享候选池，再精排进入 Top-512[^vllm-v41]。跨过 `cut` 层时，重放包装器立刻将隐状态裁成末尾 128 行继续前向（图 3）。
+
+```mermaid caption="图 3：DeepSeek-V4.1 请求分块压缩、分层检索与有界重放时序"
 sequenceDiagram
-    participant REQ as "输入分块 pos 0..5"
-    participant RING as "FP32 环形 StateCache"
-    participant IDX as "L20 HSI 候选索引器"
-    participant CUT as "末 KV 源层 cut"
-    participant RPL as "DecoderReplayLayers"
-    REQ->>RING: "写入未闭合尾部 pos=2"
-    RING->>IDX: "闭合 m=2 组并输出 512 维潜向量"
-    IDX->>CUT: "发布候选块与 Top-512 固定缓冲"
-    CUT->>CUT: "全批写入 SWA 与全局 KV"
-    CUT->>RPL: "仅保留末尾 128 行进入后半层"
+    participant REQ as 请求分块
+    participant COMP as 环形压缩
+    participant IDX as 索引器
+    participant RPL as 重放边界
+    REQ->>COMP: 送入 pos 0..2
+    COMP->>COMP: 0,1闭合, 2入槽
+    REQ->>COMP: 送入 pos 3..5
+    COMP->>IDX: 读2闭合出潜向量
+    IDX->>IDX: 粗选再取Top512
+    IDX->>RPL: cut 写入全批 KV
+    RPL->>RPL: 裁末尾 128 行
 ```
 
-## GPU 主链路与 SM 代际分流
+## 分块压缩与环形状态保护
 
-在 `vllm` 中，`DSA` 与 `DeepSeek-V4.1` 走两条并行分发链。
+遇到压缩步长 $m > 1$ 且分块大小并非 $m$ 的整数倍时，分块边界就会产生悬空尾部。在样本第一块 `pos 0..2` 中，位置 2 必须留到第二块才能凑齐一组。双端都在 `CompressorStateCache` 中预留了单槽双倍宽度的 `FP32` 环形区：前半放 `kv` 累加状态，后半放打分极值基准[^vllm-comp][^ascend-comp]。
 
-V3.2 由 `DeepseekV32Attention` 调用 `fused_norm_rope` 与 `SparseAttnIndexer` 写索引缓冲。随后再交由 `FlashMLASparseBackend` 或 `FlashInfer` 聚合[^vllm_v32]。
+![Chunk 1 遗留 pos 2 到 FP32 Ring Cache 并在 Chunk 2 闭合，配合 block=0 与负偏移保护防越界](./diagrams/03-csa-ring-state-cache.drawio '图 4：V4.1 环形状态缓存写回流程与 DMA 越界防护机制')
 
-对于 `DeepSeek-V4.1`，`nvidia/model.py` 依据 `DeviceCapability` 和配置直接把层实例路由到四个专属注意力子类[^vllm_cuda_model]。
+写回环形槽前，双端算子各守一道越界防线（图 4）。GPU 侧 `_ring_slot_mapping_kernel` 与昇腾 `compressor.py` 严格检查页表块号，遇到空块 `block == 0` 直接跳过写入，避免覆写全局占位槽[^vllm-comp][^ascend-comp]。昇腾 **Triton**（通用 GPU/NPU 核函数语言）三段调度则在读取前把负偏移强行托底为 0，确保 DMA 指令绝不触发非法地址访问[^ascend-comp]。
 
 ```python
-# vllm/models/deepseek_v41/nvidia/model.py:236-299 (vllm@99b0b0b0)
-backend = vllm_config.attention_config.backend
-if is_ampere():
-    if backend is not None or (
-        vllm_config.parallel_config.prefill_context_parallel_size > 1
-    ):
-        raise NotImplementedError(...)
-    return DeepseekV41AmpereAttention
-if backend is None and is_hopper():
-    return DeepseekV41HopperAttention
-if backend in (
-    AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV4,
-    AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41,
-):
-    if device_capability is not None and device_capability.major == 12:
-        return DeepseekV4FlashInferSM120Attention
-    return DeepseekV4FlashInferMLAAttention
-if vllm_config.lora_config is None and DeepseekV4MegaAttnAttention.is_available_for(
-    vllm_config
-):
-    return DeepseekV4MegaAttnAttention
-return DeepseekV4FlashMLAAttention
-```
-
-### SM80 与 SM90 分支
-
-在 Ampere（SM80）卡上，模型启用 `DeepseekV41AmpereAttention` 与 `AmpereCompressor`。它们绕开不支持的 `FlashMLA` 与 `DeepGEMM`，直接调用自研算子读写 288 字节 `NVFP4` 压缩槽，并禁用 `PCP`[^vllm_ampere]。
-
-在 Hopper（SM90）卡上，通用稀疏后端当 `head_size` 等于 512 时优先选用 `FLASHINFER_MLA_SPARSE_SM90`[^vllm_cuda_plat][^vllm_sm90]。
-
-V4.1 在 SM90 上默认启用 `DeepseekV41HopperAttention`。它用 `FlashMLA` 处理 `Prefill`，用免 64 头填充的 `CuTe DSL` 算子执行 `Decode`，并切入 `CandidateIndexer` 过滤候选块[^vllm_hopper][^vllm_v41]。
-
-### SM100 与 SM120 分支
-
-在 Blackwell 数据中心（SM100）卡上，无 LoRA 时默认进入 `DeepseekV4MegaAttnAttention`。单次启动 `torch.ops._flashmla_C.fused_norm_rope_attn_rope_cast_decode` 即可完成旋转、稀疏聚合、逆旋转与 `FP8` 写出[^vllm_mega]。
-
-当本地头数为 16 或 32 且批内 token 不超过 16 时，该层切入 `Swap-AB` 算子。若开启 `VLLM_BATCH_INVARIANT`，代码则强制保留主算子以锁定浮点归约顺序[^vllm_mega]。
-
-通用 SM100 `BF16` 低头数场景还会路由到 `FLASH_ATTN_MLA_SPARSE_FA4`[^vllm_cuda_plat][^vllm_fa4]。
-
-工作站（SM120）则禁用 Mega 算子，改走 `DeepseekV4FlashInferSM120Attention` 或 `FLASHINFER_MLA_SPARSE_SM120`。其中通用路径要求 `fp8_ds_mla` 与 2048 稀疏数[^vllm_sm120]。
-
-底层 `torch.ops._flashmla_C.*`、`FlashInfer` 稀疏算子及 `CuTe DSL` 模板内部 CUDA 指令未逐行通读。本文对这些算子的核验仅覆盖到 Python 路由、元数据构造与传参层[^vllm_mega][^vllm_sm120]。图 2 汇总了 GPU 侧的分流路径。
-
-```mermaid caption="图 2：vLLM GPU 稀疏注意力按 SM 代际分发与回退路由"
-flowchart TB
-    IN["DeepSeek V3.2 / V4.1 注意力路由"] --> SM80{"SM80 Ampere"}
-    SM80 -->|"是"| AMP["DeepseekV41AmpereAttention<br/>禁用 PCP 与 FlashMLA"]
-    SM80 -->|"否"| SM120{"SM120 工作站"}
-    SM120 -->|"是"| FI120["DeepseekV4FlashInferSM120Attention<br/>FLASHINFER_MLA_SPARSE_SM120"]
-    SM120 -->|"否"| SM90{"SM90 Hopper"}
-    SM90 -->|"V4.1 默认"| HOP["DeepseekV41HopperAttention<br/>FlashMLA Prefill + CuTe Decode"]
-    SM90 -->|"V3.2 通用"| FI90["FLASHINFER_MLA_SPARSE_SM90 / FLASHMLA"]
-    SM90 -->|"SM100"| MEGA{"满足 Mega 算子拓扑与无 LoRA"}
-    MEGA -->|"是"| MEGAK["DeepseekV4MegaAttnAttention<br/>NVFP4 + 小批量 Swap-AB"]
-    MEGA -->|"否"| FBACK["DeepseekV4FlashMLAAttention / FA4"]
-```
-
-## 昇腾 NPU 主链路与代际分支
-
-`vllm-ascend` 不在模型代码里写死芯片型号。`NPUPlatform` 先在 `platform.py` 按三元组选中 `AscendSFABackend` 或 `AscendDSABackend`。
-
-具体路由依据 `(use_mla, use_sparse, use_compress)` 组合，随后由 `HardwareProfile` 能力位分流算子[^ascend_platform][^ascend_profile]。
-
-构图前，`build_layer_plan` 根据 `compress_ratios` 和源层编号生成不可变 `DeepseekV41Topology`[^ascend_v41_model]。执行阶段在 `AscendDSAV41Impl.forward` 中按三步推进：
-
-1. `m=1` 源层直接投影归一化；`m=2` 层由 `DeepseekV41Compressor` 同流发射三段 Triton 算子，再写索引缓存[^ascend_comp][^ascend_triton]。
-2. `DeepseekV41Indexer` 在每张张量并行卡复制 32 个索引头，按角色构建或过滤候选块并写入共享状态[^ascend_idx41][^ascend_v41_model]。
-3. 消费层调用稀疏 `MLA` 算子并施加逆旋转；跨 `cut` 层时经 `dsv41_decoder_replay_forward` 裁剪尾部[^ascend_dsa41][^ascend_replay]。
-
-```python
-# vllm_ascend/models/deepseek_v41/indexer.py:284-300 (vllm-ascend@b776261e)
-mode = 1 if is_candidate_source else 2 if uses_candidate_filter else 3
-selected, _, candidate_out = torch.ops._C_ascend.npu_quant_lightning_indexer_v3(
-    quantized_query,
-    key,
-    weights,
-    query_scale,
-    key_scale,
-    topk,
-    2,
-    block_table=source_metadata.block_table,
-    metadata=op_metadata,
-    candidate_topk_index=candidates if uses_candidate_filter else None,
-    candidate_mode=mode,
-    candidate_topk_blocks=candidate_topk_blocks,
-    candidate_block_size=candidate_block_size,
-    **common,
+# vllm_ascend/ops/triton/compressor/compressor_triton.py:128-145
+rows = chunk0 + tl.arange(0, CHUNK_ROWS)
+row_valid = rows < RATIO
+token_pos = group_idx * RATIO + rows
+seg_off = token_pos - start_pos
+in_seg = seg_off >= 0
+score_seg = tl.load(
+    score_ptr + (seg_row_base + tl.maximum(seg_off, 0))[:, None] * HEAD_DIM + offs_h[None, :],
+    mask=(row_valid & in_seg)[:, None],
+    other=0.0,
 )
+if HAS_RES:
+    slot = token_pos % CACHE_SIZE
+    score_cache = tl.load(
+        history_ptr + slot[:, None] * history_slot_stride + HEAD_DIM + offs_h[None, :],
+        mask=(row_valid & (seg_off < 0))[:, None],
+        other=0.0,
+    )
+    score = tl.where(in_seg[:, None], score_seg, score_cache)
 ```
 
-### 310P 与 A2（910B）分支
-
-昇腾 `310P` 匹配 `AttentionBackendFamily.COMPATIBILITY`，仅挂载 `AscendAttentionBackend310`，不加载 `MLA`、环形压缩与 `SFA` 栈[^ascend_platform]。
-
-`A2` 属于 `STANDARD` 族，但能力矩阵不含 `NATIVE_INT8_SPARSE` 与 `DSV41_PACKED_CACHE`。因此它无法运行 `INT8` 局部候选算子 `npu_quant_lightning_indexer_v2`，仅按配置走标准浮点或常规量化路径[^ascend_cfg][^ascend_devop]。
-
-### A3（910C）与 A5（950）分支
-
-`A3` 开启 `NATIVE_INT8_SPARSE` 能力位，允许 `AscendSFAIndexerBackend` 挂载 `indexer_quant_cache_int8` 尾核[^ascend_idx]。
-
-V4.1 路径以 `torch_npu.npu_dynamic_quant` 生成 `INT8` 索引键，调用 `npu_quant_lightning_indexer_v3`（模式 1、2、3）。随后以 `PA_BBND` 布局调 `npu_sparse_flash_mla`，并在重放层按 `replay_block_table` 重基址[^ascend_idx41][^ascend_dsa41]。
-
-`A5` 新增两类打包能力位：`DSV41_PACKED_CACHE` 与 `INDEXER_QUANT_CACHE`。同时开启 `DSV4_COMPRESSED_CACHE` 与 `CHUNKED_PREFILL_PHASE_SPLIT`[^ascend_profile]。
-
-`DeviceOperator.get_dsv41_packed_cache_ops` 返回 `MixedQuantPackedCacheOps`。它把缓存压为 288 字节 `NVFP4` 主 KV、528 字节 `MXFP8` `SWA` 与 68 字节 `MXFP4` 索引键[^ascend_cache][^ascend_mixed]。
-
-同时，`A5` 为候选源层额外维护 8 行折叠 `k_cache_folded` 给 `qsli` 与 `qsmla` 执行，并在混合分块预填充时拆分相位[^ascend_mixed][^ascend_attnv1]。
-
-`torch.ops._C_ascend` 算子、`sparse_flash_mla` 与 `packaged_attention` 均属于闭源 CANN 二进制封装。本文仅核对到 Python 分发与参数校验层。图 3 展示了四代昇腾芯片的路由关系。
-
-```mermaid caption="图 3：vllm-ascend 按 HardwareProfile 驱动的代际稀疏分流"
-flowchart TB
-    NPU["NPUPlatform 注意力与 V4.1 分发"] --> P310{"COMPATIBILITY 310P"}
-    P310 -->|"是"| B310["AscendAttentionBackend310<br/>无 MLA 与稀疏支持"]
-    P310 -->|"否"| A5{"DSV41_PACKED_CACHE A5"}
-    A5 -->|"是"| PA5["MixedQuantPackedCacheOps<br/>MXFP4/NVFP4/MXFP8 + 相位拆分"]
-    A5 -->|"否"| A3{"NATIVE_INT8_SPARSE A3"}
-    A3 -->|"是"| PA3["INT8 动态量化 + QLI V3<br/>npu_sparse_flash_mla PA_BBND"]
-    A3 -->|"否 A2 910B"| PA2["标准 SFA/DSA 回退路径<br/>无 INT8 局部 QLI 加速"]
-```
-
-## 双端差异与关键越界防护
-
-将 `vllm` 与 `vllm-ascend` 在挂载入口、数据格式、静态图边界和代际分化四项核心维度对照如下：
-
-| 对比维度     | `vLLM` GPU（`99b0b0b0`）         | `vLLM-Ascend` NPU（`b776261e`）      |
-| :----------- | :------------------------------- | :----------------------------------- |
-| 挂载与分发   | 平台优先级配子类选择             | `NPUPlatform` 配拓扑计划与自定义算子 |
-| 缓存与精度   | `584 B` `FP8` 与 `288 B` `NVFP4` | A3 `INT8` 配 `PA_BBND`；A5 三重打包  |
-| 图与并发边界 | 分段图中断配独立重放图           | 固定地址状态配 `Dummy Batch` 保护    |
-| 芯片代际分化 | SM80/SM90/SM100/SM120 四路分叉   | 310P/A2/A3/A5 按能力位路由           |
-
-真实引擎的稳定性难点集中在越界读写、静态图悬垂地址和虚批污染上，双端源码设置了三组显式防护。
-
-### 环形缓冲边界与硬件 DMA 防越界
-
-GPU `CompressorMetadataBuilder` 在 Triton 核内判定 `block != 0` 才写槽，防止未分配环块的空请求或填充行写坏零号空块[^vllm_comp]。
-
-昇腾 `compressor_triton.py` 在算基址时调用 `tl.maximum(seg_off, 0)` 把负偏移夹紧为 0，因为 NPU 硬件可能在应用负载掩码前先行计算 DMA 地址[^ascend_triton]。
-
-同时，`K2` 必须先于 `K3` 在同一条流上发射，避免新尾部覆盖尚未读出的前导残差[^ascend_triton]。`AscendDSAV41MetadataBuilder` 还将图捕获最大查询长度限制在 `STATE_RING_ROWS`（32）以内，保证投机回滚时锚点不被覆写[^ascend_dsa41]。
-
-### CED 裁剪与 Dummy 保护
-
-在 `DecoderReplayState` 中，遇到 `batch.is_dummy` 时会立即把有效行数归零并禁止裁剪请求长度，同时保留集合通信宽度以防跨 DP 节点死锁[^ascend_rstate]。
-
-对于被裁剪的后半段解码器，`build_replay_swa_visible_lens` 用设备端运算把可见左界夹紧到 `replay_start` 之上[^ascend_dsa41]。这样重放 token 就不会读到已退休且全零 Padding 的空块，避免 `Softmax` 分母被零分值稀释。
-
-此外，GPU 侧把全批 KV 写入放在 `eager_break_during_capture` 外侧。昇腾侧则通过 `dsv41_decoder_replay_forward` 自定义算子把可变的 `rows` 隔离出 Dynamo 编译图[^vllm_replay][^ascend_replay]。
-
-### sinks 生命周期与索引剥离
-
-`SparseMLAMetadataState` 与 `sparse_flash_mla.py` 强制由外层长期持有 `FP32` `sinks` 张量，禁止在包装层内临时分配。否则 `ACL Graph` 重放会读取已释放显存并报出 507011[^ascend_sfa][^ascend_smla]。
-
-在 DSpark 借用解码路径上，`sparse_flash_mla.py` 主动弹出冗余 `ori_sparse_indices` 并改用窗口宽度推导范围，防止 A5 算子触发 507015 陷阱[^ascend_smla]。
-
-### 硬件交叉调度与流式状态视图
-
-Hopper 2-CTA Cluster Crossover 互换（图 4）、昇腾 CV 双流 `skip scale` 归约（图 5）与 CSA 环形状态缓存（图 6）共同构成稀疏加速的关键布局。
-
-![NVIDIA Hopper 2-CTA Cluster Crossover DSMEM 互换打破 FP8 反量化瓶颈](./diagrams/03-dsa-hopper-crossover.drawio '图 4：Hopper 2-CTA Cluster Crossover DSMEM 互换（250→410 TFLOPS）')
-
-![华为昇腾 CV 双流并行掩蔽、Lightning Indexer 异步与 skip scale 在线归约](./diagrams/03-dsa-ascend-cv-skipscale.drawio '图 5：昇腾 CV 双流并行掩蔽与 skip scale 在线归约')
-
-![DeepSeek-V4 CSA 流式环形状态缓存 StateCache 在未凑满 4 词时保留 FP32 暂存，跨过周期边界后触发 8 词压缩写入](./diagrams/04-csa-state-cache.drawio '图 6：流式环形状态缓存 StateCache 暂存未闭合尾部与跨边界压缩写入')
-
-## 验证方式、改码入口与定位练习
-
-### 1. 无卡 CPU 验证脚本
-
-下面这段 56 行纯 Python 脚本使用微缩玩具尺寸（`cap=32`、`m=2`、`window=4`），省略了分布式集合通信、块量化与闭源算子调度。它用于验证环形空块隔离、`max(seg_off, 0)` 夹紧池化、以及 CED 裁剪与 `Dummy Batch` 保护。
+延迟上，GPU 主干通过 `maybe_execute_in_parallel` 在辅助流 `aux stream 0` 执行压缩器，并与默认流上的 Q 投影及常规缓存写入重叠，随后再执行 `PCP` 跨卡聚合并回写压缩缓存[^vllm-v41]。昇腾侧当前版本则直接通过 `STATE_RING_ROWS = 32` 约束环形表容量，超限则报错阻断越界[^ascend-cache]。
 
 ```python
-import math
-
-
-def ring_slot_mapping(blocks: list[int], positions: list[int], capacity: int = 32) -> list[int]:
-    # 对应 vllm/models/deepseek_v41/compressor.py 空块保护
-    return [b * capacity + (p % capacity) if b != 0 else -1 for b, p in zip(blocks, positions)]
-
-
-def pool_chunk2_m2(kv_c2, z_c2, start_pos: int, ring_buf: dict, blk: int, cap: int = 32):
-    out = []
-    for g_idx in range(start_pos // 2, (start_pos + len(kv_c2)) // 2):
-        rows_kv, rows_z = [], []
-        for r in range(2):
-            pos = g_idx * 2 + r
-            seg_off = pos - start_pos
-            # 对应 compressor_triton.py：先夹紧指针再按掩码选择残差
-            safe_off = max(seg_off, 0)
-            seg_kv, seg_z = kv_c2[safe_off], z_c2[safe_off]
-            if seg_off >= 0:
-                rows_kv.append(seg_kv)
-                rows_z.append(seg_z)
-            else:
-                rows_kv.append(ring_buf[blk * cap + (pos % cap)][0])
-                rows_z.append(ring_buf[blk * cap + (pos % cap)][1])
-        pooled = []
-        for c in range(len(rows_kv[0])):
-            m_val = max(rows_z[0][c], rows_z[1][c])
-            e0, e1 = math.exp(rows_z[0][c] - m_val), math.exp(rows_z[1][c] - m_val)
-            pooled.append((e0 * rows_kv[0][c] + e1 * rows_kv[1][c]) / (e0 + e1))
-        out.append(pooled)
-    return out
-
-
-def replay_plan_and_swa_lens(seq_lens: list[int], q_lens: list[int], is_dummy: bool, window: int = 4):
-    kept = [1 if (not is_dummy and q > window) else 0 for q in q_lens]
-    kept_lens = [min(q, window) if k else q for q, k in zip(q_lens, kept)]
-    replay_starts = [s - window if k else 0 for s, k in zip(seq_lens, kept)]
-    vis_lens = []
-    for s, q, kl, rs in zip(seq_lens, q_lens, kept_lens, replay_starts):
-        for off in range(kl):
-            pos = s - kl + off
-            # 对应 dsa_v41.py build_replay_swa_visible_lens
-            start_pos = max(pos - window + 1, rs, 0)
-            vis_lens.append(pos - start_pos + 1)
-    return kept_lens, replay_starts, vis_lens
-
-
-if __name__ == "__main__":
-    slots = ring_slot_mapping([0, 2, 2, 2], [0, 0, 1, 2], capacity=32)
-    ring_buf = {slots[3]: ([1.2, -0.4], [0.8, 0.3])}
-    kv_c2 = [[0.4, 0.6], [1.0, -1.0], [-0.2, 0.8]]
-    z_c2 = [[0.2, 0.9], [0.5, 0.1], [1.1, -0.4]]
-    pooled_c2 = pool_chunk2_m2(kv_c2, z_c2, start_pos=3, ring_buf=ring_buf, blk=2)
-    kept_lens, starts, vis = replay_plan_and_swa_lens([10, 10], [10, 1], is_dummy=False, window=4)
-    dummy_kept, _, _ = replay_plan_and_swa_lens([10], [10], is_dummy=True, window=4)
-    print(f"slots={slots} pooled0={[round(x, 4) for x in pooled_c2[0]]}")
-    print(f"kept={kept_lens} replay_starts={starts} vis_lens={vis} dummy_kept={dummy_kept}")
+# vllm/models/deepseek_v41/attention.py:974-985
+if compressor is not None:
+    # Q projection / KV insertion on the default stream overlaps the
+    # compressor on aux stream 0 (sequential on ROCm).
+    q, latent = maybe_execute_in_parallel(
+        project_query_and_cache_kv,
+        lambda: compressor(kv_score, positions),
+        self.ln_events[0],
+        self.ln_events[1],
+        aux_stream,
+    )
+else:
+    q = project_query_and_cache_kv()
 ```
 
-在本地 CPU 环境实际运行上述脚本，得到如下完全一致的输出：
+## 分层稀疏索引与折叠视图
 
-```text
-slots=[-1, 64, 65, 66] pooled0=[0.9165, 0.2457]
-kept=[4, 1] replay_starts=[6, 0] vis_lens=[1, 2, 3, 4, 4] dummy_kept=[10]
+跨过前段压缩层进入 `L20` 后，随着上下文延伸到 128K 至 1M，如果让所有下游索引层每层独立扫描全部 128 维索引键（`d_I = 128`），索引访存开销会反超主干注意力[^vllm-v41]。因此，V4.1 在 `L20` 引入分层稀疏索引，先构造 16,384 槽共享候选池供多组层间复用（图 5）。
+
+![L20 先从历史中粗选 16384 槽候选块写入共享缓冲，A5 再利用 8 行 544B 折叠视图单次批读精排](./diagrams/03-hsi-folded-candidate-indexer.drawio '图 5：HSI 分层候选粗选与昇腾 A5 8 行折叠索引视图')
+
+样本进入 L20 时，GPU 侧由 `DeepseekV4Indexer` 调度 `CandidateIndexer` 等算子对历史分组做块级 Max Pooling 粗选，将候选写入共享静态缓冲，后续同组层直接复用并精排选出 Top-512[^vllm-v41]。
+
+昇腾侧 `DeepseekV41Indexer` 将候选写入 `DeepseekV41SharedAttentionState`，并把打分映射到 **QLI V3**（`npu_quant_lightning_indexer_v3`）算子，用 `candidate_mode` 的 1、2、3 三档切换候选生成、全量打分与候选精排[^ascend-idx]。面对 A5 硬件，页表分配额外启用 `make_folded_index_cache_spec`，要求块大小整除 8，把 8 行 68 字节索引拼为 544 字节块[^ascend-cache]。
+
+```python
+# vllm_ascend/models/deepseek_v41/cache_config.py:117-129
+def make_folded_index_cache_spec(*, block_size):
+    """QSLI candidate-source view: eight K/scale rows per 544-byte row."""
+    if block_size % INDEX_FOLD_ROWS:
+        raise ValueError("A5 folded index page must contain full 8-token groups")
+    return AscendMLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=INDEX_FOLD_ROWS * (INDEX_HEAD_DIM // 2 + INDEX_HEAD_DIM // 32),
+        dtype=torch.uint8,
+        tokens_per_state=INDEX_FOLD_ROWS,
+        model_version="deepseek_v41",
+        **{},
+    )
 ```
 
-### 2. 有卡测试命令（未实测）
+这样一次访存即可拉出 8 个相邻历史位置进行批量点积。A2 与 A3 由于缺少对应原生指令，继续维持非折叠的 `INT8 k_cache`[^ascend-idx]。
 
-在配备对应 GPU 或 NPU 设备的仓库根目录下，可运行下列单元测试验证路由、裁剪与缓存计划（受环境限制，以下设备端命令均未实测）：
+## 打包缓存字节规格与代际分流
+
+到了底层内存排布与稀疏解码核，GPU 与昇腾的微架构约束开始显著分叉（图 6）。首先在 **ABI**（Application Binary Interface，二进制接口约定）字节粒度上，V4 与 V4.1 的不同量化方案把页表条目的行宽压缩到了极致。
+
+![GPU 与 Ascend A5 的单行缓存 ABI 字节构成对比，包含 V4 584B、MXFP8 528B、NVFP4 288B 与 A5 SWA 544B 和 MLA 320B](./diagrams/03-packed-cache-abi-compare.drawio '图 6：GPU 与昇腾 A5 稀疏 KV 及索引缓存单行字节排布对照')
+
+GPU 主干支持四类紧凑格式。V4 全局稀疏缓存占 584 字节，V4.1 `MXFP8` 占 528 字节。`nvfp4_ds_mla` 则由 256 字节 FP4 与 32 字节缩放因子构成 288 字节，索引键按 FP8 或 MXFP4 分别占 132 字节与 68 字节[^vllm-v41]。
+
+昇腾 A5 启用 `uses_a5_packed_cache` 后，缩放因子改为 `BF16` 伴随存储[^ascend-cache]：
+
+- **SWA 层打包**：512 字节净载荷加 16 个 `BF16` 缩放共 544 字节[^ascend-cache]。
+- **MLA 主干压缩**：256 字节 FP4 净载荷加 32 个 `BF16` 缩放共 320 字节[^ascend-cache]。
+- **索引键与折叠块**：单行保持 68 字节，8 行折叠为 544 字节，统一交给 `MixedQuantPackedCacheOps` 读写[^ascend-cache]。
+
+算力调度层面，两条芯片代际线各自绕开了不同的物理瓶颈（图 7）。在 NVIDIA GPU 上，`SM90` 受限于 512 维大页头带来的共享内存与寄存器上限，采用 2-CTA Crossover 拆分：让两个 CTA 分别主攻前 256 维和后 256 维后再在线合并[^vllm-sm90]。
+
+![GPU SM80 到 SM120 各自对应的 2-CTA 拆分与 Swap-AB 算子演进，对照昇腾 310P、A2/A3 CV 流水与 A5 混合量化打包](./diagrams/03-dsa-sm-generation-matrix.drawio '图 7：GPU SM 代际与昇腾 NPU 代际稀疏执行栈演化对照')
+
+到了 SM100 架构，`FlashMLAMegaAttnBackend` 启动 Swap-AB 矩阵转置与单次发射 Mega 算子，把 Norm、RoPE 与稀疏注意合流[^vllm-sm90]。
+
+如果环境变量 `VLLM_BATCH_INVARIANT` 启用批量不变性模式，`vLLM` 会关闭 Swap-AB，因为两个核对 FP8 输出舍入不同；而 `SM120` 缺少 SM100 Mega 算子指令，直接切入 FlashInfer 稀疏解码[^vllm-sm90]。
+
+昇腾端分流同样鲜明，310P 止步于兼容层。A2 与 A3 在 `AscendDSAV41Impl` 内走非打包缓冲与 CV（Cube 与 Vector 计算单元）流水线，调用开源 `npu_sparse_flash_mla`；A5 则挂入 `MixedQuantPackedCacheOps`，同批混合调度 FP4 压缩缓存与 FP8 滑窗缓存[^ascend-cache]。
+
+## 有界重放与静态图安全
+
+请求跨过最后一个全局键值源层 `cut` 时，所有历史读取需求已经彻底定型（图 8）。长序列如果带着上万行隐状态继续穿透后半段只有 128 窗长的局部层，张量体积既浪费算力又毫无语义增益[^vllm-replay]。
+
+![跨越 cut 层时全批写入完整 KV 后将状态裁至末尾 128 行，并下探 visible_lens 下界与 507011/507015 保护](./diagrams/03-ced-bounded-replay-window.drawio '图 8：CED 跨越 cut 层有界重放与 SWA 可见窗防护')
+
+为此，双端同步注入重放包装层：GPU 叫 `DecoderReplayLayers`，昇腾叫 `AscendDecoderReplayLayers`[^vllm-replay][^ascend-replay]。包装器强制全量输入先把完整键值写入 `SWA` 窗口和压缩槽，再仅把长序列的末尾 `window` 行即 128 行截留给后续局部层继续前向[^vllm-cuda-model]。
+
+```python
+# vllm/models/deepseek_v41/nvidia/model.py:1579-1600
+def _decoder_replay_supported(self, vllm_config: VllmConfig, cut: int) -> bool:
+    """Whether this rank may replay from layer `cut` on; warns when not."""
+    parallel_config = vllm_config.parallel_config
+    ...
+    if self.start_layer > cut or self.end_layer < self.config.num_hidden_layers:
+        reason = (
+            "the pipeline stage holding the last KV source layer must also "
+            "hold every layer after it"
+        )
+    elif self.use_sequence_parallel or parallel_config.use_ubatching:
+        reason = (
+            "the replay-layer batch shrinks per rank, which sequence and "
+            "microbatching cannot follow"
+        )
+    elif any(i >= cut for i in getattr(self.config, "engram_layer_ids", ())):
+        reason = "an Engram layer sits at or after the last KV source layer"
+```
+
+然而直接截断会触发两个隐蔽故障。第一是视野稀释问题：当被裁留下的第 1 个输出位置恰好处于窗口中段时，原生局部算子会往前多看一格无效历史。为此 `build_replay_swa_visible_lens` 必须在设备端原位算出每个 token 许可看到的下界 `lower` 并截齐右窗[^ascend-dsa41]。
+
+```python
+# vllm_ascend/attention/dsa_v41.py:168-178
+query_lens = query_start_loc[1:] - query_start_loc[:-1]
+req_ids = torch.repeat_interleave(
+    torch.arange(query_lens.shape[0], device=query_start_loc.device, dtype=torch.long),
+    query_lens,
+    output_size=num_tokens,
+)
+token_offsets = torch.arange(num_tokens, device=query_start_loc.device) - query_start_loc[req_ids]
+positions = seq_lens[req_ids] - query_lens[req_ids] + token_offsets
+lower = replay_start[: query_lens.shape[0]].to(positions.dtype)[req_ids]
+start_positions = torch.maximum(positions - int(window_size) + 1, lower).clamp_min(0)
+return (positions - start_positions + 1).to(torch.int32).unsqueeze(1)
+```
+
+第二是静态图图捕获中断与空批崩溃防护。在 CUDA Graph 捕获期间，GPU 包装器调用 `eager_break_during_capture` 在边界短暂退出捕获，防止固定显存地址失效[^vllm-replay]。
+
+昇腾侧则在调用 `AscendSFABackend` 前插入 `_ensure_sinks` 检查，强制由调用方持久化持有 `sinks` 张量：若在算子包装内临时分配，ACL Graph 重放时会读到已释放显存并触发 507011 异常。遇到 DSpark 借用解码路径时，因 A5 算子不支持其物理稀疏索引而触发 507015 陷阱，包装器会剥离 `ori_sparse_indices` 改由窗口宽度推导范围；多卡空批则由 `is_dummy` 跳过局部裁切保住集合通信对齐[^ascend-replay]。
+
+```mermaid caption="图 9：GPU CUDA Graph 捕获中断与昇腾自定义重放算子分叉总结"
+flowchart TB
+    IN(["跨越 cut 层"]) --> COND{"允许开启有界重放？"}
+    COND -->|"关闭（PP/SP/Engram）"| FULL["保持全长隐状态"]
+    COND -->|"开启 CED"| SPLIT["双端执行有界重放"]
+
+    subgraph GPU_CED["vLLM GPU 路径"]
+        S1["全批写入 SWA / KV"] --> S2["截末尾 window=128"]
+        S2 --> S3["边界切 eager 重放"]
+    end
+
+    subgraph NPU_CED["vLLM-Ascend NPU 路径"]
+        A1["计算 SWA 可见下界"] --> A2["注册 ACLGraph 重放算子"]
+        A2 --> A3["sinks 与 is_dummy 防护"]
+    end
+
+    SPLIT -->|"CUDA"| S1
+    SPLIT -->|"Ascend"| A1
+```
+
+## 工程验证与源码定位索引
+
+真实设备端测试应在配备对应 GPU 或 NPU 的环境根目录触发（当前仅完成源码静态核对，下列命令均未实测）：
 
 ```bash
-# vLLM GPU 侧（未实测）
+# vLLM GPU 侧（未实测）：验证模型有界重放与多代际稀疏后端
 pytest tests/models/test_deepseek_v41_decoder_replay_layers.py tests/v1/attention/test_sparse_mla_backends.py
 
-# vLLM-Ascend NPU 侧（未实测）
+# vLLM-Ascend NPU 侧（未实测）：验证拓扑规划、重放包装与可见窗下界算子
 pytest tests/ut/models/test_deepseek_v41_layer_plan.py tests/ut/models/test_deepseek_v41_decoder_replay.py tests/ut/attention/test_decoder_replay_swa_indices.py
 ```
 
-启动日志若输出 `Decoder SWA bounded replay` 或 `Ascend MRV2 decoder bounded replay` 提示，表明有界重放已生效。单测中的 `replay_start`、`topk_indices_buffer` 与后端名称断言可核对对应路径。
+运行时可打开调试日志检索关键字 `Decoder SWA bounded replay`（GPU）与 `Ascend MRV2 decoder bounded replay`（Ascend），核对本轮请求的重放裁切点是否按配置落于 `cut` 层。
 
-### 3. 修改对照表
+| 调优或排查目标          | `vllm` 核心模块                                          | `vllm-ascend` 核心模块                                   | 关键符号与关联单测                                                     |
+| :---------------------- | :------------------------------------------------------- | :------------------------------------------------------- | :--------------------------------------------------------------------- |
+| 调整后端与代际路由      | `vllm/platforms/cuda.py`                                 | `vllm_ascend/device/hardware_profile.py`                 | `_select_dsv4_attn_cls` / `test_sparse_mla_backends.py`                |
+| 修改 V4.1 层角色共享    | `vllm/models/deepseek_v41/attention.py`                  | `vllm_ascend/models/deepseek_v41/model.py`               | `build_layer_plan` / `test_deepseek_v41_layer_plan.py`                 |
+| 调整环形压缩与偏移保护  | `vllm/models/deepseek_v41/compressor.py`                 | `vllm_ascend/ops/triton/compressor/compressor_triton.py` | `CompressorStateCache` / `STATE_RING_ROWS`                             |
+| 变更 CED 裁剪与可见窗   | `vllm/models/deepseek_v41/decoder_replay_layers.py`      | `vllm_ascend/attention/dsa_v41.py`                       | `build_replay_swa_visible_lens` / `test_decoder_replay_swa_indices.py` |
+| 排查静态图 `sinks` 报错 | `vllm/models/deepseek_v41/nvidia/flash_mla_mega_attn.py` | `vllm_ascend/attention/sparse_flash_mla.py`              | `SparseMLAMetadataState` / `507011 & 507015`                           |
 
-| 修改目标                | `vllm` 入口                                              | `vllm-ascend` 入口                                        | 关注符号与关联测试                                                     |
-| :---------------------- | :------------------------------------------------------- | :-------------------------------------------------------- | :--------------------------------------------------------------------- |
-| 调整后端与代际路由      | `vllm/platforms/cuda.py`                                 | `vllm_ascend/device/hardware_profile.py`                  | `HardwareCapability` / `test_sparse_mla_backends.py`                   |
-| 修改 V4.1 层角色共享    | `vllm/models/deepseek_v41/attention.py`                  | `vllm_ascend/models/deepseek_v41/model.py`                | `build_layer_plan` / `test_deepseek_v41_layer_plan.py`                 |
-| 调整环形压缩与偏移保护  | `vllm/models/deepseek_v41/compressor.py`                 | `vllm_ascend/ops/triton/compressor/compressor_triton.py`  | `CompressorStateCache` / `test_compressor_triton.py`                   |
-| 变更 CED 裁剪与可见窗   | `vllm/models/deepseek_v41/decoder_replay_layers.py`      | `vllm_ascend/models/deepseek_v41/decoder_replay_state.py` | `build_replay_swa_visible_lens` / `test_decoder_replay_swa_indices.py` |
-| 排查静态图 `sinks` 报错 | `vllm/models/deepseek_v41/nvidia/flash_mla_mega_attn.py` | `vllm_ascend/attention/sparse_flash_mla.py`               | `SparseMLAMetadataState` / `test_sfa_v1.py`                            |
+```text
+vllm/
+├── platforms/cuda.py                                  # SM90/100/120 通用稀疏优先级
+├── models/deepseek_v41/
+│   ├── attention.py                                   # DeepseekV4Attention 与 HSI 候选共享
+│   ├── compressor.py                                  # CompressorStateCache 与 PCP 残差链接
+│   ├── sparse_mla.py                                  # FlashMLAMegaAttnBackend 规格定义
+│   ├── decoder_replay_layers.py                       # DecoderReplayLayers 裁剪与图中断包装
+│   └── nvidia/
+│       ├── model.py                                   # _select_dsv4_attn_cls 与 CED 条件判断
+│       ├── flash_mla_mega_attn.py                     # SM100 Swap-AB 与 Mega 算子
+│       └── flashinfer_sparse.py                       # SM120 FlashInfer 稀疏解码适配
+vllm-ascend/vllm_ascend/
+├── platform.py                                        # NPUPlatform 三元组路由表
+├── device/hardware_profile.py                         # 310P / A2 / A3 / A5 能力矩阵
+├── attention/
+│   ├── sfa_v1.py                                      # SparseMLAMetadataState sinks 分配
+│   ├── sparse_flash_mla.py                            # 507011 / 507015 防护拦截
+│   └── dsa_v41.py                                     # AscendDSAV41Impl 与可见窗重算
+└── models/deepseek_v41/
+    ├── model.py                                       # build_layer_plan 与拓扑构造
+    ├── cache_config.py                                # A5 打包字节 ABI 与 STATE_RING_ROWS=32
+    ├── compressor.py                                  # DeepseekV41Compressor 入口
+    ├── indexer.py                                     # QLI V3 三档与 A5 折叠调用
+    ├── mixed_quant_attention.py                       # MixedQuantPackedCacheOps 分发
+    └── decoder_replay_layers.py                       # AscendDecoderReplayLayers 自定义算子
+```
 
-### 4. 源码定位练习
+稀疏注意力与有界重放压下了长历史检索开销，但局部滑动窗口层仍在后台持续写入与淘汰物理块。这些短命块与长命全局 KV 如何共用一块分页内存池而不互相踩踏？下一篇 [04 SWA 滑动窗口与混合 KV 管理](../04-swa-hybrid-kv/) 继续追踪混合分页分配器与安全护栏。
 
-- 开启 `VLLM_BATCH_INVARIANT` 后 SM100 为何关闭 `Swap-AB`？（线索：`flash_mla_mega_attn.py:118-134`）
-- 昇腾 A5 为何额外维护 `k_cache_folded` 而 A3 不需要？（线索：`cache_config.py:117-130` 与 `indexer.py:101-127`）
-- 若删掉 `build_replay_swa_visible_lens`，重放层为何会被稀释？（线索：`dsa_v41.py:136-160`）
+[^vllm-cuda-plat]: `vllm` 仓库：`vllm/platforms/cuda.py:82-153`（SM100/SM120/SM90 稀疏注意力后端优先级）。
 
-稀疏注意力与序列压缩已经压低了每层的历史读取与全局缓存开销，但局部滑动窗口 `SWA` 的页块如何与压缩缓存共享分页管理器、又何时触发静态图降级？下一篇 [04 SWA 滑动窗口与混合 KV 管理](../04-swa-hybrid-kv/) 将沿混合 KV 分配器拆解共存逻辑。
+[^vllm-v32]: `vllm` 仓库：`vllm/models/deepseek_v32/attention.py:56-200, 515-620`（`DeepseekV32Indexer` 与稀疏分发基础实现）。
 
-[^vllm_cuda_plat]: `vllm` 仓库（commit `99b0b0b0`）：`vllm/platforms/cuda.py`（`L82-153` `_get_backend_priorities` 中 SM100/SM120/SM90 稀疏后端排序）。
+[^vllm-v41]: `vllm` 仓库：`vllm/models/deepseek_v41/attention.py:185-210, 271-465, 610-620, 974-1024, 1430-1599`（V4.1 缓存字节数、aux stream 并行、`CandidateIndexer` 与 `DeepseekV4Indexer`）。
 
-[^vllm_v32]: `vllm` 仓库（commit `99b0b0b0`）：`vllm/models/deepseek_v32/attention.py`（`L56-122` `DeepseekV32Indexer`、`L124-200` `DeepseekV32Attention`、`L515-620` `SparseAttnIndexer` 调度）。
+[^vllm-comp]: `vllm` 仓库：`vllm/models/deepseek_v41/compressor.py:36-463`（`CompressorBackend`、空块跳过、`_link_pcp_chunks` 与 `CompressorStateCache`）。
 
-[^vllm_v41]: `vllm` 仓库（commit `99b0b0b0`）：`vllm/models/deepseek_v41/attention.py`（`L271-465` `DeepseekV4Attention` 与层角色标志、`L1430-1599` `DeepseekV4Indexer` 与 `CandidateIndexer`）及 `vllm/models/deepseek_v4/attention.py`（`L305-470` V4 `compress_ratio == 4` 与 128 分叉）。
+[^vllm-replay]: `vllm` 仓库：`vllm/models/deepseek_v41/decoder_replay_layers.py:41-146` 与 `nvidia/decoder_replay_cudagraph.py:22-121`（`DecoderReplayLayers` 与图中断重放）。
 
-[^vllm_comp]: `vllm` 仓库（commit `99b0b0b0`）：`vllm/models/deepseek_v41/compressor.py`（`L36-235` `CompressorBackend`、`_ring_slot_mapping_kernel` 空块保护与 `_link_pcp_chunks`、`L237-463` `CompressorStateCache` 与 `DeepseekCompressor`）及 `vllm/models/deepseek_v4/compressor.py`（`L92-160` V4 `CompressorStateCache`）。
+[^vllm-cuda-model]: `vllm` 仓库：`vllm/models/deepseek_v41/nvidia/model.py:226-311, 1076-1113, 1579-1612` 与 `nvidia/specialized_decode/ampere/attention.py:1-120`（SM80 回退、`_select_dsv4_attn_cls`、`cut` 切分与 `_decoder_replay_supported`）。
 
-[^vllm_replay]: `vllm` 仓库（commit `99b0b0b0`）：`vllm/models/deepseek_v41/decoder_replay_layers.py`（`L41-146` `DecoderReplayLayers` 与 `eager_break_during_capture`）及 `nvidia/decoder_replay_cudagraph.py`（`L22-121` `DecoderReplayCudaGraphManager`）。
+[^vllm-sm90]: `vllm` 仓库：`vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm90.py:166-226`、`models/deepseek_v41/nvidia/flash_mla_mega_attn.py:98-501` 与 `nvidia/flashinfer_sparse.py:575-645`（SM90 2-CTA、SM100 Swap-AB 与 SM120 稀疏解码）。
 
-[^vllm_cuda_model]: `vllm` 仓库（commit `99b0b0b0`）：`vllm/models/deepseek_v41/nvidia/model.py`（`L226-311` `_select_dsv4_attn_cls`、`L1076-1113` `cut = max(config.kv_source_layer_ids)`、`L1579-1612` `_decoder_replay_supported`）。
+[^ascend-plat]: `vllm-ascend` 仓库：`vllm_ascend/platform.py:329-379`、`models/__init__.py:59-77` 与 `device/hardware_profile.py:405-560`（`NPUPlatform` 三元组路由与 310P/A2/A3/A5 档案）。
 
-[^vllm_ampere]: `vllm` 仓库（commit `99b0b0b0`）：`vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/attention.py`（`L1-120` `DeepseekV41AmpereAttention` 与 `AmpereCompressor`）。
+[^ascend-v41]: `vllm-ascend` 仓库：`vllm_ascend/models/deepseek_v41/model.py:498-659, 1933-1952`（`DeepseekV41Topology` 与 `build_layer_plan`）。
 
-[^vllm_hopper]: `vllm` 仓库（commit `99b0b0b0`）：`vllm/models/deepseek_v41/nvidia/specialized_decode/hopper/attention.py`（`L1-120` `DeepseekV41HopperAttention`）。
+[^ascend-comp]: `vllm-ascend` 仓库：`vllm_ascend/models/deepseek_v41/compressor.py:17-99` 与 `ops/triton/compressor/compressor_triton.py:1-170`（`DeepseekV41Compressor`、空块跳过、三段 Triton 调度与 `tl.maximum(seg_off, 0)`）。
 
-[^vllm_sm90]: `vllm` 仓库（commit `99b0b0b0`）：`vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm90.py`（`L166-226` `FLASHINFER_MLA_SPARSE_SM90`）。
+[^ascend-idx]: `vllm-ascend` 仓库：`vllm_ascend/models/deepseek_v41/indexer.py:37-308`（`npu_quant_lightning_indexer_v3` `candidate_mode` 与 A3/A5 分路）。
 
-[^vllm_mega]: `vllm` 仓库（commit `99b0b0b0`）：`vllm/models/deepseek_v41/sparse_mla.py`（`L98-337` `DeepseekV4SparseMLABackend` 与 `FlashMLAMegaAttnBackend`）及 `nvidia/flash_mla_mega_attn.py`（`L98-143` `_swapab_decode_supported`、`L185-237` `DeepseekV4MegaAttnAttention`、`L428-501` `fused_norm_rope_attn_rope_cast_decode`）。
+[^ascend-cache]: `vllm-ascend` 仓库：`vllm_ascend/models/deepseek_v41/cache_config.py:31-130` 与 `mixed_quant_attention.py:24-260`（`STATE_RING_ROWS=32`、A5 544B/320B/68B 规格、8 行折叠与混合量化分发）。
 
-[^vllm_fa4]: `vllm` 仓库（commit `99b0b0b0`）：`vllm/v1/attention/backends/mla/flashattn_mla_sparse.py`（`L291-346` `FLASH_ATTN_MLA_SPARSE_FA4`）。
+[^ascend-dsa41]: `vllm-ascend` 仓库：`vllm_ascend/attention/dsa_v41.py:136-178, 600-843`（`build_replay_swa_visible_lens` 与 `AscendDSAV41Impl`）。
 
-[^vllm_sm120]: `vllm` 仓库（commit `99b0b0b0`）：`vllm/models/deepseek_v41/nvidia/flashinfer_sparse.py`（`L575-645` `DeepseekV4FlashInferSM120Attention`）及 `vllm/v1/attention/backends/mla/flashinfer_mla_sparse.py`（`L204-272` `FLASHINFER_MLA_SPARSE_SM120`）。
-
-[^ascend_platform]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/platform.py`（`L329-379` `_select_attn_backend_cls`）及 `vllm_ascend/models/__init__.py`（`L59-77` 模型注册）。
-
-[^ascend_profile]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/device/hardware_profile.py`（`L405-560` `_A3_CAPABILITIES`、`_310P`、`A2`、`A5` 能力矩阵）。
-
-[^ascend_cfg]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/ascend_config.py`（`L1040-1060`、`L1395-1416` `NATIVE_INT8_SPARSE` 与量化过滤）。
-
-[^ascend_devop]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/device/device_op.py`（`L70-199`、`L1219-1222` `NATIVE_INT8_SPARSE` 与 `get_dsv41_packed_cache_ops`）。
-
-[^ascend_v41]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/models/deepseek_v41/` 整套 V4.1 模型与 `vllm_ascend/models/deepseek_v4/compressor.py`（`L77-176` V4 CSA/HCA 分叉）。
-
-[^ascend_v41_model]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/models/deepseek_v41/model.py`（`L498-659` `DeepseekV41LayerRole`、`DeepseekV41Topology`、`DeepseekV41SharedAttentionState`、`build_layer_plan`、`L1933-1952` 重放调用）。
-
-[^ascend_comp]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/models/deepseek_v41/compressor.py`（`L17-78` `DeepseekV41Compressor`）。
-
-[^ascend_triton]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/ops/triton/compressor/compressor_triton.py`（`L1-170` K1/K2/K3 调度与 `tl.maximum(seg_off, 0)`）。
-
-[^ascend_idx41]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/models/deepseek_v41/indexer.py`（`L37-308` `DeepseekV41Indexer` 与 `npu_quant_lightning_indexer_v3` `candidate_mode`）。
-
-[^ascend_idx]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/attention/indexer.py`（`L525-565` `INDEXER_QUANT_CACHE` 与 `NATIVE_INT8_SPARSE`）。
-
-[^ascend_dsa41]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/attention/dsa_v41.py`（`L136-178` `build_replay_swa_visible_lens`、`L600-782` `npu_sparse_flash_mla`、`L838-843` `STATE_RING_ROWS=32` 限制）。
-
-[^ascend_replay]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/models/deepseek_v41/decoder_replay_layers.py`（`L19-240` `AscendDecoderReplayLayers`、`dsv41_decoder_replay_forward` 与 `make_decoder_replay`）。
-
-[^ascend_rstate]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/models/deepseek_v41/decoder_replay_state.py`（`L62-312` `DecoderReplayState` 与 `is_dummy` 保护）。
-
-[^ascend_cache]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/models/deepseek_v41/cache_config.py`（`L31-130` `STATE_RING_ROWS` 与 A5 打包缓存规格）。
-
-[^ascend_mixed]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/models/deepseek_v41/mixed_quant_attention.py`（`L24-260` `MixedQuantPackedCacheOps`）。
-
-[^ascend_attnv1]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/attention/attention_v1.py`（`L1044-1057` `CHUNKED_PREFILL_PHASE_SPLIT`）。
-
-[^ascend_sfa]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/attention/sfa_v1.py`（`L251-331` `SparseMLAMetadataState` `sinks` 分配）。
-
-[^ascend_smla]: `vllm-ascend` 仓库（commit `b776261e`）：`vllm_ascend/attention/sparse_flash_mla.py`（`L63-131` `_ensure_sinks` 507011 与 DSpark 507015 保护）。
+[^ascend-replay]: `vllm-ascend` 仓库：`vllm_ascend/models/deepseek_v41/decoder_replay_layers.py:19-240`、`decoder_replay_state.py:62-312`、`attention/sfa_v1.py:251-331` 与 `attention/sparse_flash_mla.py:63-131`（`AscendDecoderReplayLayers`、`is_dummy` 与 507011/507015 保护）。

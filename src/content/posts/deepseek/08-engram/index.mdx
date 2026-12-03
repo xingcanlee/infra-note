@@ -2,10 +2,9 @@
 title: '08 Engram 条件记忆：用静态查表替 MoE 减负'
 description: '面对高频固定短语，MoE 仍需反复激活专家重建常识。本文按阶段拆解 Engram 后缀 N-gram、多头素数哈希、语境门控、ShortConv 取舍与异步 Prefetch 动机。'
 series: { id: deepseek, order: 9 }
-pubDate: 2026-11-11
+pubDate: 2026-10-30
 featured: true
 tags: [DeepSeek, Engram, MoE, vLLM, Ascend]
-category: AI Infra
 toc: true
 ---
 
@@ -30,7 +29,7 @@ import paperFig7 from './images/paper-fig7-gating-viz.svg';
 | $d_h,\; d_{\text{eng}}$                    | Engram 哈希单头维与拼接总维          | V4.1 下 $d_h=256$，$d_{\text{eng}}=6144$                                                                     |
 | $c_t,\; \mathbf{c}$                        | 归并后的规范 token ID 与整批序列     | 非负整数；$\mathbf{c} \in \mathbb{Z}^{B\times T}$                                                            |
 | $m_k,\; g_n(t)$                            | 位置 $k$ 奇乘子、$n$-gram 异或混合值 | 非负 `int64` 标量                                                                                            |
-| $p_{n,j},\; o_{n,j},\; \mathbf{S}$         | 素数桶长、起始偏移、多头物理槽位     | $J$ 头；$\mathbf{S} \in \mathbb{Z}^{B\times T\times J}$                                                      |
+| $p_{n,j},\; o_{n,j},\; J,\; \mathbf{S}$    | 素数桶长、起始偏移、总头数与槽位     | $J = (N_{\max}-1)K$；$\mathbf{S} \in \mathbb{Z}^{B\times T\times J}$                                         |
 | $E,\; \mathbf{e}_t,\; \mathbf{E}$          | 扁平大表、单位置及整批拼接向量       | $E \in \mathbb{R}^{N_{\text{rows}}\times d_h}$；$\mathbf{E} \in \mathbb{R}^{B\times T\times d_{\text{eng}}}$ |
 | $\mathbf{h}_t,\; \mathbf{H}$               | 单流输入隐状态与 mHC 四流残差        | $\mathbf{h}_t \in \mathbb{R}^d$；$\mathbf{H} \in \mathbb{R}^{B\times T\times 4\times d}$                     |
 | $\mathbf{u}_t,\; \mathbf{U},\; \mathbf{Y}$ | 门控增量输出与 ShortConv 输出        | $\mathbf{u}_t \in \mathbb{R}^d$；$\mathbf{U},\; \mathbf{Y} \in \mathbb{R}^{B\times T\times 4\times d}$       |
@@ -43,7 +42,7 @@ import paperFig7 from './images/paper-fig7-gating-viz.svg';
   caption="图 1：Engram 条件记忆模块在骨干网络中的定位与前向数据流（Engram 论文图 1；V4.1 部署于 L1 与 L14 并移除右半 ShortConv）"
 />
 
-## 第一阶段：词表规范化与多头哈希
+## 词表规范化与多头素数哈希
 
 要给“北京是中国的首”做静态查表，朴素字典方案会面临三个核心难题：单字歧义、词表形态分裂，以及 12.9 万词 3-gram 组合高达 $10^{15}$ 行的存储爆炸。
 
@@ -53,11 +52,11 @@ import paperFig7 from './images/paper-fig7-gating-viz.svg';
 
 为合并词表里的碎片写法，参考实现 `CompressedTokenizer`[^engram-demo] 在离线阶段建出一维映射表 $\mathcal{P}$。该工具依次执行 NFKC 全角归一、NFD 剥离变音符（如将 `é` 拆成 `e` 后丢掉重音）、转小写与空白折叠，让多种拼写统一为规范 ID $c_t$。
 
-经过归并，原 129,280 个 token 压缩了 23.43%，缩减至规模 $V' \approx 9.9\times 10^4$（其中空白与字母 `a` 变体分别合并了 163 个与 54 个 token）。推理期直接按原 ID 下标查表 $\mathcal{P}$，就能在不改张量形状的前提下得到规范序列 $\mathbf{c}$（图 2）。
+按论文附录 C 表 6 的统计[^engram-paper]，经过归并，原 129,280 个 token 压缩了 23.43%，缩减至规模 $V' \approx 9.9\times 10^4$（其中空白与字母 `a` 变体分别合并了 163 个与 54 个 token）。推理期直接按原 ID 下标查表 $\mathcal{P}$，就能在不改张量形状的前提下得到规范序列 $\mathbf{c}$（图 2）。
 
 ![后缀 N-gram 滑窗从 t=2 到 t=4 右移步进锁定“中国 的 首”，配合离线映射表将 129,280 词归并为 9.9 万规范 ID](./diagrams/08-engram-suffix-sweep.drawio '图 2：后缀 N-gram 滑窗扫序列与词表规范化压缩')
 
-### 为什么拆分多阶与多头哈希
+### 多阶窗口与多头分片布局
 
 把海量短语压缩进固定行数的大表时，不同词组难免撞进同一槽位。Engram 把寻址表拆成“多阶”与“多头”两维协同防冲突：
 
@@ -74,7 +73,7 @@ DeepSeek-V4.1-Flash 取 2/3/4-gram 共 3 阶，每阶 $K=8$ 头、单头 $d_h=25
 
 1. **防溢出定上界**：为防乘积超过 `INT64_MAX`，先取 $M_{\max} = \lfloor (2^{63}-1) / V' \rfloor$。
 2. **留空间转奇数**：再将上界减半抽样得到 $r_k$，并映射为奇数 $m_k = 2r_k + 1$。
-3. **按层独立定种**：以 `10007 * layer_id` 为随机种子抽样，保障奇数在 64 位环上一一映射。
+3. **按层独立定种**：以 `10007 * layer_id` 为种子按层抽样，避免跨层复用相同乘子；奇数因与 $2^{64}$ 互素而在 64 位环上一一映射。
 
 建表阶段，工程上把同层全部 $J$ 个头的行空间首尾相接，拼成总行数 $N_{\text{rows}} = \sum_{n,j} p_{n,j}$ 的连续大表 $E$（图 3），再用单次 Gather 读出全部切片。`find_next_prime` 从下界 `vocab_size - 1` 顺延找素数 $p_{n,j}$，并用全局 `seen` 集合去重后累加起始偏移 $o_{n,j}$。
 
@@ -102,21 +101,19 @@ $$
 
 ![以位置奇乘子 (3, 7, 9) 与二进制竖式逐位展示 g2=348 及 O(1) 复用算出 g3=2952](./diagrams/08-engram-xor-stepwise.drawio '图 4：位置奇乘子加权与二进制滚动异或逐步计算')
 
-随后按图 5 对四枚素数取模并加偏移，4 个头精确落入扁平大表 $E$ 的 `[3, 10, 16, 24]` 槽位。若另一句出现“新任 的 首”（`729, 12, 88`），其 3-gram 混合值为 $g_3^{(B)} = 6397$。头 3 仍算出槽位 24 与前句碰撞，但头 2 算得槽位 18，与前句的 16 错开两行。
+随后按四枚素数取模并加偏移，4 个头精确落入扁平大表 $E$ 的 `[3, 10, 16, 24]` 槽位。若另一句出现“新任 的 首”（`729, 12, 88`），其 3-gram 混合值为 $g_3^{(B)} = 6397$。头 3 仍算出槽位 24 与前句碰撞，但头 2 算得槽位 18，与前句的 16 错开两行。
 
-![混合值 g2=348 与 g3=2952 经互异素数取模并加偏移后落入大表 E 的 [3, 10, 16, 24] 槽位](./diagrams/08-engram-rolling-xor.drawio '图 5：互异素数取模寻址与单次 Gather 衔接大表 E')
+图 5 同步演示后缀滑窗、滚动异或寻址与“中国的首 / 新任的首”两组语境在头 2 与头 3 上的槽位变化。
 
-图 6 同步演示后缀滑窗、滚动异或寻址与“中国的首 / 新任的首”两组语境在头 2 与头 3 上的槽位变化。
+<EngramLookupExplainer client:visible title="图 5：后缀滑窗、滚动异或寻址与碰撞门控微实验" />
 
-<EngramLookupExplainer client:visible title="图 6：后缀滑窗、滚动异或寻址与碰撞门控微实验" />
-
-## 第二阶段：上下文门控与四流写入
+## 上下文门控与四流残差写入
 
 多头素数把碰撞隔离在了局部切片里，但碰撞切片仍会带入噪声，而且一词多义问题无法靠静态表解决。Engram 因此引入注意力主干隐状态作为裁判，对静态记忆做语境门控。
 
 ### 用 Signed-Sqrt 防止门控饱和
 
-先看单流情形下的数学形式。给定隐状态 $\mathbf{h}_t \in \mathbb{R}^d$ 与拼接查表向量 $\mathbf{e}_t \in \mathbb{R}^{d_{\text{eng}}}$，经投影 $W_K, W_V$ 算出键 $\mathbf{k}_t$ 与值 $\mathbf{v}_t$ 后，官方原型在 Sigmoid 前加入 **Signed-Sqrt（带符号平方根）**压缩（图 7）[^engram-demo]：
+先看单流情形下的数学形式。给定隐状态 $\mathbf{h}_t \in \mathbb{R}^d$ 与拼接查表向量 $\mathbf{e}_t \in \mathbb{R}^{d_{\text{eng}}}$，经投影 $W_K, W_V$ 算出键 $\mathbf{k}_t$ 与值 $\mathbf{v}_t$ 后，官方原型在 Sigmoid 前加入 **Signed-Sqrt（带符号平方根）**压缩[^engram-demo]：
 
 $$
 \begin{aligned}
@@ -128,25 +125,21 @@ $$
 
 开方压缩能直接拯救极值梯度。当 $z = 9.0$ 时，直接进 Sigmoid 会饱和到 0.9999。先开方压成 $3.00$ 再进 Sigmoid 会回到 0.9526，$z = -9.0$ 也会从 0.0001 缓和到 0.0474。
 
-![对比直接进入 Sigmoid 导致的 ±9.0 梯度饱和与 Signed-Sqrt 开方压缩保住 0.9526/0.0474 有效反传梯度](./diagrams/08-engram-signed-sqrt-gate.drawio '图 7：上下文门控的 Signed-Sqrt 防饱和压缩机制')
-
 ### 冲突过滤与门控激活分布
 
-回到前文的头 3 同槽碰撞示例（图 8）：语境 A 的动态隐状态 $\mathbf{h}_t^A$ 与“中国的首”键向量对齐，$\alpha_t^A \to 1$ 放行语义；而语境 B 与“新任的首”碰撞向量偏离，$\alpha_t^B \to 0$ 自动滤除噪声。
+回到前文的头 3 同槽碰撞示例：语境 A 的动态隐状态 $\mathbf{h}_t^A$ 与“中国的首”键向量对齐，$\alpha_t^A \to 1$ 放行语义；而语境 B 与“新任的首”碰撞向量偏离，$\alpha_t^B \to 0$ 自动滤除噪声。
 
-![语境 A“中国的首”与语境 B“新任的首”在头 3 同时冲突到 24 号槽后，靠各自动态隐状态点积门控实现放行与抑制](./diagrams/08-engram-gate-disambig.drawio '图 8：多头局部碰撞隔离与上下文门控动态消歧')
-
-论文[^engram-paper] 在中英文语料上的门控分布实测如图 9 所示。高响应集中落在“Milky Way”“Alexander the Great”“张仲景”“医圣”等固定专有名词与习语的末尾 token 上，常规上下文几乎全部关闭。
+论文[^engram-paper] 在中英文语料上的门控分布实测如图 6 所示。高响应集中落在“Milky Way”“Alexander the Great”“张仲景”“医圣”等固定专有名词与习语的末尾 token 上，常规上下文几乎全部关闭。
 
 <Figure
   src={paperFig7}
   alt="论文图 7：Engram-27B 在中英文语料上的门控标量 α_t 热力图，高响应主要落在固定命名实体与习语结尾 token"
-  caption="图 9：门控激活分布实测，高响应集中在专有名词与习语收尾 token（Engram 论文图 7）"
+  caption="图 6：门控激活分布实测，高响应集中在专有名词与习语收尾 token（Engram 论文图 7）"
 />
 
 ### 适配 mHC：四路 Key 与共享 Value
 
-在 DeepSeek-V4.1 的 mHC 主干上，层间残差包含 4 条并行支流 $\mathbf{H} \in \mathbb{R}^{B\times T\times 4\times d}$。工程实现把四套键投影和一套值投影合并为单个无偏置矩阵 $W_{KV} \in \mathbb{R}^{5d\times d_{\text{eng}}}$（`wkv`，图 10）[^vllm-common]：
+在 DeepSeek-V4.1 的 mHC 主干上，层间残差包含 4 条并行支流 $\mathbf{H} \in \mathbb{R}^{B\times T\times 4\times d}$。工程实现把四套键投影和一套值投影合并为单个无偏置矩阵 $W_{KV} \in \mathbb{R}^{5d\times d_{\text{eng}}}$（`wkv`，图 7）[^vllm-common]：
 
 $$
 \mathbf{E}\,[B, T, d_{\text{eng}}] \xrightarrow{\;W_{KV}\;} [B, T, 5d] \xrightarrow{\;\text{split}(4d,\; d)\;} \mathbf{K}\,[B, T, 4, d] \text{ 与共享 } \mathbf{v}\,[B, T, d]
@@ -154,9 +147,9 @@ $$
 
 随后四条流各自与对应的 $\mathbf{k}_{t,s}$ 点积算出四路门控 $\boldsymbol{\alpha} \in \mathbb{R}^{B\times T\times 4\times 1}$，再与共享值向量 $\mathbf{v}\,[B, T, 1, d]$ 广播相乘写回四流：$\mathbf{H}' = \mathbf{H} + \boldsymbol{\alpha}\odot\mathbf{v}$。四流语义各自独立打分，而静态事实只保留一套共享 $\mathbf{v}$，省下四分之三的值投影开销。
 
-![DeepSeek-V4.1 L1 与 L14 夹在 mhc_post 与 mhc_pre 之间的注入位置，以及 wkv 按 4 比 1 切分四路键与共享值写入四流残差](./diagrams/08-engram-layer-wkv.drawio '图 10：V4.1 L1/L14 注入前后层对照、4:1 wkv 切分与四流写回')
+![DeepSeek-V4.1 L1 与 L14 夹在 mhc_post 与 mhc_pre 之间的注入位置，以及 wkv 按 4 比 1 切分四路键与共享值写入四流残差](./diagrams/08-engram-layer-wkv.drawio '图 7：V4.1 L1/L14 注入前后层对照、4:1 wkv 切分与四流写回')
 
-## 第三阶段：ShortConv 的设计与移除
+## ShortConv 的设计与 V4.1 移除取舍
 
 ### ShortConv 的因果空洞卷积设计
 
@@ -166,19 +159,17 @@ $$
 - **左侧 Padding 防泄露**：左侧补 $(k-1)\delta = 9$ 格零并截掉右侧，避免看到未来 token。
 - **空洞步幅对齐 3-gram**：设 $\delta = 3$ 采样 $t, t-3, t-6, t-9$，避免 3-gram 重叠。
 
-卷积结果再经 `SiLU` 加回四流残差 $\mathbf{H}' = \mathbf{H} + \mathbf{U} + \operatorname{SiLU}(\mathbf{Y})$。取通道激活 $u = [1, 2, 4, 3, 1, 2, 4, 0, 2, 5]$ 与核权 $[w_0=0.5, w_1=0.25, w_2=-0.5, w_3=1.0]$ 验证：早期位置 $t=2$ 因左侧 Padding 得 $y_2 = 2.00$，而充足前缀处 $t=9$ 恰好采样 $u_9, u_6, u_3, u_0$ 算得 $y_9 = 3.00$（图 11 与图 12）。
+卷积结果再经 `SiLU` 加回四流残差 $\mathbf{H}' = \mathbf{H} + \mathbf{U} + \operatorname{SiLU}(\mathbf{Y})$。需注意 `nn.Conv1d` 在底层执行互相关（Cross-Correlation），因此因果公式 $y_t = \sum_{i=0}^3 w_i u_{t-i\delta}$ 落到卷积核权重时需反向存为 `[w_3, w_2, w_1, w_0]`。取通道激活 $u = [1, 2, 4, 3, 1, 2, 4, 0, 2, 5]$ 与滞后权 $[w_0=0.5, w_1=0.25, w_2=-0.5, w_3=1.0]$ 验证：早期位置 $t=2$ 因左侧 Padding 得 $y_2 = 2.00$，充足前缀处 $t=9$ 恰好采样 $u_9, u_6, u_3, u_0$ 算得 $y_9 = 3.00$（图 8）。
 
-![标准连续卷积窗口重叠与 Engram δ=3 k=4 空洞卷积左侧 Padding 对齐 3-gram 边界采样及 V4.1 无状态舍弃原因](./diagrams/08-engram-shortconv-dilation.drawio '图 11：ShortConv 空洞因果采样原理与 V4.1 删除原因')
+<ShortConvExplainer client:visible title="图 8：ShortConv 1D 因果空洞卷积交互演示（$k=4$）" />
 
-<ShortConvExplainer client:visible title="图 12：ShortConv 1D 因果空洞卷积交互演示（$k=4$）" />
+### V4.1 移除 ShortConv 的工程取舍
 
-### 为什么 V4.1 移除了 ShortConv
-
-训练时整条序列一次铺开，深度空洞卷积既轻量又能平滑语义。但进入高并发自回归解码与静态图捕获后，为了每隔 3 步抽取历史门控输出，推理引擎必须为每个请求维护跨步滑窗状态缓存。
+训练时整条序列一次铺开，深度空洞卷积既轻量又能平滑语义。但进入高并发自回归解码与静态图捕获后，为了每隔 3 步抽取历史门控输出，推理框架必须为每个请求维护跨步滑窗状态缓存。
 
 相比后文消融实验里微小的损失收益，这层状态管理的工程代价过高。因此 DeepSeek-V4.1-Flash[^dsv41-paper] 直接删除 `ShortConv`，把 Engram 简化成纯无状态的静态查表加 `wkv` 门控融合模块。
 
-### Engram 全流程张量形状汇总
+## Engram 全流程张量形状汇总
 
 | 阶段            | 输入形状                                   | 核心算子                              | 输出形状                      |
 | :-------------- | :----------------------------------------- | :------------------------------------ | :---------------------------- |
@@ -189,32 +180,28 @@ $$
 
 ## 论文实验与 V4.1 生产规格
 
-在总参数 10B、算力恒定的前提下，设 MoE 占稀疏参数的比例为 $\rho \in [0, 1]$。先按图 13 对比三种配比：纯 MoE 被迫用专家计算常识，让渡 20% 预算给 Engram 时损失最低，继续压缩 MoE 至 40% 则动态容量不足。
-
-![对比 10B 总预算下纯 MoE、80% 最优配比与 40% 过度压缩的验证损失变化](./diagrams/08-engram-rho-allocation.drawio '图 13：10B 稀疏参数预算分配标尺与三态损失对照')
-
-论文[^engram-paper] 测出的完整定量规律如图 14 所示。左图中左侧紫轴对应 6e20 算力（纯 MoE 1.7248 降至 $\rho\approx 80\%$ 的 1.7109），右侧青轴对应 2e20 算力，两者均呈 U 型；右图表明算力不变仅扩槽位时，损失沿对数坐标线性下滑。
+在总参数 10B、算力恒定的前提下，设 MoE 占稀疏参数的比例为 $\rho \in [0, 1]$。如图 9 所示，纯 MoE（6e20 算力，1.7248）被迫用专家计算常识，让渡约 20% 预算给 Engram（$\rho \approx 80\%$）时损失降至 1.7109。若过度压缩 MoE 至 40%，动态容量不足又会让损失反弹；右图表明算力不变仅扩槽位时，损失沿对数坐标线性下滑[^engram-paper]。
 
 <Figure
   src={paperFig3}
   alt="论文图 3：左图固定总参数量与算力下验证损失随分配比例 ρ 呈 U 型曲线；右图固定主干计算量扩大记忆槽位数呈对数线性下降"
-  caption="图 14：稀疏预算 U 型分配律（左，双 Y 轴对应两种算力预算）与扩增槽位幂律收益（右）（Engram 论文图 3）"
+  caption="图 9：稀疏预算 U 型分配律（左，双 Y 轴对应两种算力预算）与扩增槽位幂律收益（右）（Engram 论文图 3）"
 />
 
-两套探测手段解释了其中原因（图 15）。**LogitLens** 把中间层隐状态接上输出 LM Head 观察预测分布。**CKA（Centered Kernel Alignment，中心核对齐）**则度量跨模型层间表征相似度[^engram-paper]。图 15(b) 的白虚线标出最高相似度脊线，可见 Engram 第 5 层对应的亮区明显上移至 MoE 第 12 层。
+两套探测手段解释了其中原因（图 10）。**LogitLens** 把中间层隐状态接上输出 LM Head 观察预测分布。**CKA（Centered Kernel Alignment，中心核对齐）**则度量跨模型层间表征相似度[^engram-paper]。图 10(b) 的白虚线标出最高相似度脊线，可见 Engram 第 5 层对应的亮区明显上移至 MoE 第 12 层。
 
-而在层位扫描里（图 16，横轴为 1-based 层号），12 层模型放在第 2 层（即正文 0-based L1）达单层最低损失[^engram-paper]。底部的绿虚线标出 L2+L6 双层基线，右侧散点逐项消融组件（移除 ShortConv 损失增幅最小），V4.1 的 L1+L14 兼顾精度与 Prefetch 掩盖。
+而在层位扫描里（图 11，横轴为 1-based 层号），12 层模型放在第 2 层（即正文 0-based L1）达单层最低损失[^engram-paper]。底部的绿虚线标出 L2+L6 双层基线，右侧散点逐项消融组件（移除 ShortConv 损失增幅最小），V4.1 的 L1+L14 兼顾精度与 Prefetch 掩盖。
 
 <Figure
   src={paperFig4}
   alt="论文图 4：(a) LogitLens 各层 KL 散度表明 Engram 模型在早期层显著提前收敛；(b)(c) CKA 相似度显示 Engram-27B 第 5 层对应 MoE-27B 第 12 层"
-  caption="图 15：LogitLens 浅层提前收敛与 CKA 跨模型表征对齐（白虚线为最高相似度对齐脊线，Engram 论文图 4）"
+  caption="图 10：LogitLens 浅层提前收敛与 CKA 跨模型表征对齐（白虚线为最高相似度对齐脊线，Engram 论文图 4）"
 />
 
 <Figure
   src={paperFig5}
   alt="论文图 5：左图为 12 层模型的插入层扫描，第 2 层达单层最优而 L2+L6 双层更优；右图为分步消融结果"
-  caption="图 16：1-based 插入层扫描（左，第 2 层对应 0-based L1）与核心组件消融结果（右，绿虚线为 L2+L6 基线）（Engram 论文图 5）"
+  caption="图 11：1-based 插入层扫描（左，第 2 层对应 0-based L1）与核心组件消融结果（右，绿虚线为 L2+L6 基线）（Engram 论文图 5）"
 />
 
 在 H800 主机内存卸载实测上[^engram-paper]，开启卸载后吞吐损耗极小。4B 模型从 9,031.62 tok/s 降至 8,858.28 tok/s（仅降 1.9%），8B 模型从 6,315.52 tok/s 降至 6,140.02 tok/s（仅降 2.8%）。DeepSeek-V4.1-Flash 生产规格汇总如下[^dsv41-paper][^vllm-doc]：
@@ -228,11 +215,11 @@ $$
 
 `UE8M0` 只存 8 位无符号指数、不存尾数，每行 256 维固定多出 8 字节缩放因子[^vllm-common]。同时训练 196B 静态大表时若用 Adam 会超出显存容量，V4.1 改用 Nesterov 动量配合 Sinkhorn 行列均衡更新，仅需单份动量缓冲[^dsv41-paper]。
 
-## 异步 Prefetch 窗口与 vLLM 实现
+## 异步 Prefetch 窗口与双端卸载
 
-DeepSeek-V4.1-Flash 的双层静态表在 FP8 下约占 200 GB，MXFP4 下约占 104 GB。若全部常驻 HBM（High Bandwidth Memory，高带宽显存），会大幅挤占 KV Cache 空间[^vllm-doc]。由于 N-gram 行号仅由输入 token 序列决定，不依赖中间层激活，引擎可在第 0 层开始前算出全部槽位索引[^vllm-doc]。
+DeepSeek-V4.1-Flash 的双层静态表在 FP8 下约占 200 GB，MXFP4 下约占 104 GB。若全部常驻 HBM（High Bandwidth Memory，高带宽显存），会大幅挤占 KV Cache 空间[^vllm-doc]。由于 N-gram 行号仅由输入 token 序列决定，不依赖中间层激活，vLLM 与 vLLM-Ascend 可在第 0 层开始前算出全部槽位索引[^vllm-doc][^ascend-model]。
 
-这也是 V4.1 将 Engram 设在 **L1 与 L14** 的硬件原因[^dsv41-paper][^vllm-doc]。双端引擎将主机内存中的 $O(1)$ 查表放进后台流异步搬运。前序层的计算窗口刚好用来掩盖 PCIe 或 HCCS（Huawei Cache Coherence System，华为缓存一致性互连）延迟：
+这也是 V4.1 将 Engram 设在 **L1 与 L14** 的硬件原因[^dsv41-paper][^vllm-doc]。vLLM 与 vLLM-Ascend 都将主机内存中的 $O(1)$ 查表放进后台流异步搬运。前序层的计算窗口刚好用来掩盖 PCIe 或 HCCS（Huawei Cache Coherence System，华为缓存一致性互连）延迟：
 
 - **L1 掩盖窗口**：第 0 层主计算流执行注意力与 MoE 时，后台流同步从主机内存拉取 L1 所需行[^vllm-model]。
 - **L14 掩盖窗口**：从 L1 到 L13 共 13 层的前向计算，为 L14 的主机内存拉取与跨卡交换留出隐藏窗口[^vllm-model][^ascend-model]。
@@ -241,7 +228,7 @@ DeepSeek-V4.1-Flash 的双层静态表在 FP8 下约占 200 GB，MXFP4 下约占
 
 ## PyTorch 参考实现与数值核验
 
-下面的独立 PyTorch 脚本使用玩具尺寸（`d=8, base_vocab=5, n_head=2`）。它整合了素数建桶、奇乘子生成、滚动异或寻址、四流门控与可选 ShortConv（本次按 V4.1 设 `use_conv=False`）：
+下面的独立 PyTorch 脚本使用玩具尺寸（`d=8, base_vocab=5, n_head=2`）。它整合了素数建桶、奇乘子生成、滚动异或寻址、四流门控（按 V4.1 设 `use_conv=False`），并用翻转核权后的 `F.conv1d` 核验正文 $y_2 = 2.00,\; y_9 = 3.00$ 算例：
 
 ```python
 import numpy as np
@@ -251,34 +238,29 @@ import torch.nn.functional as F
 
 def find_next_prime(start: int, seen: set[int]) -> int:
     c = start + 1
-    while True:
-        if c >= 2 and all(c % d != 0 for d in range(2, int(c**0.5) + 1)) and c not in seen:
-            return c
+    while not (c >= 2 and all(c % d != 0 for d in range(2, int(c**0.5) + 1)) and c not in seen):
         c += 1
+    return c
 
-def build_buckets(base_vocab: int, num_orders: int, num_heads: int, seen: set[int] | None = None):
-    seen = seen if seen is not None else set()
-    primes, offsets, cur = [], [], 0
+def build_buckets(base_vocab: int, num_orders: int, num_heads: int):
+    seen, primes, offsets, cur = set(), [], [], 0
     for _ in range(num_orders):
         p_row, lo = [], base_vocab - 1
         for _ in range(num_heads):
             p = find_next_prime(lo, seen)
             seen.add(p)
-            p_row.append(p)
-            offsets.append(cur)
-            cur, lo = cur + p, p
+            p_row.append(p); offsets.append(cur); cur += p; lo = p
         primes.append(p_row)
     return primes, offsets, cur
 
 def compute_hash_multipliers(layer_id: int, max_n: int, vocab_size: int, seed: int = 0) -> list[int]:
-    m_max = ((1 << 63) - 1) // vocab_size
-    half = max(1, m_max // 2)
+    half = max(1, (((1 << 63) - 1) // vocab_size) // 2)
     rng = np.random.default_rng(seed + 10007 * layer_id)
     return (rng.integers(low=0, high=half, size=(max_n,), dtype=np.int64) * 2 + 1).tolist()
 
 class EngramReference(nn.Module):
     def __init__(self, d=8, hc_mult=4, head_dim=4, max_n=3, base_vocab=5,
-                 n_head=2, k=4, pad_id=0, mults=(3, 7, 9), layer_id=1, vocab_size=99000, use_conv=True):
+                 n_head=2, k=4, pad_id=0, mults=(3, 7, 9), layer_id=1, vocab_size=99000, use_conv=False):
         super().__init__()
         self.d, self.hc_mult, self.max_n, self.pad_id = d, hc_mult, max_n, pad_id
         self.primes, self.offsets, rows = build_buckets(base_vocab, max_n - 1, n_head)
@@ -295,14 +277,11 @@ class EngramReference(nn.Module):
 
     def hash_slots(self, ids: torch.Tensor) -> torch.Tensor:
         T = ids.shape[1]
-        g = ids * self.mults[0]
-        slots, idx = [], 0
+        g, slots, idx = ids * self.mults[0], [], 0
         for order in range(2, self.max_n + 1):
-            shifted = F.pad(ids, (order - 1, 0), value=self.pad_id)[:, :T]
-            g = g ^ (shifted * self.mults[order - 1])
+            g = g ^ (F.pad(ids, (order - 1, 0), value=self.pad_id)[:, :T] * self.mults[order - 1])
             for p in self.primes[order - 2]:
-                slots.append(torch.remainder(g, p) + self.offsets[idx])
-                idx += 1
+                slots.append(torch.remainder(g, p) + self.offsets[idx]); idx += 1
         return torch.stack(slots, dim=-1)
 
     def forward(self, ids: torch.Tensor, h_state: torch.Tensor) -> torch.Tensor:
@@ -310,11 +289,12 @@ class EngramReference(nn.Module):
         e_t = self.table(self.hash_slots(ids)).flatten(start_dim=-2)
         k_raw, v_shared = self.wkv(e_t).split([self.hc_mult * self.d, self.d], dim=-1)
         k_t = k_raw.view(*h_state.shape)
-        gates = []
-        for s in range(self.hc_mult):
-            z = (self.norm_h[s](h_state[:, :, s]) * self.norm_k[s](k_t[:, :, s])).sum(-1)
-            z = (z / (self.d ** 0.5)).abs().clamp_min(1e-6).sqrt() * z.sign()
-            gates.append(z.sigmoid().unsqueeze(-1))
+        gates = [
+            (((self.norm_h[s](h_state[:, :, s]) * self.norm_k[s](k_t[:, :, s])).sum(-1) / (self.d ** 0.5))
+             .abs().clamp_min(1e-6).sqrt() * (self.norm_h[s](h_state[:, :, s]) * self.norm_k[s](k_t[:, :, s])).sum(-1).sign())
+            .sigmoid().unsqueeze(-1)
+            for s in range(self.hc_mult)
+        ]
         u_t = torch.stack(gates, dim=2) * v_shared.unsqueeze(2)
         if self.conv is None:
             return h_state + u_t
@@ -329,23 +309,26 @@ if __name__ == "__main__":
     slots = mod.hash_slots(ids)
     assert slots[0, -1].tolist() == [3, 10, 16, 24]
     out = mod(ids, torch.randn(1, 5, 4, 8))
-    assert out.shape == (1, 5, 4, 8)
-    print(f"primes={mod.primes}, offsets={mod.offsets}, last_slots={slots[0, -1].tolist()}, out_shape={tuple(out.shape)}")
+    u_sc = torch.tensor([1., 2., 4., 3., 1., 2., 4., 0., 2., 5.]).view(1, 1, 10)
+    w_sc = torch.tensor([1.0, -0.5, 0.25, 0.5]).view(1, 1, 4)  # 互相关翻转核 [w_3..w_0]
+    y_sc = F.conv1d(u_sc, w_sc, padding=9, dilation=3)[0, 0, :10]
+    assert out.shape == (1, 5, 4, 8) and abs(y_sc[2].item() - 2.0) < 1e-6 and abs(y_sc[9].item() - 3.0) < 1e-6
+    print(f"primes={mod.primes}, offsets={mod.offsets}, last_slots={slots[0, -1].tolist()}, out_shape={tuple(out.shape)}, conv_y2_y9=({y_sc[2]:.2f}, {y_sc[9]:.2f})")
 ```
 
-实测执行输出如下：
+运行上述参考脚本输出：
 
 ```text
-primes=[[5, 7], [11, 13]], offsets=[0, 5, 12, 23], last_slots=[3, 10, 16, 24], out_shape=(1, 5, 4, 8)
+primes=[[5, 7], [11, 13]], offsets=[0, 5, 12, 23], last_slots=[3, 10, 16, 24], out_shape=(1, 5, 4, 8), conv_y2_y9=(2.00, 3.00)
 ```
 
-至此，主干网络的三大升级已全部就位：MoE 压缩计算稀疏、mHC 稳住四流残差、Engram 在 L1 与 L14 卸载静态常识。下一篇 [09 多 token 预测与 DSpark 动态推测解码](../09-mtp-and-dspark/) 将转向解码末端的权重带宽瓶颈，看模型如何把末尾展平状态送入 Draft Head 一次验证多个 token。
+至此，主干网络的三大升级已全部就位：MoE 压缩计算稀疏、mHC 稳住四流残差、Engram 在 L1 与 L14 卸载静态常识。下一篇 [09 多 token 预测与 DSpark 动态投机解码](../09-mtp-and-dspark/) 将转向解码末端的权重带宽瓶颈，看模型如何把末尾展平状态送入 Draft Head 一次验证多个 token。
 
-[^engram-paper]: Cheng et al., _Conditional Memory via Scalable Lookup: A New Axis of Sparsity for Large Language Models_, arXiv:2601.07372 (2026). 本站实验图与表格数值核对自论文 §2–§4 及附录 Table 1–6：U 型曲线见 `10B / 99 routed experts` 消融（1.7248 -> 1.7109），H800 Host 卸载吞吐表见 Table 4。
+[^engram-paper]: Cheng et al., _Conditional Memory via Scalable Lookup: A New Axis of Sparsity for Large Language Models_, arXiv:2601.07372 (2026)（许可证：CC BY 4.0）. 本站实验图与表格数值核对自论文 §2–§4 及 Appendix C Table 6：词表压缩率 23.43%（空白/字母 `a` 合并 163/54 词）见 Appendix C Table 6，U 型曲线见 `10B / 99 routed experts` 消融（1.7248 -> 1.7109），H800 Host 卸载吞吐表见 Table 4。
 
 [^dsv41-paper]: DeepSeek-AI, _DeepSeek-V4.1-Flash Technical Report_, arXiv:2609.19969 (2026), §2.4.2, §2.5 & §3.1.3（L1 与 L14 接入 `{2,3,4}`-gram 8 头记忆表，每阶 2048 维、每头约 16M 槽、总参数约 196B，工程侧舍弃 ShortConv 以支持无状态执行与异步 Prefetch）。
 
-[^engram-demo]: 参考原型仓库 `deepseek-ai/Engram`（`fb7f84a2`）`engram_demo_v1.py`：`CompressedTokenizer`（L1–122，NFKC/NFD 压缩率 23.43%）、`ShortConv`（L123–179）、`find_next_prime` 与 `NgramHashMapping`（L180–304）、`MultiHeadEmbedding`（L305–325）及 `Engram`（L326–379）。
+[^engram-demo]: 参考原型仓库 `deepseek-ai/Engram`（`fb7f84a2`）`engram_demo_v1.py`：`CompressedTokenizer`（L60–121）、`ShortConv`（L123–179）、`find_next_prime` 与 `NgramHashMapping`（L180–304）、`MultiHeadEmbedding`（L305–325）及 `Engram`（L326–379）。
 
 [^vllm-common]: `vllm@99b0b0b0` 核心实现 `vllm/models/deepseek_v41/common/engram.py`：`compute_hash_multipliers`（L177–196，按 `10007 * layer_id` 生成 `2r+1`）、`EngramLayout`（L199–264，跨层 `seen` 去重、每层 `offsets` 从 0 起算、UE8M0 `block_size=32`）及 `Engram`（L1684–1949，含 `wkv` 投影、`Signed-Sqrt` 门控与共享 Prefetch 流）。
 
@@ -353,4 +336,4 @@ primes=[[5, 7], [11, 13]], offsets=[0, 5, 12, 23], last_slots=[3, 10, 16, 24], o
 
 [^vllm-model]: `vllm@99b0b0b0` 模型边界 `vllm/models/deepseek_v41/nvidia/model.py`（L659–711：L1/L14 `mhc_post_tilelang -> self.engram -> mhc_pre` 拆分控制流；L1239–1291：第 0 层前计算 `NgramHashState` 并发起 `prepare_embeddings` 后台 Prefetch）。
 
-[^ascend-model]: `vllm-ascend@b776261e` 模型边界 `vllm_ascend/models/deepseek_v41/model.py`（L1755–1851：`prepare_engram_inputs` 启动独立准备流异步执行哈希与主机内存查表）。
+[^ascend-model]: `vllm-ascend@b776261` 模型边界 `vllm_ascend/models/deepseek_v41/model.py`（L1755–1851：`prepare_engram_inputs` 启动独立准备流异步执行哈希与主机内存查表）。

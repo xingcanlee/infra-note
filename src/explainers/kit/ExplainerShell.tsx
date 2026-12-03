@@ -175,7 +175,9 @@ export function LabExplainer({
   const expandBtnRef = useRef<HTMLButtonElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const wasExpandedRef = useRef(false);
-  const reducedMotion = Boolean(useReducedMotion());
+  const isClient = useIsClient();
+  const rawReducedMotion = useReducedMotion();
+  const reducedMotion = isClient && Boolean(rawReducedMotion);
 
   const [expanded, setExpanded] = useState(false);
   const [replayKey, setReplayKey] = useState(0);
@@ -297,24 +299,24 @@ export function LabExplainer({
           </div>
         </HeaderTag>
 
-        {(controls || formula) && (
-          <div className="wisp-lab-bar">
-            {controls && <div className="wisp-lab-bar__controls">{controls}</div>}
-            {formula && (
-              <motion.div
-                key={formula}
-                initial={reducedMotion ? false : { opacity: 0.35, y: 2 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ duration: 0.18 }}
-                className="wisp-lab-bar__eq"
-              >
-                <RichText text={formula} />
-              </motion.div>
-            )}
-          </div>
-        )}
-
         <MotionConfig reducedMotion="user">
+          {(controls || formula) && (
+            <div className="wisp-lab-bar">
+              {controls && <div className="wisp-lab-bar__controls">{controls}</div>}
+              {formula && (
+                <motion.div
+                  key={formula}
+                  initial={false}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: reducedMotion ? 0 : 0.18 }}
+                  className="wisp-lab-bar__eq"
+                >
+                  <RichText text={formula} />
+                </motion.div>
+              )}
+            </div>
+          )}
+
           <ExplainerReplayContext.Provider
             value={{
               stepIndex: 0,
@@ -391,6 +393,9 @@ export function Segmented<T extends string>({
   ariaLabel,
 }: SegmentedProps<T>) {
   const uid = useId();
+  const isClient = useIsClient();
+  const rawReducedMotion = useReducedMotion();
+  const reducedMotion = isClient && Boolean(rawReducedMotion);
   return (
     <div className="wisp-seg" role="group" aria-label={ariaLabel}>
       {options.map((opt) => {
@@ -404,14 +409,17 @@ export function Segmented<T extends string>({
             data-active={active ? 'true' : undefined}
             onClick={() => onChange(opt.id)}
           >
-            {active && (
-              <motion.span
-                layoutId={`${uid}-pill`}
-                className="wisp-seg__bg"
-                transition={SPRING}
-                aria-hidden="true"
-              />
-            )}
+            {active &&
+              (isClient ? (
+                <motion.span
+                  layoutId={`${uid}-pill`}
+                  className="wisp-seg__bg"
+                  transition={reducedMotion ? { duration: 0 } : SPRING}
+                  aria-hidden="true"
+                />
+              ) : (
+                <span className="wisp-seg__bg" aria-hidden="true" />
+              ))}
             <span className="wisp-seg__lbl">
               <RichText text={opt.label} />
             </span>

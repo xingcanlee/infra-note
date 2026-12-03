@@ -50,7 +50,7 @@ export function buildSpecDecVerifySteps(): Step<SpecDecVerifyState>[] {
         uThreshold: 0.72,
       },
       caption:
-        '4 词词表 $[A,B,C,D]$ 下，Draft 提出序列 $[A,B,C,D]$，其中位置 $k=2$ 的 B 满足 $q(B)=0.50 > p(B)=0.25$。',
+        '4 词词表 $[A,B,C,D]$ 下，Draft 提出序列 $[A,B,C,D]$，其中 0-based 位置 $1$ 的 B 满足 $q(B)=0.50 > p(B)=0.25$。',
     },
     {
       label: '阈值判定',
@@ -61,7 +61,7 @@ export function buildSpecDecVerifySteps(): Step<SpecDecVerifyState>[] {
         uThreshold: 0.72,
       },
       caption:
-        '当随机阈值 $u=0.72 > 0.50$ 时，位置 $k=2$ 的 B 被拒收，后缀 $[C,D]$ 与奖励位一并截断。',
+        '当随机阈值 $u=0.72 > 0.50$ 时，位置 $1$ 的 B 被拒收，后缀 $[C,D]$ 与奖励位一并截断。',
     },
     {
       label: '残差重采',
@@ -90,7 +90,7 @@ export function buildSpecDecVerifySteps(): Step<SpecDecVerifyState>[] {
 }
 
 export default function SpecDecVerifyExplainer({
-  title = '图 1：Speculative Decoding 无损拒绝采样与数学等价证明',
+  title = '图 1：投机解码无损拒绝采样与数学等价证明',
 }: {
   title?: string;
 }) {
@@ -103,7 +103,7 @@ export default function SpecDecVerifyExplainer({
     : `$u=${u.toFixed(2)} \\le 0.50 \\Rightarrow \\text{全收 }[A,B,C,D]+\\text{Bonus},\\; P_{\\text{final}}(x)=p(x)$`;
 
   const caption = isRejected
-    ? `位置 $k=2$ 的候选 $B$ Draft 概率高出 $0.25$（$q=0.50 > p=0.25$），随机阈值 $u=${u.toFixed(2)} > 0.50$ 将其拒收并截断 $C,D$；多出的 $Z=0.25$ 拒绝质量按 $P_{\\text{res}}=[0.60, 0, 0.40, 0]$ 补回 $A(+0.15)$ 与 $C(+0.10)$，最终分布保持等于目标 $p(x)$。`
+    ? `位置 $1$（$D_1$）的候选 $B$ 提议概率高出 $0.25$（$q=0.50 > p=0.25$），随机阈值 $u=${u.toFixed(2)} > 0.50$ 将其拒收并截断 $C,D$；多出的 $Z=0.25$ 拒绝质量按 $P_{\\text{res}}=[0.60, 0, 0.40, 0]$ 补回 $A(+0.15)$ 与 $C(+0.10)$，最终分布保持等于目标 $p(x)$。`
     : `随机阈值 $u=${u.toFixed(2)}$ 未超过所有位置的接收上限 $\\min(1,p/q)$（最低为 $B$ 的 $0.50$），4 个 Draft token 全部通过校验并额外生成第 5 个 Bonus token；长期统计下，直接接收与残差补齐之和同样保持等于 $p(x)$。`;
 
   const slotItems: SlotItem[] = [
@@ -160,7 +160,7 @@ export default function SpecDecVerifyExplainer({
   return (
     <LabExplainer
       title={title}
-      label="推测解码无损拒绝采样与边缘等价实验"
+      label="投机解码无损拒绝采样与边缘等价实验"
       formula={formulaTex}
       caption={caption}
       onReset={() => setU(0.72)}

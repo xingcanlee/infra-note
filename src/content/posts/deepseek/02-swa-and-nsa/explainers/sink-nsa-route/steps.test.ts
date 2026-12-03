@@ -30,7 +30,7 @@ describe('sink-nsa-route 8-token scale invariants', () => {
     const nsaSnap = computeSinkNsaSnapshot('nsa_3branch', 6.0);
     const total = nsaSnap.weights.reduce((a, b) => a + b, 0);
     expect(total).toBeCloseTo(1.0, 6);
-    expect(nsaSnap.midMass).toBeGreaterThan(0.4);
+    expect(nsaSnap.midMass).toBeGreaterThan(0.25);
   });
 
   it('builds 4 valid mode steps with balanced math and clean captions', () => {

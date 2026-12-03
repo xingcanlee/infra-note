@@ -366,4 +366,23 @@ describe('infra-note writing style gate', () => {
 
     expect(violations, violations.join('\n')).toEqual([]);
   });
+
+  it('keeps frontmatter tags free of numeric error codes and snake_case symbols', () => {
+    const violations: string[] = [];
+    const postFiles = listFiles(POSTS, (f) => f.endsWith('.mdx'));
+    for (const file of postFiles) {
+      const raw = readFileSync(file, 'utf8');
+      const rel = relative(ROOT, file).replace(/\\/g, '/');
+      const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(raw)?.[1] ?? '';
+      const tagLine = /^tags:\s*\[([^\]]*)\]/m.exec(fm);
+      if (!tagLine) continue;
+      for (const rawTag of tagLine[1].split(',')) {
+        const tag = rawTag.trim().replace(/^['"]|['"]$/g, '');
+        if (!tag) continue;
+        if (/^\d+$/.test(tag)) violations.push(`${rel}: pure-numeric tag "${tag}"`);
+        if (/_/.test(tag)) violations.push(`${rel}: underscore in tag "${tag}"`);
+      }
+    }
+    expect(violations, violations.join('\n')).toEqual([]);
+  });
 });

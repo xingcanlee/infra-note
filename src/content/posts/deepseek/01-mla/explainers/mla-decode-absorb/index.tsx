@@ -68,7 +68,7 @@ export default function MlaDecodeAbsorbExplainer({
           ? [
               {
                 id: 'c1',
-                label: '$\\bar{c}_1^{KV}$',
+                label: '$\\bar{c}_0^{KV}$',
                 value: '[1, 2]',
                 sublabel: scoreReady ? `点积 ${RAW_DOTS[0]}` : '驻留缓存',
                 tone: scoreReady ? 'active' : 'done',
@@ -76,7 +76,7 @@ export default function MlaDecodeAbsorbExplainer({
               },
               {
                 id: 'c2',
-                label: '$\\bar{c}_2^{KV}$',
+                label: '$\\bar{c}_1^{KV}$',
                 value: '[2, 1]',
                 sublabel: scoreReady ? `点积 ${RAW_DOTS[1]}` : '驻留缓存',
                 tone: scoreReady ? 'active' : 'done',
@@ -86,7 +86,7 @@ export default function MlaDecodeAbsorbExplainer({
           : [
               {
                 id: 'k1v1',
-                label: '$k_1^C / v_1^C$',
+                label: '$k_0^C / v_0^C$',
                 value: '[1,3] / [3,2]',
                 sublabel: scoreReady ? `点积 ${RAW_DOTS[0]}` : '解压膨胀',
                 tone: 'highlight',
@@ -94,7 +94,7 @@ export default function MlaDecodeAbsorbExplainer({
               },
               {
                 id: 'k2v2',
-                label: '$k_2^C / v_2^C$',
+                label: '$k_1^C / v_1^C$',
                 value: '[2,3] / [3,1]',
                 sublabel: scoreReady ? `点积 ${RAW_DOTS[1]}` : '解压膨胀',
                 tone: 'highlight',
@@ -162,10 +162,10 @@ export default function MlaDecodeAbsorbExplainer({
                   }
                   rowLabels={
                     phase === 'project_v'
-                      ? ['$W_{1,0}^{UV}$', '$W_{1,1}^{UV}$']
+                      ? ['$W_{0,0}^{UV}$', '$W_{0,1}^{UV}$']
                       : isAbsorbed
-                        ? ['$(W_1^{UK})^\\top_0$', '$(W_1^{UK})^\\top_1$']
-                        : ['$k_1^C$', '$k_2^C$']
+                        ? ['$(W_0^{UK})^\\top_0$', '$(W_0^{UK})^\\top_1$']
+                        : ['$k_0^C$', '$k_1^C$']
                   }
                   colLabels={['dim 0', 'dim 1']}
                   decimals={0}
@@ -187,10 +187,10 @@ export default function MlaDecodeAbsorbExplainer({
                     activeOut ? [activeOut[0], activeOut[1]] : [null, null],
                   ]}
                   rowLabels={[
-                    isAbsorbed && phase !== 'compress' ? '$\\tilde{q}_{t,1}^C$' : '$q_{t,1}^C$',
+                    isAbsorbed && phase !== 'compress' ? '$\\tilde{q}_{t,0}^C$' : '$q_{t,0}^C$',
                     '内积 $s$',
                     '权重 $\\alpha$',
-                    outReady ? '$o_{t,1}$' : '$\\tilde{o}_{t,1}$',
+                    outReady ? '$o_{t,0}$' : '$\\tilde{o}_{t,0}$',
                   ]}
                   colLabels={['分量 0', '分量 1']}
                   decimals={2}

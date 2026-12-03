@@ -1,17 +1,16 @@
 ---
 title: '08 投机解码引擎、拒绝采样与异步回退'
-description: '单步只生成 1 个 token 会受限于显存权重读取带宽。本文拆解 vLLM V1 投机解码引擎架构：五类候选生成家族、Triton 拒绝采样、融合静态图、异步占位回退与昇腾双端适配。'
+description: '单步只生成 1 个 token 会受限于显存权重读取带宽。本文拆解 vLLM V1 投机解码运行时架构：五类候选生成家族、Triton 拒绝采样、融合静态图、异步占位回退与昇腾双端适配。'
 series: { id: vllm, order: 9 }
-pubDate: 2026-11-02
+pubDate: 2026-10-20
 draft: false
-tags: [vLLM, Speculative Decoding, EAGLE, RejectionSampler, Ascend]
-category: AI Infra
+tags: [vLLM, Speculative Decoding, Ascend]
 toc: true
 ---
 
 在线解码每步只生成 $1$ 个 token 时，算力单元大部分时间在等待权重从显存搬入。**Speculative Decoding（投机解码）**让轻量模型先猜 $K$ 个 token，主模型再单轮并行验证 $1 + K$ 个位置，从而摊薄单次权重读取开销。
 
-其无损拒绝采样推导见[09 多 token 预测与 DSpark 动态推测解码](../../deepseek/09-mtp-and-dspark/)，DeepSeek MTP 与 DSpark 的双端模型代码落地见[10 投机解码落地：MTP 与 DSpark](../../implementations/10-mtp-and-dspark-spec-decode/)。把投机解码接进在线引擎时，统一调度器必须为未验证槽位预留计算配额与物理 KV 块，运行器也要在异步流水下安全撤回被拒后缀。下文沿着 `vllm` 与 `vllm-ascend` 运行时代码，拆解候选生成器、拒绝采样、多步静态图与异步回退链路。
+其无损拒绝采样推导见[09 多 token 预测与 DSpark 动态推测解码](../../deepseek/09-mtp-and-dspark/)，DeepSeek MTP 与 DSpark 的双端模型代码落地见[10 投机解码落地：MTP 与 DSpark](../../implementations/10-mtp-and-dspark-spec-decode/)。把投机解码接进 vLLM V1 在线调度时，`Scheduler` 必须为未验证槽位预留计算配额与物理 KV 块，运行器也要在异步流水下安全撤回被拒后缀。下文沿着 `vllm` 与 `vllm-ascend` 运行时代码，拆解候选生成器、拒绝采样、多步静态图与异步回退链路。
 
 ## 单步 Draft 验证与回退机制
 
@@ -53,34 +52,34 @@ classDiagram
         <<abstract>>
         +propose()
     }
-    class RuleLookups {
-        +NgramGPUSpeculator
-        +SuffixSpeculator
-    }
+    class NgramGPUSpeculator
+    class SuffixSpeculator
     class DraftModelSpeculator {
         +独立或特征复用
     }
-    class AutoRegressive {
-        +EagleSpeculator / MTP
+    class AutoRegressiveSpeculator {
+        +EagleSpeculator / MTPSpeculator
+        +StandaloneARSpeculator
     }
     class DFlashSpeculator {
-        +DSpark 并行生成
+        +DSparkSpeculator
     }
-    BaseSpeculator <|-- RuleLookups
+    BaseSpeculator <|-- NgramGPUSpeculator
+    BaseSpeculator <|-- SuffixSpeculator
     BaseSpeculator <|-- DraftModelSpeculator
-    DraftModelSpeculator <|-- AutoRegressive
+    DraftModelSpeculator <|-- AutoRegressiveSpeculator
     DraftModelSpeculator <|-- DFlashSpeculator
 ```
 
 下面对比五类候选生成器在权重开销、Draft 耗时与适用负载上的差异[^vllm-spec-ngram][^vllm-spec-suffix][^vllm-spec-eagle]：
 
-| 候选生成器家族 | 典型代表类                  | 额外权重开销       | Draft 推理耗时特征 | 适用负载与关键约束                                           |
-| :------------- | :-------------------------- | :----------------- | :----------------- | :----------------------------------------------------------- |
-| 前缀查找类     | `NgramGPUSpeculator`        | 零权重、零 KV 占用 | 微秒级 token 匹配  | 适合 RAG 引用与代码补全等高重复上下文[^vllm-spec-ngram]      |
-| 后缀树统计     | `SuffixSpeculator`          | 零权重、纯主存树   | 短前缀局部查询     | 适合多轮对话与格式化文本，无需训练[^vllm-spec-suffix]        |
-| 特征复用 AR    | `EagleSpeculator` / MTP     | 轻量单层或双层头   | $K$ 步串行小模型   | 通用加速主力，EAGLE-3 融合多层特征[^vllm-spec-eagle]         |
-| 独立小模型     | `StandaloneARSpeculator`    | 独立完整词表与 KV  | 独立自回归生成     | 异构大小模型配对，独立维护 Draft 页表[^vllm-spec-standalone] |
-| 半自回归并行   | `DFlashSpeculator` / DSpark | 窄瓶颈与并行 SWA   | 单次前向生成多槽   | 压缩串行步数，常配自适应校验[^vllm-spec-dspark]              |
+| 候选生成器家族 | 典型代表类                  | 额外权重开销         | Draft 推理耗时特征 | 适用负载与关键约束                                           |
+| :------------- | :-------------------------- | :------------------- | :----------------- | :----------------------------------------------------------- |
+| 前缀查找类     | `NgramGPUSpeculator`        | 零权重、零 KV 占用   | 微秒级 token 匹配  | 适合 RAG 引用与代码补全等高重复上下文[^vllm-spec-ngram]      |
+| 设备侧后缀匹配 | `SuffixSpeculator`          | 零权重、设备哈希语料 | 变长最长后缀匹配   | 适合多轮对话与跨请求历史复用，无需训练[^vllm-spec-suffix]    |
+| 特征复用 AR    | `EagleSpeculator` / MTP     | 轻量单层或双层头     | $K$ 步串行小模型   | 通用加速主力，EAGLE-3 融合多层特征[^vllm-spec-eagle]         |
+| 独立小模型     | `StandaloneARSpeculator`    | 独立完整词表与 KV    | 独立自回归生成     | 异构大小模型配对，独立维护 Draft 页表[^vllm-spec-standalone] |
+| 半自回归并行   | `DFlashSpeculator` / DSpark | 窄瓶颈与并行 SWA     | 单次前向生成多槽   | 压缩串行步数，常配自适应校验[^vllm-spec-dspark]              |
 
 在无权重查找路径上，`NgramGPUSpeculator` 直接在设备端比对近期序列窗口，不引入额外模型参数[^vllm-spec-ngram]。依赖隐藏态的 `EagleSpeculator` 与 `MTPSpeculator` 都继承自 `TargetDependentARSpeculator`[^vllm-spec-tdar]，直接复用主模型特征，免去重算整网底层表示的开销。
 
@@ -107,7 +106,7 @@ flowchart TB
 
 左侧验证泳道有四处决定稳定性与显存峰值的实现[^vllm-rej-sampler]：
 
-1. **占位符屏蔽**：`gather_draft_sampled` 检测尚未越过 Prefill 边界的 Padding 槽位，将其置为 `-1` 交由算子拒绝。
+1. **占位符屏蔽**：`gather_draft_sampled` 检测尚未越过 Prefill 边界的占位 Draft 槽位，将其置为 `-1` 交由算子拒绝。
 2. **1 GiB 分块保护**：验证阶段按 1 GiB FP32 缓冲上限切分批次，防止大词表高并发验证时触发显存尖峰。
 3. **验证模式扩展**：除逐槽校验外，`RejectionSampler` 还支持整块校准验证与基于窗口熵的 `fly` 策略分流。
 4. **自适应长度裁剪**：`AdaptiveVerificationManager` 联合估计接收率曲线与批量拥挤度，在拥堵时动态收窄下步 Draft 长度[^vllm-adaptive]。
@@ -128,9 +127,9 @@ stateDiagram-v2
     STRUCT_SYNC --> DECODE_READY : 掩码就绪放行
 ```
 
-每次调度收尾时，`AsyncScheduler` 先将 `spec_token_placeholders` 填入请求对象并累加计数 `num_output_placeholders`[^vllm-async-sched]。若请求同时启用了语法约束，引擎会在位掩码生成前先取回真实 Draft token ID，避免占位符污染语法状态机。
+每次调度收尾时，`AsyncScheduler` 先将 `spec_token_placeholders` 填入请求对象并累加计数 `num_output_placeholders`[^vllm-async-sched]。若请求同时启用了语法约束，`EngineCore` 会在位掩码生成前先取回真实 Draft token ID，避免占位符污染语法状态机。
 
-下一轮设备结果异步回传后，`EngineCore` 用真实被接受的 `num_sampled` 减去此前乐观扣除的占位量。当部分或全部 Draft 被拒时，进度计数按被拒数量撤回，`ModelRunner` 随后在设备侧请求行中覆写最新游标，全程不重新分配物理块。
+下一轮设备结果异步回传后，`Scheduler.update_from_output()` 用调度 Draft 数减去实际接受数算出 `num_rejected`，同步从已算进度 `num_computed_tokens` 与占位计数 `num_output_placeholders` 中撤回该数值，再扣减实际生成的新 token 数。`ModelRunner` 随后在设备侧请求行中覆写最新游标，全程不重新分配物理块。
 
 ## 投机解码源码目录与昇腾双端适配
 
@@ -145,7 +144,7 @@ vllm/v1/
     ├── speculator.py                    # BaseSpeculator / DraftModelSpeculator 基类
     ├── rejection_sampler.py             # 分块校验与 Triton 拒绝重采样入口
     ├── adaptive_verification.py         # 动态 Draft 长度裁决器
-    ├── ngram/ & suffix/                 # 无额外权重的提示词与后缀树查找器
+    ├── ngram/ & suffix/                 # 无额外权重的提示词与设备侧后缀查找器
     ├── eagle/ & mtp/                    # 特征复用型自回归候选生成器
     └── autoregressive/ & dspark/        # 多步融合静态图与并行低秩 Draft 链
 
@@ -177,6 +176,8 @@ flowchart TB
 | 静态图分桶对齐   | 按批大小捕获与逐级降级                            | `cudagraph_capture_sizes` 须配为 `n * (K + 1)`[^ascend-spec-doc]               |
 | 并行度与 PD 配对 | Speculator 支持 TP 独立切分                       | `draft_tp` 仅限 $1$ 或与主模型相等，PD 分离须按模型对齐[^ascend-spec-doc]      |
 | 输出头并行汇总   | 标准词表切片采样                                  | `LmheadTPDraftSamplingMixin` 对齐 Draft 词表切分[^ascend-spec-lmhead]          |
+
+昇腾侧的两项数值限制源自底层算子与静态图绑定。CANN 的 `npu_fused_infer_attention_score` 算子在 TND 变长布局的解码路径中，要求单请求查询长度不超过 16，直接卡住了 `K + 1 <= 16` 的上限。由于全图模式会固化每步验证输入长度，静态图分桶尺寸 `cudagraph_capture_sizes` 也必须按每请求 `K + 1` 个 token 的整数倍对齐。
 
 投机解码在显存带宽受限的解码阶段摊薄了权重读取开销。但智能体与函数调用服务还要求输出贴合 JSON Schema，并在采样阶段同步施加惩罚、思考预算与流式字段拆分。下一章[09 结构化输出、采样管线与工具解析](../09-structured-outputs-and-parsing/)继续沿着 logits 到流式 SSE 的采样后处理链路展开。
 
