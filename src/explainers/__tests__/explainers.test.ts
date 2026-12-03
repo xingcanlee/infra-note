@@ -61,12 +61,6 @@ import DsaLightningIndexExplainer, {
 import MhcSinkhornExplainer, {
   buildMhcSinkhornSteps,
 } from '@/content/posts/deepseek/07-mhc/explainers/mhc-sinkhorn';
-import EngramLookupExplainer, {
-  buildEngramLookupSteps,
-} from '@/content/posts/deepseek/08-engram/explainers/engram-lookup';
-import ShortConvExplainer, {
-  buildShortConvSteps,
-} from '@/content/posts/deepseek/08-engram/explainers/short-conv';
 import SpecDecVerifyExplainer, {
   buildSpecDecVerifySteps,
 } from '@/content/posts/deepseek/09-mtp-and-dspark/explainers/SpecDecVerifyExplainer';
@@ -184,20 +178,6 @@ const ALL_EXPLAINERS: ExplainerEntry[] = [
     buildSteps: buildMoeRoutingAlignSteps,
   },
   {
-    name: 'EngramLookup',
-    kind: 'lab',
-    tier: 'html',
-    Component: EngramLookupExplainer,
-    buildSteps: buildEngramLookupSteps,
-  },
-  {
-    name: 'ShortConv',
-    kind: 'lab',
-    tier: 'html',
-    Component: ShortConvExplainer,
-    buildSteps: buildShortConvSteps,
-  },
-  {
     name: 'MhcSinkhorn',
     kind: 'lab',
     tier: 'html',
@@ -248,10 +228,10 @@ const ALL_EXPLAINERS: ExplainerEntry[] = [
   },
 ];
 
-describe('all 21 two-tier interactive explainers', () => {
-  it('covers 21 explainers across 2 tiers (18 html + 3 math)', () => {
-    expect(ALL_EXPLAINERS).toHaveLength(21);
-    expect(ALL_EXPLAINERS.filter((e) => e.tier === 'html')).toHaveLength(18);
+describe('all 19 two-tier interactive explainers', () => {
+  it('covers 19 explainers across 2 tiers (16 html + 3 math)', () => {
+    expect(ALL_EXPLAINERS).toHaveLength(19);
+    expect(ALL_EXPLAINERS.filter((e) => e.tier === 'html')).toHaveLength(16);
     expect(ALL_EXPLAINERS.filter((e) => e.tier === 'math')).toHaveLength(3);
   });
 
