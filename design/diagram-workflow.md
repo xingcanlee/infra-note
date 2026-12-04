@@ -96,14 +96,15 @@ flowchart TB
 1. **Tier 1（约 85%）：HTML Flex/Grid + `motion/react` + `@number-flow/react`**
    - **适用**：矩阵与热力格、KV Cache 块表、队列调度、滑动卷积、内存合并、硬件/多流时序甘特图、集合通信、Sinkhorn 迭代、动态开关控制对比。
    - **原语**：`<StepExplainer>`（包装 `astro-wisp` 原生 `<Explainer>` 顶栏下划线阶段标签）或 `<LabExplainer>`（单行齐平控件条 + `<Slider>` / `<Segmented>`），配合 `<MatrixGrid>`、`<SlotStrip>`、`<TimelineGantt>`、`<StatStrip>` 与 `<AnimatedNumber>`。
-   - **动效边界**：用 `layout` / `layoutId` 做切步与焦点滑移；禁止无限循环蚂蚁虚线、焦距框呼吸闪烁及滚入视口自动轮播；严格遵守 `<MotionConfig reducedMotion="user">`。
+   - **动效与弹窗边界**：用 `layout` / `layoutId` 做切步与焦点滑移；`<TimelineGantt>` 将 `left` / `width` 置于静态 `style` 并仅动画化合成器属性 `scaleX` 与 `opacity`；`<LabExplainer>` 全屏 `<dialog>` 启用 `closedby="any"`（配 `onPointerDown` + `onPointerUp` 外部点击回落）、`@starting-style` 顶层过渡与 `overscroll-behavior: contain`，图注播报通过 `.wisp-sr-only` `role="status"` 做 `300ms` 防抖 `aria-live="polite"`；禁止无限循环蚂蚁虚线、焦距框呼吸闪烁及滚入视口自动轮播；严格遵守 `<MotionConfig reducedMotion="user">`。
 
 2. **Tier 2（约 15%）：`mafs` + `@observablehq/plot`**
-   - **适用**：2D 几何旋转与向量交互（`<MafsCanvas>`）、对数 Roofline 曲线与概率分布统计图（`<PlotChart>`）。
-   - **令牌映射**：`.wisp-mafs-host` 与 `<PlotChart>` 均映射到 `--wisp-*` / `--wisp-hue-*` 印刷色调，跟随明暗主题自动切换。
+   - **适用**：2D 几何旋转与向量交互（`<MafsCanvas>`）、对数 Roofline 曲线与概率分布统计图（`<PlotChart>`）；`<MafsCanvas>` 按需使用 `interactive` 切换 `role="group"`（交互）或 `role="img"`（静态几何）。
+   - **令牌映射与溢出渐隐**：`.wisp-mafs-host` 与 `<PlotChart>` 均映射到 `--wisp-*` / `--wisp-hue-*` 印刷色调，跟随明暗主题自动切换；`<MatrixGrid>` 与 `<PlotChart>` 统一挂接 `data-wisp-scroll` 与 `overscroll-behavior-x: contain`，复用主题横向溢出边缘渐隐与滚链隔离。
 
 3. **共同约束**
    - 单组件目标体量控制在 `120–280` 行（仅纯算法步骤拆 `steps.ts` + `steps.test.ts`）；
+   - 布局与触控：`.wisp-step-body`、`.wisp-lab-bar` 与 `.wisp-lab .wisp-explainer__inner` 声明 `container: wisp-kit / inline-size`，窄栏响应式切换统一走 `@container wisp-kit (max-width: 34rem)`；`@media (pointer: coarse)` 下 `<Segmented>` 按钮满足 `>= 44×44`（`2.75rem`）且 `<Slider>` 热区 `block-size: 2.75rem`，自定义滑块轨道/滑块采用 `--slider-*` 局部变量（零渐变）并适配 `@media (forced-colors: active)`；
    - 保持 `12–14px` 可读字号与充足留白，拒绝“盒中套盒”的虚线边框和 4 格堆砌；
    - 仅使用 `--wisp-*` 语义令牌（每图非中性色 `<= 3` 种），零 `#hex`、零渐变、零阴影、圆角仅 `3px / 4px`；
    - **宁缺毋滥，静态步骤与架构流一律用 Draw.io / Mermaid**：纯静态多步拆解、硬件/拓扑映射对比严禁包装成无真实状态演化的交互组件；仅在真正存在状态演化、连续参数探索或有状态并发时序演示时才引入交互组件。

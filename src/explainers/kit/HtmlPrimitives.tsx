@@ -1,6 +1,6 @@
 import { RichText } from 'astro-wisp/explainers';
 import { motion } from 'motion/react';
-import type { ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import { AnimatedNumber, useExplainerReplay } from './ExplainerShell';
 import { SPRING, useIsClient, type AnyTone } from './tokens';
 
@@ -84,8 +84,16 @@ export function MatrixGrid({
   cellMinWidth,
 }: MatrixGridProps) {
   const { reducedMotion } = useExplainerReplay();
+  const scrollRef = useRef<HTMLDivElement>(null);
   const rows = values.length;
   const cols = values[0]?.length ?? 0;
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.setAttribute('data-wisp-scroll', '');
+    document.dispatchEvent(new Event('wisp:overflow'));
+  }, [rows, cols]);
 
   let lo = min ?? Infinity;
   let hi = max ?? -Infinity;
@@ -116,6 +124,7 @@ export function MatrixGrid({
 
   return (
     <div
+      ref={scrollRef}
       className={compact ? 'wisp-matrix wisp-matrix--compact' : 'wisp-matrix'}
       data-dimmed={dimmed ? 'true' : undefined}
     >
@@ -392,8 +401,6 @@ export function TimelineGantt({
                       replayKey === 0 || reducedMotion ? false : { scaleX: 0, opacity: 0.35 }
                     }
                     animate={{
-                      left: `${leftPct}%`,
-                      width: `${widthPct}%`,
                       scaleX: 1,
                       opacity: blk.dimmed ? 0.25 : 1,
                     }}
@@ -406,7 +413,11 @@ export function TimelineGantt({
                     data-tone={effectiveTone}
                     data-bubble={isBubble ? 'true' : undefined}
                     data-active={blk.active ? 'true' : undefined}
-                    style={{ transformOrigin: 'left center' }}
+                    style={{
+                      left: `${leftPct}%`,
+                      width: `${widthPct}%`,
+                      transformOrigin: 'left center',
+                    }}
                     title={`${blk.label} (${blk.dur}${unit})`}
                   >
                     <span className="wisp-gantt__bar-lbl">

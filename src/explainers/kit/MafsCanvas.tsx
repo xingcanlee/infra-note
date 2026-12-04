@@ -6,6 +6,7 @@ import { useIsClient } from './tokens';
 
 export interface MafsCanvasProps extends Omit<MafsProps, 'children'> {
   ariaLabel: string;
+  interactive?: boolean;
   children: ReactNode;
 }
 
@@ -16,6 +17,7 @@ export interface MafsCanvasProps extends Omit<MafsProps, 'children'> {
  */
 export function MafsCanvas({
   ariaLabel,
+  interactive = false,
   height = 280,
   pan = false,
   zoom = false,
@@ -23,18 +25,19 @@ export function MafsCanvas({
   ...rest
 }: MafsCanvasProps) {
   const isClient = useIsClient();
+  const role = interactive ? 'group' : 'img';
   if (!isClient) {
     return (
       <div
         className="wisp-mafs-host wisp-mafs-ssr"
         style={{ height }}
-        role="img"
+        role={role}
         aria-label={ariaLabel}
       />
     );
   }
   return (
-    <div className="wisp-mafs-host" role="img" aria-label={ariaLabel}>
+    <div className="wisp-mafs-host" role={role} aria-label={ariaLabel}>
       <Mafs height={height} pan={pan} zoom={zoom} {...rest}>
         {children}
       </Mafs>

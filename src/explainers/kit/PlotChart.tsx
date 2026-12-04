@@ -40,6 +40,7 @@ export function PlotChart({ build, height = 280, ariaLabel, deps }: PlotChartPro
     if (!isClient) return;
     const el = hostRef.current;
     if (!el) return;
+    el.setAttribute('data-wisp-scroll', '');
     const opts = build(width);
     const chart = Plot.plot({
       width,
@@ -54,6 +55,7 @@ export function PlotChart({ build, height = 280, ariaLabel, deps }: PlotChartPro
       ...opts,
     });
     el.replaceChildren(chart);
+    document.dispatchEvent(new Event('wisp:overflow'));
     return () => {
       chart.remove();
     };
@@ -61,12 +63,8 @@ export function PlotChart({ build, height = 280, ariaLabel, deps }: PlotChartPro
   }, [isClient, width, height, ...deps]);
 
   return (
-    <div
-      ref={hostRef}
-      className="wisp-plot-host"
-      style={{ minHeight: height }}
-      role="img"
-      aria-label={ariaLabel}
-    />
+    <div role="img" aria-label={ariaLabel}>
+      <div ref={hostRef} className="wisp-plot-host" style={{ minHeight: height }} />
+    </div>
   );
 }

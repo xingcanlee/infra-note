@@ -27,7 +27,8 @@ let cached: VisualCounts | undefined;
  * 同步统计文章目录下的自制静态图解（.wisp.svg）、Mermaid 图与交互讲解器数量。
  */
 export function getVisualCounts(root = process.cwd()): VisualCounts {
-  if (cached) return cached;
+  const isProd = process.env.NODE_ENV === 'production';
+  if (isProd && cached) return cached;
   const postsDir = resolve(root, 'src/content/posts');
   const mdxFiles = walkFiles(postsDir, (f) => /\.(md|mdx)$/.test(f));
   const svgDiagramCount = walkFiles(postsDir, (f) => f.endsWith('.wisp.svg')).length;
@@ -40,6 +41,7 @@ export function getVisualCounts(root = process.cwd()): VisualCounts {
     explainerCount += (raw.match(/<[A-Z]\w*Explainer\b/g) ?? []).length;
   }
 
-  cached = { svgDiagramCount, mermaidCount, explainerCount };
-  return cached;
+  const counts = { svgDiagramCount, mermaidCount, explainerCount };
+  if (isProd) cached = counts;
+  return counts;
 }

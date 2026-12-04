@@ -21,7 +21,7 @@ import {
   useState,
   type CSSProperties,
   type KeyboardEvent,
-  type MouseEvent,
+  type PointerEvent,
   type ReactNode,
 } from 'react';
 import { SPRING, useIsClient } from './tokens';
@@ -175,6 +175,7 @@ export function LabExplainer({
   const expandBtnRef = useRef<HTMLButtonElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const wasExpandedRef = useRef(false);
+  const pressedOutsideRef = useRef(false);
   const isClient = useIsClient();
   const rawReducedMotion = useReducedMotion();
   const reducedMotion = isClient && Boolean(rawReducedMotion);
@@ -182,10 +183,24 @@ export function LabExplainer({
   const [expanded, setExpanded] = useState(false);
   const [replayKey, setReplayKey] = useState(0);
   const [placeholderHeight, setPlaceholderHeight] = useState(0);
+  const [liveCaption, setLiveCaption] = useState('');
+  const initialCaptionRef = useRef(caption);
+  const hasInteractedRef = useRef(false);
 
   useEffect(() => {
     void loadKatex();
   }, []);
+
+  useEffect(() => {
+    if (!hasInteractedRef.current) {
+      if (caption === initialCaptionRef.current) return;
+      hasInteractedRef.current = true;
+    }
+    const timer = setTimeout(() => {
+      setLiveCaption(plainInlineMath(caption));
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [caption]);
 
   useEffect(() => {
     if (expanded) {
@@ -225,9 +240,35 @@ export function LabExplainer({
 
   const handleDialogClose = useCallback(() => setExpanded(false), []);
 
-  const handleDialogClick = useCallback(
-    (e: MouseEvent<HTMLDialogElement>) => {
-      if (e.target === dialogRef.current) closeExpand();
+  const isOutsideDialog = (e: PointerEvent<HTMLDialogElement>, dlg: HTMLDialogElement) => {
+    const rect = dlg.getBoundingClientRect();
+    return (
+      e.clientX < rect.left ||
+      e.clientX > rect.right ||
+      e.clientY < rect.top ||
+      e.clientY > rect.bottom
+    );
+  };
+
+  const handleDialogPointerDown = useCallback((e: PointerEvent<HTMLDialogElement>) => {
+    if ('closedBy' in HTMLDialogElement.prototype) return;
+    const dlg = dialogRef.current;
+    if (!dlg || e.target !== dlg) {
+      pressedOutsideRef.current = false;
+      return;
+    }
+    pressedOutsideRef.current = isOutsideDialog(e, dlg);
+  }, []);
+
+  const handleDialogPointerUp = useCallback(
+    (e: PointerEvent<HTMLDialogElement>) => {
+      if ('closedBy' in HTMLDialogElement.prototype) return;
+      const wasOutside = pressedOutsideRef.current;
+      pressedOutsideRef.current = false;
+      if (!wasOutside) return;
+      const dlg = dialogRef.current;
+      if (!dlg || e.target !== dlg) return;
+      if (isOutsideDialog(e, dlg)) closeExpand();
     },
     [closeExpand],
   );
@@ -279,6 +320,7 @@ export function LabExplainer({
                 type="button"
                 className="wisp-explainer__btn"
                 aria-label={t.close}
+                aria-keyshortcuts="Escape"
                 title={`${t.close} (Esc)`}
                 onClick={closeExpand}
               >
@@ -290,6 +332,7 @@ export function LabExplainer({
                 type="button"
                 className="wisp-explainer__btn"
                 aria-label={t.expand}
+                aria-keyshortcuts="f"
                 title={`${t.expand} (${t.keys.expand})`}
                 onClick={openExpand}
               >
@@ -332,8 +375,11 @@ export function LabExplainer({
         </MotionConfig>
 
         <div className="wisp-explainer__captions">
-          <div className="wisp-explainer__caption" aria-live="polite" aria-atomic="true">
+          <div className="wisp-explainer__caption">
             <RichText text={caption} />
+          </div>
+          <div className="wisp-sr-only" role="status" aria-live="polite" aria-atomic="true">
+            {liveCaption}
           </div>
         </div>
       </div>
@@ -360,8 +406,10 @@ export function LabExplainer({
             ref={dialogRef}
             className="wisp-explainer__dialog"
             aria-label={accessibleLabel}
+            {...({ closedby: 'any' } as Record<string, string>)}
             onClose={handleDialogClose}
-            onClick={handleDialogClick}
+            onPointerDown={handleDialogPointerDown}
+            onPointerUp={handleDialogPointerUp}
             onKeyDown={onKeyDown}
           >
             {renderInner(true)}
@@ -441,21 +489,27 @@ export interface SliderProps {
 }
 
 export function Slider({ label, min, max, step = 1, value, valueText, onChange }: SliderProps) {
+  const pct = Math.max(0, Math.min(100, ((value - min) / Math.max(1e-9, max - min)) * 100));
   return (
-    <label className="wisp-slider">
+    <label className="wisp-slider" style={{ '--slider-pct': `${pct}%` } as CSSProperties}>
       <span className="wisp-slider__lbl">
         <RichText text={label} />
       </span>
-      <input
-        className="wisp-slider__input"
-        type="range"
-        min={min}
-        max={max}
-        step={step}
-        value={value}
-        aria-valuetext={plainInlineMath(valueText ?? String(value))}
-        onChange={(e) => onChange(Number(e.target.value))}
-      />
+      <span className="wisp-slider__control">
+        <span className="wisp-slider__track" aria-hidden="true">
+          <span className="wisp-slider__fill" />
+        </span>
+        <input
+          className="wisp-slider__input"
+          type="range"
+          min={min}
+          max={max}
+          step={step}
+          value={value}
+          aria-valuetext={plainInlineMath(valueText ?? String(value))}
+          onChange={(e) => onChange(Number(e.target.value))}
+        />
+      </span>
       <span className="wisp-slider__val">
         <RichText text={valueText ?? String(value)} />
       </span>
