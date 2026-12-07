@@ -1,6 +1,6 @@
 ---
 title: '01 vLLM V1 总体架构与请求生命周期'
-description: '单进程推理易被分词与 GIL 拖垮，先加载再切分权重也会引发 OOM。本文拆解 vLLM V1 三层进程边界、ZMQ 零拷贝载荷、请求生命周期与初始化分片加载。'
+description: '单进程推理受制于分词阻塞、批形状锁死与加载期显存峰值溢出。本文沿一条请求与进程启动生命线，拆解 vLLM V1 三层进程解耦、ZMQ 零拷贝载荷与三级流水重叠。'
 series: { id: vllm, order: 2 }
 pubDate: 2026-10-13
 draft: false
@@ -10,173 +10,505 @@ toc: true
 
 import RequestLifecycleExplainer from './explainers/request-lifecycle';
 
-把开源大模型部署为在线服务时，最直观的做法是用 FastAPI 包一层 HuggingFace 的 `model.generate()`。一旦并发请求涌入，这套单进程方案会接连遇到三个工程瓶颈。
+> 源码基准：`vllm@99b0b0b0`
 
-首先是 **GIL（Global Interpreter Lock，全局解释器锁）**与 CPU 阻塞。BPE 分词、聊天模板渲染与流式文本拼接都运行在 Python 线程里，与设备驱动发射争抢同一个进程和解释器锁，导致算力单元在步间反复空转。
+把开源大模型部署为在线服务时，最直观的做法是用 FastAPI 包一层 HuggingFace 的 `model.generate()`。高并发请求涌入后，这套单进程方案会接连撞上三个工程瓶颈，早期的 vLLM V0 也因状态补丁过多而难以继续叠加异步优化[^vllm-v1-blog]。
 
-其次是请求级串行锁死批形状。`model.generate()` 必须等整批里最长的序列生成结束才一起返回，短请求被迫陪跑，也无法按步流式输出刚采样的 token。
+第一个瓶颈是 **GIL（Global Interpreter Lock，全局解释器锁）**与文本处理阻塞。BPE 分词、聊天模板渲染、多模态解码与流式文本拼接都跑在 Python 线程里，与设备驱动发射争抢同一个进程和解释器锁，导致加速卡算力在步间反复空转。
 
-最后是先加载再切分引发的 **OOM（Out of Memory，显存溢出）**。以 405B 稠密模型为例，**BF16（Brain Floating Point 16，脑浮点 16 位格式）**权重约占 $810\text{ GiB}$。分到 16 张 80 GiB H100 上，每卡理论只需 $810 / 16 = 50.625\text{ GiB}$。若每张卡都先把完整权重读进显存再切分，单卡峰值直接超出 80 GiB 上限。
+第二个瓶颈是请求级串行锁死批形状，短请求必须等整批最长序列生成结束才一起返回，也无法按步流式输出。第三个瓶颈是先加载再切分引发的 **OOM（Out of Memory，显存溢出）**。以 405B 稠密模型 **BF16（Brain Floating Point 16，脑浮点 16 位格式）**权重为例，全量约占 $810\text{ GiB}$。若在 16 张 80 GiB H100 上先读入全量权重再切分，单卡瞬时峰值直接超出 80 GiB 上限[^vllm-arch-doc]。
 
-## 从“Hello vLLM”看端到端生命周期
+为了同时隔离阻塞并消除跨进程传输开销，vLLM V1 拆出了启动期握手与运行期异步重叠两条生命线，如图 1 所示。
 
-为算清各环节耗时，我们用一条短请求贯穿全章。提示词 `"Hello vLLM"` 经分词切出 $L_{\text{in}} = 4$ 个 token ID `[15496, 2159, 44, 151645]`，参数设为 `max_tokens = 2` 与贪心采样。
+![顶部启动期由 API Server 绑定 Socket 并通过 HELLO 与 READY 完成配置回流，Worker 在构造期直接按 1/TP 分片；下方运行期按 API Server、EngineCore、Executor 与 Worker 四泳道异步重叠执行](./diagrams/01-vllm-v1-e2e-overview.drawio '图 1：vLLM V1 启动握手与运行期四泳道异步重叠执行路径')
 
-假设单次分词耗时 $T_{\text{tok}} = 3\text{ ms}$，单步调度耗时 $T_{\text{sched}} = 1\text{ ms}$，设备前向与采样耗时 $T_{\text{gpu}} = 8\text{ ms}$，增量解码耗时 $T_{\text{detok}} = 2\text{ ms}$。在单进程串行循环里，所有环节首尾相接，单步端到端间隔如下：
+## 启动期：配置组装、进程拉起与分片加载
+
+### VllmConfig 配置体系与进程拓扑计数
+
+在线服务和离线推理分别由 `vllm serve`（经由 `vllm/entrypoints/launchers/api_server/`）与 `LLM` 类进入，最终都会把参数收敛进唯一的全局配置对象 `VllmConfig`[^vllm-entrypoints][^vllm-config]。这种集中式封装让所有深层模块只需接收一个配置对象，新增特性开关时不必改动引擎、执行器或模型构造函数签名。
+
+`VllmConfig` 内部聚合了模型、缓存、并行、调度与运行时环境变量等关键控制字段，核心默认配置如下表所示[^vllm-config][^vllm-envs]：
+
+| 配置项                                            | 所属对象与默认值                  | 工程作用说明                                                 |
+| :------------------------------------------------ | :-------------------------------- | :----------------------------------------------------------- |
+| `distributed_executor_backend`                    | `ParallelConfig`（自动解析）      | 单卡选 `uni`，同机或跨节点多卡选 `mp`，Ray 集群选 `ray`      |
+| `tensor_parallel_size` / `pipeline_parallel_size` | `ParallelConfig`（默认 1 / 1）    | 控制单副本内按层内张量与跨阶段流水的切分规模                 |
+| `data_parallel_size`                              | `ParallelConfig`（默认 1）        | 控制独立 `EngineCoreProc` 调度实例与负载副本数量             |
+| `max_num_batched_tokens`                          | `SchedulerConfig`（默认 2048）    | 单步统一 token 配额上限；批量 DP 场景下默认收紧为 256        |
+| `max_num_seqs`                                    | `SchedulerConfig`（默认 128）     | 单步允许同时驻留在调度器运行队列中的最大请求条数             |
+| `enable_chunked_prefill`                          | `SchedulerConfig`（`True`）       | 允许长输入分块与 Decode 请求在同一步内混批调度               |
+| `async_scheduling` / `async_scheduling_depth`     | `SchedulerConfig`（自动开启 / 2） | 用 GPU Step $N$ 掩盖 CPU 侧 Step $N+1$ 调度，默认为 2 级深度 |
+| `enable_prefix_caching`                           | `CacheConfig`（`True`）           | 默认开启物理块前缀哈希复用，减少重复提示词重算               |
+| `VLLM_MSGPACK_ZERO_COPY_THRESHOLD`                | `envs`（默认 256 B）              | 达到或超过 256 字节的张量或数组改走带外 ZMQ 零拷贝帧         |
+| `VLLM_MQ_MAX_CHUNK_BYTES_MB`                      | `envs`（默认 16 MiB）             | `shm_broadcast` 共享内存环单槽上限，超限自动溢流到网络广播   |
+| `VLLM_V1_OUTPUT_PROC_CHUNK_SIZE`                  | `envs`（默认 128）                | 前端每次连续解码的输出切片上限，防止长批卡死事件循环         |
+
+拿到 `VllmConfig` 后，框架按并行拓扑拉起四层进程。最外层为 $A$ 个 `API Server`（默认等于 **DP（Data Parallelism，数据并行）**副本数），中间层为 $\text{DP}$ 个 `EngineCore`[^vllm-arch-doc]。
+
+最底层为 $N = \text{DP} \times \text{PP} \times \text{PCP} \times \text{TP}$ 个 `Worker` 进程，多副本时再额外拉起 1 个 `DPCoordinator`[^vllm-dp]。总进程数满足：
+
+$$
+P_{\text{total}} = A + \text{DP} + \text{DP} \times \text{PP} \times \text{PCP} \times \text{TP} + \mathbb{I}(\text{DP} > 1)
+$$
+
+其中 $\mathbb{I}(\text{DP} > 1)$ 在单副本部署时取 $0$，在多副本协同部署时取 $1$。以单机 4 卡 `TP=4` 为例，总进程数为 $1 + 1 + 4 + 0 = 6$ 个；更细粒度的 5D 并行映射将在[02 运行拓扑、并行映射与进程通信](../02-runtime-topology-and-parallel-mapping/)继续拆解。
+
+图 2 给出了前端接入层、跨进程客户端、`EngineCore`、执行器与模型构造之间的核心类组合与继承关系。
+
+```mermaid caption="图 2：vLLM V1 前端客户端、EngineCore 与执行器核心类关系"
+classDiagram
+  direction TB
+  class AsyncLLM {
+    +InputProcessor input_processor
+    +OutputProcessor output_processor
+    +AsyncMPClient engine_core
+  }
+  class MPClient {
+    +zmq.ROUTER input_socket
+    +zmq.PULL output_socket
+    +MsgpackEncoder encoder
+  }
+  class AsyncMPClient
+  class SyncMPClient
+  class EngineCore {
+    +Scheduler scheduler
+    +Executor model_executor
+    +step()
+    +step_with_batch_queue()
+  }
+  class EngineCoreProc {
+    +input_thread DEALER
+    +output_thread PUSH
+    +run_busy_loop()
+  }
+  class DPEngineCoreProc
+  class Executor {
+    <<abstract>>
+    +collective_rpc()
+  }
+  class MultiprocExecutor {
+    +MessageQueue rpc_broadcast_mq
+    +WorkerProc workers
+  }
+  class RayExecutorV2
+  AsyncLLM *-- MPClient
+  MPClient <|-- AsyncMPClient
+  MPClient <|-- SyncMPClient
+  EngineCore <|-- EngineCoreProc
+  EngineCoreProc <|-- DPEngineCoreProc
+  EngineCore *-- Executor
+  Executor <|-- MultiprocExecutor
+  MultiprocExecutor <|-- RayExecutorV2
+```
+
+### 三步 ZMQ 启动握手与配置回流
+
+前端进程与后台 `EngineCoreProc` 进程通过 **ZMQ（ZeroMQ，异步消息库）**建立连接。在子进程加载完权重前，前端既不能贸然发请求，也无法预先猜出各卡最终能分出多少 **KV Cache（Key-Value Cache，键值缓存）**物理块。
+
+`MPClient` 在初始化阶段通过 `launch_core_engines` 与 `wait_for_engine_startup` 配合，严格走完如图 3 所示的三步握手与一次配置回流[^vllm-utils][^vllm-core-client][^vllm-core]。
+
+```mermaid caption="图 3：启动期 ZMQ 握手、KV 显存探测与配置回流时序"
+sequenceDiagram
+  participant CLI as MPClient / Launcher
+  participant CORE as EngineCoreProc
+  participant EXEC as MultiprocExecutor
+  participant WRK as WorkerProc
+  CLI->>CLI: 绑定 ROUTER(input) / PULL(output) / ROUTER(handshake)
+  CLI->>CORE: spawn 子进程并等待连接
+  CORE->>CLI: DEALER 发送 HELLO
+  CLI-->>CORE: 返回 EngineHandshakeMetadata(地址与 DP 配置)
+  CORE->>EXEC: 初始化 Executor 并拉起 WorkerProc
+  EXEC->>WRK: 初始化设备、构造分片并加载权重
+  EXEC->>WRK: 显存峰值探测并分配物理 KV Cache
+  CORE->>CLI: 发送 READY(含并行配置哈希校验)
+  CORE->>CLI: input_socket 首帧发 EngineCoreReadyResponse
+  Note over CLI: 回填 num_gpu_blocks 与自适配 max_model_len
+```
+
+这套握手机制解决了一个关键顺序问题：多模态前端预热线程如果在 `fork` 之前启动，后台持锁线程会导致子进程死锁；如果等权重加载完再预热，又会浪费几分钟冷启动时间。因此 `MPClient` 刻意在 `launch_core_engines` 完成所有子进程创建后才立即触发前端多模态后台预热，使其与后台数分钟的模型加载时间完全重叠[^vllm-core-client]。
+
+当各卡探测完可用显存后，`EngineCoreProc` 输入线程会在接收循环启动前先往 `input_socket` 发送 `EngineCoreReadyResponse`，把真实的物理块总数和可能被自动裁剪后的 `max_model_len` 同步回前端进程[^vllm-core-client][^vllm-core]。
+
+```python
+# vllm/v1/engine/core.py:1581-1606, 1631-1639 (EngineCoreProc 启动握手接收前端地址与 DP 元数据)
+handshake_socket.send(
+    msgspec.msgpack.encode({"status": "HELLO", "local": local_client, "headless": headless})
+)
+if not handshake_socket.poll(timeout=HANDSHAKE_TIMEOUT_MINS * 60_000):
+    raise RuntimeError("Did not receive response from front-end process...")
+init_bytes = handshake_socket.recv()
+# ... 根据是否外部弹性扩缩容解码 EngineHandshakeMetadata
+init_message = msgspec.msgpack.decode(init_bytes, type=EngineHandshakeMetadata)
+if parallel_config is not None:
+    for key, value in init_message.parallel_config.items():
+        setattr(parallel_config, key, value)
+return init_message.addresses
+```
+
+### 构造期直接分片与执行器进程隔离
+
+在底层设备上拉起模型时，传统框架常先将完整 `nn.Module` 权重读入显存，再按并行组切分。回到开篇 405B BF16 模型案例，16 张 80 GiB H100 每卡原本只需承担 $810 / 16 = 50.625\text{ GiB}$ 权重，先加载再切分却会让单卡瞬时峰值飙升到 $810\text{ GiB}$ 并立刻 OOM[^vllm-arch-doc]。
+
+vLLM V1 强制所有模型入口采用仅关键字构造函数 `def __init__(self, *, vllm_config: VllmConfig, prefix: str = "")`[^vllm-arch-doc][^vllm-model-init]。在实例化 `ColumnParallelLinear` 等并行线性层时，层内直接读取全局配置里的 **TP（Tensor Parallelism，张量并行）**大小并切分维度，从而在分配权重张量的第一刻就只申请 $1/16$ 空间，如图 4 所示。
+
+![上方传统先加载后切分导致单卡 810 GiB 峰值超出 80 GiB HBM 上限触发 OOM，下方 V1 通过 VllmConfig 与 divide(out, 16) 在构造期直接按 50.625 GiB 分片分配并留出 KV Cache 余量](./diagrams/01-vllm-v1-sharded-init.drawio '图 4：先加载再切分峰值溢出与 V1 构造期直接分片对照')
+
+在进程组织形式上，`Executor.get_class` 会依据 `distributed_executor_backend` 选择四类执行器后端来托管 `Worker`[^vllm-executor]：
+
+| 执行器实现                     | 适用场景             | 进程与通信通道                                | 关键工程约束                                |
+| :----------------------------- | :------------------- | :-------------------------------------------- | :------------------------------------------ |
+| `UniProcExecutor`              | 单卡或同进程调试     | 同进程直接函数调用 `driver_worker`            | 无跨进程 IPC 开销，支持 `AsyncOutputFuture` |
+| `MultiprocExecutor`            | 单机多卡及多机主从   | 拉起 `WorkerProc` 子进程配 `shm_broadcast`    | CUDA/Ray/NUMA 环境下强制走 `spawn` 启动方式 |
+| `RayExecutorV2`                | 跨节点弹性集群       | 继承 `MultiprocExecutor`，Worker 为 Ray Actor | 同节点走共享内存环，跨节点走 TCP 广播       |
+| `ExecutorWithExternalLauncher` | 外部 `torchrun` 拉起 | 继承 `UniProcExecutor`，进程靠 `env://` 组网  | 须设环境变量关闭 V1 多进程以保调度确定性    |
+
+```python
+# vllm/model_executor/models/llama.py:481-497 & vllm/model_executor/layers/linear.py:499-508 (构造期直接分片)
+class LlamaForCausalLM(...):
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "", layer_type: type[nn.Module] = LlamaDecoderLayer):
+        super().__init__()
+        self.model = self._init_model(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"), layer_type=layer_type)
+# ... 进入 ColumnParallelLinear.__init__ 时直接按 tp_size 切分输出维度
+self.tp_rank = tp_rank if tp_rank is not None else get_tensor_model_parallel_rank()
+self.tp_size = tp_size if tp_size is not None else get_tensor_model_parallel_world_size()
+self.input_size_per_partition = input_size
+self.output_size_per_partition = divide(output_size, self.tp_size)
+```
+
+随着 `WorkerProc` 在 `worker_main` 中完成模型分片加载、KV 显存池初始化并向父进程回送就绪信号，整个服务进入空闲监听状态。接下来，一条真实请求进入系统后会如何穿越这三层进程边界？
+
+## 请求生命线：从 HTTP 入口到三层进程步进
+
+### 贯穿样本：单请求跨进程生命周期与步时收益
+
+我们锁定一条单副本场景（$P=1$）下的标准短请求作为主贯穿样本：HTTP 入口收到提示词 `"Hello vLLM"`，经分词切出 $L_{\text{in}} = 4$ 个 token ID `[15496, 2159, 44, 151645]`，参数设为 `max_tokens = 2` 与贪心采样。
+
+假设各环节耗时分别为：BPE 分词 $T_{\text{tok}} = 3\text{ ms}$、调度决策 $T_{\text{sched}} = 1\text{ ms}$、设备前向与采样 $T_{\text{gpu}} = 8\text{ ms}$、增量解码与流式推送 $T_{\text{detok}} = 2\text{ ms}$。在传统单进程串行循环里，所有环节互斥占用主线程，单步间隔等于四者之和：
 
 $$
 T_{\text{naive}} = T_{\text{tok}} + T_{\text{sched}} + T_{\text{gpu}} + T_{\text{detok}} = 3 + 1 + 8 + 2 = 14\text{ ms}
 $$
 
-而在 vLLM V1 的异步流水线中，分词与增量解码被剥离到前端进程并行推进，`EngineCore` 主循环只承担调度与驱动派发，稳态步间间隔收敛为：
+而在 vLLM V1 的异步流水线中，分词与增量解码被剥离到前端 `API Server` 并行推进，`EngineCore` 与计算设备专注调度及前向算子，稳态步间周期收敛为设备计算与调度开销的极大值：
 
 $$
 T_{\text{step}} \approx \max(T_{\text{sched}},\; T_{\text{gpu}}) = \max(1,\; 8) = 8\text{ ms}
 $$
 
-下面的演示按四个阶段追踪 `"Hello vLLM"` 穿过三层进程边界，并对照 V1 解耦与单进程串行的步时构成。
+下面的交互演示按四个阶段追踪 `"Hello vLLM"` 穿过三层进程边界，并直观对比 V1 解耦与单进程串行的步时构成。
 
-<RequestLifecycleExplainer client:visible title="图 1：vLLM V1 请求全生命周期演示" />
+<RequestLifecycleExplainer client:visible title="图 5：vLLM V1 请求全生命周期演示" />
 
-沿着图 1 的路径，单条请求在 vLLM V1 内部依次经过六个交接动作：
+### 跨进程载荷契约与核心缓冲结构
 
-1. `AsyncLLM.add_request` 在线程池完成分词，事件循环保持非阻塞[^vllm-async-llm][^vllm-input-proc]。
-2. `InputProcessor` 封装 `EngineCoreRequest`，再由 `AsyncMPClient` 将 ID 转为 16 字节 `int32` 数组[^vllm-input-proc][^vllm-core-client]。
-3. `AsyncMPClient` 经 **ZMQ（ZeroMQ，异步消息库）**发出请求，由输入线程入队[^vllm-core-client][^vllm-engine-core]。
-4. 主循环扣除 $4$ 个 token 预算并分配 **KV Cache（Key-Value Cache，键值缓存）**，再派发批任务[^vllm-engine-core]。
-5. 各卡 `Worker` 运行 $1/16$ 分片前向并采样 token $9906$，写回输出队列[^vllm-worker][^vllm-engine-core]。
-6. 前端输出协程调用 `DecodeStream` 拼出 `" world"`[^vllm-async-llm][^vllm-output-detok]，经 **SSE（Server-Sent Events，服务端推送事件）**推送给客户端。
+如果每步高频跨进程通信都构造笨重的 Python 字典，不仅占用内存带宽，还会触发频繁的垃圾回收。为此，vLLM V1 把跨进程数据结构统一定义为 `msgspec.Struct`[^vllm-engine-types]。
 
-## 为什么要拆出三层进程边界
+这些结构体启用紧凑数组布局与默认字段省略，并关闭垃圾回收跟踪。同时，消息首帧采用单字节枚举 `EngineCoreRequestType` 区分操作类型，用 `0x00`、`0x01` 与 `0x03` 分别标识新增、中止与工具调用请求[^vllm-engine-types]。
 
-早期 vLLM V0 的 `LLMEngine` 把分词、调度与执行驱动装进同一个主循环，在线服务层的 `AsyncLLMEngine` 只是在外面套了一层 `asyncio` 封装[^vllm-arch-doc]。只要 HTTP 解析、多模态解码或停用词扫描出现抖动，下一次调度就会阻塞。
+从前端请求构造到调度执行回传，全链路核心数据结构与内存队列如下表所示[^vllm-engine-types][^vllm-core][^vllm-exec-mq]：
 
-vLLM V1 博客说明了重构原因[^vllm-v1-blog]：旧主干状态补丁过多，V1 改用 **Phase-less（无阶段）调度循环**与统一张量接口。vLLM V1 由此拆出如图 2（TP=4 六进程）与图 3 所示的三层隔离进程[^vllm-arch-doc]。
+| 核心结构 / 缓冲                | 数据形态与关键属性                       | 分配位置与更新时机                    | 在跨进程生命周期中的作用                   |
+| :----------------------------- | :--------------------------------------- | :------------------------------------ | :----------------------------------------- |
+| `EngineCoreRequest`            | `msgspec.Struct`，含 `int32` 一维数组    | `InputProcessor` 构造；发前打包成数组 | 携带 `request_id`、采样参数与输入 ID 视图  |
+| `input_queue` / `output_queue` | Python 进程内无锁或线程安全队列          | `EngineCoreProc` 启动时创建           | 隔离后台 ZMQ 收发线程与主调度循环          |
+| `SchedulerOutput`              | 包含 `num_scheduled_tokens` 与新块表     | `Scheduler.schedule` 每步现算产出     | 经 `shm_broadcast` 广播给同副本全部 Worker |
+| `EngineCoreOutputs`            | `msgspec.Struct`，含增量 `new_token_ids` | `EngineCore` 更新状态后构造           | 经 `reuse_buffers` 与 `PUSH` 异步回传前端  |
 
-![vLLM V1 TP=4 六进程架构官方示意图](./images/vllm-v1-arch-tp4.png '图 2：vLLM V1 TP=4 六进程（1 API Server + 1 Engine Core + 4 GPU Workers）官方架构图（来源 vLLM 官方文档，Apache-2.0）')
+沿着上述四个数据结构在三层进程间的流转顺序，图 6 给出了从前端 `AsyncLLM.add_request` 直到 `OutputProcessor` 推送 SSE 流的完整代码级调用时序。
 
-![vLLM V1 三层进程边界、ZMQ 跨进程通道与核心对象关系](./diagrams/01-vllm-v1-arch.drawio '图 3：vLLM V1 三层进程边界与核心对象架构')
-
-按部署形态与并行度，vLLM V1 启动的进程数量遵循明确计数规则[^vllm-arch-doc]。最外层是 $A$ 个 **API Server / Frontend 进程**，数量默认等于 **DP（Data Parallelism，数据并行）**规模。该层承载 `AsyncLLM`、分词、多媒体加载与 SSE 流式响应。
-
-中间层对应 $\text{DP}$ 个 **EngineCore 进程**，每组数据并行拥有 1 个 `EngineCoreProc`，负责运行 `Scheduler` 与 `KVCacheManager` 主循环。最底层是 $N = \text{DP} \times \text{PP} \times \text{TP}$ 个 **Worker 进程**，每张加速卡独占 1 个进程，承载 `GPUModelRunner` 与权重分片。
-
-此外，当启用多机或多卡数据并行（$\text{DP} > 1$）时，vLLM V1 会额外启动 1 个 DP Coordinator 进程负责负载均衡与跨组前向协调[^vllm-arch-doc]。离线批处理入口 `LLM` 则通过 `SyncMPClient` 复用同一套 `EngineCoreProc` 多进程底座[^vllm-config-model][^vllm-core-client]。
-
-## 零拷贝通信与后台 Socket 线程
-
-前端与调度器拆进不同进程后，若每步用通用 JSON 序列化成百上千条请求，CPU 编解码开销会高于调度本身。vLLM V1 使用 `msgspec.Struct`（`array_like=True`、`gc=False`）和单字节消息头，并对 `int32` 数组执行 `copy=False` 带外零拷贝传输[^vllm-engine-types][^vllm-core-client]。
-
-如图 4 所示，请求通道使用 `ROUTER` 对 `DEALER`，结果通道使用 `PUSH` 对 `PULL`。`EngineCoreProc` 内两个后台守护线程经内存队列与主调度循环隔离[^vllm-engine-core]。
-
-```mermaid caption="图 4：AsyncMPClient 与 EngineCoreProc 零拷贝多帧通信时序"
+```mermaid caption="图 6：单步运行期从前端分词入队到 Worker 前向回传的代码调用时序"
 sequenceDiagram
-    participant API as Client
-    participant IN as InThread
-    participant CORE as MainLoop
-    participant OUT as OutThread
-    API->>IN: ROUTER/DEALER ADD+OOB
-    IN->>CORE: 解码入 input_queue
-    CORE->>CORE: 调度与前向采样
-    CORE->>OUT: 写入 output_queue
-    OUT-->>API: PUSH/PULL 回传输出
+  participant API as AsyncLLM / InputProcessor
+  participant CLI as AsyncMPClient
+  participant IN as EngineCoreProc.input_thread
+  participant CORE as EngineCore / Scheduler
+  participant WRK as Executor / WorkerProc
+  participant OUT as EngineCoreProc.output_thread
+  API->>API: process_inputs_async() 线程池分词
+  API->>CLI: add_request_async(EngineCoreRequest)
+  CLI->>IN: zmq.ROUTER 发多帧消息 (copy=False)
+  IN->>IN: preprocess_add_request() 入 input_queue
+  CORE->>CORE: schedule() 扣减 4 预算并分配 KV 块
+  CORE->>WRK: shm_broadcast 广播 execute_model
+  WRK-->>CORE: response_mq 返回采样 token 9906
+  CORE->>OUT: update_from_output() 入 output_queue
+  OUT-->>API: encode_into + zmq.PUSH 回传前端
+  API->>API: OutputProcessor + DecodeStream 推 SSE
 ```
 
-图 4 的双守护线程将 Socket 收发与编解码隔离在后台，使其与设备前向并行重叠，不打断主调度循环。
+### 前端线程池解耦、EngineCore 步进与增量解码
 
-## VllmConfig 与分片初始化流程
+图 6 左侧的入口阶段对应 `AsyncLLM.add_request`。由于普通提示词的分词与多模态图像渲染属于纯 CPU 密集型阻塞操作，前端如果直接在 `asyncio` 事件循环协程里调用会卡死全机所有 HTTP 链接的读写[^vllm-async-llm][^vllm-input-proc]。`InputProcessor` 通过 `make_async` 将 `process_inputs` 绑定到渲染器的线程池，使事件循环在等待分词的 $3\text{ ms}$ 内继续响应其他并发请求[^vllm-input-proc]。
 
-若每层构造函数都单独罗列几十个参数，每增减一个开关都要逐级修改 `EngineCore`、执行器与模型签名。vLLM 用 `VllmConfig` 聚合全部子配置并向下传递[^vllm-arch-doc][^vllm-config-model]，配置组装与分片关系如图 5 所示。
+拿到 `EngineCoreRequest` 后，前端会在本地先注册一个 `RequestOutputCollector` 队列，同时调用 `AsyncMPClient.add_request_async` 把请求异步发往后台，接着自己就挂起等待输出协程唤醒。
 
-```mermaid caption="图 5：VllmConfig 聚合配置与分片模型构造类图"
-classDiagram
-    direction TB
-    class VllmConfig {
-        +model_config
-        +cache_config
-        +parallel_config
-        +scheduler_config
-    }
-    class ModelConfig
-    class CacheConfig
-    class LlamaForCausalLM {
-        +__init__(*, vllm_config)
-    }
-    VllmConfig *-- ModelConfig
-    VllmConfig *-- CacheConfig
-    VllmConfig ..> LlamaForCausalLM : 构造期间按 TP 与量化切分
+进入中层的 `EngineCoreProc` 后，主线程运行在极简的 `run_busy_loop` 死循环中：先排空输入队列，再调用单步执行函数[^vllm-core]。内部 `Scheduler.schedule` 不区分 Prefill 与 Decode 阶段，统一按配额 `token_budget`（默认上限为 `max_num_batched_tokens`）给运行队列和等待队列分配额度。我们的 4 token 样本在这里直接扣减 $4$ 点预算并分配对应 KV Cache 物理块[^vllm-scheduler]。
+
+```python
+# vllm/v1/engine/core.py:701-731, 1801-1812 (EngineCoreProc 主循环与无阶段单步执行)
+def run_busy_loop(self):
+    while self._handle_shutdown():
+        self._process_input_queue()
+        self._maybe_publish_request_counts()
+        self._process_engine_step()
+        self._maybe_publish_request_counts()
+    raise SystemExit
+
+def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
+    if not self.scheduler.has_requests():
+        return {}, False
+    scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+    # ... 递增步数计数并异步派发 execute_model
+    future = self.model_executor.execute_model(scheduler_output, non_block=True)
+    grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
+    with self.log_error_detail(scheduler_output):
+        model_output = self._wait_for_output(future)
+        if model_output is None:
+            model_output = self.model_executor.sample_tokens(grammar_output)
+    self._process_aborts_queue()
+    engine_core_outputs = self.scheduler.update_from_output(scheduler_output, model_output)
+    return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 ```
 
-所有模型入口统一使用仅关键字签名 `def __init__(self, *, vllm_config: VllmConfig, prefix: str = "")`[^vllm-arch-doc][^vllm-config-model]。并行线性层在构造期就按 `parallel_config` 与量化配置直接分配本地分片。回到 405B 模型案例，全量 BF16 权重 $810\text{ GiB}$ 分摊到 16 张 80 GiB H100 上。每卡从一开始只分配 $50.625\text{ GiB}$ 权重缓冲，直接绕开先加载再切分的瞬时 OOM 崩溃。
+当 `WorkerProc` 算完前向并采样出新 token 9906 回传后，`EngineCore` 构造 `EngineCoreOutputs` 经后台输出线程发回前端 `AsyncLLM` 的输出处理协程。
 
-## 核心源码目录与阅读路线
+为了兼顾高并发响应与低开销增量还原，前端输出协程会按 `VLLM_V1_OUTPUT_PROC_CHUNK_SIZE`（默认 128 条）分片消费输出，并在片间主动让出事件循环调度权[^vllm-async-llm]。`OutputProcessor.process_outputs` 在单次循环里依次完成统计记账、增量解码与停用词校验；其中快速分词器后端会用 `get_decode_stream_seed` 截取提示词尾部一小段来预热 `DecodeStream`，避免首 token 还原产生 $O(L_{\text{in}})$ 的冗余扫描[^vllm-output][^vllm-detok]。
 
-在 `vllm@99b0b0b0` 中，vLLM V1 主实现集中在 `vllm/v1/` 子树下，配置定义放在 `vllm/config/`。初次阅读源码时，建议按请求入口顺序从上往下追踪，不必一开始就陷入底层算子。
+```python
+# vllm/v1/engine/async_llm.py:894-938 (前端分片消费 EngineCoreOutputs 并主动让出事件循环)
+while True:
+    outputs = await engine_core.get_output_async()
+    num_outputs = len(outputs.outputs)
+    engine_core_outputs = outputs.outputs
+    for start in range(0, num_outputs, chunk_size):
+        end = start + chunk_size
+        outputs_slice = engine_core_outputs[start:end]
+        # ... 若多模态缓存漂移则标记失效重传
+        processed_outputs = output_processor.process_outputs(
+            outputs_slice, outputs.timestamp, iteration_stats, weight_version=outputs.weight_version
+        )
+        if end < num_outputs:
+            await asyncio.sleep(0)
+        if processed_outputs.reqs_to_abort:
+            await engine_core.abort_requests_async(processed_outputs.reqs_to_abort)
+```
+
+至此单条请求的常规步进路径已经跑通，但在千并发场景下，跨进程传输的序列化开销与 `future.result()` 导致的步间等待气泡依然会限制系统上限。下一节我们拆解 vLLM V1 如何用零拷贝分帧与多级流水消除这两类瓶颈。
+
+## 零拷贝 IPC 与多级流水重叠
+
+### Msgpack 带外帧与 256 B 零拷贝阈值
+
+如果前端把上千条提示词直接交给常规 JSON 或 `pickle` 序列化，仅打包拆包 Python 整数对象的 CPU 耗时就会超过调度器本身。为此，`AsyncMPClient` 在发送前先将输入转成连续的 `int32` NumPy 一维数组，再交由 `MsgpackEncoder` 编码[^vllm-core-client][^vllm-serial]。
+
+这里存在一条以 `VLLM_MSGPACK_ZERO_COPY_THRESHOLD`（256 字节）为界的分流机制，如图 7 所示[^vllm-envs][^vllm-serial]：
+
+- 我们的 `"Hello vLLM"` 样本只有 $4$ 个 `int32` token（共 $16\text{ B} < 256\text{ B}$），直接用 `CUSTOM_TYPE_RAW_VIEW` 内联进消息主体帧，省去一次拆帧。
+- 当输入达到 $128$ 个 token（$512\text{ B} \ge 256\text{ B}$）时，编码器只把索引写进主体帧，将原始字节缓冲挂载到 `aux_buffers` 随带外帧以 `copy=False` 发出；对端用 `np.frombuffer` 零拷贝还原视图。
+
+而在 `EngineCoreProc` 的结果回传侧，高频输出消息会反复创建字节缓冲。为此，输出线程维护了 `reuse_buffers` 复用池（上限 `len(sockets) + 1`），调用 `encode_into` 原地写入后以 `copy=False` 和 `track=True` 发出[^vllm-core]。
+
+底层随后把返回的 `zmq.MessageTracker` 存入待回收双端队列 `pending`。每次发下一帧前检查完成状态，确认网络库发送完毕后再把缓冲安全归还复用池[^vllm-core]。
+
+![上半部分对比 16 B 短样本内联 RAW_VIEW 与 512 B 长样本通过 aux_buffers 带外帧实现 np.frombuffer 零拷贝；下半部分展示输出线程通过 reuse_buffers 复用缓冲并由 MessageTracker 追踪安全回收](./diagrams/01-vllm-v1-zmq-oob-layout.drawio '图 7：Msgpack 256 B 零拷贝分流与复用缓冲池异步回收机制')
+
+```python
+# vllm/v1/serial_utils.py:236-255, 388-396 & vllm/v1/engine/core.py:2395-2409 (带外缓冲切片与发送追踪)
+def _encode_ndarray(self, obj: np.ndarray) -> tuple[str, tuple[int, ...], int | memoryview]:
+    arr_data = obj.data if obj.flags.c_contiguous else obj.tobytes()
+    if not obj.shape or obj.nbytes < self.size_threshold:
+        data = msgpack.Ext(CUSTOM_TYPE_RAW_VIEW, arr_data)
+    else:
+        data = len(self.aux_buffers)
+        self.aux_buffers.append(arr_data)
+    return obj.dtype.str, obj.shape, data
+
+# 接收侧解码：直接从 aux_buffers[data] 构造零拷贝 numpy 视图
+buffer = self.aux_buffers[data] if isinstance(data, int) else data
+arr = np.frombuffer(buffer, dtype=dtype)
+
+# EngineCoreProc 输出追踪：仅跟踪首帧复用缓冲，其余带外张量帧由 ZMQ 自行持有引用
+tracker = socket.send(buffers[0], more_flag, copy=False, track=True)
+if more_flag:
+    socket.send_multipart(buffers[1:], copy=False)
+return tracker
+```
+
+### 双守护线程隔离与三级执行流水线
+
+解决了数据序列化带宽后，CPU 与加速卡之间的同步等待决定着端到端吞吐。vLLM V1 通过后台线程与调度队列化，将执行流水线演进了三个层级（图 8）。
+
+第一层是前端与核心进程间解耦：`EngineCoreProc` 内启动两个后台守护线程，输入线程从 `DEALER` 解码并提前完成多模态缓存检查与语法初始化。输出线程负责 `PUSH` 写回，两者在系统 I/O 期间释放 GIL，不打断主调度循环[^vllm-core]。
+
+第二层是异步调度重叠：`VllmConfig` 默认启用 `async_scheduling`，令流水深度等于 `pp_size + async_scheduling_depth - 1`（单流水线阶段默认深度为 2）[^vllm-config]。`EngineCore` 切换到 `step_with_batch_queue`，在队列未满时发出 Step $N$ 后立刻调度 Step $N+1$，用 Step $N$ 的设备计算掩盖下步 CPU 调度与输入准备[^vllm-core][^vllm-scheduler]。
+
+第三层是设备结果异步拷贝：开启异步调度后，`WorkerProc` 额外启动后台拷贝线程。`GPUModelRunner` 在独立拷贝流上把采样结果传回主机，使主机拷贝也与计算流并行重叠[^vllm-multiproc][^vllm-runner]。
+
+![第一行单进程串行耗满 14 ms 且 GPU 空转；第二行 V1 同步 step() 剥离前端但因等待 future.result() 产生 1 ms 调度气泡；第三行开启 async_scheduling 后用 GPU Step N 掩盖 Step N+1 调度并重叠 D2H 异步拷贝实现零气泡](./diagrams/01-vllm-v1-pipeline-evolution.drawio '图 8：单进程串行、V1 同步步进与异步调度三级流水演进')
+
+```python
+# vllm/v1/engine/core.py:770-831 (step_with_batch_queue 先入队填充流水，队满或无工作才出队阻塞等待)
+if self.deferred_step is None and self.scheduler.has_requests():
+    scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+    exec_future = self.model_executor.execute_model(scheduler_output, non_block=True)
+    # ... 无延迟结构化采样时立即调用 sample_tokens(non_block=True)
+    if self.deferred_step is None:
+        batch_queue.appendleft((future, scheduler_output, exec_future))
+        if len(batch_queue) < self.batch_queue_size and (model_executed or self.scheduler.has_requests()):
+            return None, model_executed
+
+future, scheduler_output, exec_model_fut = batch_queue.pop()
+with self.log_error_detail(scheduler_output):
+    model_output = self._wait_for_output(future)
+```
+
+### 多模态张量共享与内存池扩展边界
+
+跨进程传输的另一类重型载荷是图像或视频特征张量。若把数十兆字节的图像特征塞进 ZMQ Socket 队列，会挤压控制面与文本 token 的响应带宽。当开启 `mm_tensor_ipc == "torch_shm"` 时，`MPClient` 与 `EngineCoreProc` 会改走独立的 `TensorIpcSender` / `TensorIpcReceiver`，经由 `multiprocessing.Queue` 直接传递 PyTorch 共享内存句柄，由接收端输入线程在进入调度循环前完成还原[^vllm-core-client][^vllm-core]。
+
+而在 `EngineCore` 与同机多张 `WorkerProc` 之间，控制指令（如每步几千字节的调度输出）与采样结果则彻底绕开网络协议栈，转而走 `shm_broadcast.MessageQueue`[^vllm-multiproc][^vllm-shm]。
+
+如图 9 所示，同机调度广播基于固定 10 个槽位、单槽默认 16 MiB 的无锁环形队列 `ShmRingBuffer` 与零拷贝共享张量区 `ShmTensorArena`，所有本地 Worker 进程各自推进读指针消费同一份写入。只有当单条消息超过 16 MiB 或存在跨机节点时，通道才会自动溢流到 ZMQ 广播；结果回传则仅由负责输出的 `Rank 0` 经一对一响应队列写回[^vllm-multiproc]。
+
+![上方列出前端控制面、多模态共享内存、同机调度无锁环与跨机 XPUB 回退四条通道；下方展开 ShmRingBuffer 10 槽环形广播与仅由 output_rank 回传的 1 对 1 响应队列](./diagrams/01-vllm-v1-ipc-channels.drawio '图 9：vLLM V1 四条跨进程通信通道与同机无锁环形缓冲结构')
+
+到此为止，一条请求从进入 HTTP 接口到跨进程调度、执行器无锁广播与三级流水回传的完整生命周期已经串通。下文整理了四阶段实现总览、源码导航、上游提交溯源以及兼容边界，便于源码阅读与修改自检。
+
+## 附录：vLLM V1 全链路总览与源码导航
+
+把前文三节连起来看，图 10 汇总了 vLLM V1 从启动握手、前端并发处理、调度零拷贝传输到执行器广播与异步回传的四阶段全链路架构。
+
+```mermaid caption="图 10：vLLM V1 四阶段执行架构与数据流向总览"
+flowchart TB
+  S1["阶段 1：启动与握手<br/>VllmConfig 构造分片 · HELLO/READY 回流"] --> S2["阶段 2：前端接入与预处理<br/>AsyncLLM 线程池分词 · 256 B 零拷贝判断"]
+  S2 --> S3["阶段 3：ZMQ 隔离与调度步进<br/>input_thread 解码 · 统一 token_budget"]
+  S3 --> S4["阶段 4：执行器广播与流水回传<br/>ShmRingBuffer 广播 · AsyncOutput 零气泡"]
+```
+
+下表从 5 个工程维度对照传统单进程（或 V0 架构）、V1 同步步进与 V1 `async_scheduling` 的实现差异：
+
+| 对照维度           | 单进程 / 早期 V0 主循环         | V1 同步 `step()`                     | V1 `async_scheduling`                     |
+| :----------------- | :------------------------------ | :----------------------------------- | :---------------------------------------- |
+| 进程与线程边界     | HTTP/分词与调度计算挤在同一进程 | 三层独立进程 + 双后台 ZMQ 收发线程   | 再叠加 Worker 侧异步 D2H 拷贝线程         |
+| 序列化与内存拷贝   | 通用 Python 对象或 JSON 序列化  | `msgspec.Struct` + 256 B 带外零拷贝  | 复用 `reuse_buffers` 与 `ShmTensorArena`  |
+| 调度循环与批预算   | 分离 Prefill/Decode 阶段状态机  | 无阶段统一 `token_budget` 混批调度   | 提前消费前序在途占位符预调度 Step $N+1$   |
+| 权重加载与显存建池 | 易先全量加载再切分导致峰值溢出  | 构造期按 `VllmConfig` 与 TP 直接分片 | 启动后先探测空闲显存再切分物理 KV 块      |
+| 异步重叠与流水深度 | 全程串行阻塞，单步停顿明显      | 仅隐藏分词与增量解码（深度 1）       | `pp_size + depth - 1` 级流水掩盖 CPU 调度 |
+
+### 源码目录树与改码影响面
+
+下列核心目录树与改码影响面表供定位具体源码文件与协同校验点时速查：
 
 ```text
 vllm/
-├── entrypoints/              # 服务与离线编程入口（OpenAI API、LLM 类）
-│   └── llm.py                # 离线推理入口，内部装配 Processor 与 SyncMPClient
+├── entrypoints/
+│   ├── llm.py                                    # 离线推理入口，装配 SyncMPClient
+│   └── launchers/api_server/entry.py             # 在线服务入口（取代旧版 openai/api_server.py）
 ├── config/
-│   └── vllm.py               # VllmConfig 全局配置树与编译/设备参数汇聚
-└── v1/                       # vLLM V1 主实现（三层进程与调度执行核心）
-    ├── engine/               # Tier 1 前端与 Tier 2 EngineCore 通信边界
-    │   ├── async_llm.py      # AsyncLLM 异步协程入口与输出派发循环
-    │   ├── input_processor.py# 线程池 BPE 分词、校验与请求构建
-    │   ├── core_client.py    # AsyncMPClient / SyncMPClient 与 ZMQ 多帧打包
-    │   ├── core.py           # EngineCoreProc 主循环、后台收发线程与单步执行
-    │   └── output_processor.py # DecodeStream 增量解码与停用词裁剪
-    ├── core/                 # Tier 2 调度器与 KV 显存管理器
-    ├── executor/             # 多进程（Multiproc）与 Ray 执行器抽象
-    └── worker/               # Tier 3 单卡 Worker（GPUWorker / GPUModelRunner）
+│   ├── vllm.py / parallel.py / scheduler.py      # VllmConfig 全局树、后端解析与 async_scheduling
+├── envs.py                                       # ZMQ 阈值、输出分块与 shm 槽上限默认参数
+├── model_executor/layers/linear.py               # ColumnParallelLinear 构造期 TP 维度直接分片
+├── distributed/device_communicators/
+│   └── shm_broadcast.py                          # ShmRingBuffer、ShmTensorArena 与 XPUB 溢流
+└── v1/
+    ├── serial_utils.py                           # MsgpackEncoder / Decoder 与 256 B 零拷贝逻辑
+    ├── engine/
+    │   ├── __init__.py                           # EngineCoreRequest / EngineCoreOutputs 结构体
+    │   ├── async_llm.py / input_processor.py     # AsyncLLM 事件循环、线程池分词与分片输出
+    │   ├── core_client.py / utils.py             # MPClient、进程启动管理器与 HELLO/READY 握手
+    │   ├── core.py / coordinator.py              # EngineCoreProc、step_with_batch_queue 与 DPCoordinator
+    │   └── output_processor.py / detokenizer.py  # OutputProcessor 与 DecodeStream 尾窗口预热
+    ├── core/sched/scheduler.py                   # 无阶段 token_budget 调度器
+    ├── executor/
+    │   ├── abstract.py / multiproc_executor.py   # Executor 抽象、MultiprocExecutor 与 WorkerProc
+    │   └── uniproc_executor.py / ray_executor_v2.py
+    └── worker/
+        ├── gpu_worker.py                         # Worker 设备初始化、显存快照与加载入口
+        └── gpu/model_runner.py                   # GPUModelRunner 前向装配与异步 D2H 拷贝
 ```
 
-如图 6 所示，`VllmConfig` 贯穿三层目录边界，各子目录沿着单条请求流转顺序耦合：
+| 修改目标                     | 核心源码文件                                                               | 关键类与函数                                         | 重点联动校验或关注符号                                 |
+| :--------------------------- | :------------------------------------------------------------------------- | :--------------------------------------------------- | :----------------------------------------------------- |
+| 调整在线或离线入口启动流程   | `entrypoints/launchers/api_server/entry.py`、`v1/engine/async_llm.py`      | `build_async_engine_client`、`AsyncLLM`              | 确认多模态后台预热必须在子进程拉起之后启动             |
+| 修改 ZMQ 握手或配置同步契约  | `v1/engine/core_client.py`、`v1/engine/utils.py`、`v1/engine/core.py`      | `wait_for_engine_startup`、`EngineCoreReadyResponse` | 同步增减字段时须保持 `EngineCore` 与前端解析一致       |
+| 调整多帧零拷贝或缓冲复用阈值 | `v1/serial_utils.py`、`v1/engine/__init__.py`、`v1/engine/core.py`         | `MsgpackEncoder`、`EngineCoreRequest`                | 变更 `array_like` 结构体字段只可尾部追加保兼容         |
+| 变更调度深度或异步执行流     | `config/vllm.py`、`v1/engine/core.py`、`v1/executor/multiproc_executor.py` | `max_concurrent_batches`、`step_with_batch_queue`    | 结构化输出待定 token 时须保持 `deferred_step` 采样顺序 |
 
-```mermaid caption="图 6：vLLM V1 核心源码目录分层与调用关系"
-flowchart TB
-  CFG["config/vllm.py: VllmConfig 全局配置"]
-  ENT["entrypoints/: llm.py & OpenAI API"] -->|"请求交接"| FE["v1/engine/: async_llm & input_processor"]
-  FE -->|"ZMQ 打包"| CC["v1/engine/core_client.py"]
-  CC -->|"DEALER / PUSH"| CORE["v1/engine/core.py: EngineCore"]
-  CORE -->|"配额与块"| SCHED["v1/core/sched & kv_cache_manager.py"]
-  CORE -->|"RPC 派发"| EXEC["v1/executor/multiproc_executor.py"]
-  EXEC -->|"前向采样"| WRK["v1/worker/gpu/model_runner.py"]
-  CFG -.-> ENT
-  CFG -.-> CORE
-  CFG -.-> WRK
+### 关键实现点的文档、提交记录与验证状态
+
+下表基于本地上游仓库历史核验了核心机制的演进提交与单测入口（当前无加速卡环境，全部运行时执行均**未实测**）：
+
+| 关键实现点                           | 相关上游文档或前文                       | 引入提交与 PR 编号                               | 单测文件覆盖                                                             | 验证状态与环境依赖           |
+| :----------------------------------- | :--------------------------------------- | :----------------------------------------------- | :----------------------------------------------------------------------- | :--------------------------- |
+| 三层进程架构与 `VllmConfig`          | `docs/design/arch_overview.md`           | 早于浅克隆基线 `bb23c0a8`                        | `test_engine_core.py`、`test_engine_core_client.py`                      | 源码核验，需加速卡（未实测） |
+| `Msgpack` 256 B 零拷贝与追踪         | `vllm/v1/serial_utils.py`                | 早于浅克隆基线 `bb23c0a8`                        | `test_serial_utils.py`                                                   | 源码核验（未实测）           |
+| 尾窗预热 `get_decode_stream_seed`    | `vllm/v1/engine/detokenizer.py`          | `da7acd6f`（PR #67153）→ `1868d4c5`（PR #68780） | `test_fast_incdec_prefix_err.py`                                         | 源码核验（未实测）           |
+| MRV2 可配置异步调度深度              | `vllm/config/scheduler.py`               | `949de058`（PR #64145）                          | `test_async_scheduler.py`、`test_engine_core.py`                         | 源码核验，需加速卡（未实测） |
+| 优雅停机宽限窗口与进程探活           | `vllm/v1/engine/utils.py`                | `62e9eab5`（PR #68288）、`3ba08798`（PR #68554） | `test_async_llm_shutdown_race.py`、`test_engine_core_shutdown_signal.py` | 源码核验（未实测）           |
+| `RayExecutorV2` 与 `WorkerProc` 超时 | `vllm/v1/executor/multiproc_executor.py` | `cee2b09c`（PR #68526）                          | `test_multiproc_executor.py`、`test_multiproc_executor_timeout.py`       | 源码核验（未实测）           |
+
+### 运行互斥、进程约束与上游单测
+
+> [!NOTE] 运行约束、特性互斥与原生通信边界
+>
+> 1. **进程拉起与启动方式**：当 CUDA 上下文已初始化、启用 Ray Actor 或开启 NUMA 绑定时，多进程上下文会强制切为 `spawn`，Python 嵌入式入口必须保留 `if __name__ == "__main__":` 保护；使用 `ExecutorWithExternalLauncher` 时则必须关闭 V1 多进程（设置环境变量禁用多进程标志）以保证各外部进程调度结果严格一致[^vllm-executor]。
+> 2. **异步调度互斥边界**：池化模型（`runner_type == "pooling"`）及不支持异步的执行器会自动关闭 `async_scheduling`；在 ROCm 平台同时启用 `deepep_high_throughput` 与双批次重叠时若强行开启 `async_scheduling=True` 会直接抛 `ValueError`；存在待确定结构化输出 token 时，`step_with_batch_queue` 会把采样挂起到 `deferred_step` 等待前置批落定后再执行[^vllm-config][^vllm-core]。
+> 3. **原生与底层 IPC 边界**：`MsgpackEncoder`、多帧发送追踪、`EngineCore` 调度循环及 `ShmRingBuffer` 的 Python 环结构均已在仓内实读核验；而 `libzmq` 底层 Socket 队列、Linux `/dev/shm` 内核共享页映射以及 NCCL 跨卡集合通信属于外部运行时或原生库组件，本文核验止步于 Python 端调用契约。
+
+在配备对应运行环境与加速卡的仓库根目录下，可运行下列上游单测核对序列化零拷贝、进程握手、异步生命周期与执行器超时保护（受本地无 GPU 环境限制，以下命令均**未实测**）：
+
+```bash
+# 序列化零拷贝与 EngineCore / AsyncLLM 核心生命周期单测（未实测）
+pytest tests/v1/test_serial_utils.py \
+       tests/v1/engine/test_engine_core.py \
+       tests/v1/engine/test_engine_core_client.py \
+       tests/v1/engine/test_async_llm.py \
+       tests/v1/executor/test_multiproc_executor.py
 ```
 
-以下列出核心模块在 `vllm` 源码中的入口类与职责：
+弄清单副本请求如何在三层进程边界间零拷贝流转并重叠执行后，下一步要面对多机多卡扩展。当部署同时叠加 **TP**、**PP（Pipeline Parallelism，流水线并行）**、**PCP** 与 **EP** 时，全局设备编号如何重排、DP 副本间又如何同步波次？下一章[02 运行拓扑、并行映射与进程通信](../02-runtime-topology-and-parallel-mapping/)继续展开。
 
-| 层级与模块      | 核心类与入口                               | 工程职责                                                                                         |
-| :-------------- | :----------------------------------------- | :----------------------------------------------------------------------------------------------- |
-| 前端入口        | `AsyncLLM` / `LLM`                         | 异步请求接纳、统计上报与离线入口封装[^vllm-async-llm][^vllm-config-model]                        |
-| 输入输出处理    | `InputProcessor` / `OutputProcessor`       | 线程池分词校验、增量 `DecodeStream` 与停用词裁剪[^vllm-input-proc][^vllm-output-detok]           |
-| 跨进程客户端    | `AsyncMPClient` / `SyncMPClient`           | `msgspec` 编码、`int32` 打包与 ZMQ Socket 收发[^vllm-core-client]                                |
-| EngineCore 进程 | `EngineCoreProc` / `EngineCore`            | 后台收发线程、调度主循环与 **RPC（Remote Procedure Call，远程过程调用）**派发[^vllm-engine-core] |
-| 执行与模型层    | `Worker` / `GPUModelRunner` / `VllmConfig` | 统一配置透传、初始化阶段分片加载与前向采样[^vllm-config-model][^vllm-worker]                     |
+[^vllm-v1-blog]: 官方工程博客 [_vLLM V1 Alpha Release_](https://blog.vllm.ai/2025/01/27/v1-alpha-release.html)（Apache-2.0 生态文档，阐述 V1 无阶段调度循环与重构动机）。
 
-至此，请求从 HTTP 入口穿过 ZMQ 与 `EngineCore` 直达设备计算的纵向边界已经明确。在多卡集群上，vLLM 还会在 DP 之外叠加 **TP（Tensor Parallelism，张量并行）**与 **PP（Pipeline Parallelism，流水线并行）**。
+[^vllm-arch-doc]: `docs/design/arch_overview.md:67-130, 245-352`（Apache-2.0），V1 四类进程数量计算规则与 `VllmConfig` 构造期分片设计。
 
-面对长上下文与稀疏专家模型，vLLM 还会引入 **PCP（Prefill Context Parallelism，预填充上下文并行）**和 **EP（Expert Parallelism，专家并行）**。这些并行维度如何映射到物理进程、ZMQ 端口与每张加速卡，下一章[02 运行拓扑、并行映射与进程通信](../02-runtime-topology-and-parallel-mapping/)继续展开。
+[^vllm-entrypoints]: `vllm/entrypoints/launchers/api_server/entry.py:34-177`、`vllm/entrypoints/openai/api_server.py:1-59`（旧入口已弃用并转发至 `launchers`）及 `vllm/entrypoints/llm.py:63-220`（Apache-2.0）。
 
-[^vllm-arch-doc]: `vllm`（commit `99b0b0b0`），`docs/design/arch_overview.md:67-130`（V1 三层进程边界与进程数量计算）及 `245-352`（`VllmConfig` 透传与初始化分片），另见 [vLLM 官方架构文档](https://docs.vllm.ai/en/latest/design/arch_overview/)。
+[^vllm-config]: `vllm/config/vllm.py:444-556, 650-657, 1768-1832`、`vllm/config/parallel.py:251-258, 1270-1320`、`vllm/config/scheduler.py:40-42, 160, 270-308` 与 `vllm/config/cache.py:267`（Apache-2.0）。
 
-[^vllm-v1-blog]: 官方工程博客 [_vLLM V1 Alpha Release_](https://blog.vllm.ai/2025/01/27/v1-alpha-release.html)（阐述 V1 无阶段调度循环、低 CPU 开销控制面与重新设计动机）。
+[^vllm-envs]: `vllm/envs.py:184, 245, 269, 1593-1595, 1848-1850, 2009-2011`（Apache-2.0），定义 `VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=128`、`VLLM_MSGPACK_ZERO_COPY_THRESHOLD=256` 与 `VLLM_MQ_MAX_CHUNK_BYTES_MB=16`。
 
-[^vllm-async-llm]: `vllm`（commit `99b0b0b0`），`vllm/v1/engine/async_llm.py:94-205`（`AsyncLLM.__init__` 装配处理器与客户端）、`411-604`（`add_request` 异步分词与入队）及 `870-951`（`_run_output_handler` 分片消费输出）。
+[^vllm-dp]: `vllm/v1/engine/coordinator.py:23-75` 与 `vllm/v1/engine/core.py:2579-2645`（Apache-2.0），`DPCoordinator` 与 `DPEngineCoreProc` 多副本协调。
 
-[^vllm-input-proc]: `vllm`（commit `99b0b0b0`），`vllm/v1/engine/input_processor.py:40-85`（`InputProcessor` 绑定 `renderer._executor` 生成 `process_inputs_async`）与 `361-500`（`process_inputs` 校验与构建请求）。
+[^vllm-utils]: `vllm/v1/engine/utils.py:140-147, 259-310, 1137-1178, 1223-1621`（Apache-2.0），`CoreEngineProcManager`、`launch_core_engines` 与 `wait_for_engine_startup` 三步握手。
 
-[^vllm-engine-types]: `vllm`（commit `99b0b0b0`），`vllm/v1/engine/__init__.py:164-245`（`EngineCoreRequest` 紧凑 `msgspec.Struct` 定义）及 `275-385`（`EngineCoreOutput`、`EngineCoreOutputs` 与单字节 `EngineCoreRequestType`）。
+[^vllm-core-client]: `vllm/v1/engine/core_client.py:86-93, 151-186, 532-620, 630-920, 988-1060, 1184-1382`（Apache-2.0），`_with_packed_prompt`、`MPClient`、`SyncMPClient`、`AsyncMPClient` 与 `_apply_ready_response`。
 
-[^vllm-core-client]: `vllm`（commit `99b0b0b0`），`vllm/v1/engine/core_client.py:86-94`（`_with_packed_prompt` 转换 `int32` `np.ndarray`）、`988-1050`（`SyncMPClient`）及 `1184-1378`（`AsyncMPClient` 基于 `zmq.ROUTER`/`PULL` 与 `copy=False` 发送）。
+[^vllm-core]: `vllm/v1/engine/core.py:131-360, 701-871, 1258-1299, 1328-1465, 1468-1639, 1801-1812, 2185-2358, 2395-2409`（Apache-2.0），`EngineCore`、`EngineCoreProc` 双后台线程、主循环与追踪发送。
 
-[^vllm-engine-core]: `vllm`（commit `99b0b0b0`），`vllm/v1/engine/core.py:701-732`（`EngineCore.step`）、`1328-1445`（`EngineCoreProc` 创建收发线程）、`1801-1888`（`run_busy_loop` 主循环）及 `2185-2355`（`process_input_sockets` `DEALER` 与 `process_output_sockets` `PUSH`）。
+[^vllm-model-init]: `vllm/model_executor/models/llama.py:481-510` 与 `vllm/model_executor/layers/linear.py:479-520`（Apache-2.0），`LlamaForCausalLM` 仅关键字构造函数与 `ColumnParallelLinear` 构造期按 TP 切分。
 
-[^vllm-output-detok]: `vllm`（commit `99b0b0b0`），`vllm/v1/engine/output_processor.py:731-870`（`OutputProcessor.process_outputs` 单循环解码）及 `vllm/v1/engine/detokenizer.py:32-240`（`IncrementalDetokenizer` 与 `FastIncrementalDetokenizer` 调用 `DecodeStream`）。
+[^vllm-executor]: `vllm/v1/executor/abstract.py:66-105, 239-246`、`vllm/v1/executor/uniproc_executor.py:51-200`、`vllm/v1/executor/ray_executor_v2.py:239-330` 与 `vllm/v1/worker/gpu_worker.py:243-315, 515-616`（Apache-2.0），执行器路由与 Worker 初始化。
 
-[^vllm-config-model]: `vllm`（commit `99b0b0b0`），`vllm/config/vllm.py:377-556`（`VllmConfig`）、`vllm/model_executor/models/llama.py:461-495`（`LlamaForCausalLM` 仅关键字构造函数）及 `vllm/entrypoints/llm.py:62-200`（`LLM` 离线入口）。
+[^vllm-runner]: `vllm/v1/worker/gpu/model_runner.py:209-285, 1864-1935`（Apache-2.0），`GPUModelRunner` 异步输出拷贝流与前向调度入口。
 
-[^vllm-worker]: `vllm`（commit `99b0b0b0`），`vllm/v1/executor/multiproc_executor.py:149-475`（`MultiprocExecutor`）、`vllm/v1/worker/gpu_worker.py:228-625`（`Worker`）及 `vllm/v1/worker/gpu/model_runner.py:208-410,1826-2250`（`GPUModelRunner`）。
+[^vllm-engine-types]: `vllm/v1/engine/__init__.py:175-390`（Apache-2.0），`EngineCoreRequest`、`EngineCoreOutput`、`EngineCoreOutputs` 与单字节 `EngineCoreRequestType`。
+
+[^vllm-async-llm]: `vllm/v1/engine/async_llm.py:94-230, 413-581, 872-952`（Apache-2.0），`AsyncLLM` 请求接入与 `_run_output_handler` 分片消费。
+
+[^vllm-input-proc]: `vllm/v1/engine/input_processor.py:41-85, 367-513`（Apache-2.0），`InputProcessor` 绑定 `renderer._executor` 线程池并校验构造请求。
+
+[^vllm-scheduler]: `vllm/v1/core/sched/scheduler.py:702-996`（Apache-2.0），无阶段统一 `token_budget` 调度循环。
+
+[^vllm-output]: `vllm/v1/engine/output_processor.py:733-875`（Apache-2.0），`OutputProcessor.process_outputs` 单循环解码与队列投递。
+
+[^vllm-detok]: `vllm/v1/engine/detokenizer.py:36-68, 96-112, 225-246`（Apache-2.0），`get_decode_stream_seed` 尾窗口预热与 `FastIncrementalDetokenizer`。
+
+[^vllm-serial]: `vllm/v1/serial_utils.py:135-255, 312-425`（Apache-2.0），`MsgpackEncoder` 与 `MsgpackDecoder` 带外零拷贝缓冲处理。
+
+[^vllm-multiproc]: `vllm/v1/executor/multiproc_executor.py:150-316, 472-591, 743-857, 997-1086, 1174-1231`（Apache-2.0），`MultiprocExecutor`、`WorkerProc` 与异步输出拷贝线程。
+
+[^vllm-exec-mq]: `vllm/distributed/device_communicators/shm_broadcast.py:280-580`（Apache-2.0），`ShmRingBuffer` 与 `MessageQueue` 无锁共享内存环及溢流广播。
+
+[^vllm-shm]: 同上 `shm_broadcast.py:521-580`（Apache-2.0），`ShmTensorArena` 仅面向同机读取者启用零拷贝大张量共享。

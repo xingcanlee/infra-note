@@ -95,6 +95,12 @@ import DboMicrobatchExplainer, {
 import MoeOverlapGanttExplainer, {
   buildMoeOverlapGanttSteps,
 } from '@/content/posts/foundations/09-moe-comm-and-overlap/explainers/moe-overlap-gantt';
+import PrefixCacheLruExplainer, {
+  buildPrefixCacheLruSteps,
+} from '@/content/posts/vllm/03-paged-attention-and-block-kv-cache/explainers/prefix-cache-lru';
+import AsyncStepOverlapExplainer, {
+  buildAsyncStepOverlapSteps,
+} from '@/content/posts/vllm/06-async-execution-and-launch-wall/explainers/async-step-overlap';
 
 interface ExplainerEntry {
   name: string;
@@ -266,12 +272,26 @@ const ALL_EXPLAINERS: ExplainerEntry[] = [
     Component: MoeOverlapGanttExplainer,
     buildSteps: buildMoeOverlapGanttSteps,
   },
+  {
+    name: 'PrefixCacheLru',
+    kind: 'step',
+    tier: 'html',
+    Component: PrefixCacheLruExplainer,
+    buildSteps: buildPrefixCacheLruSteps,
+  },
+  {
+    name: 'AsyncStepOverlap',
+    kind: 'step',
+    tier: 'html',
+    Component: AsyncStepOverlapExplainer,
+    buildSteps: buildAsyncStepOverlapSteps,
+  },
 ];
 
-describe('all 23 two-tier interactive explainers', () => {
-  it('covers 23 explainers across 2 tiers (20 html + 3 math)', () => {
-    expect(ALL_EXPLAINERS).toHaveLength(23);
-    expect(ALL_EXPLAINERS.filter((e) => e.tier === 'html')).toHaveLength(20);
+describe('all 25 two-tier interactive explainers', () => {
+  it('covers 25 explainers across 2 tiers (22 html + 3 math)', () => {
+    expect(ALL_EXPLAINERS).toHaveLength(25);
+    expect(ALL_EXPLAINERS.filter((e) => e.tier === 'html')).toHaveLength(22);
     expect(ALL_EXPLAINERS.filter((e) => e.tier === 'math')).toHaveLength(3);
   });
 

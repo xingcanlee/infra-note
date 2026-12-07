@@ -1,6 +1,6 @@
 ---
 title: '04 连续批处理、Chunked Prefill 与统一调度'
-description: '单请求解码只用不到 5% 算力，而静态批处理受制于填充空转与 Prefill 阻塞。本文拆解连续批处理、Chunked Prefill 与 vLLM V1 统一调度循环及抢占机制。'
+description: '单请求解码只用不到 5% 算力，而静态批处理受制于填充空转与长提示阻塞。本文拆解连续批处理、Chunked Prefill 与 vLLM V1 统一预算调度循环及抢占边界。'
 series: { id: vllm, order: 5 }
 pubDate: 2026-10-16
 draft: false
@@ -10,137 +10,489 @@ toc: true
 
 import PagedSchedulerExplainer from './explainers/PagedSchedulerExplainer';
 
+> 源码基准：`vllm@99b0b0b0`
+
 自回归大模型每生成一个新 token，都必须把数十 GB 的网络权重从 **HBM（High Bandwidth Memory，高带宽显存）**完整读入计算单元一次。当批大小为 $1$ 时，计算单元大部分时间都在等待访存，算力利用率长期低于 $5\%$。
 
-把多条并发请求装进同一个前向步，就能把一次权重读取的开销分摊给多条序列，将算术强度拉升到算力受限区[^paged-attention-paper]。但线上请求到达时间错落，输入提示词与生成长度差距悬殊，静态拼批很快会带来排队延迟与空转浪费。
+把多条并发请求装进同一个前向步，就能把一次权重读取的开销分摊给多条序列，将算术强度拉升到算力受限区[^paged-attention-paper]。但线上请求到达时间错落，输入提示词与生成长度差距悬殊，静态拼批很快会带来排队延迟与填充空转。
 
-## 从静态批到统一 Token 预算的演进
+vLLM V1 用一套统一 token 预算循环替代了早期的阶段隔离调度。图 1 从启动期建池与单步调度三泳道两条线，总览 `EngineCore`、`Scheduler` 与 `Worker` 之间的配合边界。
 
-用一组可手算的三请求负载追踪四代调度器：$R_0$ 在第 $0$ 步到达（提示词 $4$、输出 $4$），$R_1$ 同在第 $0$ 步到达（提示词 $8$、输出 $7$），$R_2$ 在第 $2$ 步到达（提示词 $32$、输出 $2$）。每步耗时按线性模型 $1.0 + 0.25 \cdot N_{\text{exec}}$ 毫秒估算。
+![顶部启动期完成配置校验、调度器选型、三队列初始化与 KV 块池水位预留；下方单步调度三泳道串联请求入队、预算扣减与抢占、位掩码过滤、设备前向与状态回写](./diagrams/04-scheduler-e2e-overview.drawio '图 1：vLLM V1 统一调度启动建池与单步执行三泳道总览')
 
-第一代 **Static Batching（静态批处理）**以整批请求为粒度设置执行屏障。第 $0$ 步同时启动 $R_0$ 与 $R_1$ 时，较短的 $R_0$ 必须在输入侧补齐 $4$ 个 `Padding` 槽位。当 $R_0$ 在第 $3$ 步提前生成结束符后，仍被锁在批内空转 $3$ 步，直到第 $6$ 步 $R_1$ 结束才一起退出。第 $2$ 步到达的 $R_2$ 只能全程在队列外等待，批利用率跌至 $88.5\%$。
+## 启动期：配置约束、队列结构与调度初始化
 
-第二代 **Continuous Batching（连续批处理）**由 Orca 等早期推理框架率先引入，把调度粒度从整批缩小到单步迭代[^paged-attention-paper]。每完成一个前向步，结束的序列立即退出，等待队列中的新请求只需等当前步结束即可插入。再把所有有效 token 扁平打包成一维 Ragged 张量，序列间的 `Padding` 算力浪费随之归零。
+### 配置开关与硬件默认预算
 
-连续批处理必须配合[第 3 章](../03-paged-attention-and-block-kv-cache/)拆解的分页 **KV Cache（Key-Value Cache，键值缓存）**，才能把并发批大小推高。若沿用早期框架的连续显存预留，即便支持步级进出，每条请求锁死的预留尾部仍会耗尽显存。PagedAttention 论文图 13 表明，在 OPT-13B 与 ShareGPT 负载下，vLLM 的平均并发批大小达到 Orca（Oracle）的 $2.2\times$、Orca（Max）的 $4.3\times$[^paged-attention-paper]。
+服务启动时，`SchedulerConfig` 定义了单步 token 预算、并发序列上限、分块开关与队列策略[^vllm-sched-cfg]。若部署命令未显式指定预算，参数解析器会根据显存容量与设备架构自动填写默认值。普通 GPU 在线服务默认 `max_num_batched_tokens` 为 $2048$，H100 与 H200 提升到 $8192$，B200 与 B300 进一步放宽到 $16384$[^vllm-arg-defaults]。
 
-连续批处理消除了序列间的长尾等待，但早期 vLLM V0 仍把 **Prefill（预填充）**与 **Decode（解码）**拆成互斥阶段。第 $2$ 步 $R_2$ 携带 $32$ 个提示词到达时，整批会挂起 $R_0$ 与 $R_1$ 去独占执行 $R_2$ 的全量 Prefill。线上出现上万 token 的长提示词时，正在解码的请求会遭遇明显的 **TPOT（Time Per Output Token，单 token 生成延迟）**毛刺。
+| 配置项                                        | 默认值（API 服务）    | 作用说明                                                  |
+| :-------------------------------------------- | :-------------------- | :-------------------------------------------------------- |
+| `max_num_batched_tokens`                      | $2048$（H100 $8192$） | 单步模型前向允许容纳的总输入 token 上限                   |
+| `max_num_scheduled_tokens`                    | `None`（取前项值）    | 调度器单步最多发放的 token 预算；投机解码时可小于前项     |
+| `max_num_seqs` / `max_num_active_seqs`        | $128$ / `None`        | 运行器常驻行与静态图槽位上限；后者可单独收紧准入数        |
+| `enable_chunked_prefill`                      | `True`                | 允许长提示词按剩余预算分块计算，编码器-解码器强制关闭     |
+| `long_prefill_token_threshold` / 自适应开关   | $0$ / `False`         | 限制多请求混跑时单条长提示单步长度，可按公平份额抬升下限  |
+| `policy`                                      | `"fcfs"`              | 队列策略：`"fcfs"`（先到先服务）或 `"priority"`（优先级） |
+| `scheduler_reserve_full_isl` / `watermark`    | `True` / $0.0$        | 准入前检查全长 KV 空间是否够用，并按比例预留空闲块余量    |
+| `async_scheduling` / `async_scheduling_depth` | `None` / $2$          | 启用 `AsyncScheduler` 子类并控制主机提前排队的步数深度    |
+| `prefill_schedule_interval` / 前瞻重排窗      | $1$ / $0$             | 每 $N$ 步放行一次 Prefill；或在前瞻窗内优先准入前缀命中项 |
 
-**Chunked Prefill（分块预填充）**通过限制单步 token 上限消除这一阻塞。以上述示例设单步上限为 $16$：第 $2$ 步先为 $R_0$ 与 $R_1$ 各分配 $1$ 个解码槽，再切出 $14$ 个预算执行 $R_2$ 的首块提示词。高算力密度的 Prefill 矩阵乘与访存密集型的 Decode 读取合并到同一步执行，将峰值 TPOT 从 $10.75$ 毫秒减半至 $5.00$ 毫秒。
+进入调度循环前，`SchedulerConfig` 与 `VllmConfig` 会执行四道硬校验[^vllm-sched-cfg][^vllm-vllm-cfg]。关闭 Chunked Prefill 开关时，`max_num_batched_tokens` 必须不小于 `max_model_len`。同时，配置校验要求单步 token 预算不低于并发上限，且 `max_num_active_seqs` 不超过 `max_num_seqs`[^vllm-sched-cfg]。
 
-第四代 **vLLM V1 统一调度器**删掉了 Prefill 与 Decode 的阶段标签[^vllm-arch-doc][^vllm-scheduler-loop]。调度器内部只记录每条请求已完成的 `num_computed_tokens` 以及含投机 Draft 的总目标长度 `num_tokens_with_spec`[^vllm-request]。每步围绕唯一配额 `token_budget`（来自 `max_num_scheduled_tokens`）拉平两者差值。同一循环即可同时打包 Decode、Chunked Prefill、前缀缓存与 **Speculative Decoding（投机解码）**验证[^vllm-arch-doc]。
+启用投机解码后，单步 token 预算必须严格大于前瞻槽数，至少留出一个合法 token 槽位。若 Draft 模型单步并发上限更低，系统还会自动下调活跃序列上限[^vllm-vllm-cfg]。对于编码器-解码器模型，配置构造器会强制关闭分块开关与长提示词裁剪，并同时禁用前缀缓存[^vllm-sched-cfg]。
 
-![静态批、阶段隔离连续批、Chunked Prefill 与 V1 统一配额调度对比](./diagrams/04-batching-evolution.drawio '图 1：静态批、阶段隔离连续批、Chunked Prefill 与 V1 统一配额调度对比')
+核心调度代码围绕 `SchedulerInterface` 与 `Scheduler` 展开，图 2 梳理了调度器、队列策略、块管理器与输出契约之间的组合与继承关系。
 
-图 1 按比例对比了四代调度器在 $R_0, R_1, R_2$ 示例上的时间线。静态批因整批屏障浪费 $11.5\%$ 有效算力，阶段隔离在 $t_2$ 触发长停顿，V1 则用单一配额循环把混合计算纳入固定步长预算。
-
-## Paged KV 与统一 Token 预算调度
-
-接下来用一个 $16$ 块物理池示例，跟踪统一调度怎样驱动分页显存分配。每块容量为 $4$ 个 token，初始时 `BlockPool` 弹出 $B_0$ 永久保留为哨兵块 `null_block`。其余 $B_1\text{–}B_{15}$ 共 $15$ 个块可供分配，单步预算 `token_budget` 仍为 $16$。
-
-请求 A 率先完成 $9$ 个 token 的 Prefill，占用 $B_1\text{–}B_3$ 并将写满的 $B_1$ 登记进前缀缓存。随后的请求 B 共享相同系统前缀，直接复用 $B_1$ 省去重复计算。接着新到的请求 C 在同一 $16$ token 预算内与进入解码阶段的 A、B（各 $1$ 个 token）混排，分块消耗余下的 $14$ 个预算。当突发请求占满 $B_9\text{–}B_{15}$ 引发块枯竭时，调度器驱逐低优先级的请求 C，并把静态图补齐槽位指向 $B_0$ 与负槽位 $-1$。
-
-<PagedSchedulerExplainer client:visible title="图 2：V1 调度器、Prefix Caching 与抢占交互演示" />
-
-## 统一调度主循环与源码路径
-
-vLLM V1 把整套调度逻辑集中在 `Scheduler.schedule()` 中执行[^vllm-scheduler-loop]。每次调用先以 `max_num_scheduled_tokens` 初始化 `token_budget`，再先后扫描运行队列 `running` 与等待队列 `waiting`。单步调度循环的决策路径如图 3 所示。
-
-```mermaid caption="图 3：Scheduler.schedule 单步配额分配、准入与抢占流程"
-flowchart TD
-    S1["初始化 token_budget"] --> S2["遍历 running 逐个配额"]
-    S2 --> S3["计算差值并按阈值裁剪"]
-    S3 --> S4{"allocate_slots 成功？"}
-    S4 -->|"是"| S5["扣减预算继续"]
-    S5 --> S2
-    S4 -->|"否"| S6["驱逐被抢占请求释放全块<br/>重置进度回 waiting 队首"]
-    S6 --> S4
-    S2 -->|"遍历完成或耗尽"| S8{"未抢占且有余量？"}
-    S8 -->|"是"| S9["准入 waiting 请求"]
-    S8 -->|"否"| S10["输出 SchedulerOutput"]
-    S9 --> S10
+```mermaid caption="图 2：vLLM V1 调度器、请求队列、块管理器与输出契约核心类关系"
+classDiagram
+  direction TB
+  class SchedulerInterface {
+    <<abstract>>
+    +schedule()
+    +get_grammar_bitmask()
+    +update_from_output()
+  }
+  class Scheduler {
+    +list running
+    +RequestQueue waiting
+    +RequestQueue kv_holding_waiting
+    +RequestQueue async_kv_waiting
+    +KVCacheManager kv_cache_manager
+    +schedule()
+    +update_from_output()
+  }
+  class AsyncScheduler {
+    +int decode_stagger
+    +_update_after_schedule()
+  }
+  class RequestQueue {
+    <<abstract>>
+    +add_request()
+    +pop_request()
+    +prepend_request()
+  }
+  class FCFSRequestQueue
+  class PriorityRequestQueue
+  class Request {
+    +RequestStatus status
+    +int num_computed_tokens
+    +int num_output_placeholders
+    +int num_in_flight_tokens
+    +num_tokens_with_spec()
+  }
+  class SchedulerOutput {
+    +scheduled_new_reqs
+    +scheduled_cached_reqs
+    +num_scheduled_tokens
+    +preempted_req_ids
+  }
+  SchedulerInterface <|-- Scheduler
+  Scheduler <|-- AsyncScheduler
+  Scheduler *-- RequestQueue
+  RequestQueue <|-- FCFSRequestQueue
+  RequestQueue <|-- PriorityRequestQueue
+  Scheduler ..> Request : 推进状态与计数
+  Scheduler ..> SchedulerOutput : 产出单步调度计划
 ```
 
-在第一段循环中，调度器优先推进已经进入 `running` 的请求[^vllm-scheduler-loop]。每条请求的待调度 token 数先由 `num_tokens_with_spec + num_output_placeholders - num_computed_tokens` 算出。若配置了长 Prefill 单步阈值，调度器还会做一次上限裁剪，再与剩余 `token_budget` 及投机 Draft 预留槽取最小值。
+### 调度器初始化与三队列建池时序
 
-随后调度器调用 `KVCacheManager.allocate_slots` 申请物理块。当空闲块不足以容纳新 token 时，调度器在内部循环中不断挑选被抢占请求（victim request）释放物理块，直到腾出足够空间或当前请求自身也被驱逐[^vllm-scheduler-preempt]。
+`EngineCore` 启动时读取配置类方法，按异步调度开关实例化 `Scheduler` 或 `AsyncScheduler`[^vllm-sched-cfg][^vllm-engine-core]。构造器根据策略创建三条结构相同的请求队列：普通新请求进入 `waiting`，已持有物理块或刚恢复的请求进入 `kv_holding_waiting`，异步远程拉取 KV 的请求则由 `async_kv_waiting` 单独隔离[^vllm-sched-init]。
 
-只要本轮触发过任意一次抢占（`preempted_reqs` 非空），调度器在第二段就会直接跳过等待队列准入[^vllm-scheduler-wait]。这能防止新请求立刻抢走刚释放的物理块，避免队列在抢占与准入之间反复颠簸。当等待队列未被阻塞时，调度器先查询本地与外部前缀缓存的命中长度，再把剩余未算部分纳入 `running`。
+随后调度器创建 `KVCacheManager`，将 `watermark` 换算为须保留的空闲块数，并按 `1 + num_spec_tokens + num_lookahead_tokens` 预算投机解码每步所需块数[^vllm-sched-init]。图 3 串联了配置解析、建池初始化到新请求入队的完整调用时序。
 
-## 调度策略与全量抢占权衡
-
-vLLM 支持两种队列调度策略[^vllm-arch-doc][^vllm-request-queue]，决定等待队列的准入次序以及显存耗尽时的抢占顺序：
-
-- **FCFS（First-Come First-Served，先到先服务）**：默认策略，按到达顺序服务，显存耗尽时淘汰最晚加入的 `running[-1]`。
-- **Priority（优先级调度）**：按整数优先级与到达时间 `(priority, arrival_time)` 排序，优先淘汰优先级最低且最晚到达的请求。
-
-与操作系统按冷热页逐页换出不同，LLM 预测下一个 token 必须同时访问全部历史键值状态[^paged-attention-paper]。因此 vLLM 采用全量抢占粒度，请求状态随块分配与驱逐按图 4 流转：
-
-```mermaid caption="图 4：V1 请求状态机与显存不足抢占回退流转"
-stateDiagram-v2
-    [*] --> WAITING : 新请求进入等待队列
-    WAITING --> RUNNING : 查前缀并分配物理块与配额
-    RUNNING --> PREEMPTED : 块池耗尽按 FCFS 或 Priority 驱逐
-    PREEMPTED --> WAITING : 全量释放 KV 块并重入队首
-    RUNNING --> FINISHED : 命中 EOS 或达到长度上限
-    FINISHED --> [*]
+```mermaid caption="图 3：调度器启动建池、队列初始化与请求入队时序"
+sequenceDiagram
+  participant CFG as VllmConfig / EngineCore
+  participant SCH as Scheduler / AsyncScheduler
+  participant QUE as RequestQueue (三队列)
+  participant KVM as KVCacheManager
+  CFG->>CFG: 校验预算、序列数与投机槽位约束
+  CFG->>SCH: get_scheduler_cls() 实例化调度器
+  SCH->>QUE: 创建 waiting / kv_holding / async_kv 三队列
+  SCH->>KVM: 绑定块池、watermark 水位与投机步块数
+  Note over CFG,SCH: 请求经 add_request() 抵达调度器
+  CFG->>SCH: add_request(request)
+  alt 请求已持有 KV 块或处于恢复等待
+    SCH->>QUE: 入队 kv_holding_waiting（最高排空优先级）
+  else 启用异步 KV 连接器且配额受限
+    SCH->>QUE: 入队 async_kv_waiting
+  else 普通新请求（含等待语法编译状态）
+    SCH->>QUE: 入队 waiting（阻塞态同步记入 deferred_waiting）
+  end
 ```
+
+### 从静态批到统一 Token 预算的演进
+
+队列与物理池就绪后，调度算法决定了多条请求如何共享单步算力。我们用一组可手算的三请求负载追踪四代调度器的演进。$R_0$ 在第 $0$ 步到达（提示词 $4$、输出 $4$），$R_1$ 同在第 $0$ 步到达（提示词 $8$、输出 $7$）。$R_2$ 在第 $2$ 步到达（提示词 $32$、输出 $2$），每步耗时按 $1.0 + 0.25 \cdot N_{\text{exec}}$ 毫秒估算。
+
+第一代 **Static Batching（静态批处理）**以整批请求为粒度设置执行屏障。第 $0$ 步同时启动 $R_0$ 与 $R_1$ 时，较短的 $R_0$ 必须在输入侧补齐 $4$ 个 `Padding` 槽位。当 $R_0$ 在第 $3$ 步提前生成结束符后，仍被锁在批内空转 $3$ 步，直到第 $6$ 步 $R_1$ 结束才一起退出；第 $2$ 步到达的 $R_2$ 全程在队列外等待，批利用率跌至 $88.5\%$。
+
+第二代 **Continuous Batching（连续批处理）**由 Orca 等早期框架引入，把调度粒度缩小到单步迭代[^paged-attention-paper]。每完成一个前向步，结束的序列立即退出，等待队列中的新请求在下一步直接插入。再把有效 token 扁平打包成一维 Ragged 张量，序列间的 `Padding` 算力浪费随之归零。
+
+连续批处理必须配合[第 3 章](../03-paged-attention-and-block-kv-cache/)拆解的分页 **KV Cache（Key-Value Cache，键值缓存）**，才能把并发批大小推高。PagedAttention 论文图 13 显示，在 OPT-13B 与 ShareGPT 负载下，vLLM 的平均并发批大小达到 Orca（Oracle）的 $2.2\times$ 与 Orca（Max）的 $4.3\times$[^paged-attention-paper]。
+
+早期 vLLM V0 虽然支持步级连续批，仍把 **Prefill（预填充）**与 **Decode（解码）**拆成互斥阶段。第 $2$ 步 $R_2$ 携带 $32$ 个提示词到达时，整批会挂起 $R_0$ 与 $R_1$，转而独占执行 $R_2$ 的全量计算。线上出现上万 token 的长提示词时，正在解码的请求会遭遇明显的 **TPOT（Time Per Output Token，单 token 生成延迟）**毛刺。
+
+**Chunked Prefill（分块预填充）**通过限制单步 token 上限消除这一阻塞。设单步上限为 $16$：第 $2$ 步先为 $R_0$ 与 $R_1$ 各分配 $1$ 个解码槽，再切出 $14$ 个预算执行 $R_2$ 的首块提示词。计算密集的 Prefill 矩阵乘与访存密集的 Decode 读取合并到同一步执行，将样本峰值 TPOT 从 $10.75$ 毫秒减半至 $5.00$ 毫秒。
+
+第四代 **vLLM V1 统一调度器**彻底删掉了 Prefill 与 Decode 的阶段标签[^vllm-arch-doc][^vllm-sched-loop]。调度器只记录每条请求已完成的 `num_computed_tokens` 与含投机候选的总长度 `num_tokens_with_spec`[^vllm-request]。每步围绕唯一配额 `token_budget` 拉平两者差值，同一循环即可混排 Decode、分块 Prefill、前缀命中与 **Speculative Decoding（投机解码）**验证[^vllm-arch-doc]。
+
+![四代调度器在三请求样本上的时间线对比：静态批浪费 11.5% 有效算力，阶段隔离在 t2 引发 10.75 ms 停顿，Chunked Prefill 与 V1 统一配额将峰值 TPOT 降至 5.0 ms](./diagrams/04-batching-evolution.drawio '图 4：静态批、阶段隔离连续批、Chunked Prefill 与 V1 统一配额调度对比')
+
+图 4 按比例对齐了四代调度器在 $R_0, R_1, R_2$ 负载上的步级排布。跨过演进背景，下一节锁定一组具体的 16 块物理池混合批样本，沿着代码路径追踪 `token_budget` 如何一步步扣减归零并生成 `SchedulerOutput`。
+
+## 统一调度主循环：贯穿样本与配额扣减全周期
+
+下面启用一组小规模配置作为贯穿主样本：物理池共 $16$ 块（$B_0$ 永久保留为只读哨兵 `null_block`，其余 $B_1\text{–}B_{15}$ 共 $15$ 块可用），每块容量 $4$ token，单步预算 `token_budget` 与 `input_budget` 均为 $16$，暂不开启投机（`draft_slots` $= 0$）。
+
+前两步先将两路对话推入稳态解码。Req A 完成 $9$ token 提示词并进入 Decode，占用 $B_1\text{–}B_3$ 并将满块 $B_1$ 登记进前缀缓存。Req B 携带相同系统前缀（$4$ token 命中 $B_1$）并补算 $2$ token 后也进入 Decode，占用物理块 `[B1, B4]`。到了第 3 步混合批调度，活跃队列 `running` 含 Req A 与 Req B，等待队列头部抵达携带 $20$ 个新提示词的 Req C。
+
+先通过交互组件推演这套 16 块物理池从前缀登记、共享命中、第 3 步混合批打满并因池满驱逐 Req C，再到第 4 步 `null_block` 哨兵兜底的完整状态演化，重点观察 `token_budget` 与 `freeBlocks` 的同步跳变。
+
+<PagedSchedulerExplainer client:visible title="图 5：V1 调度器、Prefix Caching 与抢占交互演示" />
+
+### 核心状态字段与输出契约
+
+在代码内部，`Scheduler.schedule()` 不直接拼接任何设备侧输入张量，而是维护请求进度计数器与双预算变量，最终组装轻量指令 `SchedulerOutput` 交给运行器执行[^vllm-sched-output][^vllm-sched-loop]。贯穿样本第 3 步尚未触发抢占前的核心状态与输出字段汇总如下：
+
+| 核心状态或输出字段                      | 类型与语义说明                                           | 在第 3 步混合批样本中的取值                                 |
+| :-------------------------------------- | :------------------------------------------------------- | :---------------------------------------------------------- |
+| `Request.num_computed_tokens`           | 当前已算（或异步在途乐观推进）的 token 位置游标          | Req A 为 $10$、Req B 为 $6$、Req C 准入前为 $0$             |
+| `Request.num_tokens_with_spec`          | 提示词、已生成输出与待验证投机候选的长度总和             | Req A 为 $11$、Req B 为 $7$、Req C 为 $20$                  |
+| `token_budget` / `input_budget`         | 调度发放上限与前向总槽位上限（后者须扣减 `draft_slots`） | 初始同为 $16$，经 `A:1` 与 `B:1` 扣减后剩余 $14$            |
+| `SchedulerOutput.scheduled_new_reqs`    | 首次调度或抢占重入请求的完整信息列表（`NewRequestData`） | 含 Req C（全量提示词、分配块 `[B5..B8]`、`computed=0`）     |
+| `SchedulerOutput.scheduled_cached_reqs` | 已驻留运行器请求的增量结构（`CachedRequestData`）        | 含 Req A 与 Req B 的新块增量与当前 `num_computed_tokens`    |
+| `SchedulerOutput.num_scheduled_tokens`  | 本步各请求分配到的 token 字典与总计                      | `{A: 1, B: 1, C: 14}`，总计 `total_num_scheduled_tokens=16` |
+| `SchedulerOutput.preempted_req_ids`     | 自上次调度以来被抢占驱逐的请求集合（供 MRV2 清理行状态） | 第 3 步块耗尽驱逐 Req C 时写入 `{C}`                        |
+
+图 6 展开了这 $16$ 个 token 配额在混合批中的逐级扣减，以及单请求 `num_new_tokens` 在进入 `allocate_slots` 前必须经过的四重上限裁剪漏斗[^vllm-sched-loop]。
+
+![上方展示 16 token 单步配额槽按 Req A Decode 1、Req B Decode 1 与 Req C Chunked Prefill 14 依次扣减并填满 SchedulerOutput；下方展示单请求需求差值、长提示上限、双预算与对齐四重裁剪进入 allocate_slots](./diagrams/04-token-budget-deduction.drawio '图 6：混合批 16 token 预算扣减与单请求四重裁剪路径')
+
+其中 `token_budget` 与 `input_budget - draft_slots` 的双预算拆分，源自自回归 Draft 模型的前向约束。除了消费已调度 token 外，模型还须在批次末尾保留 `draft_slots` 个未截断输入槽位[^vllm-spec-cfg][^vllm-sched-loop]。当预算余量仅剩 `draft_slots` 时，循环直接终止。
+
+### 单步调度到状态回写的调用时序
+
+把上述状态流转放进 `EngineCore.step()` 主循环，一次完整迭代跨越调度、位掩码生成、模型执行与结果回写四个阶段[^vllm-engine-core]。图 7 展示了同步与异步模式下各函数调用的真实交接链。
+
+```mermaid caption="图 7：EngineCore 单步调度、位掩码生成、设备前向与状态回写调用时序"
+sequenceDiagram
+  participant EC as EngineCore
+  participant SCH as Scheduler
+  participant KVM as KVCacheManager
+  participant EXE as ModelExecutor
+  EC->>SCH: schedule(throttle_prefills)
+  SCH->>SCH: 扫描 running，算差值并四重裁剪
+  SCH->>KVM: allocate_slots(req, num_new_tokens)
+  alt 空闲块不足
+    KVM-->>SCH: 返回 None
+    SCH->>SCH: 按 FCFS 或 Priority 选中 victim 并释放块
+  end
+  opt preempted_reqs 为空且未暂停
+    SCH->>KVM: 查前缀命中并准入 waiting / kv_holding
+  end
+  SCH->>SCH: _update_after_schedule() 乐观推进已算进度
+  SCH-->>EC: 返回 SchedulerOutput
+  EC->>EXE: execute_model(scheduler_output, non_block=True)
+  EC->>SCH: get_grammar_bitmask(scheduler_output)
+  EC->>EXE: sample_tokens(grammar_output)
+  EXE-->>EC: 返回 ModelRunnerOutput
+  EC->>SCH: update_from_output(scheduler_output, model_output)
+  SCH->>SCH: 退回被拒投机计数、check_stop 与释放完结请求
+```
+
+需要注意，`Scheduler` 在 `schedule()` 返回前就会通过内部更新函数把 `request.num_computed_tokens` 提前加上本步配额 `num_scheduled_token`[^vllm-sched-after]。这样在分块 Prefill 或异步调度场景下，下一轮 `schedule()` 无需等 GPU 返回就能继续紧接着上一块的末尾切出下一块。
+
+### 手术刀源码切片：运行队列裁剪与等待准入
+
+下面切出 `Scheduler.schedule()` 中最核心的两段分支（省略多模态编码器缓冲、Mamba 对齐与连接器异步统计细节）[^vllm-sched-loop]。第一段负责 `running` 队列的配额裁剪与最终扣减：
+
+```python
+# vllm/v1/core/sched/scheduler.py:824-843, 985-993 (running 配额裁剪与双预算扣减)
+num_new_tokens = (
+    request.num_tokens_with_spec
+    + request.num_output_placeholders
+    - request.num_computed_tokens
+)
+if 0 < long_prefill_token_threshold < num_new_tokens:
+    num_new_tokens = long_prefill_token_threshold
+num_new_tokens = min(
+    num_new_tokens, token_budget, input_budget - draft_slots
+)
+# 防止投机解码下输入位置越过 max_model_len
+num_new_tokens = min(
+    num_new_tokens,
+    self.max_model_len
+    - request.num_computed_tokens
+    - self.num_sampled_tokens_per_step,
+)
+# ... Mamba 块对齐、多模态编码器预算与 MTP prefill_lookahead 预留，随后 allocate_slots(...)
+scheduled_running_reqs.append(request)
+prefill_scheduled |= request.is_prefill_chunk
+request_id = request.request_id
+req_to_new_blocks[request_id] = new_blocks
+num_scheduled_tokens[request_id] = num_new_tokens
+token_budget -= num_new_tokens
+input_budget -= num_new_tokens + draft_slots
+req_index += 1
+```
+
+第二段则在确认本轮未发生任何抢占后扫描 `waiting` 队列，先在禁用分块时整串校验预算，再把准入请求转入 `running` 与 `scheduled_new_reqs`[^vllm-sched-wait]：
+
+```python
+# vllm/v1/core/sched/scheduler.py:1041-1042, 1379-1389, 1596-1625 (防颠簸门控与 waiting 准入)
+if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
+    # ... 遍历 kv_holding_waiting / waiting / async_kv_waiting，查询前缀缓存命中
+    if (
+        not self.scheduler_config.enable_chunked_prefill
+        and num_new_tokens > request_token_budget
+        and not self.is_mm_encoder_only
+    ):
+        # 关闭 Chunked Prefill 时，剩余预算装不下整条提示词则停止准入
+        break
+    num_new_tokens = min(num_new_tokens, request_token_budget)
+    # ... 调用 kv_cache_manager.allocate_slots(..., full_sequence_must_fit=self.scheduler_reserve_full_isl)
+    request = request_queue.pop_request()
+    self.deferred_waiting.discard(request)
+    self.running.append(request)
+    scheduled_new_reqs.append(request)
+    req_to_new_blocks[request_id] = self.kv_cache_manager.get_blocks(request_id)
+    num_scheduled_tokens[request_id] = num_new_tokens
+    token_budget -= num_new_tokens
+    input_budget -= num_new_tokens + draft_slots
+    request.status = RequestStatus.RUNNING
+    request.num_computed_tokens = num_computed_tokens
+```
+
+这段门控清楚标明了两层保护。只要本轮触发过一次抢占（`preempted_reqs` 非空），就不再准入等待队列，防止新请求立刻抢走腾出的物理块。同时默认开启 `scheduler_reserve_full_isl` 后，准入前的 `allocate_slots` 会检查全长能否装进物理池，避免算到一半再被卡死[^vllm-sched-cfg][^vllm-kv-mgr]。
+
+## 抢占重算、结构化掩码与异步投机退回边界
+
+### 显存耗尽时的抢占策略与重算权衡
+
+回到第 3 步贯穿样本：当后台并发请求 D 与 E 占满 $B_9\text{–}B_{15}$ 时，可用物理块耗尽，`allocate_slots` 返回 `None`。因为注意力计算生成下一个 token 时必须同时读取全量历史键值状态，调度器无法像操作系统那样仅换出冷页，只能以整条请求为粒度全量释放 KV 块并重入等待队列[^paged-attention-paper][^vllm-arch-doc]。
+
+针对被驱逐请求的恢复方式，vLLM 权衡了主机换出（Swapping）与重算（Recomputation）两条路线[^paged-attention-paper][^vllm-arch-doc]：
 
 | 恢复方式      | 核心动作                                 | 带宽与算力敏感点                 | V1 默认选型与原因                          |
 | :------------ | :--------------------------------------- | :------------------------------- | :----------------------------------------- |
 | Swapping      | 经总线拷出到主机内存，恢复时再异步搬回   | 小块下频繁小传输拖垮总线有效带宽 | 非默认，仅外置连接器卸载场景使用           |
 | Recomputation | 释放块并清零已算进度，重入后按新提示重算 | 依赖现代加速卡充裕的矩阵乘算力   | 默认选型，可用前缀缓存或外部加载跳过重复块 |
 
-PagedAttention 论文对比表明，块尺寸较小时主机换出拷贝会严重拉低 **PCIe（Peripheral Component Interconnect Express，高速串行总线）**带宽。块尺寸为 $16\text{–}64$ 时换入换出与重算性能接近[^paged-attention-paper]。V1 因此默认采用重算恢复[^vllm-arch-doc]：请求重入时将历史序列批量补算[^vllm-scheduler-wait]，并用前缀缓存跳过重复块。
+小块尺寸下，跨 **PCIe（Peripheral Component Interconnect Express，高速串行总线）**拷入拷出的吞吐低于加速卡的矩阵乘重算速度，V1 因此默认采用重算恢复[^vllm-arch-doc]。调度器把已生成输出拼接回 `all_token_ids`，下次准入时作为 `NewRequestData` 批量重算，并命中前缀缓存里的历史满块[^vllm-sched-output]。
 
-## 调度器源码目录与核心类关系
+选择哪一条运行请求作为淘汰对象（victim），由 `policy` 决定，两种策略在数据结构与下标维护上截然不同（图 8）[^vllm-sched-preempt][^vllm-request-queue]：
 
-V1 统一调度代码集中在 `vllm/v1/core/` 目录下，状态结构、队列策略、块管理器与输出契约各自独立成文件。按图 5 的类关系与依赖方向阅读，可以理清每步调度的模块边界。
+![上方 FCFS 策略从 running 队尾 pop 驱逐 Req C 并通过 prepend_request 插回等待队首，同时阻断本轮准入；下方 Priority 策略淘汰中间最低优 Req A 后回退 req_index、退还已扣预算并按最小堆重排入等待队列](./diagrams/04-preemption-policy-compare.drawio '图 8：FCFS 尾部淘汰与 Priority 中间下标抢占回退机制对照')
+
+在默认的 `"fcfs"` 策略下，等待队列是 `deque`，淘汰目标永远是 `running[-1]`（最晚加入的请求）。驱逐后通过 `prepend_request` 插回等待队列最前端，保证它下一轮优先恢复[^vllm-request-queue][^vllm-sched-preempt]。
+
+切换为 `"priority"` 策略后，等待队列变成按 `(priority, arrival_time, request_id)` 排序的最小堆 `PriorityRequestQueue`，而淘汰目标变成 `running` 中 `(r.priority, r.arrival_time)` 最大的请求[^vllm-request-queue][^vllm-sched-preempt]。因为淘汰的请求可能位于当前扫描下标 `req_index` 之前且在本步已经拿到过预算，调度器必须执行三项修复，否则就会漏掉紧邻的请求或算错预算[^vllm-sched-preempt][^vllm-prio-test]：
+
+```python
+# vllm/v1/core/sched/scheduler.py:929-943, 1853-1877 (Priority 索引/预算退还与抢占重置)
+if self.policy == SchedulingPolicy.PRIORITY:
+    victim_index = self.running.index(preempted_req)
+    del self.running[victim_index]
+    if victim_index < req_index:
+        req_index -= 1
+    if preempted_req in scheduled_running_reqs:
+        preempted_req_id = preempted_req.request_id
+        scheduled_running_reqs.remove(preempted_req)
+        restored = num_scheduled_tokens.pop(preempted_req_id)
+        token_budget += restored
+        input_budget += restored + draft_slots
+        req_to_new_blocks.pop(preempted_req_id)
+        scheduled_spec_decode_tokens.pop(preempted_req_id, None)
+# ... _preempt_request() 内部重置状态并记入陈旧输出计数
+request.status = RequestStatus.PREEMPTED
+request.num_computed_tokens = 0
+request.spec_token_ids = []
+request.drop_stale_output = drop_stale_output or (
+    request.drop_stale_output and request.num_stale_output_tokens > 0
+)
+request.num_stale_output_tokens = request.num_in_flight_tokens
+request.num_output_placeholders = 0
+request.num_output_placeholder_steps = 0
+request.num_preemptions += 1
+```
+
+如果被抢占的恰好是当前正在尝试分配的请求自身（且它本身优先级最低），`Priority` 分支不会像 `FCFS` 那样直接 `break` 终止整轮扫描，而是执行 `continue`，让排在后面的更高优先级请求继续利用刚释放出来的物理块[^vllm-sched-preempt]。
+
+### 结构化输出掩码与延迟采样边界
+
+当请求携带 JSON Schema 或正则语法约束时，`Request` 初始化会进入阻塞态 `WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR`[^vllm-request]。调度器在等待队列扫描到它时先查后台语法编译是否完成；编译失败则移入错误集合待 `update_from_output` 统一报错退出，编译完成才晋升为 `WAITING` 参与准入[^vllm-sched-blocked]。
+
+进入运行期后，非末尾的 Chunked Prefill 分块不会采样输出 token。调度器内部更新仅在非分块末步时置位 `has_structured_output_requests`，避免对中间分块空算词表位掩码[^vllm-sched-after][^vllm-sched-grammar]。位掩码生成与 Triton 算子置 `-inf` 的细节见[09 结构化输出、采样管线与工具解析](../09-structured-outputs-and-parsing/)。
+
+开启异步调度后，CPU 提前排布 Step $N+1$ 时，Step $N$ 的采样 token 尚未从 GPU 返回。此时语法状态机还无法确定下一步合法词表。如图 9 上半部分所示，只要同一请求仍有在途占位，Step $N+1$ 就会置位 `pending_structured_output_tokens`。`EngineCore.step_with_batch_queue()` 先下发该步的前向计算避免空等，再把采样挂起进 `deferred_step`；等批量队列无冲突且 `accept_tokens` 推进状态机后，再提取掩码并采样[^vllm-sched-after][^vllm-engine-core]。
+
+![上半区展示异步调度下 Step N+1 遇到在途占位先执行前向、再在 deferred_step 等 Step N 推进 FSM 后采样；下半区展示多步投机解码退回与抢占陈旧输出隔离](./diagrams/04-async-structured-spec-boundary.drawio '图 9：异步结构化输出延迟采样与投机解码占位退回边界')
+
+### 多步投机解码占位退回与陈旧输出
+
+除了结构化输出依赖，图 9 下半部分展示了异步调度叠加投机解码时的两道计数护栏[^vllm-sched-after][^vllm-sched-update]。在 `AsyncScheduler` 下，即将采样的请求在调度后立刻乐观累加占位计数，并把下轮待验证候选暂填为 `-1`。详细执行链路可配合[06 异步执行模型与 CPU 发射瓶颈](../06-async-execution-and-launch-wall/)与[08 投机解码引擎、拒绝采样与异步回退](../08-speculative-decoding-engine/)对照阅读。
+
+当 Step $N$ 返回实际采样与接受数后，`update_from_output()` 算出被拒绝的候选数并立即回退超前推进的游标[^vllm-sched-update]：
+
+```python
+# vllm/v1/core/sched/async_scheduler.py:38-55; scheduler.py:2452-2464 (占位推进与拒绝回退)
+# --- AsyncScheduler._update_after_schedule ---
+cur_num_spec_tokens = len(spec_decode_tokens.get(req_id, ()))
+if scheduler_output.has_structured_output_requests and request.use_structured_output:
+    pending_structured_output_tokens |= request.num_output_placeholders > 0
+    structured_output_spec_decode |= cur_num_spec_tokens > 0
+request.num_output_placeholders += self.num_sampled_tokens_per_step + cur_num_spec_tokens
+request.num_output_placeholder_steps += 1
+request.spec_token_ids = spec_token_placeholders
+
+# --- Scheduler.update_from_output ---
+num_sampled = self.num_sampled_tokens_per_step
+num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+num_rejected = len(scheduled_spec_token_ids) - num_accepted
+if not output_is_stale:
+    if request.num_computed_tokens > 0:
+        request.num_computed_tokens -= num_rejected
+    if request.num_output_placeholders > 0:
+        request.num_output_placeholders -= num_rejected
+```
+
+如果请求在在途期间已经遭遇显存抢占，进度被重置为 $0$ 后绝不能再次扣减计数器。抢占发生时，调度器把当时所有在途 token 数转存到 `num_stale_output_tokens`。后续在途输出返回时，调度器按步等量排空陈旧计数并跳过拒绝回退；遇到 `reset_prefix_cache` 同一步抢占重入或 PD 连接器交接时，则置位 `drop_stale_output` 直接丢弃该批输出，防止乱序交付[^vllm-sched-preempt][^vllm-sched-update]。
+
+如果某步所有被调度的请求都处于非末尾分块，或确定本步必定触及 `max_tokens`，即使投机候选全被拒绝也能完结。此时调度器会置位 `skip_drafts = True`，通知运行器直接跳过下轮 Draft 生成以省去无效前向[^vllm-sched-loop]。
+
+## 附录：V1 调度四阶段总览与源码导航
+
+把前述配置校验、双队列循环、抢占重算与异步结果回写连成全链路，图 10 汇总了 vLLM V1 调度器的四阶段决策分叉。
+
+```mermaid caption="图 10：vLLM V1 统一预算调度四阶段决策与异步回写总览"
+flowchart TB
+  CFG["1. 启动校验 SchedulerConfig<br/>校验预算、序列上限与投机槽位"] --> RUN["2. 扫描 running 扣减预算<br/>四重裁剪后调 allocate_slots()"]
+  RUN -->|"空闲块不足"| PRE["按 FCFS 或 Priority 驱逐 victim<br/>释放全块、记入陈旧输出并跳过准入"]
+  RUN -->|"无抢占且余量充足"| WAIT["3. 扫描 waiting / kv_holding<br/>跳过阻塞态，查前缀缓存后准入"]
+  WAIT --> UPD["4. _update_after_schedule()<br/>同步推进或乐观累加占位符"]
+  PRE --> UPD
+  UPD -->|"非末块跳过掩码"| EXE["EngineCore 异步执行与延迟采样"]
+  EXE --> OUT["update_from_output()<br/>退回被拒投机计数、check_stop 与延迟释放"]
+```
+
+下表按 5 个维度对照同步默认调度器与异步、优先级及 PD 扩展模式的实现差异：
+
+| 对照维度       | 同步默认（`Scheduler` + `FCFS`）              | 异步与扩展（`AsyncScheduler` / `Priority` / PD）           |
+| :------------- | :-------------------------------------------- | :--------------------------------------------------------- |
+| 队列与准入顺序 | `deque` 先进先出；抢占后插回队首防饥饿        | `kv_holding_waiting` 优先排空；最小堆按 `(priority, time)` |
+| 预算与占位推进 | 按实际已算进度推进 `num_computed_tokens`      | 提前累加 `num_output_placeholders`，`pp_size` 节拍错峰解码 |
+| 抢占选择与恢复 | `running[-1]` 尾部驱逐；遇到失败即停止准入    | 淘汰最大 `(priority, arrival_time)`；回退索引并退还预算    |
+| 结构化掩码时机 | `execute_model` 后同步拉取位掩码并采样        | 存在在途占位时置 `deferred_step` 挂起，待 FSM 推进后再采样 |
+| 块释放与安全栅 | 触发即调用 `KVCacheManager.free()` 归还物理块 | 多批次重叠配 KV 消费端时启用 `deferred_frees` 栅栏延迟释放 |
+
+### 源码目录树与改码影响面
+
+下列核心目录树与改码影响面表供定位具体源码文件与改动边界时速查：
 
 ```text
-vllm/v1/
-├── request.py                  # Request 实体：维护 num_tokens 与已算进度
-└── core/
-    ├── kv_cache_manager.py     # KVCacheManager：物理块申请、释放与前缀命中
-    └── sched/
-        ├── interface.py        # SchedulerInterface 调度器抽象基类
-        ├── scheduler.py        # Scheduler 默认统一调度循环与抢占恢复
-        ├── async_scheduler.py  # AsyncScheduler 子类：异步占位步进扩展
-        ├── request_queue.py    # SchedulingPolicy、FCFS 与 Priority 队列实现
-        ├── output.py           # NewRequestData / CachedRequestData / SchedulerOutput
-        └── utils.py            # 步级配额裁剪与长提示词分块辅助函数
+vllm/
+├── config/
+│   ├── scheduler.py                 # SchedulerConfig 字段、策略枚举与 verify_max_model_len
+│   └── vllm.py                      # _set_max_num_scheduled_tokens 与投机/异步开关解析
+├── engine/arg_utils.py              # 按硬件显存分档计算默认 batched_tokens 与 max_seqs
+└── v1/
+    ├── request.py                   # Request、RequestStatus 枚举与进度/占位计数属性
+    ├── engine/core.py               # EngineCore.step / step_with_batch_queue 主循环入口
+    ├── structured_output/__init__.py# grammar_bitmask 生成与 accept_tokens 状态机推进
+    └── core/
+        ├── kv_cache_manager.py      # allocate_slots、watermark 水位与 full_sequence_must_fit
+        └── sched/
+            ├── interface.py         # SchedulerInterface 抽象接口与 PauseState
+            ├── request_queue.py     # FCFSRequestQueue（deque）与 PriorityRequestQueue（heapq）
+            ├── output.py            # NewRequestData、CachedRequestData 与 SchedulerOutput
+            ├── utils.py             # check_stop、remove_all 与重复序列检测
+            ├── scheduler.py         # Scheduler 统一调度循环、抢占恢复与 update_from_output
+            └── async_scheduler.py   # AsyncScheduler 异步占位推进与 PP 错峰节拍
 ```
 
-```mermaid caption="图 5：v1/core/sched 调度模块类继承与数据流关系"
-flowchart TB
-  IF["interface.py: SchedulerInterface"] -->|"默认实现"| SC["scheduler.py: Scheduler"]
-  RQ["request_queue.py & request.py"] -->|"队列策略与进度"| SC
-  KVM["kv_cache_manager.py"] -->|"块分配与回收"| SC
-  SC -->|"异步继承"| ASC["async_scheduler.py"]
-  SC -->|"输出计划"| OUT["output.py: SchedulerOutput"]
+| 修改目标                        | 核心文件                                           | 重点联动校验或关注符号                                           |
+| :------------------------------ | :------------------------------------------------- | :--------------------------------------------------------------- |
+| 调整单步预算或硬件默认档位      | `config/scheduler.py`、`engine/arg_utils.py`       | `verify_max_model_len`、`max_num_batched_tokens >= max_num_seqs` |
+| 修改队列优先级或防饿死重排规则  | `sched/request_queue.py`、`sched/scheduler.py`     | `PriorityRequestQueue` 堆序、`cache_aware_admission_window`      |
+| 改动抢占逻辑或陈旧输出处理      | `sched/scheduler.py`、`v1/request.py`              | `req_index -= 1`、预算退还、`num_stale_output_tokens` 排空       |
+| 调整异步占位或结构化延迟采样    | `sched/async_scheduler.py`、`v1/engine/core.py`    | `pending_structured_output_tokens`、`deferred_step` 互斥判定     |
+| 扩展 `SchedulerOutput` 传输字段 | `sched/output.py`、`v1/worker/gpu/model_runner.py` | `NewRequestData` / `CachedRequestData` 序列化与 Worker 消费      |
+
+### 关键实现点的文档、提交记录与验证状态
+
+下表基于本地上游仓库历史核验了关键绕行与特性的引入记录（当前无加速卡环境，全部执行均**未实测**）：
+
+| 关键实现点                      | 相关上游文档或前文                                             | 引入提交与 PR 编号                                  | 单测文件覆盖                                   | 验证状态           |
+| :------------------------------ | :------------------------------------------------------------- | :-------------------------------------------------- | :--------------------------------------------- | :----------------- |
+| V1 统一预算循环与抢占主干       | `docs/design/arch_overview.md`                                 | 早于浅克隆基线 `bb23c0a8`                           | `test_scheduler.py`、`test_scheduler_e2e.py`   | 源码核验（未实测） |
+| Priority 中间下标抢占与索引回退 | —                                                              | 早于浅克隆基线 `bb23c0a8`                           | `test_priority_preemption_bug.py`              | 源码核验（未实测） |
+| 可配置异步调度深度与步间栅栏    | `docs/design/arch_overview.md`                                 | `949de058`（PR 64145）                              | `test_async_scheduler.py`、`test_scheduler.py` | 源码核验（未实测） |
+| 抢占指标在触发时即时计数        | —                                                              | `2be71b18`（PR 65317）                              | `test_scheduler.py`                            | 源码核验（未实测） |
+| 前缀重放遵循 DP Prefill 节拍    | —                                                              | `8bdc6853`（PR 67879）                              | `test_prefix_replay.py`                        | 源码核验（未实测） |
+| 编码器延迟消费防后来请求插队    | —                                                              | `cdb35930`（PR 67385）→ commit 12924016（PR 68799） | `test_scheduler.py`                            | 源码核验（未实测） |
+| 移除 EAGLE 丢块改用前瞻哈希     | [03 PagedAttention](../03-paged-attention-and-block-kv-cache/) | `7fb48d15`（PR 66234）                              | `test_scheduler.py`、`test_prefix_caching.py`  | 源码核验（未实测） |
+
+### 互斥条件、边界约束与上游单测
+
+> [!NOTE] 运行互斥、配额硬边界与跨组件契约
+>
+> 1. **特性互斥与参数强制改写**：编码器-解码器模型会强制把 `enable_chunked_prefill` 与 `long_prefill_token_threshold` 归零并禁用前缀缓存；`cache_aware_admission_window` 仅在 `policy == "fcfs"` 且开启前缀缓存时生效[^vllm-sched-cfg][^vllm-sched-init]。
+> 2. **多批次重叠与块延迟释放**：当 `max_concurrent_batches > 1` 且连接器担任 KV 消费端时，调度器强制开启延迟释放，被抢占或完结请求的块须等 `processed_step_seq >= last_sched_seq` 后才能归还块池，期间若选中不可释放的 victim 会直接跳出分配[^vllm-sched-init][^vllm-sched-loop]。
+> 3. **执行与设备侧边界**：`Scheduler.schedule()` 与 `AsyncScheduler` 均运行在主机侧 CPU 进程内，经全仓源码实读核验；Worker 侧异步张量组装、CUDA Graph 重放与硬件流同步契约属于执行器边界，本文止步于 `SchedulerOutput` 与 `ModelRunnerOutput` 接口契约。
+
+在配置好 Python 测试环境的仓库根目录下，可运行下列上游单测核对统一预算分配、优先级抢占与异步占位回退契约（以下命令均**未实测**）：
+
+```bash
+# vLLM V1 调度主循环、优先级抢占与异步调度单测（未实测）
+pytest tests/v1/core/test_scheduler.py \
+       tests/v1/core/test_async_scheduler.py \
+       tests/v1/core/test_priority_preemption_bug.py \
+       tests/v1/core/test_scheduler_e2e.py
 ```
 
-阅读这一模块时，可按以下四步展开：
+其中，`test_priority_preemption_bug.py` 构造高、中、低三级优先级并发触发抢占，专门验证中间下标被驱逐后紧邻请求的下标回退不漏调；`test_async_scheduler.py` 则覆盖了深队列下不越过 `max_tokens`、在途抢占陈旧输出排空与结构化语法不可推进时的及时终止[^vllm-prio-test]。
 
-1. 先读 `output.py`，看清调度器向执行端交付哪些字段，确定上下游契约。
-2. 再看 `request_queue.py` 与 `request.py`，理清请求排队策略和进度计数定义。
-3. 重点读 `scheduler.py` 的 `schedule` 主循环，对照图 3 核对准入裁剪与抢占分支。
-4. 最后看 `async_scheduler.py`，观察异步模式怎样只覆写少数钩子就完成占位步进。
-
-`Scheduler.schedule()` 在主机进程内算完配额与块映射后，只输出轻量的 `SchedulerOutput` 计划，不直接拼装显存张量。计划内包含新调度请求列表 `scheduled_new_reqs`、缓存请求增量与配额字典 `num_scheduled_tokens`[^vllm-sched-output]。这份指令怎样跨越进程边界，由 `Worker` 与 `ModelRunner V2` 转化为设备侧输入缓冲与槽位映射，见[下一章](../05-worker-and-model-runner-v2/)。
+`Scheduler.schedule()` 在主机进程内算出配额与物理块映射后，只输出轻量的 `SchedulerOutput` 计划，并不触碰设备显存。这份调度单如何跨越进程边界，由 `Worker` 与 `ModelRunner V2` 转化为常驻请求行的稀疏差量写入与一维 Ragged 张量组装，将在[05 Worker 启动与 ModelRunner V2](../05-worker-and-model-runner-v2/)中继续拆解。
 
 [^paged-attention-paper]: Woosuk Kwon et al., _Efficient Memory Management for Large Language Model Serving with PagedAttention_ (SOSP '23), `arXiv:2309.06180`, §2.3, §4.5, §6.2 (Fig. 13), §7.3 (Fig. 19), CC BY 4.0。
 
-[^vllm-arch-doc]: `vllm` (`99b0b0b0`), `docs/design/arch_overview.md` (`L134-185`, Scheduler / Scheduling Policies / Preemption / Async Scheduling), Apache-2.0。
+[^vllm-arch-doc]: `vllm/docs/design/arch_overview.md:134-185`（Apache-2.0），Scheduler 统一 token 预算设计、FCFS 与 Priority 策略、重算抢占及异步调度占位说明。
 
-[^vllm-scheduler-loop]: `vllm` (`99b0b0b0`), `vllm/v1/core/sched/scheduler.py` (`Scheduler.schedule`, `L702-834`, `L985-1015`, `_update_after_schedule`, `L1879-1910`), Apache-2.0。
+[^vllm-sched-cfg]: `vllm/config/scheduler.py:24-289, 299-440`（Apache-2.0），`SchedulerConfig` 默认字段、`get_scheduler_cls`、编码器-解码器约束及 `verify_max_model_len` 校验规则。
 
-[^vllm-request]: `vllm` (`99b0b0b0`), `vllm/v1/request.py` (`num_tokens`, `num_tokens_with_spec`, `L337-344`), Apache-2.0。
+[^vllm-arg-defaults]: `vllm/engine/arg_utils.py:2985-3066, 3186-3262`（Apache-2.0），按设备显存与架构分档计算默认 `max_num_batched_tokens` 与 `max_num_seqs`。
 
-[^vllm-scheduler-preempt]: `vllm` (`99b0b0b0`), `vllm/v1/core/sched/scheduler.py` (`L897-984`, `_preempt_request`, `L1831-1878`), Apache-2.0。
+[^vllm-vllm-cfg]: `vllm/config/vllm.py:655-667, 2454-2512`（Apache-2.0），`max_concurrent_batches` 计算与 `_set_max_num_scheduled_tokens` 对投机解码 `num_lookahead_tokens`、`max_num_active_seqs` 的约束校验。
 
-[^vllm-scheduler-wait]: `vllm` (`99b0b0b0`), `vllm/v1/core/sched/scheduler.py` (`L1041-1096`, `L1337-1390`, `L1606-1625`), Apache-2.0。
+[^vllm-spec-cfg]: `vllm/config/speculative.py:2059-2068`（Apache-2.0），`SpeculativeConfig.max_num_new_slots_for_drafting` 解释投机 Draft 模型额外保留未截断输入槽位的契约。
 
-[^vllm-request-queue]: `vllm` (`99b0b0b0`), `vllm/v1/core/sched/request_queue.py` (`SchedulingPolicy`, `FCFSRequestQueue`, `PriorityRequestQueue`, `L13-198`), Apache-2.0。
+[^vllm-sched-init]: `vllm/v1/core/sched/scheduler.py:97-501`（Apache-2.0），`Scheduler.__init__` 初始化三队列（`waiting`、`kv_holding_waiting`、`async_kv_waiting`）、`KVCacheManager`、`defer_block_free` 与 `_spec_decode_step_blocks`。
 
-[^vllm-sched-output]: `vllm` (`99b0b0b0`), `vllm/v1/core/sched/output.py` (`NewRequestData`, `CachedRequestData`, `SchedulerOutput`, `L40-286`), Apache-2.0。
+[^vllm-engine-core]: `vllm/v1/engine/core.py:191, 701-732, 746-871`（Apache-2.0），`EngineCore` 实例化调度器、`step()` 与 `step_with_batch_queue()` 协调 `schedule`、`get_grammar_bitmask`、`deferred_step` 与 `update_from_output`。
+
+[^vllm-request]: `vllm/v1/request.py:63-260, 337-362, 414-469`（Apache-2.0），`Request` 进度与在途计数属性（`num_tokens_with_spec`、`num_output_placeholders`、`num_in_flight_tokens`）、`__lt__` 优先级比较与 `RequestStatus` 枚举。
+
+[^vllm-sched-output]: `vllm/v1/core/sched/output.py:40-350`（Apache-2.0），`NewRequestData`、`CachedRequestData`、`IterationDetails` 与 `SchedulerOutput` 增量结构定义。
+
+[^vllm-sched-loop]: `vllm/v1/core/sched/scheduler.py:503-552, 702-896, 985-1028, 1672-1816`（Apache-2.0），`_drafts_unused`、`Scheduler.schedule()` 主循环配额裁剪、双预算扣减与 `SchedulerOutput` 构造。
+
+[^vllm-sched-preempt]: `vllm/v1/core/sched/scheduler.py:897-984, 1831-1878, 3267-3310`（Apache-2.0），`allocate_slots` 抢占内部循环、Priority 索引与预算退还、`_preempt_request` 状态重置及 `_drain_deferred_frees` 栅栏回收。
+
+[^vllm-sched-wait]: `vllm/v1/core/sched/scheduler.py:1040-1671, 2805-2904`（Apache-2.0），`preempted_reqs` 防颠簸门控、等待三队列调度顺序、前缀缓存查询与全长准入校验。
+
+[^vllm-kv-mgr]: `vllm/v1/core/kv_cache_manager.py:400-441, 531-614`（Apache-2.0），`KVCacheManager.allocate_slots` 对 `full_sequence_must_fit`、`watermark_blocks` 与 `reserved_blocks` 的约束校验。
+
+[^vllm-request-queue]: `vllm/v1/core/sched/request_queue.py:13-207`（Apache-2.0），`SchedulingPolicy`、`FCFSRequestQueue`（基于 `deque`）与 `PriorityRequestQueue`（基于 `heapq`）实现。
+
+[^vllm-sched-after]: `vllm/v1/core/sched/scheduler.py:1879-1917` 与 `vllm/v1/core/sched/async_scheduler.py:10-62`（Apache-2.0），`_update_after_schedule` 推进已算进度、设置 `is_prefill_chunk` 与异步占位/结构化挂起标记。
+
+[^vllm-sched-blocked]: `vllm/v1/core/sched/scheduler.py:3727-3764`（Apache-2.0），`_handle_blocked_waiting_request` 处理语法编译等待、远程 KV 接收与流式输入挂起态。
+
+[^vllm-sched-grammar]: `vllm/v1/core/sched/scheduler.py:2310-2333, 2534-2545` 与 `vllm/v1/structured_output/__init__.py:374-527`（Apache-2.0），`get_grammar_bitmask` 跳过非末块分块与 `accept_tokens` 推进或报错终止。
+
+[^vllm-sched-update]: `vllm/v1/core/sched/scheduler.py:2334-2794, 2905-2960` 与 `vllm/v1/core/sched/utils.py:98-140`（Apache-2.0），`update_from_output` 投机拒绝回退、陈旧输出排空/丢弃、`check_stop` 与完结释放。
+
+[^vllm-prio-test]: `vllm/tests/v1/core/test_priority_preemption_bug.py:115-145` 与 `vllm/tests/v1/core/test_async_scheduler.py:295-725`（Apache-2.0），优先级抢占不跳步与异步陈旧输出/结构化异常终止回归单测。

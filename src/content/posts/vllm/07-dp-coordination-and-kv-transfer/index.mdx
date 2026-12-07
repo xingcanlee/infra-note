@@ -1,6 +1,6 @@
 ---
 title: '07 多卡 DP 协同与 PD 分离 KV 传输'
-description: '多卡 MoE 负载不均会引发集合通信死锁，而单实例混部 Prefill 与 Decode 则受限于资源冲突。本文拆解 DP 主机共识协议与 KVConnectorBase_V1 双角色 PD 分离传输架构。'
+description: '多卡 MoE 负载不均会卡死集合通信，混部 Prefill 与 Decode 会拉高解码尾延迟。本文沿请求生命周期，拆解 DP 波次与图模式主机共识，以及 KVConnectorBase_V1 双角色异步传输架构。'
 series: { id: vllm, order: 8 }
 pubDate: 2026-10-19
 draft: false
@@ -8,203 +8,554 @@ tags: [vLLM, Parallelism, MoE, PD Disaggregation, NIXL]
 toc: true
 ---
 
-多卡推理集群面临两道跨进程协同边界：同一数据并行组内的各卡必须先对齐图模式，以免集合通信死锁；Prefill 与 Decode 拆分部署后，跨实例的块缓存与调度状态也需要安全交接。这补齐了[第 2 章：运行拓扑、并行映射与进程通信](../02-runtime-topology-and-parallel-mapping/)与[第 6 章：异步执行模型与 CPU 发射瓶颈](../06-async-execution-and-launch-wall/)之外的集群协同链路。
+> 源码基准：`vllm@99b0b0b0`
 
-## 多卡 DP 协同与集合通信防死锁
+多卡推理集群面临两道跨进程协同边界。第一道边界来自数据并行内部：开启 **MoE（Mixture-of-Experts，混合专家架构）** 专家并行后，各副本层间必须共同穿越 `All-to-All` 集合通信。只要一张卡的批长度、图模式或空闲步状态与其他副本不一致，整组就会卡死[^vllm-dp-doc]。
 
-跨卡图模式对齐取决于模型是否存在跨副本通信。对普通稠密模型做标准 **DP（Data Parallelism，数据并行）** 部署时，每张卡持有完整权重并在本地前向，层间没有跨副本的激活交换。此时即便 Rank 0 跑整图、Rank 1 跑分段图，双方各自推进也互不干扰。
+第二道边界来自实例拆分：把 **Prefill（预填充）** 与 **Decode（解码）** 拆到独立实例后，键值块必须在计算节点间异步交接。相关背景见[02 运行拓扑、并行映射与进程通信](../02-runtime-topology-and-parallel-mapping/)和[06 异步执行模型与 CPU 发射瓶颈](../06-async-execution-and-launch-wall/)。图 1 展示这两条机制在启动期与运行期四泳道上的协同路径。
 
-进入 **MoE（Mixture-of-Experts，混合专家架构）** 混合并行后，各副本不再独立。前序注意力仍在各 DP 卡本地计算，专家分发与合并却必须在融合通信组内执行跨卡 `All-to-All` 集合通信[^vllm-dp-utils]。由于每张卡按 **EP（Expert Parallelism，专家并行）** 持有部分路由专家，通信长度和计算图状态必须全组一致。
+![顶部启动期完成 DPCoordinator 建组、stateless DP 通信组握手与 KVConnectorFactory 双角色注册，下方运行期沿 DPLB、EngineCore、GPUModelRunner 与 KVConnector 四泳道推进波次唤醒、主机共识与 RDMA 异步传输](./diagrams/07-dp-kv-e2e-overview.drawio '图 1：多卡 DP 波次协同与 PD 分离 KV 传输全链路泳道总览')
 
-假设某一步中，Rank 0 仅承载 $4$ 个解码 token 并准备走 `FULL` 整图，张量形状为 `(4, H)`。Rank 1 却混排了 $19$ 个 Prefill 与解码 token，按分桶对齐到 $20$ 并退回 `PIECEWISE` 分段图，张量形状为 `(20, H)`。两卡抵达同一层 `All-to-All` 时不仅张量长度失配，算子入图状态也不统一，直接触发通信超时或死锁。
+## 启动期：DP 拓扑共识与连接器双角色建组
 
-为此，`GPUModelRunner` 在每次前向计算前都会调用 `dispatch_cg_and_sync_dp`，在主机端完成一轮不阻塞设备计算流的协商[^vllm-dp-utils][^vllm-model-runner]。各卡在 CPU 上把批长度、图模式枚举、`uniform_token_count` 与其余 $4$ 项约束写入 $7 \times \text{dp\_size}$ 整数张量，再执行 `cpu_all_reduce_()` 完成全组交换[^vllm-dp-utils]。
+### 配置项、负载均衡模式与核心类体系
 
-若开启集群容错，协议还会先做主机侧张量并行屏障，并剔除已失效副本的列再聚合结果[^vllm-dp-utils]。随后所有存活卡按同一套保守规则确定执行参数：全局图模式取枚举最小值（`NONE = 0`、`PIECEWISE = 1`、`FULL = 2`），只要任意一卡降级，全组同步降级。
+集群能否启用波次协同或异步传输，取决于启动期对并行拓扑与连接器访问权限的校验。`vLLM` 通过 `ParallelConfig`、`SchedulerConfig` 与 `KVTransferConfig` 控制这两条链路的参数边界[^vllm-cfg][^vllm-kv-cfg]：
 
-若仍有卡维持静态图执行，全组取存活卡中的最大 token 数在共享档位中重新查表对齐，并保留本地请求数以免分段图触发多余填充[^vllm-dp-utils]。若各卡的 `uniform_token_count` 不一致，则统一置为 `None` 并退出均匀解码路径。
+| 配置项或环境变量                      | 所属配置与默认值             | 作用说明                                           |
+| :------------------------------------ | :--------------------------- | :------------------------------------------------- |
+| `data_parallel_size`                  | `ParallelConfig`（$1$）      | 数据并行副本总数，大于 $1$ 时按需拉起协调器        |
+| `data_parallel_external_lb`           | `ParallelConfig`（`False`）  | 是否由外部网关分发请求并关闭内部负载统计           |
+| `data_parallel_hybrid_lb`             | `ParallelConfig`（`False`）  | 是否由每节点前端只路由本地副本                     |
+| `dp_sync_interval`                    | `ParallelConfig`（$16$）     | 多卡每隔多少步用 CPU `AllReduce` 检查全球未完成    |
+| `prefill_schedule_interval`           | `SchedulerConfig`（$1$）     | 对齐多卡新 Prefill 准入步频，缓解步调倾斜          |
+| `kv_connector` / `kv_role`            | `KVTransferConfig`（`None`） | 指定连接器类名及 `kv_producer`、`kv_consumer` 角色 |
+| `kv_buffer_device`                    | `KVTransferConfig`（`cuda`） | 传输中转缓冲所在设备，支持 `cuda`、`cpu` 或 `xpu`  |
+| `kv_load_failure_policy`              | `KVTransferConfig`（`fail`） | 远端加载失败时直接报错或回退本地重算 `recompute`   |
+| `transfer_mode` / `kv_lease_duration` | `kv_connector_extra_config`  | NIXL 切换 `pull` 或 `push`；初始租期默认 $30$ 秒   |
+| `VLLM_RANDOMIZE_DP_DUMMY_INPUTS`      | 环境变量（`False`）          | 是否对空闲垫片批注入随机输入，均衡专家路由热点     |
 
-沿用前面的 `(4, FULL)` 与 `(19, PIECEWISE)` 示例，全组最终一致对齐到 `PIECEWISE` 与分桶 $T = 20$。所有副本从而以对称形状 `(20, H)` 进入每一层 `All-to-All`，流程如图 1 所示。
+启动时，`VllmConfig.needs_dp_coordinator` 会判定是否创建独立协调进程[^vllm-cfg]。只要 `data_parallel_size` 大于 $1$，且模型为 MoE 或未开启外部负载均衡，主节点就会拉起 `DPCoordinator`[^vllm-cfg]。对于普通稠密模型配合外部网关部署，各副本层间无交叉通信，协调进程直接省略。
 
-```mermaid caption="图 1：多卡 DP 运行时图模式共识与防死锁对齐"
-flowchart TB
-  R0["Rank 0: 4 tok<br/>FULL(2) · (4,H)"] --> M0["dispatch_cg_and_sync_dp<br/>7 x dp_size CPU 全归约"]
-  R1["Rank 1: 19 tok<br/>PIECEWISE(1) · (20,H)"] --> M0
-  M0 --> C1["模式取最小值<br/>PIECEWISE(1)"]
-  M0 --> C2["长度重分桶<br/>max -> T = 20"]
-  C1 --> OUT["对称穿越 All-to-All<br/>统一形状 (20,H)"]
-  C2 --> OUT
-  M0 -.->|"无共识则失配"| ERR["(4,H) vs (20,H)<br/>通信超时死锁"]
-```
+在 KV 传输侧，`KVConnectorFactory` 根据 `kv_connector` 延迟加载实现类[^vllm-factory]。若名称为 `NixlConnector`，工厂会按 `transfer_mode` 将其分派到 `NixlPullConnector` 或 `NixlPushConnector`[^vllm-factory][^vllm-nixl-facade]。
 
-主机共识输出包装在 `BatchExecutionDescriptor` 与 `DPSyncState` 中，用于驱动下游执行图管理器。GPU 端交由 `ModelCudaGraphManager` 查表选择整图或分段图[^vllm-cudagraph-utils]，单卡三层包装契约见[《推理执行图：CUDA Graph 与 ACL Graph》第 4 章](../../execgraph/04-vllm-cudagraph-modes/)。昇腾 NPU 端则由 `ModelAclGraphManager` 协同通信算子执行，详见[《vLLM-Ascend 插件底座》第 4 章](../../vllm-ascend/04-hccl-parallel-groups-and-comm/)。
+若模型启用混合内存分配器，工厂还会逐一校验连接器或其子连接器是否实现了 `SupportsHMA` 接口[^vllm-factory]。
 
-### 多节点内部负载均衡与协调器
+连接器按 `KVConnectorRole` 在两类进程中独立实例化[^vllm-factory]。`SCHEDULER` 角色驻留在 `EngineCore` 内负责匹配、租约与状态挂起，`WORKER` 角色驻留在运行器内注册显存并驱动后台搬运。图 2 并排展示 DP 协调与 KV 连接器这两套核心类体系。
 
-未配置外部转发时，多机多副本服务启用内部负载均衡 `DPLBAsyncMPClient`。各节点上的 `API Server` 与 `EngineCore` 通过共享 Socket 与 `DPCoordinator` 构成如图 2 所示的控制面网络。
-
-![vLLM 多节点内部负载均衡与 DP Coordinator 拓扑](./images/vllm-dp-internal-lb.png '图 2：vLLM 多机 DP 内部负载均衡下 Launcher、DP Coordinator 与 API Server/Engine Core 拓扑（来源 vLLM 官方文档，Apache-2.0）')
-
-## PD 分离与双角色连接器接口
-
-解决多卡步调对齐后，另一项问题来自计算与解码阶段混部。Prefill（预填充）需要大批量矩阵乘与高计算吞吐，Decode（解码）则受限于访存延迟。把两者放在同一个 `EngineCore` 内，长上下文计算会拉高解码尾延迟，生产集群因此拆分为独立 P/D 实例，如[《硬件、算子与分布式基础》第 8 章](../../foundations/08-parallelism-and-disaggregation/)所述。
-
-vLLM 通过双角色接口 `KVConnectorBase_V1` 与混合组接口 `SupportsHMA` 接入 PD 分离，无需改动 EngineCore 主循环，类继承关系如图 3 所示[^vllm-kv-base]。
-
-```mermaid caption="图 3：KVConnectorBase_V1 双角色接口与典型连接器继承关系"
+```mermaid caption="图 2：vLLM 多卡 DP 协同与 KVConnectorBase_V1 核心类关系"
 classDiagram
-    direction TB
-    class KVConnectorBase_V1 {
-        <<abstract>>
-        +get_num_new_matched_tokens()
-        +start_load_kv()
-        +save_kv_layer()
-    }
-    class NixlBaseConnector {
-        +NixlPullConnector
-        +NixlPushConnector
-    }
-    class LMCacheConnectorV1 {
-        +外置分级缓存后端
-    }
-    class MultiConnector {
-        +组合多路后端转发
-    }
-    KVConnectorBase_V1 <|-- NixlBaseConnector
-    KVConnectorBase_V1 <|-- LMCacheConnectorV1
-    KVConnectorBase_V1 <|-- MultiConnector
+  direction TB
+  class DPLBAsyncMPClient {
+    +lb_engines
+    +engine_inflight
+    +get_core_engine_for_request()
+  }
+  class DPCoordinatorProc {
+    +current_wave
+    +engines_running
+    +process_input_socket()
+  }
+  class DPEngineCoreProc {
+    +step_counter
+    +pending_pause
+    +run_busy_loop()
+  }
+  class ActiveKVConnector {
+    +pre_forward()
+    +post_forward()
+    +finalize_step()
+  }
+  class KVConnectorBase_V1 {
+    <<abstract>>
+    +get_num_new_matched_tokens()
+    +start_load_kv()
+    +get_transfer_results()
+  }
+  class SupportsHMA {
+    <<abstract>>
+    +request_finished_all_groups()
+  }
+  class NixlBaseConnector {
+    +NixlPullConnector
+    +NixlPushConnector
+  }
+  class MooncakeConnector {
+    +TransferEngineBackend
+  }
+  class ExampleConnector {
+    +共享文件目录调试实现
+  }
+  class MultiConnector {
+    +组合多路子连接器
+  }
+  DPLBAsyncMPClient ..> DPCoordinatorProc : XSUB 订阅波次与队列
+  DPCoordinatorProc ..> DPEngineCoreProc : XPUB 广播 START_DP_WAVE
+  ActiveKVConnector *-- KVConnectorBase_V1
+  KVConnectorBase_V1 <|-- NixlBaseConnector
+  SupportsHMA <|.. NixlBaseConnector
+  KVConnectorBase_V1 <|-- MooncakeConnector
+  SupportsHMA <|.. MooncakeConnector
+  KVConnectorBase_V1 <|-- ExampleConnector
+  KVConnectorBase_V1 <|-- MultiConnector
+  SupportsHMA <|.. MultiConnector
 ```
 
-连接器按 `KVConnectorRole` 在两类进程中分别实例化：`SCHEDULER` 在 EngineCore 调度侧探测远端命中并标记延迟释放，`WORKER` 随工作进程注册显存并驱动异步搬运。基于双描述符视图，NIXL PD 分离还可扩展至 Mamba 混合 SSM 架构[^vllm-ssm-disagg]。混合注意力场景下，连接器实现 `SupportsHMA` 后由 `request_finished_all_groups` 统一交付多组块列表[^vllm-kv-base][^vllm-sched-hook]。
+| 典型连接器            | 传输方式与角色定位                 | 内存注册与 HMA 支持                        | 适用场景与关键差异                          |
+| :-------------------- | :--------------------------------- | :----------------------------------------- | :------------------------------------------ |
+| `NixlPullConnector`   | D 端主动 `NIXL READ` 拉取          | `REGISTERS \| EXPORTS_FABRIC`；支持 HMA    | 默认 PD 路径，支持异步心跳续租与异构块大小  |
+| `NixlPushConnector`   | `nixl-push-writer` 线程 `WRITE`    | 要求 P 与 D 块大小完全一致；支持 HMA       | 省去 D 端入队锁定，仅支持 `dcp_size == 1`   |
+| `MooncakeConnector`   | P 端批量 `WRITE` 写回 D 端         | 共享区扁平化映射；支持 HMA                 | 对接 Mooncake TransferEngine RDMA 网络      |
+| `ExampleConnector`    | 同步读写共享目录 Safetensors 文件  | `IN_PROCESS`；不支持 HMA                   | 调试与共享存储示例，前身曾称共享存储连接器  |
+| `OffloadingConnector` | 异步卸载与回载 CPU 或磁盘分级缓存  | `IN_PROCESS`；支持 HMA                     | 与 `SimpleCPUOffloadConnector` 同属本地卸载 |
+| `MultiConnector`      | 命中首路可读子连接器，写出全部子路 | 取全部子连接器交集；校验子连接器全支持 HMA | 组合 P2P PD 传输与外置前缀缓存池            |
 
-## 调度端 KV 状态机与延迟释放机制
+### 内部负载均衡、ZMQ 控制网与波次状态机
 
-在调度器内部，`Scheduler` 通过远端匹配、块分配更新与完成回调三个固定钩子接入跨机状态[^vllm-sched-hook]。如图 4 所示，请求在 `WAITING_FOR_REMOTE_KVS` 状态下挂起等待拉取，P 端则靠 `delay_free` 标记延后物理块回收[^vllm-sched-hook][^vllm-nixl-lease][^vllm-nixl-pull-sched]。
+在单机多卡或跨机 `--headless` 部署下，若未挂接外部负载均衡器，`MPClient` 会实例化 `DPLBAsyncMPClient` 统一接入多路 HTTP 请求[^vllm-client]。各个 `API Server`、`DPCoordinatorProc` 与分布在不同节点上的 `DPEngineCoreProc` 组成如图 3 所示的三组 ZMQ 通信端点网络[^vllm-coord][^vllm-client]。
 
-```mermaid caption="图 4：PD 分离调度端远程 KV 租约状态机"
-stateDiagram-v2
-    [*] --> WAITING_FOR_REMOTE_KVS : D 端命中远端元信息并挂起
-    WAITING_FOR_REMOTE_KVS --> RUNNING : RDMA 拉取完成或心跳续约
-    RUNNING --> FINISHED_HOLDING : P 端设 delay_free 延后释放
-    FINISHED_HOLDING --> FREED : 收到 finished_sending 或租约过期
-    FREED --> [*]
+![Node 0 上共享 HTTP 入口分发至两个 DPLBAsyncMPClient，前端通过 ROUTER 与 DEALER 直连本地与 Node 1 远端 EngineCore，DPCoordinatorProc 独立通过 XPUB 与 PULL 采集队列统计并广播波次状态](./diagrams/07-dp-coordinator-zmq-lb.drawio '图 3：多节点内部负载均衡与 DPCoordinator ZMQ 控制面拓扑')
+
+数据通道由前端绑定 `zmq.ROUTER`、各引擎按 `rank` 编码身份后以 `zmq.DEALER` 连入，响应则由引擎 `zmq.PUSH` 推回前端 `zmq.PULL`[^vllm-client][^vllm-dp-core]。
+
+控制通道完全独立：`DPCoordinatorProc` 通过 `zmq.PULL` 收集各引擎上报的 `waiting`、`running` 队列深度和 KV 利用率，并通过两个 `zmq.XPUB` 端点分别向前端发布全局波次、向引擎广播唤醒信号[^vllm-coord]。
+
+为了防止统计快照每 $100\text{ ms}$ 更新一次导致的并发突发倾斜，`DPLBAsyncMPClient` 在选路时把本地在途请求数与快照取最大值[^vllm-client]。假设当前客户端共有 $C$ 个副本，对第 $i$ 个引擎计算负载得分：
+
+$$
+\text{score}_i = \max\bigl(C \cdot \text{inflight}_i,\; w_i + r_i\bigr) + w_i \cdot 6.0 \cdot \max\bigl(0,\; u_i - 0.5\bigr)
+$$
+
+其中 $w_i$、$r_i$ 与 $u_i$ 分别是协调器快照中的等待数、运行数和 KV 缓存使用率。当使用率不超过 $50\%$ 时惩罚项为零，保持突发流量轮询均分；一旦缓存超过 $50\%$，等待队列按最高 $3$ 倍权重放大惩罚，迅速把新请求推向轻载副本[^vllm-client]。
+
+```python
+# vllm/v1/engine/core_client.py:1855-1876 (DPLBAsyncMPClient 突发均分与高水位惩罚)
+inflight = self.engine_inflight[self.core_engines[idx]]
+score: float = max(self.client_count * inflight, waiting + running)
+if waiting:
+    # KV 使用率超过 50% 后按等待数递增惩罚，满载时放大至 3 倍
+    score += waiting * 6.0 * max(0.0, kv_cache_usage - 0.5)
+if score < min_score:
+    min_score = score
+    eng_index = idx
+# 立即预增本地 waiting 计数，覆盖 100 ms 快照间隔窗口
+current_counts[eng_index][0] += self.client_count
+self.eng_start_index = (self.eng_start_index + 1) % num_engines
 ```
 
-P 端若在计算完立刻回收块，D 端 **RDMA（Remote Direct Memory Access，远程直接内存访问）** 读取就会读到被覆写的脏数据[^vllm-sched-hook]。因此连接器签发初始 $30$ 秒的可续期租约，D 端每 $5$ 秒发送批量心跳顺延 $20$ 秒[^vllm-nixl-lease]。若 D 端失联，P 端超时自动回收块；D 端读取前也会重检截止时间，将过期任务归入 `failed_recving`[^vllm-nixl-lease][^vllm-nixl-pull-worker]。
+选路完成后，请求会携带当前波次号 `current_wave` 发往目标引擎。如果引擎处于休眠状态，MoE 多卡波次唤醒与步间休眠按图 4 的双端协议协同流转[^vllm-coord][^vllm-dp-core]。
 
-## 执行端异步加载与逐层 Hook 机制
+```mermaid caption="图 4：DP 控制面启动握手、波次唤醒与全组休眠时序"
+sequenceDiagram
+  participant API as DPLBAsyncMPClient
+  participant COORD as DPCoordinatorProc
+  participant DP0 as DPEngineCoreProc (DP0)
+  participant DP1 as DPEngineCoreProc (DP1)
+  Note over COORD,DP1: 启动握手：所有副本 XSUB 订阅协调器并收 READY
+  API->>DP0: ADD(request, current_wave=0)
+  DP0->>DP0: engines_running 置 True
+  DP0-->>COORD: PUSH(start_wave=0)
+  COORD-->>DP1: XPUB 广播 START_DP_WAVE(wave=0, exclude=0)
+  COORD-->>API: XPUB 发布 (counts=None, wave=0, running=True)
+  DP1->>DP1: engines_running 置 True 并进入空闲步补齐
+  Note over DP0,DP1: 每 16 步执行 sync_dp_state 检查全局未完成状态
+  DP0->>DP1: cpu_all_reduce_([has_unfinished=0, pending_pause])
+  DP0-->>COORD: PUSH(wave_complete=0)
+  COORD->>COORD: current_wave 增至 1，engines_running 置 False
+```
 
-调度器生成的连接器元数据随 `SchedulerOutput` 广播给各卡的 Worker。随后 `GPUModelRunner` 经 `ActiveKVConnector` 驱动连接器的 `WORKER` 角色搬运数据[^vllm-gpu-kv][^vllm-model-runner]。
+需要注意两处竞态防护。第一，`DPEngineCoreProc` 只有收到引擎自身发起的 `start_wave` 才由协调器推进波次，前端视图过期不直接改写协调器状态[^vllm-coord]。
 
-在模型前向之前，`pre_forward` 先调用 `handle_preemptions` 处理被抢占请求并绑定元数据[^vllm-gpu-kv]。只有需要同步加载的本地外部缓存才在前向之前触发 `start_load_kv`；PD 分离等异步远端读取则推迟到 `post_forward` 内部发射，以免把控制面准备开销放入关键计算路径[^vllm-gpu-kv]。
+第二，集群触发在线暂停时进入两阶段协议。只有当全组在 `sync_dp_state` 的求和 `AllReduce` 中全部确认 `pending_pause` 等于 `dp_size`，所有副本才会设置忽略标记并退出步进循环，避免刚暂停又被在途的 `START_DP_WAVE` 拉起[^vllm-dp-core][^vllm-parallel]。
 
-支持边计算边传输的连接器，会在注意力函数外层挂载 `@maybe_transfer_kv_layer` 装饰器[^vllm-kv-utils]。进入第 $i$ 层前调用 `wait_for_layer_load` 等待该层键值就绪，计算并写回缓存后立即调用 `save_kv_layer` 异步写出。
+## 步前协同：混合负载样本与图模式主机共识
 
-因为 `FULL` 整图重放会跳过图外 Python 回调，逐层连接器必须重写 `requires_piecewise_for_cudagraph` 并返回真[^vllm-kv-base]。该声明强制 vLLM 退回分段图执行，从而在分段之间保留 Python 同步点。
+### 贯穿样本与异构混合批次对齐
 
-前向完成后，`post_forward` 先调用 `wait_for_save()` 完成保存同步，再调用 `get_transfer_results` 汇总异步状态[^vllm-kv-base][^vllm-gpu-kv]。返回对象包含 `finished_sending`、`finished_recving` 与 `failed_recving` 三个请求集合。
+控制面唤醒全组副本后，各卡调度器独立决定本步要计算的请求。此时进入第一个关键运行矛盾：如果各副本输入张量形状或 CUDA Graph 执行模式不一致，MoE 层的跨卡 `All-to-All` 集合通信会在设备端永久阻塞。
 
-`EngineCore` 收到回传后完成两项更新：放行 D 端处于 `WAITING_FOR_REMOTE_KVS` 状态的请求进入解码，并回收 P 端已完成投递的缓存块[^vllm-sched-hook]。图 5 上半部分展示双角色的跨步交互，下半部分对比三种传输时序。
+我们锁定一条贯穿后三节的混合运行样本来拆解全链路。集群配置为 `DP=2`（`DP0` 与 `DP1`）的 MoE 专家并行实例，静态图捕获分桶包含 $4$、$8$、$16$ 与 $20$。
 
-![KVConnectorBase_V1 双角色生命周期与 Pull、Push、Layerwise 时序对比](./diagrams/07-kv-connector-protocol.drawio '图 5：KVConnectorBase_V1 双角色生命周期与 Pull / Layerwise Push 时序')
+同时集群按 **PD 分离**运行，P 实例与 D 实例通过 `NixlPullConnector` 传输 KV Cache。默认租约 `kv_lease_duration` 为 $30$ 秒，心跳间隔 $5$ 秒，单次续约延长 $20$ 秒，安全余量为 $5$ 秒[^vllm-nixl-lease]。
 
-## Pull 与 Push 逐层流水权衡
+在推理第 $t$ 步，两张卡出现两类典型不对称场景：
 
-在 `KVConnectorBase_V1` 协议下，数据传输方向与粒度决定了 P 端显存驻留时长与 **TTFT（Time To First Token，首字延迟）**。NIXL 与昇腾 Mooncake 实现了三类传输模式：
+场景 A 是**混合批次冲突**。`DP0` 运行 $4$ 条均匀解码请求，`num_tokens` 为 $4$ 且 `uniform_token_count` 为 $1$，本地匹配 `FULL` 整图模式。`DP1` 同时调度了 $1$ 条分块 Prefill 与 $3$ 条解码，合计 $19$ 个 token，分桶至 $20$ 并请求 `PIECEWISE` 分段图模式。
 
-| 传输模式       | 触发方向与粒度             | P 端持块与显存驻留          | 适用场景与工程前提                                                                        |
-| -------------- | -------------------------- | --------------------------- | ----------------------------------------------------------------------------------------- |
-| NIXL Pull      | D 端在等待队列主动 READ    | 跨排队与整块传输全程锁定    | 默认路径，P 无需预知目标 D 地址[^vllm-nixl-pull-worker]                                   |
-| NIXL Push      | D 预注册，P 后台线程 WRITE | 写完即刻释放，省去 D 排队锁 | 减少通知往返，需额外 `nixl-push-writer` 线程[^vllm-nixl-push-doc][^vllm-nixl-push-worker] |
-| Layerwise Push | 逐层计算完即触发写出       | 传输与后续层计算并行重叠    | 首字延迟更低，依赖分段图与逐层回调[^vllm-kv-utils][^ascend-mooncake-layerwise]            |
+场景 B 是**忙闲不均垫片**。在第 $t+k$ 步，`DP1` 上所有请求已计算完并移出队列（本地未完成数为 $0$），而 `DP0` 仍余 $1$ 条解码请求（`num_tokens` 为 $1$、`FULL` 模式）。由于协调器尚未宣布波次结束，`DP1` 必须继续协同步进。
 
-在默认 Pull 模式下，P 端需跑完全部 $L$ 层 Prefill 并由 `request_finished` 返回元信息。请求经代理进入 D 端队列后，才由 `NixlPullConnectorWorker` 发起 `NIXL READ`[^vllm-nixl-pull-worker]。全部拉取完成并由 D 端向所有源卡发回完成通知后，P 端才会解锁显存[^vllm-nixl-pull-worker]。
+图 5 直观对比了这两种不对称场景在进入设备前向之前的对齐过程。
 
-为了省去 D 端入队等待和拉取通知往返，NIXL 提供了基于 `NIXL WRITE` 的 Push 模式[^vllm-nixl-push-doc][^vllm-nixl-push-sched]。D 端在 `update_state_after_alloc` 分配好目标块后，通过 `PUSH_REG` 消息把逻辑块号和通信地址提前推送给 P 端的专用后台写线程 `nixl-push-writer`[^vllm-nixl-push-worker]。P 端 Prefill 算完后，写线程立刻配对并直接写入 D 端显存，使 P 端无需等待 D 端排队即可释放显存。
+![上方场景 A 展示 DP0 与 DP1 写入 7 乘 dp_size 主机整数矩阵后，经 cpu_all_reduce_ 统一裁决为 PIECEWISE 与 20 token 填充；下方场景 B 展示 DP1 空队列触发 Dummy Run 并关闭连接器，与 DP0 对齐为 FULL 模式 1 token](./diagrams/07-dp-sync-cudagraph-padding.drawio '图 5：7×dp_size 主机共识矩阵与忙闲不均 Dummy Batch 垫片对齐')
 
-逐层流水推送把传输粒度进一步拆细到层。上游 `NixlConnector` 当前仍以请求粒度提交整批读写操作，其 `save_kv_layer` 为空实现[^vllm-nixl-facade]。通过 `KVConnectorBase_V1` 的逐层钩子，第 $0$ 层算完即可与后续层计算并行下发通信，时序如图 5 下段所示。
+在场景 A 中，`GPUModelRunner` 在执行模型前调用 `dispatch_cg_and_sync_dp`[^vllm-mr][^vllm-dp-utils]。每个副本把本卡的 $7$ 项整数状态填入一个尺寸为 $7 \times \text{dp\_size}$ 的主机 CPU `int32` 张量对应列，再调用 `cpu_all_reduce_` 交换各列，避免向设备流插入额外同步等待[^vllm-dp-utils]。
 
-在华为昇腾侧，`vllm-ascend` 围绕 Mooncake 传输后端实现了常规 Pull 与 `MooncakeLayerwiseConnector` 逐层推送[^ascend-mooncake-layerwise]。针对主机中转场景，它还实现了先转存本机 2 MiB 大页内存再由对端拉取的 `MooncakeD2RHConnectorV1`[^ascend-mooncake-d2rh]。这三类昇腾侧传输栈将在[《vLLM-Ascend 插件底座》第 5 章](../../vllm-ascend/05-mooncake-pd-and-kv-pool/)展开细节。
+| 核心状态或缓冲             | 数据结构与形状                         | 分配位置与更新时机               | 在跨卡协同中的作用                          |
+| :------------------------- | :------------------------------------- | :------------------------------- | :------------------------------------------ |
+| 主机共识投票张量           | `[7, dp_size]`，`int32`                | `dp_utils` 每步前向在 CPU 构造   | 交换批长度、图模式、微批、请求数与投机标志  |
+| `DPSyncState`              | 冻结 dataclass（含 `[dp_size]`）       | `sync_cudagraph_and_dp_padding`  | 保存全组一致结果供同批投机验证阶段复用      |
+| `BatchExecutionDescriptor` | 含 `cg_mode`、`num_tokens`、`num_reqs` | `CudaGraphManager.dispatch` 生成 | 驱动运行器执行 `FULL`、`PIECEWISE` 或 Eager |
+| `sync_dp_state` 状态向量   | `[2]`，`int32`（CPU 求和）             | `DPEngineCoreProc` 每 $16$ 步    | 聚合全组 `has_unfinished` 与暂停共识计数    |
+| `KVConnectorMetadata`      | 不透明元数据对象                       | `Scheduler` 每步构造并下发       | 向 Worker 传递待读块号、续租列表与待写集合  |
 
-## 多卡协同与 KV 连接器源码结构
+### 空闲副本垫片与图模式保守降级
 
-多卡 DP 共识与 PD 分离传输分属 `v1/worker/gpu/` 与 `distributed/kv_transfer/` 两条源码目录树。前者的目标是在前向计算前统一各副本的图模式与补齐长度，后者则把控制面的调度决策与执行面的显存传输拆进双角色接口中。
+拿到全组 $7$ 行矩阵后，`sync_cudagraph_and_dp_padding` 按保守原则统一执行参数[^vllm-dp-utils]。第一，全局图模式取各卡枚举的最小值（`NONE` 为 $0$、`PIECEWISE` 为 $1$、`FULL` 为 $2$），只要任意副本要求退回 Eager 或分段图，全组同步降级。
+
+第二，若一致保留静态图，各卡取全组最大 token 数 $20$ 重新查 `cudagraph_manager.dispatch`。这使 `DP0` 也从 $4$ 填充至 `(20, H)` 进入 `All-to-All`，同时保留各自真实 `num_reqs` 以免分段图过度填充[^vllm-dp-utils]。
+
+来到场景 B 时，`DP1` 在 `DPEngineCoreProc.run_busy_loop` 中执行调度得到 `executed = False`。由于全组标记 `engines_running` 仍为真且模型未进入休眠，`DP1` 立刻调用 `execute_dummy_batch` 补发一次虚拟前向[^vllm-dp-core][^vllm-gpu-worker]。
+
+运行器以 `uniform_decode=True` 构造仅含单个填充请求的虚拟 `SchedulerOutput`，并在进入前向之前关闭连接器状态，防止空闲卡误触发远端 KV 读写[^vllm-mr]。
+
+```python
+# vllm/v1/worker/gpu/dp_utils.py:181-221 (主机端保守图模式裁决与最大 token 对齐)
+synced_cg_mode = CUDAGraphMode(int(cg_mode_across_dp.min()))
+if synced_cg_mode == CUDAGraphMode.NONE:
+    return (
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.NONE,
+            num_tokens=num_tokens,
+            num_reqs=num_reqs,
+            num_active_loras=desired_batch_desc.num_active_loras,
+        ),
+        DPSyncState(
+            num_tokens_across_dp=num_tokens_across_dp_full,
+            uniform_token_count=synced_uniform_token_count,
+            max_query_len=synced_max_query_len,
+            eager=True,
+            num_reqs=int(num_reqs_across_dp.max()),
+            skip_drafts=skip_drafts,
+        ),
+    )
+# ... 若仍使用静态图，取全组最大 token 数重查 dispatch，同步更新各卡对齐长度
+synced_num_tokens = int(num_tokens_across_dp.max())
+synced_desc = cudagraph_manager.dispatch(
+    num_reqs, synced_num_tokens, synced_uniform_token_count, ...
+)
+num_tokens_across_dp_full[:] = synced_desc.num_tokens
+```
+
+开启容错时，协议还会在裁剪失效副本列前执行主机端 TP 屏障，确保同一副本内所有 TP 卡同时感知邻卡失效，避免孤立的设备端集合通信挂起[^vllm-dp-utils]。若同批随后还需运行投机验证步，运行器直接复用 `DPSyncState`，不再发起第二次跨卡 `AllReduce`[^vllm-dp-utils]。
+
+## 调度端状态机：PD 异步传输、租约与延迟释放隔离
+
+解决同一数据并行组内的步调对齐后，跨实例 **PD 分离** 带来了第二类生命周期矛盾。当样本请求 `r1` 在 `P` 实例完成最后一层 `Prefill` 时，本地计算已结束。此时 `D` 实例尚未通过 **RDMA（Remote Direct Memory Access，远程直接内存访问）** 拉取物理块 `[b4, b5, b6, b7]`。
+
+如果 P 端调度器按常规路径立即回收这组块，后续新请求写入就会污染 D 端读出的数据[^vllm-sched-hook]。
+
+为此，`Scheduler` 将“请求退出计算队列”与“释放物理块”彻底拆开，并用三项核心状态保障跨机安全交接，如图 6 所示[^vllm-sched-hook][^vllm-nixl-lease]：
+
+![上方展示 P 端将 finished 请求移出 running 却保留在 self.requests 以锁定物理块，D 端将请求泊入 WAITING_FOR_REMOTE_KVS；下方展示 30 秒初始租约、5 秒批量心跳续约 20 秒与 5 秒安全余量重检时间线](./diagrams/07-pd-lease-and-delayed-free.drawio '图 6：PD 分离调度端物理块延迟释放隔离与租约续期时间线')
+
+在 P 端，请求结束时调度器调用连接器的 `request_finished`，支持混合内存分配器时则调用 `request_finished_all_groups`[^vllm-sched-hook]。`NixlPullConnectorScheduler` 返回 `delay_free = True` 与 `kv_transfer_params` 元信息，内含源物理块列表、引擎地址及基于单调时钟导出的 `remote_blocks_expiry_time`（默认加 $30$ 秒）[^vllm-nixl-pull-sched]。
+
+调度器随后把 `r1` 移出 `running` 队列，却跳过物理块回收并把 `r1` 保留在 `self.requests` 字典中[^vllm-sched-hook]。
+
+由于 `self.requests` 数量仍大于活跃队列之和，`has_finished_requests` 继续返回真，进而让 `Scheduler.has_requests` 保持为真[^vllm-sched-hook]。这保证即便 P 端当前没有正在算的请求，`DPEngineCoreProc` 也不会误判空闲并休眠，而是持续拉取完成通知直至释放物理块。
+
+在 Push 模式下，`has_requests` 还会额外检查 `has_pending_push_work`，确保后台写线程尚未吐完的在途 `WRITE` 任务不被提前挂起[^vllm-sched-hook][^vllm-kv-base]。
+
+在 D 端，防过期保护早在请求进入等待队列时就已启动[^vllm-nixl-lease]。当请求经由路由进入 D 端调度器，`on_new_request` 会立刻把 `(remote_engine_id, remote_request_id)` 登记到心跳追踪表中，而不等该请求实际被调度[^vllm-nixl-base-sched]。
+
+一旦被选入步进，调度器通过 `get_num_new_matched_tokens` 获得 `(count, True)`，分配目标块并调用 `update_state_after_alloc`。随后请求进入 `WAITING_FOR_REMOTE_KVS` 挂起（计入 `kv_holding_waiting`），不占用前向计算槽位[^vllm-sched-hook][^vllm-nixl-pull-sched]。
+
+```python
+# vllm/v1/core/sched/scheduler.py:3357-3373, 3778-3792 (保活循环与完成放行/回收)
+def has_requests(self) -> bool:
+    return (
+        self.has_unfinished_requests()
+        or self.has_finished_requests()
+        or bool(self.dropped_streaming_updates)
+        or (self.connector is not None and self.connector.has_pending_push_work())
+        or (
+            self.ec_connector is not None
+            and self.ec_connector.has_pending_push_work()
+        )
+    )
+# ... 在 _update_from_kv_xfer_finished 收到 Worker 汇总的完成集合后触发晋升或释放：
+for req_id in kv_connector_output.finished_recving or ():
+    req = self.requests[req_id]
+    if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+        self.finished_recving_kv_req_ids.add(req_id)
+        self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
+for req_id in kv_connector_output.finished_sending or ():
+    self._free_blocks(self.requests[req_id])
+```
+
+这里有一个极其关键的边界保护：**路由滞留导致陈旧读取**[^vllm-nixl-lease]。若代理层把请求滞留超过 $30$ 秒才发给 D 端，心跳尚未启动，P 端就会先期回收块并复用给新请求。
+
+为防止读取陈旧块，D 端在发起 `NIXL READ` 前以及观测到读取完成后，都会用握手阶段测得的时钟偏差把 `expiry_time` 换算到本地时钟并加上 $5$ 秒安全余量做重检[^vllm-nixl-pull-worker]。若判定租约可能已过期，D 端直接拒绝消费这批块并把请求归入 `failed_recving`，交由 `kv_load_failure_policy` 决定报错或本地重算[^vllm-nixl-lease][^vllm-sched-hook]。
+
+## 执行端异步搬运与连接器实现
+
+调度器把连接器指令 `KVConnectorMetadata` 塞入 `SchedulerOutput` 后，指令随 RPC 下发到所有工作进程。图 7 沿着 `GPUModelRunner` 与 `ActiveKVConnector` 的真实方法链，串起单步前向中同步加载、异步拉取、逐层钩子与多卡聚合的完整调用顺序[^vllm-mr][^vllm-gpu-kv][^vllm-kv-utils]。
+
+```mermaid caption="图 7：单步执行期从 GPUModelRunner 到 KVOutputAggregator 的代码调用时序"
+sequenceDiagram
+  participant SCH as Scheduler
+  participant MR as GPUModelRunner
+  participant ACT as ActiveKVConnector
+  participant ATTN as Attention 层 (@maybe_transfer_kv_layer)
+  participant AGG as KVOutputAggregator
+  SCH->>MR: 下发 SchedulerOutput (含 kv_connector_metadata)
+  MR->>ACT: pre_forward() 绑定元数据并处理抢占
+  alt has_sync_kv_loads 为 True (如 ExampleConnector)
+    ACT->>ACT: 前向前立即执行 start_load_kv()
+  end
+  MR->>ATTN: 执行模型前向 (FULL 图跳过逐层 Python 钩子)
+  opt 逐层流式连接器 (PIECEWISE 模式)
+    ATTN->>ACT: wait_for_layer_load(layer_name)
+    ATTN->>ATTN: Attention 计算并写 KV Cache
+    ATTN->>ACT: save_kv_layer(layer_name, kv_layer)
+  end
+  MR->>ACT: finish_forward() -> post_forward()
+  opt has_sync_kv_loads 为 False (异步 PD 传输)
+    ACT->>ACT: 前向后发射 start_load_kv() 避开关键路径
+  end
+  ACT->>ACT: wait_for_save() + get_transfer_results()
+  ACT-->>AGG: 返回各 Worker KVConnectorOutput
+  AGG-->>SCH: 所有预期 Rank 到齐后回传聚合结果
+```
+
+### 提交时机分离与静态图兼容边界
+
+在 `GPUModelRunner` 中，`ActiveKVConnector` 用一条精巧的时序分流消除控制面抖动[^vllm-gpu-kv]。如果当前步仅涉及本地同步外部缓存（`has_sync_kv_loads` 为真），`pre_forward` 会在模型算子发射前就地调用 `start_load_kv`，确保前向算子能读到数据。
+
+反之，NIXL、Mooncake 等面向挂起请求 `WAITING_FOR_REMOTE_KVS` 的异步 PD 连接器会走延迟路径。此时 `pre_forward` 只记录参数，真正下发 RDMA 读写的 `start_load_kv` 会推迟到模型计算流发射完毕后的 `post_forward` 中执行，使关键路径不被网络描述符组装阻塞[^vllm-gpu-kv]。
+
+另一方面，需要边算边传的逐层连接器会在注意力外层挂接 `@maybe_transfer_kv_layer` 装饰器[^vllm-kv-utils]。由于整图重放会跳过图外 Python 回调，这类连接器必须重写 `requires_piecewise_for_cudagraph` 并返回真[^vllm-kv-base]。`VllmConfig` 初始化检测到该标记后，会自动把 `cudagraph_mode` 降级为 `PIECEWISE`，在分段间隙保留 Python 同步点[^vllm-cfg]。
+
+相反，整批异步传输的 `NixlConnector` 与 `MooncakeConnector` 将 `wait_for_layer_load` 与 `save_kv_layer` 留空，因此可以安全运行在 `FULL` 整图模式下[^vllm-nixl-facade][^vllm-mooncake]。
+
+### Pull、Push 与 Mooncake 传输链路对照
+
+在具体的异步搬运实现上，上游 `NixlConnector` 与 `MooncakeConnector` 演化出了三条互补路径，如图 8 所示。
+
+![上半部分展示 KVConnectorBase_V1 在 Scheduler 与 Worker 双角色的调用回环；下半部分按时间轴对比 Pull 先算后拉与整段锁块、Push 由 D 端预发 PUSH_REG 并行写回早释、以及 Layerwise 逐层计算传输重叠](./diagrams/07-kv-connector-protocol.drawio '图 8：KVConnectorBase_V1 双角色生命周期与 Pull / Push / Layerwise 时序对比')
+
+默认 `NixlPullConnector` 走 **D 端主动拉取** 路线。P 端算完并释放计算队列后锁定物理块并导出元信息，等请求经路由进入 D 端等待队列并分配目标块后，拉取动作才正式开始。
+
+此时 `NixlPullConnectorWorker` 根据握手阶段通过 `zmq.REQ` 与 `zmq.ROUTER` 拿到的对端内存基址和兼容哈希发起 `NIXL READ`[^vllm-nixl-base-sched][^vllm-nixl-pull-worker]。全部层读完后，D 端发送完成通知，P 端才释放物理块。
+
+`NixlPushConnector` 则把传输主导权反转为 **D 端预注册、P 端后台写**[^vllm-nixl-push-doc][^vllm-nixl-push-worker]。D 端分配目标块后立即发送 `PUSH_REG` 通知携带接收地址。
+
+随后 P 端常驻的 `nixl-push-writer` 专用线程在完成本地计算后，把对应逻辑块号与收到的 `PUSH_REG` 配对，直接通过 `NIXL WRITE` 写入 D 端显存[^vllm-nixl-push-worker]。由于无需等待 D 端排队发起读取，P 端显存占用时间大幅缩短，且避免了并发提交阻塞。
+
+与 `NixlPushConnector` 类似，主线内置的 `MooncakeConnector` 同样采用 P 端推送模型[^vllm-mooncake]。它的底层通过 `TransferEngineBackend` 封装同步批量写，在工作进程中维护独立的发送与接收事件循环。下发描述符前，它会先把连续成对的 `block_ids` 合并为连续区间运行段，减少 RDMA 提交次数[^vllm-mooncake]。
+
+而基于共享文件目录调试的 `ExampleConnector`（早期文档亦称共享存储连接器）以及本地分层卸载连接器 `OffloadingConnector` 与 `SimpleCPUOffloadConnector`，则在同一接口下直接完成主机大页或本地磁盘块的异步保存与加载[^vllm-example][^vllm-simple]。
+
+### HMA 块裁剪、异构块平铺与 MultiConnector 聚合
+
+当模型同时包含全注意力、滑动窗口和状态空间记忆组，或 P 端与 D 端采用不同并行度和 `block_size` 时，连接器还需解决最后两道工程拼接难题，如图 9 所示。
+
+![上方展示 get_exchange_clipped_blocks 裁剪 SWA 窗口外零块与 SSM 投机槽，并展示 P 块 16 token 平铺进 D 块 32 token 时的尾槽置零清零保护；下方展示 KVOutputAggregator 统计 TP0 与 TP1 完成计数并只在归零时通知 Scheduler](./diagrams/07-hma-block-mapping-and-aggregator.drawio '图 9：HMA 分组块裁剪、异构块平铺与 KVOutputAggregator 多卡聚合屏障')
+
+在发送方，`NixlBaseConnectorScheduler` 在导出 `block_ids` 前先调用 `get_exchange_clipped_blocks`[^vllm-nixl-base-sched]。对于滑动窗口组，它按窗口块数 `blocks_per_sw` 仅切片保留末尾有效块；对于 SSM 状态空间组，它调用 `clip_ssm_state_blocks` 剥离前序过期状态和尾部投机验证暂存槽[^vllm-nixl-base-sched]。
+
+在接收方，当非 MLA 模型启用异构块大小且 P 块小于 D 块时（如 $16$ 对 $32$），连接器通过 `LBHNC` 布局把多个连续远端块拼装进一个本地大块。随后 `get_transfer_results` 阶段对未能填满的子块尾槽显式置零，避免残余值干扰注意力归约[^vllm-nixl-base-worker]。
+
+在多卡并行聚合侧，如果启用张量并行，不同卡的网卡传输完成时机各不相同。若快卡刚收发完就向 `Scheduler` 报告 `finished_sending`，P 端会立刻释放所有卡的共享逻辑块号，导致慢卡仍在读写的物理显存被提前覆写。
+
+因此，`Executor` 在调度侧挂载了 `KVOutputAggregator`[^vllm-exec-abs][^vllm-kv-agg]。它为每条请求初始化倒数计数器（默认等于 `world_size`），只有当所有预期工作进程都在 `KVConnectorOutput` 中确认完成并把计数器扣减到 $0$ 时，才允许把该请求交回 `Scheduler` 释放或晋升[^vllm-kv-agg]。
+
+当部署需要把“PD 跨机传输”与“本地外置前缀缓存”串联起来时，`MultiConnector` 负责把多路连接器合并为单一接口[^vllm-multi]。它在读路径上按配置顺序选择首个命中外部块的子连接器加载，在写路径上向所有子连接器同步分发保存请求[^vllm-multi]。因为多个子连接器可能各自返回异步保存标记，调度侧会把多余异步计数写入 `MultiKVConnectorMetadata` 下发给工作进程，让 `MultiConnector.get_transfer_results` 逐个扣减计数直至所有子路保存完毕，再向 `KVOutputAggregator` 汇报完成。
+
+```python
+# vllm/v1/worker/gpu/kv_connector.py:147-163 (ActiveKVConnector 延迟发射与结果汇总)
+def post_forward(
+    self, finished_req_ids: set[str], defer_finalize: bool = False
+) -> KVConnectorOutput | None:
+    if self._disabled:
+        return None
+    if self._pending_load_kwargs is not None:
+        self._start_load_kv()
+    output = KVConnectorOutput()
+    if not defer_finalize:
+        self.kv_connector.wait_for_save()
+    transfer_results = self.kv_connector.get_transfer_results(finished_req_ids)
+    output.finished_sending = transfer_results.finished_sending or None
+    output.finished_recving = transfer_results.finished_recving or None
+    output.failed_recving = transfer_results.failed_recving
+    # ... 同步收集 load_errors、stats 与 kv_cache_events 后清理元数据
+
+# vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py:429-447 (多子路保存完成计数扣减)
+def get_transfer_results(self, finished_req_ids: set[str]) -> KVConnectorTransferResults:
+    results = KVConnectorTransferResults()
+    for connector in self._connectors:
+        child_results = connector.get_transfer_results(finished_req_ids)
+        results.finished_recving.update(child_results.finished_recving)
+        results.failed_recving.update(child_results.failed_recving)
+        for req_id in child_results.finished_sending:
+            extra_pending = self._extra_async_saves.get(req_id)
+            if extra_pending is None:
+                results.finished_sending.add(req_id)
+            elif extra_pending == 1:
+                del self._extra_async_saves[req_id]
+            else:
+                self._extra_async_saves[req_id] = extra_pending - 1
+    return results
+```
+
+至此，多卡数据并行副本间的步调共识与跨实例 PD 分离缓存的完整运行生命周期已经串联打通。下文整理了全链路四阶段总览、源码导航、上游提交溯源与单测入口，方便源码定位与验证。
+
+## 附录：全链路总览、源码导航与验证边界
+
+图 10 将前四节的建组选路、主机图模式共识、调度租约隔离以及多卡异步传输串联为四阶段执行总览：
+
+```mermaid caption="图 10：多卡 DP 协同与 PD 分离 KV 传输四阶段执行总览"
+flowchart TB
+  INIT["启动建组<br/>DPCoordinator XPUB/PULL + Factory 双角色"] --> LB["请求路由<br/>DPLB 选路 + START_DP_WAVE 唤醒"]
+  LB --> SYNC["步前共识<br/>7 x dp_size CPU AllReduce + Dummy 垫片"]
+  SYNC --> SCHED["调度隔离<br/>WAITING_FOR_REMOTE_KVS + delay_free 租约"]
+  SCHED --> XFER["异步传输<br/>post_forward 发射 + 尾槽置零 + Aggregator"]
+```
+
+下表按 $5$ 个工程维度集中对照集群协同与跨机传输这两条协同链路的核心实现机制：
+
+| 对照维度           | 多卡 DP 协同链路                               | PD 分离 KV 传输链路                                   |
+| :----------------- | :--------------------------------------------- | :---------------------------------------------------- |
+| 控制面与状态同步   | `DPCoordinator` XPUB/PULL 与 `sync_dp_state`   | `Scheduler` 挂起 `WAITING_FOR_REMOTE_KVS` 与延迟释放  |
+| 负载均衡与防倾斜   | `DPLBAsyncMPClient` 在途防倾斜与高水位惩罚     | `kv_recompute_threshold` 过滤小前缀远端拉取           |
+| 前向垫片与静态图   | 空闲卡 `execute_dummy_batch`；取最小 `cg_mode` | 逐层钩子强降 `PIECEWISE`；整批传输保 `FULL` 图        |
+| 内存与安全隔离边界 | `Dummy Run` 禁用 `ActiveKVConnector`           | 初始 $30$ 秒租约 + $5$ 秒心跳续约 + $5$ 秒安全余量    |
+| 多卡聚合与组合扩展 | `dp_utils` `7 × dp_size` 矩阵与 `DPSyncState`  | `KVOutputAggregator` 倒数计数与 `MultiConnector` 分发 |
+
+### 源码目录树与改码影响面
+
+下列目录树与改码影响面表供阅读源码与修改接口时快速定位：
 
 ```text
 vllm/
-├── v1/worker/gpu/
-│   ├── dp_utils.py                 # dispatch_cg_and_sync_dp 与主机 AllReduce 共识
-│   ├── cudagraph_utils.py          # BatchExecutionDescriptor 与静态图模式裁决
-│   ├── kv_connector.py             # ActiveKVConnector 管理 pre/post_forward 钩子
-│   └── model_runner.py             # 前向入口：先对齐 DP 再触发连接器传输
+├── config/
+│   ├── parallel.py                               # dp_sync_interval 与 sync_dp_state
+│   ├── kv_transfer.py                            # KVTransferConfig 与 KVCacheAccess 标志
+│   └── vllm.py                                   # needs_dp_coordinator 与分段图自动降级
+├── v1/engine/
+│   ├── coordinator.py                            # DPCoordinatorProc XPUB/PULL 波次管理
+│   ├── core_client.py                            # DPLBAsyncMPClient 选路打分与波次注入
+│   └── core.py                                   # DPEngineCoreProc 空闲垫片与两阶段暂停
 ├── v1/core/sched/
-│   └── scheduler.py                # 调度侧挂接匹配、挂起与 delay_free 租约
+│   └── scheduler.py                              # WAITING_FOR_REMOTE_KVS、delay_free 与保活
+├── v1/worker/gpu/
+│   ├── dp_utils.py                               # dispatch_cg_and_sync_dp 与 7×dp_size 共识
+│   ├── kv_connector.py                           # ActiveKVConnector pre/post_forward 钩子
+│   └── model_runner.py                           # _dummy_run 禁用连接器与采样后提交传输
 ├── model_executor/layers/attention/
-│   └── kv_transfer_utils.py        # maybe_transfer_kv_layer 逐层加载与保存装饰器
-└── distributed/kv_transfer/kv_connector/v1/
-    ├── base.py                     # KVConnectorBase_V1 抽象基类与 SupportsHMA 混入
-    ├── multi_connector.py          # MultiConnector 组合多路后端
-    └── nixl/
-        ├── connector.py            # NixlPullConnector / NixlPushConnector 门面类
-        ├── pull_scheduler.py       # Pull 模式调度侧元数据与释放协调
-        ├── pull_worker.py          # Pull 模式执行端异步拉取与完成状态收集
-        ├── push_scheduler.py       # Push 模式调度侧地址登记
-        └── push_worker.py          # Push 模式专用 nixl-push-writer 后台写线程
+│   └── kv_transfer_utils.py                      # @maybe_transfer_kv_layer 逐层加载保存
+└── distributed/kv_transfer/kv_connector/
+    ├── factory.py / utils.py                     # KVConnectorFactory 与 KVOutputAggregator
+    └── v1/
+        ├── base.py                               # KVConnectorBase_V1 与 SupportsHMA 契约
+        ├── multi_connector.py / example_connector.py
+        ├── mooncake/mooncake_connector.py        # Mooncake TransferEngine 批量推送与拉取
+        └── nixl/                                 # connector / base_* / pull_* / push_*
 ```
 
-如图 6 所示，阅读跨实例协同代码时可沿两条线切入：左路跟踪运行器如何对齐多卡图模式，右路跟踪连接器如何在调度进程与 Worker 进程中各自实例化不同角色：
+| 修改目标                | 核心源码文件                                                  | 重点联动校验或关注符号                                  |
+| :---------------------- | :------------------------------------------------------------ | :------------------------------------------------------ |
+| 调整 DP 波次或平衡打分  | `engine/coordinator.py`、`engine/core_client.py`、`core.py`   | 保持 `current_wave` 单调递增与两阶段暂停共识            |
+| 增减图模式主机对齐字段  | `worker/gpu/dp_utils.py`、`worker/gpu/cudagraph_utils.py`     | 核对 `7 × dp_size` 矩阵维度与 `DPSyncState` 一致性      |
+| 改动租约时长或释放条件  | `core/sched/scheduler.py`、`nixl/pull_scheduler.py`           | 校验 `has_requests` 保活条件与安全余量时钟换算          |
+| 扩展 HMA 或新连接器后端 | `kv_connector/v1/base.py`、`factory.py`、`multi_connector.py` | 实现 `SupportsHMA`、正确声明 `kv_cache_access` 与块裁剪 |
 
-```mermaid caption="图 6：DP 图模式同步与 KV 连接器双角色源码分层"
-flowchart TB
-  MR["model_runner.py"] -->|"图模式"| DP["dp_utils.py"]
-  MR -->|"执行钩子"| ACT["kv_connector.py"]
-  ACT -->|"层装饰"| DEC["kv_transfer_utils.py"]
-  SCH["scheduler.py"] -->|"调度角色"| BASE["kv_connector/v1/base.py"]
-  ACT -->|"执行角色"| BASE
-  BASE -->|"Pull"| PULL["nixl/pull_*.py"]
-  BASE -->|"Push"| PUSH["nixl/push_*.py"]
+### 关键实现点的文档、提交记录与验证状态
+
+下表基于本地上游仓库历史核验了核心特性与关键修复的引入记录（当前无加速卡与多机 RDMA 环境，全部运行执行均**未实测**）：
+
+| 关键实现点                   | 相关上游文档                                    | 引入提交与 PR 编号                             | 单测文件覆盖                                                  | 验证状态与硬件依赖              |
+| :--------------------------- | :---------------------------------------------- | :--------------------------------------------- | :------------------------------------------------------------ | :------------------------------ |
+| `DPCoordinator` 波次与 DPLB  | `docs/serving/data_parallel_deployment.md`      | 早于浅克隆基线 `bb23c0a8`                      | `test_async_llm_dp.py`、`test_internal_lb_dp.py`              | 源码核验，需多卡（未实测）      |
+| `7 × dp_size` 主机图共识     | `docs/design/cuda_graphs.md`                    | 早于浅克隆基线 `bb23c0a8`                      | `test_gpu_dp_utils.py`                                        | 源码核验，CPU Mock（未实测）    |
+| `NIXL` 租约续期与防陈旧读取  | `docs/design/nixl_kv_cache_lease.md`            | `067624f4`（PR 66011）                         | `test_nixl_heartbeat.py`、`test_nixl_remote_read_expiry.py`   | 源码核验，需 GPU/RDMA（未实测） |
+| `NixlPushConnector` 写线程   | `docs/design/nixl_kv_push_connector.md`         | `cefcae8b`（PR 66795）                         | `test_nixl_push_connector.py`                                 | 源码核验，需 NIXL（未实测）     |
+| HMA 多组失败隔离与块拆分     | `docs/features/nixl_connector_compatibility.md` | `075f5262`（PR 61499）、`75d87702`（PR 59586） | `test_nixl_connector_hma.py`、`test_hma_auto_config.py`       | 源码核验，需 GPU（未实测）      |
+| `MooncakeConnector` 批量提交 | `docs/features/mooncake_connector_usage.md`     | `919025c8`（PR 67656）、`17fcc9da`（PR 65575） | `test_mooncake_connector.py`                                  | 源码核验，需 RDMA（未实测）     |
+| `MultiConnector` 握手路由    | `docs/features/disagg_prefill.md`               | `34aac94f`（PR 67174）                         | `test_multi_connector.py`、`test_handshake_pp_aggregation.py` | 源码核验，需环境（未实测）      |
+
+### 互斥条件、原生传输边界与上游单测
+
+> [!NOTE] 运行互斥、拓扑限制与原生传输边界
+>
+> 1. **PP 与 DCP 拓扑边界**：`NixlBaseConnector` 在 `pipeline_parallel_size` 大于 $1$ 时仅支持 `kv_role="kv_producer"` 且禁用双向传输；`NixlPushConnector` 强制要求 `decode_context_parallel_size` 等于 $1$ 并要求 `P` 与 `D` 拥有完全一致的物理块大小[^vllm-nixl-facade][^vllm-nixl-push-worker]。
+> 2. **内存注册与休眠模式冲突**：声明 `KVCacheAccess.REGISTERS` 的连接器要求每段显存由单次物理分配支撑[^vllm-kv-cfg]。`NixlPullConnector` 仅在使用 `UCX` 后端时支持休眠重映射，而 `NixlPushConnector` 因对端长期持有写注册表而直接禁止休眠模式[^vllm-nixl-facade]。
+> 3. **DP 与静态图互斥**：开启 `deepep_high_throughput` 后端且 `dp_size` 大于 $1$ 时，编译配置会强制关闭静态图[^vllm-compile]。
+> 4. **原生传输组件核验边界**：`nixl` 底层 C++ Agent、UCX `cuda_ipc` 与 GDS 传输、Mooncake C++ `TransferEngine` 以及 Gloo/NCCL 集合通信库属于外部原生二进制或 C++ 扩展组件，本文源码核验止步于 Python 封装与绑定接口调用边界。
+
+在具备对应 GPU 与网络环境的 `vllm` 仓库根目录下，可运行下列上游测试验证 DP 共识、波次暂停恢复与 KV 连接器生命周期契约（当前受本地无加速卡限制，以下命令均**未实测**）：
+
+```bash
+# DP 批描述符主机共识与双副本波次启停测试（未实测）
+pytest tests/v1/worker/test_gpu_dp_utils.py \
+       tests/v1/distributed/test_async_llm_dp.py
+
+# NIXL Pull/Push、租约过期、Mooncake 与 MultiConnector 单元测试（未实测）
+pytest tests/v1/kv_connector/unit/test_nixl_connector.py \
+       tests/v1/kv_connector/unit/test_nixl_remote_read_expiry.py \
+       tests/v1/kv_connector/unit/test_nixl_push_connector.py \
+       tests/v1/kv_connector/unit/test_mooncake_connector.py \
+       tests/v1/kv_connector/unit/test_multi_connector.py
 ```
 
-双仓中多卡 DP 共识与 PD 分离连接器的主要模块对照如下：
+多卡数据并行协同与 PD 分离连接器共同打通了跨副本与跨实例的分布式推理通路。在单步解码场景下，逐 token 生成仍受限于显存权重带宽瓶颈，[08 投机解码引擎、拒绝采样与异步回退](../08-speculative-decoding-engine/)将继续追踪投机验证与拒绝回退的引擎执行细节。
 
-| 集群协同与传输维度 | GPU（`vllm` `99b0b0b0`）                  | 昇腾 NPU（`vllm-ascend` `b776261`）                 |
-| ------------------ | ----------------------------------------- | --------------------------------------------------- |
-| 多卡 DP 图模式共识 | `dispatch_cg_and_sync_dp` 主机 AllReduce  | 复用主机共识协议对齐批次与图模式                    |
-| PD 分离抽象接口    | `KVConnectorBase_V1` 双角色与 HMA 混入    | 继承同接口体系实现 Mooncake 与主机中转连接器        |
-| 传输模式与逐层流水 | `NixlPullConnector` / `NixlPushConnector` | Mooncake Pull / `MooncakeLayerwiseConnector` / D2RH |
+[^vllm-dp-doc]: `docs/serving/data_parallel_deployment.md:1-143`（Apache-2.0），多副本 DP+EP 对齐约束以及内部、混合、外部负载均衡部署架构。
 
-DP 共识统一了跨卡输入形状与图模式，双角色连接器接管了跨实例键值交接。在线推理的下一个瓶颈在于单步 Decode 仅生成一个 token 时的显存带宽利用率，[第 8 章：投机解码引擎、拒绝采样与异步回退](../08-speculative-decoding-engine/)将展开多步 Draft 生成与异步验证机制。
+[^vllm-cfg]: `vllm/config/vllm.py:942-961, 2086-2110` 与 `vllm/config/scheduler.py:239`（Apache-2.0），`needs_dp_coordinator` 触发条件、`prefill_schedule_interval` 及基于连接器 `requires_piecewise_for_cudagraph` 的分段图自动降级。
 
-[^vllm-dp-utils]: `vllm` 项目（commit `99b0b0b0`），`vllm/v1/worker/gpu/dp_utils.py:49-369` 中的 `sync_cudagraph_and_dp_padding` 与 `dispatch_cg_and_sync_dp`（通过 `cpu_all_reduce_` 聚合 7 项调度状态并取保守图模式与最大 token 上限），Apache-2.0。
+[^vllm-kv-cfg]: `vllm/config/kv_transfer.py:50-219`（Apache-2.0），`KVCacheAccess` 显存分配权限标志、`KVTransferConfig` 默认配置与角色判定。
 
-[^vllm-model-runner]: `vllm` 项目（commit `99b0b0b0`），`vllm/v1/worker/gpu/model_runner.py:1933-1955, 2177-2221, 2390-2393`（调用 `dispatch_cg_and_sync_dp` 并在前向前后驱动 `kv_connector` 生命周期），Apache-2.0。
+[^vllm-factory]: `vllm/distributed/kv_transfer/kv_connector/factory.py:27-179, 185-286`（Apache-2.0），`KVConnectorFactory` 按 `transfer_mode` 分派 `NixlPullConnector` / `NixlPushConnector`、校验 `SupportsHMA` 与注册内置连接器。
 
-[^vllm-cudagraph-utils]: `vllm` 项目（commit `99b0b0b0`），`vllm/v1/worker/gpu/cudagraph_utils.py:74-142, 154-641` 中的 `BatchExecutionDescriptor`、`CudaGraphManager` 与 `ModelCudaGraphManager`，Apache-2.0。
+[^vllm-client]: `vllm/v1/engine/core_client.py:688-757, 1541-1882`（Apache-2.0），`MPClient` `ROUTER`/`PULL` 通信端点绑定、`DPAsyncMPClient` `XSUB` 订阅与 `DPLBAsyncMPClient.get_core_engine_for_request` 负载打分。
 
-[^vllm-kv-base]: `vllm` 项目（commit `99b0b0b0`），`vllm/distributed/kv_transfer/kv_connector/v1/base.py:89-146, 182-783` 中的 `KVConnectorTransferResults`、`SupportsHMA`、`KVConnectorRole` 与 `KVConnectorBase_V1`，Apache-2.0。
+[^vllm-coord]: `vllm/v1/engine/coordinator.py:23-464`（Apache-2.0），`DPCoordinator` 与 `DPCoordinatorProc` 基于 `XPUB`/`PULL` 维护 `current_wave`、`engines_running` 及 `START_DP_WAVE` 广播。
 
-[^vllm-sched-hook]: `vllm` 项目（commit `99b0b0b0`），`vllm/v1/core/sched/scheduler.py:1152-1174, 1536-1595, 1818-1821, 3220-3258, 3537-3595, 3727-3792`（调度器集成远端匹配、块登记、`WAITING_FOR_REMOTE_KVS` 挂起与延迟释放），Apache-2.0。
+[^vllm-dp-core]: `vllm/v1/engine/core.py:1377-1393, 2200-2341, 2579-2876`（Apache-2.0），`DPEngineCoreProc` `DEALER`/`PUSH`/`XSUB` 接入、`run_busy_loop` 空闲垫片注入、`_pause_complete` 两阶段暂停与 `_has_global_unfinished_reqs`。
 
-[^vllm-nixl-lease]: `vllm` 项目（commit `99b0b0b0`），`docs/design/nixl_kv_cache_lease.md:17-92`（默认 30s 租期、心跳批量续期与陈旧读取安全边际校验），Apache-2.0。
+[^vllm-parallel]: `vllm/config/parallel.py:274, 1084-1109`（Apache-2.0），`dp_sync_interval` 默认值与 `sync_dp_state` 双元素整数 CPU `AllReduce` 协议。
 
-[^vllm-nixl-pull-sched]: `vllm` 项目（commit `99b0b0b0`），`vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py:37-301` 中的 `NixlPullConnectorScheduler`，Apache-2.0。
+[^vllm-dp-utils]: `vllm/v1/worker/gpu/dp_utils.py:23-369`（Apache-2.0），`DPSyncState`、`sync_cudagraph_and_dp_padding` 7 维主机共识与 `dispatch_cg_and_sync_dp`。
 
-[^vllm-gpu-kv]: `vllm` 项目（commit `99b0b0b0`），`vllm/v1/worker/gpu/kv_connector.py:65-184` 中的 `ActiveKVConnector`（`pre_forward`、`post_forward` 与 `finalize_step`），Apache-2.0。
+[^vllm-gpu-worker]: `vllm/v1/worker/gpu_worker.py:1647-1662`（Apache-2.0），`Worker.execute_dummy_batch` 与 `VLLM_RANDOMIZE_DP_DUMMY_INPUTS`。
 
-[^vllm-kv-utils]: `vllm` 项目（commit `99b0b0b0`），`vllm/model_executor/layers/attention/kv_transfer_utils.py:15-61` 中的 `@maybe_transfer_kv_layer`（在注意力算子前后触发 `wait_for_layer_load` 与 `save_kv_layer`），Apache-2.0。
+[^vllm-mr]: `vllm/v1/worker/gpu/model_runner.py:914-1007, 1865-2479`（Apache-2.0），`_dummy_run` 禁用 `kv_connector`、`execute_model` 触发 DP 同步与 `sample_tokens` 执行 `post_forward`。
 
-[^vllm-nixl-pull-worker]: `vllm` 项目（commit `99b0b0b0`），`vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py:49-127, 537-826` 中的 `NixlPullConnectorWorker` 与 `vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py:3482-3524` 中的 `get_transfer_results`，Apache-2.0。
+[^vllm-sched-hook]: `vllm/v1/core/sched/scheduler.py:755-811, 1568-1595, 1725-1815, 3220-3257, 3347-3373, 3537-3595, 3675-3792`（Apache-2.0），`WAITING_FOR_REMOTE_KVS`、`delay_free`、`has_requests` 保活与 `_update_from_kv_xfer_finished`。
 
-[^vllm-nixl-push-doc]: `vllm` 项目（commit `99b0b0b0`），`docs/design/nixl_kv_push_connector.md:1-194, 299-385`（`PUSH_REG` 线格式、双表匹配与写线程唤醒模型），Apache-2.0。
+[^vllm-nixl-lease]: `docs/design/nixl_kv_cache_lease.md:1-120`（Apache-2.0），$30$ 秒初始租约、$5$ 秒批量心跳续约 $20$ 秒与防陈旧读取安全余量模型。
 
-[^vllm-nixl-push-sched]: `vllm` 项目（commit `99b0b0b0`），`vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_scheduler.py:54-357` 中的 `NixlPushConnectorScheduler`，Apache-2.0。
+[^vllm-nixl-facade]: `vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py:79-464`（Apache-2.0），`NixlBaseConnector` PP/DCP/休眠约束、`NixlPullConnector` 与 `NixlPushConnector` 门面。
 
-[^vllm-nixl-push-worker]: `vllm` 项目（commit `99b0b0b0`），`vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_worker.py:85-280, 885-925` 中的 `NixlPushConnectorWorker`（`nixl-push-writer` 写线程与状态清理），Apache-2.0。
+[^vllm-nixl-base-sched]: `vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py:53-393`（Apache-2.0），`on_new_request` 心跳追踪、`get_exchange_clipped_blocks` SWA/SSM 裁剪与 `zmq.ROUTER` 握手监听。
 
-[^vllm-nixl-facade]: `vllm` 项目（commit `99b0b0b0`），`vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py:323-336, 374-420` 中的 `NixlPullConnector` 与 `NixlPushConnector`，Apache-2.0。
+[^vllm-nixl-pull-sched]: `vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py:26-301`（Apache-2.0），`NixlPullConnectorScheduler` 远端匹配、块登记与租约导出。
 
-[^ascend-mooncake-layerwise]: `vllm-ascend` 项目（commit `b776261`），`vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_layerwise_connector.py:747-905` 中的 `MooncakeLayerwiseConnector` 与 `MooncakeLayerwiseConnectorScheduler`，Apache-2.0。
+[^vllm-nixl-pull-worker]: `vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py:36-200`（Apache-2.0），`NixlPullConnectorWorker` 时钟偏差重检与异步 `NIXL READ` 启动。
 
-[^ascend-mooncake-d2rh]: `vllm-ascend` 项目（commit `b776261`），`vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_d2rh_connector.py:463-515, 727-845` 中的 `D2RHCPUCacheManager` 与 `D2RHThread`，Apache-2.0。
+[^vllm-nixl-base-worker]: `vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py:137-170, 1345, 3482-3680`（Apache-2.0），`zmq.REQ` 握手、异构块平铺尾槽置零、`get_transfer_results` 与 `_reap_expired_send_leases`。
 
-[^vllm-ssm-disagg]: 官方工程博客 [_Disaggregated Serving for Hybrid SSM Models in vLLM_](https://vllm.ai/blog/2026-04-21-hybrid-ssm-disagg)（混合状态空间模型在 NIXL PD 分离下的双描述符块映射）。
+[^vllm-nixl-push-doc]: `docs/design/nixl_kv_push_connector.md:1-194`（Apache-2.0），`PUSH_REG` 协议与 `nixl-push-writer` 唤醒模型。
+
+[^vllm-nixl-push-worker]: `vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_worker.py:85-260`（Apache-2.0），`NixlPushConnectorWorker` 双表配对与阻塞隔离。
+
+[^vllm-gpu-kv]: `vllm/v1/worker/gpu/kv_connector.py:65-199`（Apache-2.0），`ActiveKVConnector` 分离同步/异步 `start_load_kv` 与 `post_forward` 汇聚。
+
+[^vllm-kv-utils]: `vllm/model_executor/layers/attention/kv_transfer_utils.py:15-61`（Apache-2.0），`@maybe_transfer_kv_layer` 装饰器。
+
+[^vllm-kv-base]: `vllm/distributed/kv_transfer/kv_connector/v1/base.py:89-793`（Apache-2.0），`KVConnectorBase_V1`、`SupportsHMA` 与 `KVConnectorTransferResults`。
+
+[^vllm-mooncake]: `vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py:136-192, 895-1009, 2661-2712`（Apache-2.0），`_block_ids_for_region`、`_contiguous_runs` 批量描述符与 `get_finished`。
+
+[^vllm-example]: `vllm/distributed/kv_transfer/kv_connector/v1/example_connector.py:95-150` 与 `vllm/distributed/kv_transfer/kv_connector/v1/lmcache_integration/vllm_v1_adapter.py:1244`（Apache-2.0），共享存储调试连接器实现与旧称兼容注释。
+
+[^vllm-simple]: `vllm/distributed/kv_transfer/kv_connector/v1/simple_cpu_offload_connector.py:67-281` 与 `vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py:56-250`（Apache-2.0），本地分层卸载连接器。
+
+[^vllm-exec-abs]: `vllm/v1/executor/abstract.py:375-379`（Apache-2.0），调度器侧初始化 `KVOutputAggregator`。
+
+[^vllm-kv-agg]: `vllm/distributed/kv_transfer/kv_connector/utils.py:129-260`（Apache-2.0），`KVOutputAggregator` 多 Worker 完成计数扣减与故障接管。
+
+[^vllm-multi]: `vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py:142-713`（Apache-2.0），`MultiConnector` 读首路、写全路与额外异步保存计数追踪。
+
+[^vllm-compile]: `vllm/config/compilation.py:1403-1418`（Apache-2.0），`deepep_high_throughput` 搭配 `dp > 1` 时强制禁用静态图。

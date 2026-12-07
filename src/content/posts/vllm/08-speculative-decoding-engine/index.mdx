@@ -1,6 +1,6 @@
 ---
 title: '08 投机解码引擎、拒绝采样与异步回退'
-description: '单步只生成 1 个 token 会受限于显存权重读取带宽。本文拆解 vLLM V1 投机解码运行时架构：五类候选生成家族、Triton 拒绝采样、融合静态图、异步占位回退与昇腾双端适配。'
+description: '单步自回归解码受限于显存权重带宽。本文沿 K=3 混合拒绝样本，拆解 vLLM V1 投机解码引擎的 Speculator 抽象、Triton 拒绝重采样、融合静态图与异步占位回退。'
 series: { id: vllm, order: 9 }
 pubDate: 2026-10-20
 draft: false
@@ -8,207 +8,460 @@ tags: [vLLM, Speculative Decoding, Ascend]
 toc: true
 ---
 
-在线解码每步只生成 $1$ 个 token 时，算力单元大部分时间在等待权重从显存搬入。**Speculative Decoding（投机解码）**让轻量模型先猜 $K$ 个 token，主模型再单轮并行验证 $1 + K$ 个位置，从而摊薄单次权重读取开销。
+> 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261`
 
-其无损拒绝采样推导见[09 多 token 预测与 DSpark 动态推测解码](../../deepseek/09-mtp-and-dspark/)，DeepSeek MTP 与 DSpark 的双端模型代码落地见[10 投机解码落地：MTP 与 DSpark](../../implementations/10-mtp-and-dspark-spec-decode/)。把投机解码接进 vLLM V1 在线调度时，`Scheduler` 必须为未验证槽位预留计算配额与物理 KV 块，运行器也要在异步流水下安全撤回被拒后缀。下文沿着 `vllm` 与 `vllm-ascend` 运行时代码，拆解候选生成器、拒绝采样、多步静态图与异步回退链路。
+在线解码每步只生成 $1$ 个 `token` 时，计算单元大部分时间在等待权重从 **HBM（High Bandwidth Memory，高带宽显存）** 搬入片上。**Speculative Decoding（投机解码）**让轻量方法先提议 $K$ 个候选 `token`，目标模型再单轮并行校验 $1 + K$ 个位置，从而摊薄单次权重读取开销[^vllm-spec-cfg]。
 
-## 单步 Draft 验证与回退机制
+拒绝采样的无偏数学证明见[09 多 token 预测与 DSpark 动态推测解码](../../deepseek/09-mtp-and-dspark/)，DeepSeek MTP 与 DSpark 的模型权重落地见[10 投机解码落地：MTP 与 DSpark](../../implementations/10-mtp-and-dspark-spec-decode/)。本文聚焦 vLLM V1 **MRV2（ModelRunner V2）** 的引擎级通用框架，拆解调度器如何预留槽位并在拒绝后撤回游标。图 1 先以启动期配置派生与单步三泳道总览全链路[^vllm-spec-config][^vllm-mr]。
 
-先用一组小规模参数跟踪单步验证过程。设目标模型配置 `num_speculative_tokens` 为 $3$，已算长度 `num_computed_tokens` 为 $10$。本步需验证基准输入及 $3$ 个 Draft token `[d1, d2, d3]`，共计 $1 + 3 = 4$ 个 token。
+![顶部启动期完成 SpeculativeConfig 解析、SpeculatorConfig 特性派生、init_speculator 实例化与 Draft 静态图捕获；下方按 Scheduler、Target 验证与 Speculator 提议三泳道完成单步预留、拒绝回退与下轮候选生成](./diagrams/08-spec-e2e-overview.drawio '图 1：投机解码启动期配置派生与单步执行三泳道总览')
 
-调度循环 `Scheduler.schedule()` 先为该请求预留 $4$ 槽计算配额，并确认 KV 块表能容纳推进后的全部物理槽位[^vllm-sched-spec]。目标模型一次前向只需搬运一次完整权重，并行产出 $4$ 组概率分布向量。
+## 启动期：配置路由、类体系与提议契约
 
-`RejectionSampler` 逐位校验这 $4$ 组分布[^vllm-rej-sampler]。位置 $0$ 上的 `d1` 命中接受规则被保留，位置 $1$ 上的 `d2` 被拒绝并从残差分布重采样为 `t2*`，尾部 `d3` 随之作废。
+### 配置开关与特性派生
 
-本步实际有效前进量为 $2$ 个 token，状态回写遵循三条规则：
+早期版本的投机解码在调度器与运行器中散落着大量 `method` 字符串分支。在 `vllm@99b0b0b0` 中，框架把方法路由与行为声明收敛进了 `SpeculativeConfig` 与 `SpeculatorConfig` 两层抽象[^vllm-spec-cfg][^vllm-spec-config]。
 
-- **有效输出写回**：向客户端输出 `[d1, t2*]`，持久化已算进度从 $10$ 推进到 $12$，而非 $14$。
-- **未命中后缀作废**：`d3` 对应的 KV 槽位无需逐槽清零，留在旧游标外侧由下轮新 token 直接覆写。
-- **权重带宽摊销**：单次权重读取产出了 $2$ 个合法 token；若下轮 Draft 全中，单步最多推进 $1 + K = 4$ 个 token。
+启动时，`SpeculativeConfig` 在后初始化阶段先通过方法映射表或 `register_speculative_method` 插件注册表找到配置基类，再根据模型检查点派生具体的 `SpeculatorConfig` 子类[^vllm-spec-config]。部署与调优的核心参数如下表所示[^vllm-spec-cfg][^vllm-vllm-cfg]：
 
-图 1 展示了单步内 Draft 生成、目标批量前向、拒绝重采样与下轮提议的交互时序。
+| 配置项                                  | 所属配置与默认值                  | 作用说明                                                          |
+| :-------------------------------------- | :-------------------------------- | :---------------------------------------------------------------- |
+| `method`                                | `SpeculativeConfig`（`None`）     | 指定投机方法；缺省且给模型路径时按检查点自动识别                  |
+| `num_speculative_tokens`                | `SpeculativeConfig`（`None`）     | 单步提议步长 $K$；MTP 与 Suffix 可从配置或树深自动推断            |
+| `draft_tensor_parallel_size`            | `SpeculativeConfig`（同目标）     | 仅允许 $1$ 或与目标模型相同的 TP 并行度                           |
+| `draft_sample_method`                   | `SpeculativeConfig`（`greedy`）   | 选 `greedy` 走单点候选，选 `probabilistic` 缓存 Draft 分布        |
+| `rejection_sample_method`               | `SpeculativeConfig`（`standard`） | 支持 `standard`、`block`、`fly` 与压测用的 `synthetic`            |
+| `use_local_argmax_reduction`            | `SpeculativeConfig`（`False`）    | 词表并行本地取最大，把通信量从词表全集降至 $2 \times \mathrm{TP}$ |
+| `enable_adaptive_verification`          | `SpeculativeConfig`（`False`）    | 按在途置信度动态分配全局校验预算，目前面向 DSpark 等路径          |
+| `num_speculative_tokens_per_batch_size` | `SpeculativeConfig`（`None`）     | 配置分批大小区间查找表，按并发请求数动态调整 $K$                  |
+| `prefill_context_kv_only`               | `SpeculativeConfig`（`False`）    | PD 分离的 P 节点仅存上下文 KV，不做 Draft 提议                    |
 
-```mermaid caption="图 1：vLLM V1 投机解码 Draft 生成、批量验证与回退时序"
-sequenceDiagram
-    participant SCH as Scheduler
-    participant TGT as Target
-    participant REJ as Rejector
-    participant SPC as Speculator
-    SCH->>TGT: 派发 1+K=4 槽位
-    TGT->>REJ: 前向输出 4 组 logits
-    REJ-->>SCH: 接收 [d1, t2*], 弃 d3
-    REJ->>SPC: 传回前缀状态与末 token
-    SPC-->>TGT: 生成下轮 3 个 Draft
-```
+在实现范围上，V1 MRV2 内置方法表已覆盖无权重匹配的 `ngram`、`ngram_gpu`、`suffix`，以及独立的 `draft_model` 和提取隐藏态的 `extract_hidden_states`[^vllm-spec-config]。
 
-## V1 候选生成器家族与选型权衡
+模型类家族则包含 EAGLE、EAGLE-3、MTP、DFlash、DSpark 与 DFly[^vllm-spec-config]。经典多头 Medusa 未列入 MRV2 内置表，而 `vllm-ascend` 文档仍为传统插件保留了对应入口[^ascend-spec-doc]。
 
-不同业务对显存与接受率的要求各异。vLLM V1 通过 `BaseSpeculator` 与 `DraftModelSpeculator` 抽象出五类 **Speculator（候选生成器）**，继承关系如图 2 所示[^vllm-spec-base]。
+### 候选生成器类体系与家族边界
 
-```mermaid caption="图 2：vLLM V1 Speculator 抽象基类与五大主流家族类图"
+`SpeculatorConfig` 在控制面用布尔与整型属性描述特性，运行器则通过 `init_speculator()` 实例化对应的 `BaseSpeculator` 子类[^vllm-spec-init][^vllm-spec-base]。图 2 展示 V1 MRV2 中核心基类与主流家族的继承结构。
+
+```mermaid caption="图 2：vLLM V1 BaseSpeculator 抽象基类与核心实现家族类图"
 classDiagram
     direction TB
     class BaseSpeculator {
         <<abstract>>
+        +init_cudagraph_manager()
+        +capture()
         +propose()
     }
     class NgramGPUSpeculator
     class SuffixSpeculator
     class DraftModelSpeculator {
-        +独立或特征复用
-    }
-    class AutoRegressiveSpeculator {
-        +EagleSpeculator / MTPSpeculator
-        +StandaloneARSpeculator
+        +load_draft_model()
+        +sample_draft()
     }
     class DFlashSpeculator {
         +DSparkSpeculator
+        +DFlash2Speculator
+    }
+    class AutoRegressiveSpeculator {
+        +capture()
+        +init_cudagraph_manager()
+    }
+    class StandaloneARSpeculator
+    class TargetDependentARSpeculator {
+        +EagleSpeculator
+        +MTPSpeculator
     }
     BaseSpeculator <|-- NgramGPUSpeculator
     BaseSpeculator <|-- SuffixSpeculator
     BaseSpeculator <|-- DraftModelSpeculator
-    DraftModelSpeculator <|-- AutoRegressiveSpeculator
     DraftModelSpeculator <|-- DFlashSpeculator
+    DraftModelSpeculator <|-- AutoRegressiveSpeculator
+    AutoRegressiveSpeculator <|-- StandaloneARSpeculator
+    AutoRegressiveSpeculator <|-- TargetDependentARSpeculator
 ```
 
-下面对比五类候选生成器在权重开销、Draft 耗时与适用负载上的差异[^vllm-spec-ngram][^vllm-spec-suffix][^vllm-spec-eagle]：
+`NgramGPUSpeculator` 与 `SuffixSpeculator` 不加载额外神经网络，直接继承 `BaseSpeculator` 并在设备端检索历史序列[^vllm-spec-ngram][^vllm-spec-suffix]。其余带模型权重的家族统一继承 `DraftModelSpeculator`，由它接管注意力后端构建、本地 `argmax` 规避以及 `DraftLogitsCache` 管理[^vllm-spec-base]。
 
-| 候选生成器家族 | 典型代表类                  | 额外权重开销         | Draft 推理耗时特征 | 适用负载与关键约束                                           |
-| :------------- | :-------------------------- | :------------------- | :----------------- | :----------------------------------------------------------- |
-| 前缀查找类     | `NgramGPUSpeculator`        | 零权重、零 KV 占用   | 微秒级 token 匹配  | 适合 RAG 引用与代码补全等高重复上下文[^vllm-spec-ngram]      |
-| 设备侧后缀匹配 | `SuffixSpeculator`          | 零权重、设备哈希语料 | 变长最长后缀匹配   | 适合多轮对话与跨请求历史复用，无需训练[^vllm-spec-suffix]    |
-| 特征复用 AR    | `EagleSpeculator` / MTP     | 轻量单层或双层头     | $K$ 步串行小模型   | 通用加速主力，EAGLE-3 融合多层特征[^vllm-spec-eagle]         |
-| 独立小模型     | `StandaloneARSpeculator`    | 独立完整词表与 KV    | 独立自回归生成     | 异构大小模型配对，独立维护 Draft 页表[^vllm-spec-standalone] |
-| 半自回归并行   | `DFlashSpeculator` / DSpark | 窄瓶颈与并行 SWA     | 单次前向生成多槽   | 压缩串行步数，常配自适应校验[^vllm-spec-dspark]              |
+下表对比五类主流候选生成器的工程特征与配置派生属性[^vllm-spec-ngram][^vllm-spec-suffix][^vllm-spec-eagle][^vllm-spec-standalone][^vllm-spec-dflash][^vllm-spec-dspark]：
 
-在无权重查找路径上，`NgramGPUSpeculator` 直接在设备端比对近期序列窗口，不引入额外模型参数[^vllm-spec-ngram]。依赖隐藏态的 `EagleSpeculator` 与 `MTPSpeculator` 都继承自 `TargetDependentARSpeculator`[^vllm-spec-tdar]，直接复用主模型特征，免去重算整网底层表示的开销。
+| 候选生成器家族 | 代表配置与实现类                    | 额外权重与 KV 占用     | 前瞻槽 `num_lookahead_tokens` | 关键调度与运行时属性                                     |
+| :------------- | :---------------------------------- | :--------------------- | :---------------------------- | :------------------------------------------------------- |
+| 提示词查表     | `NgramGPUSpeculator`                | 零权重、零 Draft KV    | $0$                           | `prefer_dense_token_history=True`，驻留全量历史表        |
+| 设备后缀树     | `SuffixSpeculator`                  | 零权重、跨请求哈希语料 | $0$                           | 不依赖候选分布，可在本地维护在线接受率统计               |
+| 特征复用 AR    | `EagleSpeculator` / `MTPSpeculator` | 轻量解码层、独立 KV    | $K$                           | `uses_target_hidden_states=True`，按步串行自回归         |
+| 独立小模型     | `StandaloneARSpeculator`            | 完整词表与独立位置上限 | $K$                           | `draft_has_own_vocab=True`，保留 $1$ 槽未切输入          |
+| 并行块预测     | `DFlashSpeculator` / `DSpark`       | 非因果注意力与低秩头   | $K + 1$（或按锚点配置）       | `parallel_drafting=True`，支持 `prefill_context_kv_only` |
 
-## 拒绝采样与多步 Draft 静态图
+其中，`MultiModuleMTPSpeculator` 直接继承 `DraftModelSpeculator` 并支持多模块流水[^vllm-spec-mmmtp]。当启用 `NgramGPUSpeculator` 或 `SuffixSpeculator` 时，`RequestState` 会将 `all_token_ids` 从主机 **UVA（Unified Virtual Addressing，统一虚拟寻址）** 切换为显存常驻，避免每步跨 PCIe 扫描长历史[^vllm-states]。
 
-在 **MRV2（ModelRunner V2）** 中，验证端与 Draft 推理端各自消除 CPU 同步与步间发射开销，双侧流水如图 3 所示[^vllm-rej-sampler][^vllm-spec-cg]。
+### 前瞻槽预留与查询长度解耦
 
-```mermaid caption="图 3：验证端分块拒绝采样与 Draft 融合多步静态图双泳道"
+调度器为请求分配 KV 物理块时，目标模型需要 $1 + K$ 个槽位来写入本次待校验 token 的 KV。但部分候选生成器在校验之后还会在下一轮前向写入自身的前瞻 KV，因此不能把预留宽度与目标查询长度混为一谈[^vllm-vllm-cfg][^vllm-kv]。
+
+如图 3 所示，`KVCacheManager` 在 `allocate_slots` 中将已计算前缀、待校验区间 `new` 与 `lookahead` 前瞻区严格切分[^vllm-kv]。Prefix Cache 的可入库范围以 `request.num_tokens` 封顶，保证未校验的候选 token 与前瞻槽不会污染全局前缀缓存。
+
+![上方展示 allocate_slots 将物理块划分为 comp、new_comp、ext_comp、new（1+K）与 lookahead 前瞻区并限制前缀缓存上限；下方对照 Ngram（0）、EAGLE/MTP（K）与 DFlash/DSpark（K+1）如何与统一的 1+K Target 查询长度解耦](./diagrams/08-spec-kv-lookahead-layout.drawio '图 3：KV Cache 前瞻槽位划分与查询长度解耦契约')
+
+此外，在 `vllm@99b0b0b0` 中，框架移除了旧版 EAGLE 复杂的块丢弃逻辑，统一通过 `num_hash_lookahead_tokens` 让前缀缓存的块哈希覆盖前瞻读取位置，简化了多卡与流水线下的状态一致性[^vllm-spec-config][^vllm-vllm-cfg]。
+
+### 启动期挂载与提议调用时序
+
+图 4 串起启动期从 `SpeculativeConfig` 解析、`DraftModelSpeculator` 加载与图捕获，到单步执行中校验与 `propose()` 的接口调用边界：
+
+```mermaid caption="图 4：启动期挂载图捕获与单步校验提议的模块接口时序"
+sequenceDiagram
+    participant CFG as SpeculativeConfig
+    participant MR as ModelRunner
+    participant REJ as RejectionSampler
+    participant SPC as BaseSpeculator
+    CFG->>CFG: __post_init__() 派生 SpeculatorConfig
+    CFG->>MR: init_speculator() 构建实例
+    MR->>SPC: load_model() 与 set_attn()
+    MR->>SPC: init_cudagraph_manager() 与 capture()
+    Note over MR,SPC: 进入单步在线推理循环
+    MR->>REJ: 校验 1+K 目标 logits 并返回 num_rejected
+    MR->>SPC: prepare_propose() 更新估计器与水印
+    MR->>SPC: propose() 输出下一轮 K 个候选
+```
+
+## 运行期：K=3 混合拒绝样本与全链路回退
+
+下面用一个缩小尺寸的 $K = 3$ 混合拒绝样本，把 GPU 运行器、Draft 候选重对齐与 CPU 调度器的全链路状态变化算清楚。
+
+设某条解码请求在步前已生成到 `total_len = 11`（下标 `0..10` 共 11 个 token），其中下标 `0..9` 已完成 KV 计算，故 `num_computed_tokens = 10`。最近已采样的基准 token 为 `t10`，上一轮提议的 $K = 3$ 个候选为 `[d1, d2, d3]`。
+
+调度器本步为该请求分配 $1 + K = 4$ 个计算槽位，送入位置 `10..13` 的 `[t10, d1, d2, d3]`。目标模型只需读取一次权重，就能一次产出 $4$ 组 `logits` 分布：
+
+- **位置 0（`pos 10`）**：校验 `d1`，满足接受条件，写入 `sampled[0] = d1`。
+- **位置 1（`pos 11`）**：校验 `d2`，满足接受条件，写入 `sampled[1] = d2`。
+- **位置 2（`pos 12`）**：`d3` 被拒绝，重采样算子从残差分布中补出修正 token `t13*`，写入 `sampled[2] = t13*`。
+- **位置 3（`pos 13`）**：原计划用于无拒绝时的额外 **Bonus Token（奖励 token）**，因前一位已拒绝而整体作废。
+
+最终 `RejectionSampler` 输出 `sampled = [d1, d2, t13*]`，`num_sampled = 3`，而 `num_rejected = 4 - 3 = 1`[^vllm-input-batch]。图 5 展示了这一样本在验证层、GPU 状态、Draft 移位对齐与 CPU 调度器上的三端游标回退过程。
+
+![上方输入 pos 10..13 的 [t10, d1, d2, d3] 共 4 个槽位；中层逐位裁决接受 d1 与 d2、在 pos 12 拒绝 d3 并重采样补出 t13*、丢弃 pos 13 的 Bonus 槽位；下方 GPU post_update 将 num_computed_tokens 推进 4-1=3 至 13，Draft 将 query_len 裁为 3 并构造移位输入 [d1, d2, t13*]，CPU 调度器同步将乐观游标 14 回退至 13](./diagrams/08-spec-k3-rollback.drawio '图 5：K=3 混合拒绝样本与设备、Draft、调度三端游标回退过程')
+
+由于目标模型在步骤末尾已同步写入了第 $10$ 至 $13$ 四个位置的 KV Cache，框架无需对位置 $13$ 做耗时清零。`post_update` 与 `Scheduler.update_from_output` 只需把已算游标回退到 $13$；下一轮执行时，位置 $13$ 将作为新基准 `t13*` 的写入位置被直接覆写[^vllm-input-batch][^vllm-sched]。
+
+本步涉及的核心常驻状态张量与游标如下表所示[^vllm-states][^vllm-input-batch][^vllm-spec-tdar]：
+
+| 状态张量 / 字段              | 形状与精度                       | 所属模块与更新时机                                 | 在回退与提议链路中的作用                 |
+| :--------------------------- | :------------------------------- | :------------------------------------------------- | :--------------------------------------- |
+| `all_token_ids`              | `[max_reqs, max_len]`，`int32`   | `RequestState`；`post_update` 追加                 | 按 `total_len` 保存所有已确认 token      |
+| `num_computed_tokens`        | `[max_reqs]`，`int32`            | `RequestState`；按 `query_len - num_rejected` 更新 | 标定设备侧有效 KV 长度游标               |
+| `last_sampled_tokens`        | `[max_reqs, 1]`，`int64`         | `RequestState`；写入末位合法 token                 | 作为下步 Target 位置 $13$ 的输入 `t13*`  |
+| `draft_tokens`               | `[max_reqs, K]`，`int64`         | `RequestState`；`propose` 后覆写                   | 保存本步新生成的 $K$ 个候选 token        |
+| `draft_logits`               | `[max_reqs, K, V]`，`head_dtype` | `DraftLogitsCache`；概率采样时写入                 | 供下轮 `RejectionSampler` 做概率比率校验 |
+| `num_sampled / num_rejected` | `[num_reqs]`，`int32`            | `SamplerOutput`；验证核函数产出                    | 驱动设备游标回退与 Draft 移位裁剪        |
+
+图 6 沿着 `ModelRunner.execute_model()` 串起单步校验、设备侧状态更新与 `BaseSpeculator.propose()` 的代码调用时序。
+
+```mermaid caption="图 6：单步运行期采样校验、异步复制与候选提议的代码级调用时序"
+sequenceDiagram
+    participant MR as ModelRunner
+    participant REJ as RejectionSampler
+    participant ST as RequestState
+    participant SPC as BaseSpeculator
+    MR->>REJ: 传入 target logits 与 draft_logits
+    REJ-->>MR: 返回 sampled, num_sampled, num_rejected
+    MR->>MR: 启动 AsyncOutput 异步 D2H 复制
+    MR->>ST: postprocess_sampled() 按 num_rejected 修正游标
+    MR->>SPC: prepare_propose() 刷新接受率估计与水印
+    MR->>SPC: propose() 按 num_rejected 裁剪输入并产新候选
+    SPC-->>MR: 写回 RequestState.draft_tokens 与 DraftTokensHandler
+```
+
+下列代码摘自 `ModelRunner.execute_model()` 的状态更新与提议衔接片段，清晰展示了异步输出拷贝、游标回退与 `propose()` 的严格先后顺序[^vllm-mr]：
+
+```python
+# vllm/v1/worker/gpu/model_runner.py:2418-2463 (状态回写、准备提议与写入新候选)
+self.postprocess_sampled(
+    input_batch.idx_mapping,
+    sampler_output.sampled_token_ids,
+    num_sampled,
+    num_rejected,
+    input_batch.query_start_loc,
+)
+if self.speculator is not None:
+    if isinstance(self.speculator, DraftModelSpeculator):
+        self.speculator.prepare_propose(
+            input_batch, num_sampled, num_rejected, self.sampler
+        )
+    spec_hidden_states = get_drafter_hidden_states(self.model, draft_hidden_states)
+    with self.draft_context():
+        draft_tokens = self.speculator.propose(
+            input_batch, attn_metadata, slot_mappings_by_layer,
+            spec_hidden_states, aux_hidden_states,
+            num_sampled, num_rejected,
+            self.req_states.last_sampled_tokens, self.req_states.next_prefill_tokens,
+            self.sampler.sampling_states.temperature.gpu, self.sampler.sampling_states.seeds.gpu,
+            num_speculative_tokens=num_spec_tokens, dp_sync_state=dp_sync_state, mm_inputs=mm_inputs,
+        )
+    self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+```
+
+## 拒绝采样算子与自适应验证裁剪
+
+### 分块校验、四模式验证与双端重采样
+
+当并发批次较大且词表达到十万量级时，直接把整批 FP32 `logits` 显式展开进采样后处理会引发显存尖峰。为此，`RejectionSampler` 在进入 Triton 算子前先做两步保护，整体四核流水如图 7 所示[^vllm-rej-sampler][^vllm-rej-utils]。
+
+首先，`gather_draft_sampled` 检测尚未越过 `prefill_len` 边界的占位槽位（如分块 `Prefill` 或 PD 远端 KV 加载后的填充首步），将其统一置为 `-1` 交由校验核函数无条件拒绝。随后，逻辑按 `MAX_CHUNK_BYTES = 2**30`（1 GiB）的 FP32 缓冲上限切分请求区间，保证高并发不溢出且不拆散单条请求。
+
+![顶部由 gather_draft_sampled 屏蔽占位并按 1 GiB 上限分块应用采样参数；中间通过分 Vocab 块统计与 _rejection_kernel 支持 standard、block、fly 与 synthetic 四种校验；底部在 GPU 走 log1p 对数空间与 Gumbel-Max，在昇腾 NPU 改用质量空间 max(p-q, 0) 与 int64 指针防溢出并写回修正 token](./diagrams/08-spec-rejection-pipeline.drawio '图 7：RejectionSampler 分块保护与 Triton 四核校验重采样流水线')
+
+进入核心校验与重采样阶段后，Triton 算子在每个请求粒度的网格上支持四类验证策略[^vllm-rej-utils]：
+
+- `standard` 模式：温度为 $0$ 时直接比对目标 `argmax` 与候选 token；非贪心路径用固定盐值隔离噪声流后校验 $\log p(x) > \log u + \log q(x)$。
+- `block` 模式：预计算前缀联合概率比 $p_i$ 与分块残余质量，按整块联合阈值接受前缀。
+- `fly` 模式：当局部概率低于目标但 Top-$k$ 熵足够高时先暂缓拒绝，若后续窗口原生接受则整段放行。
+- `synthetic` 模式：按预设条件接受率曲线接受，专用于脱离模型分布的吞吐压测。
+
+一旦发生拒绝或全接受后需要采样 Bonus Token，GPU 端与昇腾 NPU 端在残差计算上走出了两条数值路线[^vllm-rej-utils][^ascend-resample]：
+
+```python
+# vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py:986-991 (GPU 对数空间残差)
+ratio = tl.exp(draft_log_probs - target_log_probs)
+residual_logits = tl.where(
+    ratio < 1.0,
+    target_log_probs + tldevice.log1p(-ratio),
+    float("-inf"),
+).to(tl.float32)
+
+# vllm_ascend/ops/triton/spec_decode/resample.py:137 (昇腾 NPU 质量空间减法)
+token_mass = tl.maximum(target_prob - draft_prob, 0.0)
+```
+
+GPU 端直接利用 `tldevice.log1p(-ratio)` 在对数空间计算残差 `logits` 并送入 Gumbel-Max 分块归约。
+
+昇腾 `triton-ascend` 不提供该外部对数原语，因此 `vllm-ascend` 改在概率质量空间计算 `max(target_prob - draft_prob, 0.0)`。当两者相近时，Sterbenz 引理保证浮点减法无有效数字抵消；算子同时在指针算术中显式转为 `int64` 以避开 `int32` 偏移溢出[^ascend-resample][^ascend-rej]。
+
+### 在途置信度自适应预算裁剪
+
+固定 $K$ 值在低并发时能吃满计算冗余，但在高并发拥堵时大量被拒尾部会拖慢每步平均时延。启用 `enable_adaptive_verification` 后，运行器通过 `AdaptiveVerificationManager` 与 `OnlineAcceptanceEstimator` 实时调节每条请求的校验长度[^vllm-adaptive]。
+
+预算分配由 `assign_draft_token_budget` 算子沿步长累乘置信度得到存活概率，把浮点比特映射为有序整数后在设备端二分搜索阈值。有限的 `draft_budget` 会分配给最可能被接受的候选前缀，全程无主机同步。
+
+在计算准备阶段，`prepare_inputs` 调用 `compact_batch` 提前把各请求的校验宽度压缩到真实分配预算。仅当预算压缩后，设备端才重算 `cu_num_logits` 与 `query_start_loc` 以节省张量计算开销。
+
+## 多步 Draft 融合静态图与异步调度回退
+
+### 非融合图与融合多步静态图
+
+自回归类候选生成器在执行阶段包含两段计算：先用 Draft 的 Prefill 阶段处理目标模型传回的已确认序列并产出第 0 个候选，再进入多步 Decode 循环生成剩余 $K - 1$ 个候选[^vllm-spec-ar][^vllm-spec-tdar]。
+
+若 $K = 3$，每次仅处理单个 token 的 Decode 小图耗时往往只有数十微秒。如果每步都返回 Python 重新计算注意力元数据并发射一次单步 CUDA Graph，CPU 发射开销会随 $K$ 线性放大。图 8 对比了 `AutoRegressiveSpeculator` 中的非融合与融合两种静态图执行路径[^vllm-spec-ar][^vllm-spec-cg]。
+
+![左侧非融合路径每步退回 Python 重算 slot_mappings 与注意力元数据并逐次发射微图；右侧融合路径在 supports_decode_metadata_update 为真时将 1..K-1 步循环与图内元数据原地刷新全部捕获进同一张 FULL CUDA Graph，并支持按动态 K 特化描述符](./diagrams/08-spec-cudagraph-fusion.drawio '图 8：多步 Draft 非融合路径与融合 FULL CUDA Graph 执行对照')
+
+当全部 Draft 注意力后端均支持在图内原地刷新解码元数据时，`supports_decode_metadata_update` 置为 `True`[^vllm-spec-base]。重放前运行器只需调用一次刷新块表基址的方法，即可在单张 `FULL` CUDA Graph 内部连续完成 $K - 1$ 次 `compute_slot_mappings`、元数据原地更新以及 Draft 模型采样写回[^vllm-spec-ar]。
+
+若同时开启了动态投机（`num_speculative_tokens_per_batch_size`），`SpeculatorCudaGraphManager` 还会使用带 `num_speculative_tokens` 字段的 `SpeculatorBatchDescriptor`，在捕获期为查找表中的每个有效 $K$ 值预先特化对应长度的融合图[^vllm-spec-cg]。
+
+### 异步调度占位、结构化门控与 KV 回滚
+
+开启异步调度（`AsyncScheduler`）后，CPU 会在第 $N$ 步 GPU 计算尚在队列中执行时就开始编排第 $N + 1$ 步批次[^vllm-async-sched][^vllm-engine-core]。此时 CPU 既不知道第 $N$ 步接受了多少候选，也还没拿到第 $N$ 步产出的新候选列表。
+
+为此，引擎在调度层、执行控制环与 KV 管理器之间建立了三道协同机制，如图 9 所示[^vllm-async-sched][^vllm-engine-core][^vllm-utils]。
+
+![上方展示 Step N 调度先填 [-1]*K 占位并允许 Step N+1 乐观重叠调度，待 AsyncOutput 回传后在 update_from_output 按 num_rejected 撤回游标与占位；左下展示存在结构化输出时置起 pending_structured_output 并挂起 deferred_step，通过 DraftTokensHandler 事件同步取回真实候选；右下展示 KV 缓存仅在 num_computed_tokens - num_in_flight_tokens 内入库，隔离未确认槽位](./diagrams/08-spec-async-rollback.drawio '图 9：异步调度占位、结构化输出同步与拒绝回退安全隔离')
+
+在乐观占位阶段，`AsyncScheduler` 于每步调度收尾时先向 `request.spec_token_ids` 填入长度为 `num_spec_tokens_to_schedule` 的 `-1` 占位列表，并将新增的 $1 + K$ 个未决位置累加进 `num_output_placeholders`[^vllm-async-sched]。实际执行前，运行器会在设备端用真实产出的 `draft_tokens` 覆盖下步输入。
+
+遇到结构化输出约束且存在在途占位时，`AsyncScheduler` 会置起 `pending_structured_output_tokens`。`EngineCore` 据此把第 $N + 1$ 步挂起为 `deferred_step`，待在途批次返回并由 `DraftTokensHandler` 通过阻塞式 `torch.Event` 异步取回真实候选 ID 后，再生成语法位掩码[^vllm-engine-core][^vllm-utils]。
+
+当第 $N$ 步异步结果回传后，`Scheduler.update_from_output` 按调度候选数减去接受数算出 `num_rejected`，同步从 `num_computed_tokens` 与 `num_output_placeholders` 中扣减该差值[^vllm-sched]。同时 KV 管理器仅在扣除 `num_in_flight_tokens` 且不超过已确认请求总长的区间内入库和回收块，彻底隔离被拒后缀的物理槽位[^vllm-sched][^vllm-kv]。
+
+下列代码摘自 `AsyncScheduler` 的占位注入与 `Scheduler` 的回退扣减逻辑，展示 CPU 调度器如何与设备侧对齐计数[^vllm-async-sched][^vllm-sched]：
+
+```python
+# vllm/v1/core/sched/async_scheduler.py:38-51 (异步调度填入 [-1]*K 占位并累加在途占位)
+cur_num_spec_tokens = len(spec_decode_tokens.get(req_id, ()))
+if scheduler_output.has_structured_output_requests and request.use_structured_output:
+    pending_structured_output_tokens |= request.num_output_placeholders > 0
+    structured_output_spec_decode |= cur_num_spec_tokens > 0
+request.num_output_placeholders += self.num_sampled_tokens_per_step + cur_num_spec_tokens
+request.num_output_placeholder_steps += 1
+request.spec_token_ids = spec_token_placeholders
+
+# vllm/v1/core/sched/scheduler.py:2453-2463 (异步结果返回后同步回退已算进度与占位计数)
+num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+num_rejected = len(scheduled_spec_token_ids) - num_accepted
+if not output_is_stale:
+    if request.num_computed_tokens > 0:
+        request.num_computed_tokens -= num_rejected
+    if request.num_output_placeholders > 0:
+        request.num_output_placeholders -= num_rejected
+```
+
+至此，从配置特性派生、KV 前瞻预留、Triton 分块拒绝重采样，到多步融合静态图与异步调度回退的引擎全链路已经贯通。下文整理了全链路四阶段对照、双端适配边界、源码目录树与上游提交核验记录。
+
+## 附录：双端架构总览、源码导航与核验边界
+
+图 10 汇总了投机解码在 vLLM GPU 主干与 `vllm-ascend` NPU 插件之间的四阶段执行边界与关键分叉落点。
+
+```mermaid caption="图 10：vLLM 与 vLLM-Ascend 投机解码四阶段执行与适配总览"
 flowchart TB
-    subgraph VER["Target 验证与拒绝采样泳道"]
-        direction TB
-        V1["gather_draft_sampled 标记 -1 占位"] --> V2["1 GiB 上限分块应用温度与惩罚"]
-        V2 --> V3["Triton 拒绝采样与 _flatten 输出"]
-        V3 --> V4["AdaptiveVerification 动态裁剪长尾"]
-    end
-    subgraph DRF["Draft 融合多步静态图泳道"]
-        direction TB
-        D1["接收有效前缀与隐状态切片"] --> D2["SpeculatorCudaGraphManager 重放"]
-        D2 --> D3["单张静态图内循环完成 K 步 Draft 推理"]
-        D3 --> D4["原地写回下轮 spec_token_ids"]
-    end
-    V3 -.->|"有效步长与末位 token"| D1
+    CFG["配置派生 SpeculatorConfig<br/>校验能力位与动态 K 查找表"] --> SCH["调度分配 1+K 与 lookahead 槽<br/>AsyncScheduler 填 [-1]*K 占位"]
+    SCH --> VER["目标前向 1+K 与 RejectionSampler<br/>1 GiB 分块与四模式校验"]
+    VER --> GPU_R["GPU：log1p 残差与融合 CUDA Graph"]
+    VER --> NPU_R["NPU：质量空间重采样与 ACLGraph 适配"]
+    GPU_R --> RB["post_update 与 update_from_output<br/>按 num_rejected 同步回退游标"]
+    NPU_R --> RB
 ```
 
-左侧验证泳道有四处决定稳定性与显存峰值的实现[^vllm-rej-sampler]：
+下表按 5 个工程维度对照 `vllm`（GPU）与 `vllm-ascend`（NPU）在引擎层的实现差异[^vllm-spec-config][^vllm-rej-utils][^ascend-acl][^ascend-lmhead][^ascend-resample][^ascend-platform][^ascend-spec-doc]：
 
-1. **占位符屏蔽**：`gather_draft_sampled` 检测尚未越过 Prefill 边界的占位 Draft 槽位，将其置为 `-1` 交由算子拒绝。
-2. **1 GiB 分块保护**：验证阶段按 1 GiB FP32 缓冲上限切分批次，防止大词表高并发验证时触发显存尖峰。
-3. **验证模式扩展**：除逐槽校验外，`RejectionSampler` 还支持整块校准验证与基于窗口熵的 `fly` 策略分流。
-4. **自适应长度裁剪**：`AdaptiveVerificationManager` 联合估计接收率曲线与批量拥挤度，在拥堵时动态收窄下步 Draft 长度[^vllm-adaptive]。
+| 对照维度             | `vLLM`（GPU 主干 `99b0b0b0`）                                         | `vLLM-Ascend`（NPU 插件 `b776261`）                                              |
+| :------------------- | :-------------------------------------------------------------------- | :------------------------------------------------------------------------------- |
+| 配置路由与上限门禁   | `SpeculatorConfig` 特性派生；单步长度受 KV 预算与 1 GiB 限制          | 补丁扩展 MTP 类型；`FIA` 算子限制 $K + 1 \le 16$                                 |
+| 调度与动态投机边界   | 全量支持异步调度、动态 $K$ 查找表与 DSpark 自适应验证                 | `DCP > 1` 禁用动态投机；DeepSeek-V4.1 开启 CP 时禁用自适应验证                   |
+| 拒绝采样与残差算子   | `tldevice.log1p` 对数空间残差 + Gumbel-Max 分块归约                   | 质量空间 `max(p - q, 0)` + `int64` 偏移防溢出；可选熵校验扩展                    |
+| 静态图与词表并行     | `SpeculatorCudaGraphManager` 融合多步图与 `SpeculatorBatchDescriptor` | `AutoRegressiveAclGraphManager` + `UpdatableGraph`；`LmheadTPDraftSamplingMixin` |
+| 静态图尺寸与异步同步 | 按请求数与动态 $K$ 捕获；`DraftTokensHandler` 阻塞事件回传            | `FULL` 图要求 `cudagraph_capture_sizes` 按 $n(K+1)$ 对齐；过滤 `ALLTOALL` 尺寸   |
 
-右侧 Draft 泳道消除多步推理的发射开销。每步重放微秒级小图会让 Python 调度与图重放开销成倍累加。`AutoRegressiveSpeculator` 与 `SpeculatorCudaGraphManager` 把 $K$ 步循环压进同一张复合计算图，每步只原地更新位置与元数据[^vllm-spec-ar][^vllm-spec-cg]。
+### 源码目录树与改码影响面
 
-## 异步占位与 Draft 拒绝回退流程
-
-开启[06 异步执行模型与 CPU 发射瓶颈](../06-async-execution-and-launch-wall/)的跨步异步调度后，CPU 编排第 $N+1$ 步时不知道第 $N$ 步接受了几个 Draft token。为此，`AsyncScheduler` 在请求对象上做两阶段占位与校验回退，状态流转如图 4 所示[^vllm-async-sched][^vllm-sched-spec]。
-
-```mermaid caption="图 4：异步调度下投机 Draft 乐观占位与校验回退状态机"
-stateDiagram-v2
-    [*] --> DECODE_READY : Prefill 待解码
-    DECODE_READY --> ASYNC_PLACEHOLDER : 填 K 个 -1 占位
-    ASYNC_PLACEHOLDER --> VERIFY_ALIGN : AsyncOutput 回传计数
-    VERIFY_ALIGN --> DECODE_READY : 丢弃被拒后缀回退
-    ASYNC_PLACEHOLDER --> STRUCT_SYNC : 语法掩码暂停占位
-    STRUCT_SYNC --> DECODE_READY : 掩码就绪放行
-```
-
-每次调度收尾时，`AsyncScheduler` 先将 `spec_token_placeholders` 填入请求对象并累加计数 `num_output_placeholders`[^vllm-async-sched]。若请求同时启用了语法约束，`EngineCore` 会在位掩码生成前先取回真实 Draft token ID，避免占位符污染语法状态机。
-
-下一轮设备结果异步回传后，`Scheduler.update_from_output()` 用调度 Draft 数减去实际接受数算出 `num_rejected`，同步从已算进度 `num_computed_tokens` 与占位计数 `num_output_placeholders` 中撤回该数值，再扣减实际生成的新 token 数。`ModelRunner` 随后在设备侧请求行中覆写最新游标，全程不重新分配物理块。
-
-## 投机解码源码目录与昇腾双端适配
-
-投机解码源码按调度占位、GPU 推理与验证、昇腾算子与图适配分层组织：
+下列目录树与改码影响面速查表对应 `vllm@99b0b0b0` 与 `vllm-ascend@b776261` 真实仓库布局：
 
 ```text
-vllm/v1/
-├── core/sched/
-│   ├── scheduler.py                     # 统一配额分配与 num_tokens_with_spec 截断
-│   └── async_scheduler.py               # 乐观占位 [-1]*K 与结构化协同门控
-└── worker/gpu/spec_decode/
-    ├── speculator.py                    # BaseSpeculator / DraftModelSpeculator 基类
-    ├── rejection_sampler.py             # 分块校验与 Triton 拒绝重采样入口
-    ├── adaptive_verification.py         # 动态 Draft 长度裁决器
-    ├── ngram/ & suffix/                 # 无额外权重的提示词与设备侧后缀查找器
-    ├── eagle/ & mtp/                    # 特征复用型自回归候选生成器
-    └── autoregressive/ & dspark/        # 多步融合静态图与并行低秩 Draft 链
+vllm/
+├── config/speculative.py                        # SpeculativeConfig 字段、hf_config_override 与校验
+└── v1/
+    ├── core/
+    │   ├── kv_cache_manager.py                  # allocate_slots 前瞻槽预留与前缀缓存上限隔离
+    │   └── sched/
+    │       ├── scheduler.py                     # 1+K 配额、pad_spec_decode 与 num_rejected 回退
+    │       └── async_scheduler.py               # [-1]*K 乐观占位与结构化输出同步门控
+    ├── engine/core.py                           # step_with_batch_queue 挂起与延迟位掩码更新
+    ├── spec_decode/dynamic/utils.py             # 动态投机 batch_size -> K 密集查找表
+    └── worker/gpu/
+        ├── input_batch.py                       # combine_sampled_and_draft_tokens 与 post_update 回退
+        ├── model_runner.py                      # sample -> postprocess_sampled -> propose 编排
+        └── spec_decode/
+            ├── speculator.py / speculator_config.py  # BaseSpeculator / SpeculatorConfig 注册中心
+            ├── rejection_sampler.py / rejection_sampler_utils.py  # 1 GiB 分块与 Triton 四核校验
+            ├── adaptive_verification.py         # 存活概率二分预算分配与 compact_batch
+            ├── utils.py                         # DraftTokensHandler 异步 D2H 拷贝与 get_drafter_hidden_states
+            ├── ngram/ & suffix/                 # 无权重历史匹配与跨请求语料后缀树
+            ├── eagle/ & mtp/ & standalone_ar/   # 自回归特征复用与独立 Draft 模型
+            ├── autoregressive/                  # 多步融合 CUDA Graph 与 SpeculatorBatchDescriptor
+            └── dflash/ & dspark/ & dfly/        # 并行块预测与锚点布局配置
 
 vllm_ascend/
-├── ops/triton/spec_decode/              # 昇腾重采样、熵校验与 SWA 索引算子
+├── platform.py                                  # V4.1 CP 自适应门禁与 DCP 动态投机限制
+├── ops/triton/spec_decode/resample.py           # NPU 质量空间残差与 int64 指针防溢出
 └── worker/v2/spec_decode/
-    ├── lmhead_tp_utils.py               # lm_head 并行切分下的 Draft logits 汇总
-    └── target_dependent_ar/aclgraph.py  # 昇腾多步 Draft ACLGraph 对齐管理器
+    ├── lmhead_tp_utils.py                       # LmheadTPDraftSamplingMixin 词表并行汇总对齐
+    ├── rejection_sampler_utils.py               # NPU 概率校验与可选熵校验分支
+    └── target_dependent_ar/aclgraph.py          # AutoRegressiveAclGraphManager 与 ALLTOALL 过滤
 ```
 
-如图 5 所示，主干调度分配每步 Draft 槽位，执行端分派至具体 Speculator 并在步末完成拒绝采样。昇腾插件则接管 Draft 静态图捕获与参数原地更新、`lm_head` 汇总与 Triton 重采样算子[^vllm-spec-base][^ascend-spec-acl][^ascend-spec-lmhead]：
+| 修改目标                     | `vllm` 核心文件                                                     | `vllm-ascend` 核心文件                       | 重点联动校验或关注符号                                  |
+| :--------------------------- | :------------------------------------------------------------------ | :------------------------------------------- | :------------------------------------------------------ |
+| 新增投机方法或插件接入       | `speculator_config.py`、`config/speculative.py`                     | `patch/platform/patch_speculative_config.py` | `register_speculative_method` 与 `num_lookahead_tokens` |
+| 修改拒绝采样或残差重采样规则 | `rejection_sampler.py`、`rejection_sampler_utils.py`                | `ops/triton/spec_decode/resample.py`         | `gather_draft_sampled` 占位与 `int64` 偏移              |
+| 调整异步占位或回退游标逻辑   | `sched/async_scheduler.py`、`sched/scheduler.py`、`input_batch.py`  | `patch/platform/patch_kv_cache_admission.py` | `num_output_placeholders` 与 `num_computed_tokens`      |
+| 变更 Draft 静态图捕获与融合  | `autoregressive/speculator.py`、`autoregressive/cudagraph_utils.py` | `target_dependent_ar/aclgraph.py`            | `supports_decode_metadata_update` 与 $n(K+1)$ 对齐      |
 
-```mermaid caption="图 5：vLLM 主干投机解码与昇腾插件适配模块映射"
-flowchart TB
-  SCH["scheduler.py & async_scheduler.py"] -->|"配额与占位"| MR["gpu/model_runner.py"]
-  MR -->|"验证拒绝"| REJ["rejection_sampler.py & adaptive"]
-  MR -->|"Draft 推理分发"| SPC["spec_decode/: ngram/eagle/mtp/dspark"]
-  SPC -->|"GPU 静态图"| CG["SpeculatorCudaGraphManager"]
-  SPC -->|"昇腾混入适配"| ASC["vllm_ascend: AutoRegressiveAclGraphManager"]
-  ASC -->|"lm_head 与算子"| OPS["lmhead_tp_utils & triton/spec_decode"]
+### 关键实现点的提交记录与核验状态
+
+下表基于本地 `vllm@99b0b0b0` 与 `vllm-ascend@b776261` 仓库历史核验了关键引擎特性的引入记录（受本地无加速卡环境限制，全部 GPU/NPU 单测均**未实测**）：
+
+| 关键特性 / 修复点                    | 对应提交与 PR 编号                                         | 覆盖单测文件                                                    | 核验状态与依赖             |
+| :----------------------------------- | :--------------------------------------------------------- | :-------------------------------------------------------------- | :------------------------- |
+| 特性驱动的 `SpeculatorConfig` 架构   | `vllm` `56762eb6`（PR 68798）                              | `tests/v1/spec_decode/test_custom_speculator.py`                | 源码核验，需 GPU（未实测） |
+| 取消 EAGLE 块丢弃改用前瞻哈希        | `vllm` `7fb48d15`（PR 66234）                              | `test_dflash_lookahead.py`、`test_eagle_draft_attn_metadata.py` | 源码核验，需 GPU（未实测） |
+| MRV2 可配置异步调度深度              | `vllm` `949de058`（PR 64145）                              | `tests/v1/core/test_async_scheduler.py`                         | 源码核验（未实测）         |
+| 接受率估计器拟合数值防抖修复         | `vllm` `c58477b5`（PR 68164）                              | `test_acceptance_estimator.py`、`test_adaptive_verification.py` | 源码核验，需 GPU（未实测） |
+| 锚点优先（`sample_from_anchor`）支持 | `vllm` `e2052f5c`（PR 68827）                              | `test_dflash_prepare_inputs.py`、`test_dflash2.py`              | 源码核验，需 GPU（未实测） |
+| 异步 D2H 拷贝跨设备通用流事件        | `vllm` `cb55df89`（PR 67724）                              | `tests/v1/spec_decode/test_mtp_structured_output.py`            | 源码核验，需 GPU（未实测） |
+| 昇腾 DP Dummy Batch 同步与隔离       | `vllm-ascend` `f477872`（PR 22231）、`c64ace6`（PR 22752） | `tests/ut/worker/v2/test_speculator.py`、`test_spec_decode.py`  | 源码核验，需 NPU（未实测） |
+
+> [!NOTE] 运行互斥、静态图约束与核验边界
+>
+> 1. **参数互斥**：`use_local_argmax_reduction=True` 禁止与 `draft_sample_method="probabilistic"` 及需要 Draft `logits` 的 `enable_adaptive_verification=True` 混用；`rejection_sample_method="block"` 与 `synthetic` 或 `fly` 互斥；`prefill_context_kv_only=True` 仅支持具备上下文 KV 投影能力的 `DFlash`/`DSpark` 家族，且会自动关闭自适应验证与动态投机[^vllm-spec-cfg][^vllm-spec-base][^vllm-rej-utils]。
+> 2. **昇腾 NPU 硬件边界**：`npu_fused_infer_attention_score` 算子要求单轮查询长度 $K + 1 \le 16$；`FULL` 图模式须将 `cudagraph_capture_sizes` 配为 $n(K + 1)$ 的整数倍；`DCP > 1` 禁用动态投机，DeepSeek-V4.1 开启 CP 时禁用自适应验证，且走 `ALLTOALL` 通信的 MoE Draft 批大小会从 `FULL` 静态图网格中剔除[^ascend-acl][^ascend-platform][^ascend-spec-doc]。
+> 3. **实测边界声明**：上述类体系、调度回退算式与 Triton 算子逻辑均已在 `vllm@99b0b0b0` 与 `vllm-ascend@b776261` 源码仓逐行核对，但底层 CUDA/CANN 闭源运行时与加速卡硬件执行在当前环境**未实测**。
+
+在配备对应 GPU 或 NPU 的仓库根目录下，可运行下列上游单测核验异步占位、拒绝重采样、自适应预算与昇腾适配契约（当前环境均**未实测**）：
+
+```bash
+# vLLM 异步调度、拒绝采样核函数、自适应预算与自定义 Speculator 单测（未实测）
+pytest tests/v1/core/test_async_scheduler.py \
+       tests/v1/spec_decode/test_rejection_sampler_utils.py \
+       tests/v1/spec_decode/test_adaptive_verification.py \
+       tests/v1/spec_decode/test_custom_speculator.py
+
+# vLLM-Ascend V2 投机执行器与配置补丁单测（未实测）
+pytest tests/ut/worker/v2/test_speculator.py \
+       tests/ut/worker/v2/test_spec_decode.py \
+       tests/ut/patch/platform/test_patch_speculative_config.py
 ```
 
-下表汇总了 GPU 主干与昇腾 NPU 在部署投机解码时的工程边界与必查约束[^ascend-spec-doc][^ascend-spec-acl][^ascend-spec-lmhead]：
+投机解码把小批量解码阶段的单次权重读取摊薄到多步候选上，但请求在验证与采样环节还必须遵守 JSON Schema 语法掩码、频率惩罚与流式工具字段解析。下一章[09 结构化输出、采样管线与工具解析](../09-structured-outputs-and-parsing/)继续沿着 logits 到流式 SSE 的采样后处理链路展开。
 
-| 工程适配维度     | GPU（`vllm` `99b0b0b0`）                          | 昇腾 NPU（`vllm-ascend` `b776261`）                                            |
-| :--------------- | :------------------------------------------------ | :----------------------------------------------------------------------------- |
-| 候选生成方法覆盖 | 全量支持（N-gram/Suffix/EAGLE/MTP/DFlash/DSpark） | 支持 `ngram`、`eagle`、`mtp`、`dflash`、`dspark` 等 9 类方法[^ascend-spec-doc] |
-| 单轮验证长度上限 | 受 KV 预算与 1 GiB 分块限制                       | `FIA`（FusedInferAttentionScore）算子要求 `K + 1 <= 16`[^ascend-spec-doc]      |
-| 静态图分桶对齐   | 按批大小捕获与逐级降级                            | `cudagraph_capture_sizes` 须配为 `n * (K + 1)`[^ascend-spec-doc]               |
-| 并行度与 PD 配对 | Speculator 支持 TP 独立切分                       | `draft_tp` 仅限 $1$ 或与主模型相等，PD 分离须按模型对齐[^ascend-spec-doc]      |
-| 输出头并行汇总   | 标准词表切片采样                                  | `LmheadTPDraftSamplingMixin` 对齐 Draft 词表切分[^ascend-spec-lmhead]          |
+[^vllm-spec-cfg]: `vllm`（commit `99b0b0b0`），`vllm/config/speculative.py:113-133, 463-732, 1465-1551`（`SpeculativeConfig` 参数约束、`RejectionSampleMethod` 与 `__post_init__` 方法解析），Apache-2.0。
 
-昇腾侧的两项数值限制源自底层算子与静态图绑定。CANN 的 `npu_fused_infer_attention_score` 算子在 TND 变长布局的解码路径中，要求单请求查询长度不超过 16，直接卡住了 `K + 1 <= 16` 的上限。由于全图模式会固化每步验证输入长度，静态图分桶尺寸 `cudagraph_capture_sizes` 也必须按每请求 `K + 1` 个 token 的整数倍对齐。
+[^vllm-spec-config]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/speculator_config.py:28-188, 190-350, 356-526`（`SpeculatorConfig` 特性派生、`_CONFIG_BY_METHOD` 与 `register_speculative_method`），Apache-2.0。
 
-投机解码在显存带宽受限的解码阶段摊薄了权重读取开销。但智能体与函数调用服务还要求输出贴合 JSON Schema，并在采样阶段同步施加惩罚、思考预算与流式字段拆分。下一章[09 结构化输出、采样管线与工具解析](../09-structured-outputs-and-parsing/)继续沿着 logits 到流式 SSE 的采样后处理链路展开。
+[^vllm-mr]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/model_runner.py:1517-1627, 1788-1853, 2330-2499`（`prepare_inputs`、`sample`、`postprocess_sampled` 与 `execute_model` 投机生命周期编排），Apache-2.0。
 
-[^vllm-sched-spec]: `vllm`（commit `99b0b0b0`），`vllm/v1/core/sched/scheduler.py:327-388, 999-1015, 1354-1405`（`num_spec_tokens` 配置、`scheduled_spec_decode_tokens` 裁剪与物理块容量校验），Apache-2.0。
-
-[^vllm-rej-sampler]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/rejection_sampler.py:32-149, 152-483`（`MAX_CHUNK_BYTES = 2**30`、`gather_draft_sampled`、`_verify_in_chunks` 与 `RejectionSampler` 分块校验），Apache-2.0。
-
-[^vllm-spec-base]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/speculator.py:74-200`（`BaseSpeculator` 与 `DraftModelSpeculator` 抽象骨架），Apache-2.0。
-
-[^vllm-spec-ngram]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/ngram/speculator.py:151-260`（`NgramGPUSpeculator`），Apache-2.0。
-
-[^vllm-spec-suffix]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/suffix/speculator.py:501-720`（`SuffixSpeculator` 后缀树构建与查询），Apache-2.0。
-
-[^vllm-spec-eagle]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/eagle/speculator.py:12-120` 与 `eagle/config.py:34-90`（`EagleSpeculator` 与 `Eagle3SpeculatorConfig`），Apache-2.0。
-
-[^vllm-spec-standalone]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/standalone_ar/speculator.py:32-120`（`StandaloneARSpeculator`），Apache-2.0。
-
-[^vllm-spec-dspark]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/dflash/speculator.py:40-495` 与 `dspark/speculator.py:53-120`（`DFlashSpeculator` 与 `DSparkSpeculator`），Apache-2.0。
-
-[^vllm-spec-tdar]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py:23-120`（`TargetDependentARSpeculator`），Apache-2.0。
-
-[^vllm-spec-ar]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py:24-120`（`AutoRegressiveSpeculator`），Apache-2.0。
-
-[^vllm-spec-cg]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/autoregressive/cudagraph_utils.py:23-120`（`SpeculatorBatchDescriptor` 与 `SpeculatorCudaGraphManager`），Apache-2.0。
-
-[^vllm-adaptive]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/adaptive_verification.py:214-290`（`AdmittedDraftCounts` 与 `AdaptiveVerificationManager`），Apache-2.0。
-
-[^vllm-async-sched]: `vllm`（commit `99b0b0b0`），`vllm/v1/core/sched/async_scheduler.py:18-62`（`spec_token_placeholders`、占位计数与结构化输出协同），Apache-2.0。
-
-[^ascend-spec-acl]: `vllm-ascend`（commit `b776261`），`vllm_ascend/worker/v2/spec_decode/target_dependent_ar/aclgraph.py:47-210`（`AutoRegressiveAclGraphManager` 捕获与重放），Apache-2.0。
-
-[^ascend-spec-lmhead]: `vllm-ascend`（commit `b776261`），`vllm_ascend/worker/v2/spec_decode/lmhead_tp_utils.py:16-95`（`LmheadTPDraftSamplingMixin`），Apache-2.0。
+[^vllm-vllm-cfg]: `vllm`（commit `99b0b0b0`），`vllm/config/vllm.py:701-778`（`num_scheduled_spec_tokens`、`num_lookahead_tokens`、`num_prefill_lookahead_tokens` 与 `uniform_decode_query_len` 解耦契约），Apache-2.0。
 
 [^ascend-spec-doc]: `vllm-ascend`（commit `b776261`），`docs/source/user_guide/feature_guide/speculative_decoding.md:12-65, 141-158`（支持方法清单、`K + 1 <= 16` 与 `cudagraph_capture_sizes` 对齐要求），Apache-2.0，另见 [vLLM 投机解码文档](https://docs.vllm.ai/en/latest/features/spec_decode/)。
+
+[^vllm-spec-init]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/__init__.py:18-49`（`init_speculator` 工厂构建逻辑），Apache-2.0。
+
+[^vllm-spec-base]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/speculator.py:74-164, 165-345, 409-573, 610-717`（`BaseSpeculator`、`DraftModelSpeculator`、`set_attn` 与 `prepare_propose`），Apache-2.0。
+
+[^vllm-spec-ngram]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/ngram/config.py:11-47` 与 `ngram/speculator.py:151-276`（`NgramSpeculatorConfig` 与 `NgramGPUSpeculator`），Apache-2.0。
+
+[^vllm-spec-suffix]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/suffix/config.py:14-48` 与 `suffix/speculator.py:501-777`（`SuffixSpeculatorConfig` 与 `SuffixSpeculator` 设备端后缀树），Apache-2.0。
+
+[^vllm-spec-eagle]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/eagle/config.py:34-79`、`eagle/speculator.py:12-120` 与 `mtp/config.py:18-90`（`EagleSpeculatorConfig`、`Eagle3SpeculatorConfig` 与 `MTPSpeculatorConfig`），Apache-2.0。
+
+[^vllm-spec-standalone]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/standalone_ar/config.py:8-27` 与 `standalone_ar/speculator.py:32-120`（`StandaloneARSpeculatorConfig` 与 `StandaloneARSpeculator`），Apache-2.0。
+
+[^vllm-spec-dflash]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/dflash/config.py:14-103` 与 `dflash/speculator.py:40-150`（`DFlashSpeculatorConfig` 与 `DFlashSpeculator`），Apache-2.0。
+
+[^vllm-spec-dspark]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/dspark/config.py:31-120`、`dspark/speculator.py:53-120` 与 `dfly/config.py:14-67`（`DSparkSpeculatorConfig`、`DSparkSpeculator` 与 `DFlySpeculatorConfig`），Apache-2.0。
+
+[^vllm-spec-mmmtp]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/multi_module_mtp/config.py:6-20` 与 `multi_module_mtp/speculator.py:29-100`（`MultiModuleMTPSpeculatorConfig` 与 `MultiModuleMTPSpeculator`），Apache-2.0。
+
+[^vllm-states]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/states.py:9-134`（`RequestState` 的 `all_token_ids` UVA/GPU 切换、`num_computed_tokens` 与 `draft_tokens`），Apache-2.0。
+
+[^vllm-kv]: `vllm`（commit `99b0b0b0`），`vllm/v1/core/kv_cache_manager.py:442-605`（`allocate_slots` 槽位布局与 `remove_skipped_blocks` 窗口隔离），Apache-2.0。
+
+[^vllm-input-batch]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/input_batch.py:475-650`（`combine_sampled_and_draft_tokens`、`get_num_sampled_and_rejected` 与 `_post_update_kernel` 游标回退），Apache-2.0。
+
+[^vllm-sched]: `vllm`（commit `99b0b0b0`），`vllm/v1/core/sched/scheduler.py:327-395, 899-904, 999-1015, 1353-1413, 1751-1782, 2434-2517, 3070-3096`（配额裁剪、`num_rejected` 回退与 `cache_blocks` 入库边界），Apache-2.0。
+
+[^vllm-spec-tdar]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py:23-97, 103-270, 443-617`（`TargetDependentARSpeculator`、`prepare_prefill_inputs` 移位重对齐与 `_prepare_decode_inputs_kernel`），Apache-2.0。
+
+[^vllm-rej-sampler]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/rejection_sampler.py:32-150, 152-483`（`MAX_CHUNK_BYTES = 2**30`、`gather_draft_sampled` 与 `RejectionSampler` 分块校验），Apache-2.0。
+
+[^vllm-rej-utils]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py:520-1126, 1128-1468` 与 `vllm/v1/worker/gpu/sample/gumbel.py:15-78`（`_rejection_kernel` 四模式验证、对数空间残差与 Gumbel 噪声盐值隔离），Apache-2.0。
+
+[^ascend-resample]: `vllm-ascend`（commit `b776261`），`vllm_ascend/ops/triton/spec_decode/resample.py:35-260`（质量空间残差计算与 `int64` 指针防溢出），Apache-2.0。
+
+[^ascend-rej]: `vllm-ascend`（commit `b776261`），`vllm_ascend/worker/v2/spec_decode/rejection_sampler_utils.py:48-120`（NPU 概率校验与可选熵校验分支），Apache-2.0。
+
+[^vllm-adaptive]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/adaptive_verification.py:59-150`（`assign_draft_token_budget` 存活概率二分裁剪与 `compact_batch`），Apache-2.0。
+
+[^vllm-spec-ar]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py:24-166, 167-356`（`AutoRegressiveSpeculator`、`capture` 与 `_fused_multi_step_decode` 融合多步图），Apache-2.0。
+
+[^vllm-spec-cg]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/autoregressive/cudagraph_utils.py:22-119`（`SpeculatorBatchDescriptor` 与 `SpeculatorCudaGraphManager`），Apache-2.0。
+
+[^vllm-async-sched]: `vllm`（commit `99b0b0b0`），`vllm/v1/core/sched/async_scheduler.py:10-62`（`AsyncScheduler._update_after_schedule` 乐观占位与结构化标记），Apache-2.0。
+
+[^vllm-engine-core]: `vllm`（commit `99b0b0b0`），`vllm/v1/engine/core.py:737-871`（`step_with_batch_queue` 中的 `deferred_step` 延后采样与 `update_draft_token_ids_in_output`），Apache-2.0。
+
+[^vllm-utils]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/spec_decode/utils.py:52-153`（`DraftTokensHandler` 阻塞式 `torch.Event` 异步拷贝与 `get_drafter_hidden_states`），Apache-2.0。
+
+[^ascend-acl]: `vllm-ascend`（commit `b776261`），`vllm_ascend/worker/v2/spec_decode/target_dependent_ar/aclgraph.py:47-160`（`AutoRegressiveAclGraphManager` 捕获、尺寸对齐与 `ALLTOALL` 过滤），Apache-2.0。
+
+[^ascend-lmhead]: `vllm-ascend`（commit `b776261`），`vllm_ascend/worker/v2/spec_decode/lmhead_tp_utils.py:16-93`（`LmheadTPDraftSamplingMixin` 词表并行汇总对齐），Apache-2.0。
+
+[^ascend-platform]: `vllm-ascend`（commit `b776261`），`vllm_ascend/platform.py:2254-2302`（`_validate_deepseek_v41_adaptive_config` 与 `_validate_draft_decode_context_parallel_config`），Apache-2.0。

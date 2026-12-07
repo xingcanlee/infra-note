@@ -1,6 +1,6 @@
 ---
-title: '09 结构化输出、采样管线与工具解析'
-description: '智能体推理要求零格式出错输出 JSON 与工具调用。本文拆解 vLLM V1 异步 FSM 编译防死锁、Bitmask 算子掩码、不可交换采样管线、思考预算控制与工具流式解析。'
+title: '09 结构化输出、采样与工具解析'
+description: 'Agent 推理必须严守 JSON Schema 且兼顾思考预算与流式工具解析。本文沿一条带思考链与投机解码的查询请求，拆解 vLLM V1 异步 FSM、位掩码、MRV2 采样与增量解析。'
 series: { id: vllm, order: 10 }
 pubDate: 2026-10-21
 draft: false
@@ -8,182 +8,542 @@ tags: [vLLM, Scheduler, Architecture]
 toc: true
 ---
 
-模型单步前向结束时，只输出一条覆盖整张词表的原始 `logits` 向量。对智能体（Agent）与函数调用服务而言，输出只要漏掉一个闭合大括号或引号，下游业务解析器就会报错中断。
+> 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261`
 
-同时，推理服务还要在同一套采样链路中叠加惩罚项、思考预算、`logprobs` 回传，以及思考链 `<think>` 与工具调用的流式拆分。若把这些约束和状态检查放进主机端 Python 循环，高并发下的 CPU 与 **HBM（High Bandwidth Memory，高带宽显存）**带宽会很快成为瓶颈。
+智能体（Agent）与函数调用服务要求模型输出严丝合缝的 JSON 或专用通道协议，哪怕只多出一个非法逗号或漏掉闭合括号，下游解析器都会报错中断。然而模型单步前向只吐出一条覆盖整张词表的原始 `logits` 向量。同时，推理引擎还需要在同一条生成链路里叠加思考预算控制、重复惩罚、对数概率回传，以及思考链与工具调用的流式拆分。
 
-## JSON 约束请求的位掩码生成
+如果把语法编译、状态推进与词表过滤全部塞进调度主线程或 Python 循环，几十毫秒的状态机构建会阻塞调度。同时，高频 **HBM（High Bandwidth Memory，高带宽显存）** 读写也会直接拖垮高并发服务。图 1 从一条携带思考链与工具 Schema 的请求出发，串联前端参数校验、控制面异步编译、调度器位掩码构建、设备端不可交换采样以及流式增量解析的跨进程全链路。
 
-我们先用一组数字跟踪结构化约束在调度端与设备端的交接开销。设模型词表规模 `vocab_size = 128000`，请求要求按 JSON Schema 输出天气查询，且启用 $K = 3$ 的投机解码。
+![上方前端 API Server 负责请求预处理与流式 Parser 拆分，中间 EngineCore 异步编译语法并按步生成位掩码，下方 Worker 在设备端异步拷贝位掩码后按不可交换顺序执行采样与 Gumbel 选词](./diagrams/09-struct-e2e-overview.drawio '图 1：结构化输出、采样管线与前端流式解析的跨进程 E2E 协同总览')
 
-由于每个 token 只需 $1$ 比特表示“当前状态是否合法”，系统按 `int32`（每字 $32$ 比特）打包位掩码。单行 logits 需 $\lceil 128000 / 32 \rceil = 4000$ 个 `int32` 元素，占内存 $16,000\text{ B}$。启用投机解码后，调度器按步长 `mask_stride` $= 1 + K = 4$ 预留 Draft 与额外生成（bonus）槽位，单请求每步共传 $4 \times 16,000 = 64,000\text{ B}$ 位掩码。
+## 控制面：配置校验、类体系与异步编译
 
-在设备端，`StructuredOutputsWorker` 用独立 `copy_stream` 异步将位掩码搬进显存。随后算子按分块宽度 `GRAMMAR_BITMASK_BLOCK_SIZE = 8192` 启动 Triton Kernel 原地置 `-inf`[^vllm-gpu-struct]：
+### 配置开关与四大语法后端
 
-- **掩码解包映射**：每线程块一次读取 $8192 / 32 = 256$ 个 `int32` 整数，按位右移展开成 $8192$ 个布尔过滤位。
-- **跳过裁剪无效位**：投机长度被动态裁剪后，算子比对真实边界 `cu_num_logits`，跳过超界槽位的写操作。
-- **原地置负无穷**：仅对非法 token 位置写入 `-inf`，合法位置保持原始 logits 数值不动。
+vLLM 通过 `StructuredOutputsConfig` 与一组环境变量统一控制语法编译后端、正则超时保护、采样熔断以及前端工具协议的严格模式[^vllm-cfg][^vllm-envs]。核心配置项与默认值如下表所示：
 
-图 1 展示了语法异步编译、步级位掩码填充与设备流掩码的协同过程。
+| 配置项 / 环境变量                          | 所属位置与默认值                        | 作用说明                                                  |
+| :----------------------------------------- | :-------------------------------------- | :-------------------------------------------------------- |
+| `backend`                                  | `StructuredOutputsConfig`（auto）       | 自动按请求内容选择后端，或固定为指定引擎                  |
+| `disable_any_whitespace`                   | `StructuredOutputsConfig`（False）      | 禁止 JSON 字段间插空格；仅支持 `xgrammar` 与 `guidance`   |
+| `disable_additional_properties`            | `StructuredOutputsConfig`（False）      | 自动补 `additionalProperties=False`；仅 `guidance` 支持   |
+| `reasoning_parser` / `enable_in_reasoning` | `StructuredOutputsConfig`（空 / False） | 指定思考解析器；默认思考区间不对自由 token 施加结构化掩码 |
+| `VLLM_XGRAMMAR_CACHE_MB`                   | 环境变量（512）                         | `GrammarCompiler` 编译缓存上限（单位 MB）                 |
+| `VLLM_REGEX_COMPILATION_TIMEOUT_S`         | 环境变量（5）                           | 正则编译超时阈值（秒），防止嵌套量词触发 ReDoS 挂起       |
+| `VLLM_V1_USE_OUTLINES_CACHE`               | 环境变量（False）                       | 是否启用 Outlines 的 SQLite 磁盘索引缓存                  |
+| `VLLM_USE_FLASHINFER_SAMPLER`              | 环境变量（True）                        | 符合条件时优先启用 FlashInfer 融合 Top-K / Top-P 采样     |
+| `VLLM_COMPUTE_NANS_IN_LOGITS`              | 环境变量（False）                       | 采样前统计原始 `logits` 中的 `NaN` 数量                   |
+| `VLLM_ENFORCE_STRICT_TOOL_CALLING`         | 环境变量（True）                        | 对支持内置标签的模型启用结构化标签约束工具调用            |
 
-```mermaid caption="图 1：结构化输出异步编译、位掩码传输与设备掩码时序"
-sequenceDiagram
-    participant CLI as Client
-    participant MGR as Manager
-    participant POOL as Pool
-    participant WRK as Worker
-    CLI->>MGR: 提交 JSON Schema
-    MGR->>POOL: 异步编译 FSM
-    POOL-->>MGR: Future 完成放行
-    MGR->>WRK: fill_bitmask 派发
-    WRK->>WRK: copy_stream 传掩码
-    WRK-->>CLI: 置 -inf 后采样输出
-```
+在参数校验阶段，`StructuredOutputsConfig` 明确禁止跨后端混用专属字段。比如启用 `disable_any_whitespace` 时后端只能选 `xgrammar` 或 `guidance`；启用 `disable_additional_properties` 时只允许 `guidance`，否则配置器会直接抛错[^vllm-cfg]。
 
-## 四种语法后端与异步编译机制
+同时，若开启正则编译超时阈值大于 0，正则编译会在独立单线程中限时执行，拦截类似 `(a+)+b` 的指数级 DFA 状态爆炸[^vllm-struct-utils]。
 
-vLLM V1 用 `StructuredOutputManager` 统一封装四套语法编译后端[^vllm-struct-mgr][^vllm-struct-backends]，模块关系如图 2 所示。
+上游从提交 `46d94c97` 开始支持在同一引擎实例内按请求混用多种语法后端[^vllm-struct-mgr]。`StructuredOutputManager` 不再只持有一个全局后端对象，而是按后端名称懒加载进 `self.backends` 字典。四套内置后端的分工与差异见下表[^vllm-struct-backends]：
 
-```mermaid caption="图 2：StructuredOutputManager 与四大语法后端及设备执行器类图"
+| 语法后端             | 核心状态机与实现库                                                     | 关键工程细节与支持边界                                            |
+| :------------------- | :--------------------------------------------------------------------- | :---------------------------------------------------------------- |
+| `xgrammar`           | 下推自动机（`xgrammar`）                                               | 维护屏蔽特殊词的常规编译器与全词表编译器；支持 `structural_tag`   |
+| `guidance`           | 字节级 **CFG（Context-Free Grammar，上下文无关文法）**（`llguidance`） | 仅支持 Fast Tokenizer；`try_consume_tokens` 细粒度匹配字节前缀    |
+| `outlines`           | 有限状态机（`outlines_core`）                                          | 将 JSON Schema 转为正则编译；可选 WAL 模式 SQLite 磁盘缓存索引    |
+| `lm-format-enforcer` | 字符级增量词表过滤器                                                   | 不支持 `structural_tag` 与投机回滚；已标记将于 `v0.35.0` 正式移除 |
+
+值得注意的是 `XgrammarBackend` 内部的“双编译器”设计[^vllm-struct-backends]。普通 JSON 输出必须屏蔽 `<|eot_id|>` 等特殊 token，而 `structural_tag` 与 Lark 文法却依赖特殊控制符划分通道。受限于上游 `xgrammar` 尚不能按请求动态切换特殊 token 过滤，vLLM 在后端初始化时干脆同时构造 `compiler`（过滤特殊词）与 `full_vocab_compiler`（保留全词表）。
+
+图 2 总结了引擎控制面、后端编译器、设备端位掩码执行器与采样器之间的核心类关系：
+
+```mermaid caption="图 2：StructuredOutputManager 与四大语法后端及设备采样核心类关系"
 classDiagram
-    direction TB
-    class StructuredOutputManager {
-        +backends
-        +grammar_init()
-        +grammar_bitmask()
-    }
-    class StructuredOutputBackend {
-        <<abstract>>
-        +compile_grammar()
-    }
-    class XgrammarBackend
-    class GuidanceBackend
-    class OutlinesBackend
-    class StructuredOutputsWorker {
-        +copy_stream
-        +apply_bitmask()
-    }
-    StructuredOutputManager *-- StructuredOutputBackend
-    StructuredOutputBackend <|-- XgrammarBackend
-    StructuredOutputBackend <|-- GuidanceBackend
-    StructuredOutputBackend <|-- OutlinesBackend
-    StructuredOutputManager ..> StructuredOutputsWorker : bitmask
+  direction TB
+  class StructuredOutputManager {
+    +backends dict
+    +reasoner_cls
+    +grammar_init()
+    +grammar_bitmask()
+  }
+  class StructuredOutputBackend {
+    +compile_grammar()
+    +destroy()
+  }
+  class XgrammarBackend {
+    +compiler
+    +full_vocab_compiler
+  }
+  class GuidanceBackend {
+    +ll_tokenizer
+  }
+  class OutlinesBackend {
+    +cache
+  }
+  class StructuredOutputRequest {
+    +grammar
+    +reasoner
+    +masked_reasoning_end_ids
+  }
+  class StructuredOutputsWorker {
+    +copy_stream
+    +apply_grammar_bitmask()
+  }
+  class Sampler {
+    +logits_processors
+    +thinking_budget_state
+    +sampling_states
+  }
+  StructuredOutputManager *-- StructuredOutputBackend
+  StructuredOutputBackend <|-- XgrammarBackend
+  StructuredOutputBackend <|-- GuidanceBackend
+  StructuredOutputBackend <|-- OutlinesBackend
+  StructuredOutputManager ..> StructuredOutputRequest : 管理状态
+  StructuredOutputManager ..> StructuredOutputsWorker : bitmask
+  StructuredOutputsWorker ..> Sampler : 写入 -inf 后采样
 ```
 
-针对正则、JSON Schema 与上下文无关文法（CFG），四类后端的分工与边界如下[^vllm-struct-backends]：
+### 异步编译等待与外部启动器退化
 
-| 语法后端             | 核心状态机与特性           | 适用场景与边界                                                                |
-| :------------------- | :------------------------- | :---------------------------------------------------------------------------- |
-| `xgrammar`           | 下推自动机预处理词表映射   | 默认推荐，官方博客报道重负载下 TPOT 最高提速 $5\times$[^vllm-struct-backends] |
-| `guidance`           | 字节级 Earley / CFG 状态机 | 支持极复杂上下文无关语法，token 对齐精细[^vllm-struct-backends]               |
-| `outlines`           | 有限状态机结合磁盘索引缓存 | 经典正则表达式与轻量 JSON，跨重启复用缓存[^vllm-struct-backends]              |
-| `lm-format-enforcer` | 字符级增量词表过滤器       | 轻量无外部重依赖，复杂语法速度略慢于前两者[^vllm-struct-backends]             |
+复杂 JSON Schema 首次编译成 **FSM（Finite State Machine，有限状态机）** 可能耗费几十毫秒。如果每次请求入队都在 `EngineCore` 主循环里同步等待编译结束，同批正在解码的其余请求就会出现明显毛刺。因此请求到达 `EngineCore.add_request` 时，若带有结构化参数，请求初始状态直接置为 `WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR`[^vllm-core][^vllm-req]。
 
-复杂 Schema 首次编译可能耗时几十毫秒。为此 `StructuredOutputManager` 默认启用后台线程池异步编译（线程数为 CPU 核心数的一半），将请求暂置挂起态，避免阻塞调度循环[^vllm-struct-mgr]。
+随后控制面调用 `StructuredOutputManager.grammar_init`，向线程池提交异步编译任务（工作线程数上限为 `(cpu_count + 1) // 2`）并把 `Future` 挂在 `StructuredOutputRequest` 上[^vllm-struct-mgr]。调度器每步检查等待队列时，通过阻塞等待检查函数查询 `Future` 是否就绪。若仍在编译则跳过该请求继续调度他人；若编译抛出异常，则登记进错误表单独失败该请求，不连累同批其他流量[^vllm-sched]。
 
-但 `external_launcher` 分布式模式有一条硬性限制[^vllm-struct-mgr]：每张 TP 卡运行独立调度器，且假定全组做出一致的调度裁决。若开启异步编译，各卡完成编译的时间差会让状态转换落在不同步上，引发集合通信死锁。因此该模式下 vLLM 必须退回同步编译[^vllm-struct-mgr]。
+但当分布式执行后端设为 `external_launcher` 时，上述异步编译必须退回同步执行[^vllm-struct-mgr]。该模式下每张 TP 卡各自运行独立的调度进程，且默认各卡每步做出的调度裁决完全一致。一旦开启异步编译，不同进程完成线程编译的微小时间差会让请求在不同步数从等待态晋升为就绪态，进而引发集合通信挂死。图 3 展示了这两条分支的完整控制流：
 
-此外，当非投机解码批内的并发结构化请求数超过 $128$ 时，管理器会把掩码填充切给独立线程池按 $16$ 条一批并行生成，平滑消除主机侧填表尖峰[^vllm-struct-mgr]。
+```mermaid caption="图 3：语法异步编译、阻塞等待与 external_launcher 同步回退时序"
+sequenceDiagram
+  participant CORE as EngineCore
+  participant MGR as StructuredOutputManager
+  participant POOL as ThreadPoolExecutor
+  participant SCH as Scheduler
+  CORE->>MGR: add_request 触发 grammar_init()
+  alt 常规执行后端
+    MGR->>POOL: submit 编译任务并挂接 Future
+    CORE->>SCH: 请求置 WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    SCH->>MGR: 检查 is_grammar_ready
+    alt 编译未完成
+      MGR-->>SCH: 返回 False 跳过该请求
+    else 编译完成或异常
+      POOL-->>MGR: 返回 Grammar 或 Exception
+      SCH->>SCH: 晋升 WAITING 或记入编译错误表
+    end
+  else external_launcher 模式
+    MGR->>MGR: 同步调用 compile_grammar 避开跨卡分叉
+    SCH->>SCH: 立即放行请求进入常规队列
+  end
+```
 
-## MRV2 采样管线与算子顺序约束
+下面这段源码切片对照了异步与同步分支的切换点，以及调度器轮询检查 `Future` 状态并隔离编译异常的具体写法：
 
-语法位掩码只是后处理链路的一环。在 **MRV2（ModelRunner V2）**中，工作进程先由 `StructuredOutputsWorker` 写入语法掩码。随后 `Sampler` 按固定顺序施加偏置、惩罚、思考预算与采样过滤，数据流向如图 3 所示[^vllm-gpu-sampler]。
+```python
+# vllm/v1/structured_output/__init__.py:186-194 (异步线程池编译与 external_launcher 同步回退)
+if self._use_async_grammar_compilation:
+    grammar = self.executor.submit(self._create_grammar, request, backend)
+else:
+    try:
+        grammar = self._create_grammar(request, backend)
+    except Exception as e:
+        grammar = Future()
+        grammar.set_exception(e)
+request.structured_output_request.grammar = grammar
 
-```mermaid caption="图 3：ModelRunner V2 Sampler 有序 logits 处理与采样管线"
+# vllm/v1/core/sched/scheduler.py:3744-3756 (阻塞等待检查与单请求错误隔离)
+elif request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
+    struct_output_req = request.structured_output_request
+    if not struct_output_req or struct_output_req.grammar is None:
+        return False
+    if isinstance(struct_output_req.grammar, Exception):
+        self.grammar_compile_error_reqs[request.request_id] = RequestError(
+            code="validation_error",
+            message=f"Invalid structured outputs: {struct_output_req.grammar}",
+        )
+        return False
+    request.status = RequestStatus.WAITING
+```
+
+当 `Future` 完成并把请求放进可调度队列后，下一步要解决的问题是如何在每一步前向里高效生成词表级位掩码，并与异步调度器配合。
+
+## 调度与执行交接：位掩码构建、异步退避与设备覆写
+
+### 贯穿样本：位掩码张量布局与投机回滚
+
+为了把调度面与执行面的内存交接算清楚，我们用同一条贯穿请求跟踪全过程。设模型词表规模 `vocab_size = 128000`，请求要求按天气查询 JSON Schema 输出。同时开启投机解码 $K = 3$（最多校验 $3$ 个 Draft token 加 $1$ 个 Bonus token），启用思考模式且思考预算为 512 个 token。
+
+因为每个 token 仅需 $1$ 比特表示“当前状态是否合法”，框架按小端序 `int32`（每字 32 比特）打包位掩码。单行 logits 需 $\lceil 128000 / 32 \rceil = 4000$ 个 `int32` 元素，占 16000 字节。启用投机解码后，调度器固定按步长 `mask_stride` $= 1 + K = 4$ 分配行块，本请求每步共占 $4 \times 16000 = 64000$ 字节。
+
+提交 `ae8144bc` 专门从 `allocate_token_bitmask` 中移除了 `pin_memory=True`[^vllm-struct-utils]。当词表放大到十几万且并发请求上限高时，按 `max_batch_size * (1 + K)` 预分配的整块 CPU 张量会被长期钉死在物理内存，而实际仅活跃切片需要搬往设备端。
+
+如图 4 所示，某步投机验证送入第 0 位的 `</think>`、第 1 位的合法 JSON 首 token 与第 2 位的 `-1` Padding 占位符。Row 0 尚未跨过 `</think>`，因此不施加 JSON 位掩码，整行填 `-1`（全放行）并只屏蔽非法隐式结束 token。
+
+进入 Row 1 时读入 `</think>` 触发边界切换，由 `fill_bitmask` 写入天气 Schema 的首步合法掩码。随后 Row 2 用 `accept_tokens` 试探性吞入 Draft token，生成下一状态的掩码并递增回滚计数。Row 3 遇到 `-1` 占位或非法后缀后置标记退出推进，剩余行全部回填 `-1`，步末统一调用 `grammar.rollback` 复原状态机。
+
+![上方主机侧构建贯穿样本的 4 行 4000 列位掩码并在步末回滚状态，下方设备侧利用 cu_num_logits 跳过被裁剪的 Draft 位置并用 BLOCK_SIZE=8192 分块解包置 -inf](./diagrams/09-struct-bitmask-layout.drawio '图 4：贯穿样本的步长位掩码构建、状态回滚与设备端 8192 分块置 -inf 过程')
+
+当非投机解码批内的并发结构化请求超过 128 条时，`StructuredOutputManager` 会把填表循环拆成每批 16 条，交给独立线程池 `executor_for_fillmask` 并行填充，避免在调度主线程产生填表毛刺[^vllm-struct-mgr]。
+
+本阶段涉及的核心常驻缓冲与中间张量如下表所示：
+
+| 核心张量 / 缓冲           | 形状与数据类型                               | 分配与更新时机                                           | 在流程中的作用                             |
+| :------------------------ | :------------------------------------------- | :------------------------------------------------------- | :----------------------------------------- |
+| 主机侧位掩码池            | `[max_batch * (1 + K), ceil(V/32)]`，`int32` | 首次生成掩码时按需分配常规内存                           | 汇总本步所有结构化请求的打包位掩码         |
+| `Worker.grammar_bitmask`  | `[max_num_logits, ceil(V/32)]`，`int32`      | Worker 初始化分配；`copy_stream` 更新                    | 承载 H2D 异步搬运后的设备端位掩码          |
+| `Worker.logits_indices`   | `[max_num_logits]`，`int32`                  | Worker 初始化分配；每步传映射下标                        | 记录每个掩码行对应的 `(req_idx, pos)`      |
+| `needs_logits_processing` | `[max_num_reqs]`，`bool`                     | 请求入槽时置位；常驻 Host 数组                           | 决定 `Sampler` 是否跳过预处理快路径        |
+| `thinking_token_budget`   | `[max_num_reqs]`，`int32`                    | **UVA（Unified Virtual Addressing，统一虚拟寻址）** 分配 | 记录每条请求的思考 token 上限（-1 为关闭） |
+
+### 异步调度退避与延迟采样机制
+
+vLLM V1 在开启异步调度（`batch_queue_size >= 2`）时，`EngineCore` 会趁 GPU 还在算 `Step N` 时提前调度 `Step N+1`，并依靠 `AsyncScheduler` 先写入输出占位符 `num_output_placeholders`（异步调度原理见[06 异步执行模型与 CPU 发射瓶颈](../06-async-execution-and-launch-wall/)）。
+
+但是，结构化输出与这种乐观提前调度存在根本冲突。CPU 侧的 FSM 状态机必须知道 `Step N` 究竟采中了哪一个 token，才能推进状态并算出 `Step N+1` 的 `grammar_bitmask`。如果 `Step N` 尚未回传结果，`Step N+1` 就强行调用 `get_grammar_bitmask`，算出来的仍然是旧状态下的掩码。
+
+为了兼顾前向重叠与掩码正确性，vLLM 在 `AsyncScheduler` 与 `EngineCore` 之间引入了 `deferred_step` 延迟采样门控机制[^vllm-async-sched][^vllm-core]，如图 5 所示：
+
+![上方常规异步调度下相邻两步前向与采样连续重叠；下方含结构化输出请求时，execute_model 仍照常提前发射重叠，仅把 sample_tokens 挂起至 Step N 推进 FSM 之后执行](./diagrams/09-struct-async-defer.drawio '图 5：常规异步调度与结构化输出触发 deferred_step 延迟采样的时序对照')
+
+当 `AsyncScheduler` 在调度后处理中看到结构化请求仍有占位符在途（`num_output_placeholders > 0`）时，就会置位 `pending_structured_output_tokens`；若附带投机解码，则同步置位 `has_structured_output_spec_decode`[^vllm-async-sched]。
+
+`EngineCore` 在批队列调度循环看到上述标记后，依然立刻异步发射 `execute_model` 让模型前向照常重叠。同时引擎把本步暂存进 `deferred_step`，延后发射 `sample_tokens`[^vllm-core]。
+
+直到与它共享请求的所有前序步骤完成结果回写并推进 FSM 后，引擎才拉取最新 Draft token、计算 `get_grammar_bitmask` 并补发 `sample_tokens`[^vllm-core]。
+
+注意如果是多步流水线异步调度（`batch_queue_size > 2`），框架还会检查 `shares_requests_with` 避免把更早尚未收回结果的同请求前序步骤绕过去[^vllm-core]。下面图 6 沿着代码调用链串联单步调度、位掩码生成、设备拷贝与回传推进的完整时序：
+
+```mermaid caption="图 6：单步前向中位掩码生成、deferred_step 延迟采样与状态推进调用时序"
+sequenceDiagram
+  participant EC as EngineCore
+  participant SCH as Scheduler / Manager
+  participant MR as GPUModelRunner
+  participant WK as StructuredOutputsWorker
+  EC->>SCH: schedule() 标记 has_structured_output_requests
+  EC->>MR: execute_model(non_block=True)
+  alt pending_structured_output_tokens 为 True
+    EC->>EC: 挂起至 deferred_step 等前步 update_from_output
+    EC->>SCH: accept_tokens() 推进 FSM + take_draft_token_ids()
+  end
+  EC->>SCH: get_grammar_bitmask() 试推并 rollback
+  SCH-->>EC: GrammarOutput(req_ids, bitmask_np)
+  EC->>MR: sample_tokens(grammar_output)
+  MR->>WK: apply_grammar_bitmask() 切 copy_stream
+  WK->>WK: Triton 8192 分块解包置 -inf
+  MR-->>EC: 返回 sampled_token_ids 并更新 FSM
+```
+
+### GPU 与昇腾 NPU 位掩码算子差异
+
+在设备端拿到位掩码后，`StructuredOutputsWorker` 不在主计算流原地等待拷贝。它先切到独立 `copy_stream` 异步搬运 `grammar_bitmask` 与 `logits_indices`，再通过流事件同步后启动 Triton 算子，并在算子结束后反向等待防止缓冲被提前复用[^vllm-gpu-struct]。
+
+之所以必须在设备端结合 `cu_num_logits` 定位行号，是因为投机解码可能启用自适应验证动态裁剪了部分请求的 Draft 长度。算子内部对比 `position_idx < num_req_logits`，自动跳过超界槽位的写操作，无需回主机重排位掩码数组[^vllm-gpu-struct]。
+
+双端在位掩码 Triton 算子的发射粒度与片上缓冲策略上存在明显差异。在 vLLM GPU 侧，Kernel 以 2D 网格 `(num_masks, triton.cdiv(vocab_size, 8192))` 启动，每线程块读取 $8192 / 32 = 256$ 个 `int32`，按位右移展开成 8192 个布尔位后原地将非法位置写入 `-inf`[^vllm-gpu-struct]。
+
+在 vLLM-Ascend NPU 侧，Atlas A2/A3/A5 通过 `patch_triton.py` 替换位掩码 Kernel。启动器把 2D 逻辑任务压平成不超过 VectorCore 数的 1D 持久核循环，并设 `multibuffer=False` 节约片上 **UB（Unified Buffer，片上统一缓冲）**[^ascend-bitmask][^ascend-patch]。昇腾 310P 则在 CPU 侧用 `np.unpackbits` 按小端序解包后，再将布尔掩码搬上设备调用 `masked_fill_` 原地置负无穷[^ascend-310p]。
+
+下面这组源码切片对照了 GPU 端 2D 解包写入与昇腾端 1D VectorCore 持久循环及 `multibuffer=False` 适配：
+
+```python
+# vllm/v1/worker/gpu/structured_outputs.py:118-134 (GPU 2D 网格按位右移解包与 masked store)
+block_id = tl.program_id(1)
+bitmask_offset = (block_id * BLOCK_SIZE) // 32 + tl.arange(0, BLOCK_SIZE // 32)
+packed_bitmask = tl.load(
+    bitmask_ptr + bitmask_idx * bitmask_stride + bitmask_offset,
+    mask=bitmask_offset < bitmask_stride,
+)
+bitmask = ((packed_bitmask[:, None] >> (tl.arange(0, 32)[None, :])) & 1) == 0
+bitmask = bitmask.reshape(BLOCK_SIZE)
+block_offset = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+tl.store(
+    logits_ptr + logits_idx * logits_stride + block_offset,
+    -float("inf"),
+    mask=position_is_active & bitmask & (block_offset < vocab_size),
+)
+
+# vllm_ascend/ops/triton/apply_grammar_bitmask.py:91-125 (昇腾 1D 持久网格与禁用 multibuffer)
+init_device_properties_triton()
+num_programs = min(get_vectorcore_num(), total_tasks)
+# ... 启动时关闭 multibuffer=False 降低 A2/A3 片上 UB 压力
+```
+
+当 `apply_grammar_bitmask` 把所有不合法 token 的概率清零后，模型前向产出的 `logits` 才真正进入 **MRV2（ModelRunner V2，第二代模型执行器）** 的采样管线。
+
+## MRV2 采样管线：不可交换算子顺序与思考预算
+
+### 不可交换的预处理链路与采样路由
+
+进入 `GPUModelRunner.sample()` 后，若开启了 `batch_sharded_sampling`，各 TP 卡会先按请求索引切分样本并各自算完局部 `logits`，经 `AllGather` 汇合全词表行后再施加上述位掩码[^vllm-mr][^vllm-batch-shard]。随后 `Sampler` 按照图 7 所示的严格不可交换流水线处理 `logits` 并完成最终选词[^vllm-gpu-sampler]：
+
+![raw logits 经可选 BatchShard 与语法位掩码置 -inf 后，经过前置 NaN 检查与快路径判断，再按不可交换顺序执行 Bias、Penalties、BadWords、ThinkingBudget、Temperature 与 Min-P，最后路由至 FlashInfer/XPU 融合采样或 Murmur3 Gumbel 采样](./diagrams/09-struct-sampler-pipeline.drawio '图 7：MRV2 Sampler 有序 logits 预处理管线与融合/Gumbel 采样路由')
+
+这条链路存在四项不可违背的顺序与快路径约束[^vllm-gpu-sampler][^vllm-logit-bias]：
+
+1. 若开启 NaN 统计，`get_num_nans` 必须在缩放和惩罚前采集原始 `logits`，防止把后续数值异常归因到前向计算[^vllm-gpu-sampler]。
+2. `Sampler.apply_sampling_params` 先查主机数组 `needs_logits_processing`；批内全无约束时直接零拷贝跳过预处理[^vllm-gpu-sampler]。
+3. 加法与乘法不可交换：`LogitBiasState` 必须先叠加偏置再进 `PenaltiesState` 乘除缩放，调换顺序会改变正负号分界[^vllm-gpu-sampler]。
+4. `ThinkingBudgetState` 必须排在全部 `logits_processors` 之后，防止偏置或自定义处理器覆写或削弱强制闭合值 `1.0e9`[^vllm-gpu-sampler]。
+
+展开来说，`LogitBiasState` 在 `min_tokens` 未达标时会屏蔽停止词；若结构化掩码已经屏蔽其余词，还会按 `restore_when_all_masked` 恢复停止词避免全行负无穷[^vllm-logit-bias]。随后 `PenaltiesState` 对正分除以 `repetition_penalty`、对负分乘以该系数，并在投机验证行累加前缀 Draft 频次[^vllm-penalties]。
+
+在最后的选词阶段，`Sampler` 会核查批内请求是否满足融合采样条件：必须存在 `top_k` 或 `top_p` 过滤，且不能含 `temperature == 0` 的贪婪请求、用户显式 `seed` 或后处理 `logprobs`[^vllm-gpu-sampler]。
+
+条件全部满足时走 FlashInfer 或 XPU 单核融合采样；否则先调用 Triton `apply_top_k_top_p` 过滤，再进入 `gumbel_sample` 完成选词[^vllm-gpu-sampler][^vllm-gumbel]。
+
+vLLM V1 的 `gumbel_sample` 采用基于 `(seed, pos)` 的无状态 Murmur3 哈希生成 32 位或 64 位均匀随机数，再用 8 阶泰勒级数稳定计算 $\ln(1 - u)$ 得到 Gumbel 噪声（避开各平台 `log1p` 精度差异）[^vllm-gumbel]。投机解码时，Draft 端仅需在位置上叠加偏移盐 `_DRAFT_NOISE_SALT = 1 << 30` 即可保持噪声流互不碰撞且全程可复现。昇腾侧则在 `patch_triton.py` 中将其统一替换为适配 NPU 的 `categorical_sample`[^ascend-patch]。
+
+### 思考预算控制器与昇腾兼容改写
+
+深度推理模型在遇到复杂问题时容易在 `<think>` 区间陷入死循环，耗尽整个 `max_tokens` 额度仍未给出有效答案。`ThinkingBudgetState` 在设备端用两段 Triton Kernel 解决这一问题（图 8）[^vllm-think-budget]：
+
+![上方将已提交序列 all_token_ids 与在途 Draft 前缀 input_ids 拼接为有效视图；中段第一阶段按 BLOCK=1024 扫描缓存最新思考起止标签，第二阶段判定超出预算 512 后比对末尾部分闭合前缀；下方将下一目标闭合 token 的 logit 设为 1.0e9](./diagrams/09-struct-thinking-budget.drawio '图 8：ThinkingBudgetState 双核扫描、跨 Draft 拼接与多 token 闭合强制注入')
+
+第一阶段负责更新已提交区间的标记缓存。冷启动时算子以 1024 宽度从 `total_len` 逆向分块扫描 `all_token_ids`，找到最近一对 `<think>` 与 `</think>` 位置并写入缓存游标；后续步只从 `cached_scan_pos` 向前增量扫新提交区间，避免随序列变长线性退化[^vllm-think-budget]。
+
+第二阶段按行判定思考预算并匹配尾部前缀。该 Triton 算子把已提交区与当前 `input_ids` 中的在途 Draft 前缀拼接成 `effective_len`。一旦确认仍处于未闭合思考区且 `effective_len - reasoning_start >= budget`，算子会先比对末尾是否已吐出部分闭合标签前缀，随后仅把下一目标闭合 token 的 logit 写入 `1.0e9`[^vllm-think-budget]。
+
+在昇腾 NPU 上，早期 Triton-Ascend 编译器对子函数内的分支提前 `return` 与三元链式 `A or B or C` 支持不完备。`vllm-ascend` 因此在补丁里专门用 `tl.where(is_committed, committed, in_flight)` 重写了无分支返回版本的 token 加载辅助函数，并将三元逻辑表达式拆平为两级二元运算[^ascend-tb][^ascend-patch]。
+
+下面这段源码切片对比了 `Sampler.apply_sampling_params` 的固定调用顺序与思考预算超限写入的最后一步：
+
+```python
+# vllm/v1/worker/gpu/sample/sampler.py:252-265 (不可交换的预处理链顺序)
+for processor in self.logits_processors:
+    logits = processor.apply(logits, ctx)
+
+# Forcing runs last so no stage can overwrite the forced end marker
+# or weaken it by scaling.
+self.thinking_budget_state.apply(logits, ctx)
+
+self.sampling_states.apply_temperature(logits, expanded_idx_mapping, idx_mapping_np)
+self.sampling_states.apply_min_p(logits, expanded_idx_mapping, idx_mapping_np)
+
+# vllm/v1/worker/gpu/sample/thinking_budget.py:333-365 (超预算匹配部分前缀并写 1.0e9)
+num_reasoning_tokens = effective_len - reasoning_start
+if num_reasoning_tokens < budget:
+    return
+# ... 匹配尾部已生成的闭合前缀长度 end_prefix_len (兼容多 token 闭合标签)
+force_token_id = tl.load(reasoning_end_token_ids_ptr + end_prefix_len)
+tl.store(logits_ptr + token_idx * logits_stride + force_token_id, 1.0e9)
+```
+
+经过设备端 `Sampler` 产出 `sampled_token_ids` 并由 `EngineCore` 更新完词表状态机后，最终的文本与结构化协议拆分工作交由前端 `API Server` 进程接力完成。
+
+## 前端状态机：思考链、结构化标签与流式工具解析
+
+### 思考链与结构化约束的双阶段门控
+
+当模型同时开启 `<think>` 思考链和 JSON Schema 约束时，若从第 0 个生成 token 就强制套用 JSON 语法，模型就无法先写出自然语言推理过程。为此，vLLM 在 `StructuredOutputManager` 中设计了一套与 `ReasoningParser` 联动的双阶段门控状态机，仅在 `enable_in_reasoning=True` 时才全程约束（图 9 上半部分）[^vllm-struct-mgr]。
+
+但思考自由放行隐藏着一个边界陷阱：有些模型并不输出显式的 `</think>`，而是直接用工具调用起始标签（例如 `<tool_call>`）隐式结束思考并作为第一段内容 token。如果当前 JSON Schema 只允许 `{` 开头，模型一旦在思考中意外采中 `<tool_call>`，就会既结束思考又违反 JSON 语法。
+
+为此，管理器在请求首次构建位掩码时调用隐式结束符检查方法，遍历解析器声明的 `implicit_reasoning_end_token_ids`，逐个用 `grammar.validate_tokens` 检验。凡是不能作为 Schema 合法首 token 的隐式结束符，在思考阶段的整行全 `-1` 掩码中会被按位清零提前屏蔽[^vllm-struct-mgr]。
+
+当投机解码的 Draft 序列跨越 `</think>` 边界时，`trim_spec_tokens` 先剥去 `-1` 填充并定位 `grammar_start` 偏移，再只对内容段做语法校验并截断非法后缀[^vllm-struct-mgr]。
+
+![上方 EngineCore 在思考阶段用 _masked_reasoning_ends 预屏蔽非法隐式结束符，跨界后由 trim_spec_tokens 裁剪并切入全掩码；下方 API Server 关闭特殊词空格后用 partial=True 游标分流 SSE 增量输出](./diagrams/09-struct-streaming-parsing.drawio '图 9：思考链双阶段门控与前端 KimiK3ToolParser 流式增量解析流程')
+
+### 前端流式解析与 Kimi K3 增量工具协议
+
+在前端 `API Server` 进程中，`OutputProcessor` 负责将新采样的 token 经 `IncrementalDetokenizer` 逐帧还原成增量文本并完成停用词裁剪[^vllm-outproc]。随后服务层的 `Parser.parse_delta` 统一编排推理提取与工具提取两个阶段（图 9 下半部分）[^vllm-parser]。
+
+在统一解析引擎路线上，DeepSeek-V4.1、Gemma 4 等新模型将 `engine_based_streaming` 设为 `True`，通过 `ParserEngineReasoningAdapter` 与 `ParserEngineToolAdapter` 驱动统一状态转移引擎，在推理结束时自动冲刷缓冲区残留的边界字符[^vllm-parser-adapter]。
+
+专用协议增量解析则以 HEAD 提交 `99b0b0b0` 中的 `KimiK3ToolParser` 为典型代表[^vllm-kimi-parser]。Kimi K3 采用嵌套 XTML 通道格式 `<|open|>tools<|sep|>`，该提交为其落地流式参数切片时解决了两类工程问题。
+
+第一类问题是抑制 Detokenizer 空格注入。`detokenizer.py` 会将 `skip_special_tokens` 与 `spaces_between_special_tokens` 取逻辑或；任一为真都会向相邻特殊 token 插入空格造成正则失配，因此 `adjust_request` 必须同时关闭这两个开关[^vllm-kimi-parser][^vllm-detok]。
+
+第二类问题是按参数类型分流缓冲与容错闭合。流式扫描器利用带 `partial=True` 的正则遇到半截标签立刻停在起点，防止控制符提前泄露[^vllm-kimi-parser]。
+
+针对不同类型字段，解析器对 string 参数按帧做 JSON 转义切片吐出，对数字与对象等强类型参数则等闭合标签到达后再做 `json.loads` 发出。若流提前闭合，解析器会按 `arg_type` 自动补齐 `"}` 或 `}` 维持客户端 JSON 合法[^vllm-kimi-parser]。
+
+下面这段源码切片展示了 `KimiK3ToolParser` 如何用 `partial=True` 正则游标分流字符串实时切片与强类型缓冲：
+
+```python
+# vllm/tool_parsers/kimi_k3_tool_parser.py:432-485 (partial=True 防半截泄露与按类型增量吐出)
+m_value_close = self._arg_close_re.search(text, pos, partial=True)
+m_call_close = self._call_close_re.search(text, pos, partial=True)
+value_end = min(
+    (m.start() for m in (m_value_close, m_call_close) if m is not None),
+    default=len(text),
+)
+if call.arg_type == "string":
+    value = text[call.value_sent : value_end]
+    self._append_arguments(deltas, call.index, json.dumps(value, ensure_ascii=False)[1:-1])
+    call.value_sent = value_end
+# ... 若提前遇 </call> 则自动补齐 '"}' 或 '}' 保持 JSON 合法
+if m_value_close is None or m_value_close.partial:
+    pos = value_end
+    break
+if call.arg_type == "string":
+    self._append_arguments(deltas, call.index, '"')
+else:
+    raw_value = text[call.value_start : value_end]
+    # ... json.loads 后连同 arg_prefix 一次性发出
+```
+
+到这里，一条带思考链、JSON Schema 约束与投机解码的请求已经从控制面编译、异步延迟采样、设备端不可交换预处理一直走到前端 SSE 流式字段输出。下文汇总全链路分叉总览、源码树、改码影响面以及上游核验状态。
+
+## 附录：四阶段总览、源码导航与核验状态
+
+### 四阶段总览与双端对照
+
+图 10 汇总了控制面、调度器、设备端采样与前端流式解析在 `vLLM`（GPU）与 `vLLM-Ascend`（NPU）上的四阶段分叉总览：
+
+```mermaid caption="图 10：结构化输出、MRV2 采样与流式解析的四阶段执行分叉总览"
 flowchart TB
-    L0["raw logits 原始矩阵"] --> MASK["StructuredOutputsWorker (语法置 -inf)"]
-    MASK --> NAN["get_num_nans (前置检查无畸变)"]
-    NAN --> BIAS["LogitBiasState (加法偏置)"]
-    BIAS --> PEN["PenaltiesState (重复频率与存在惩罚)"]
-    PEN --> BAD["BadWordsState & 自定义处理器"]
-    BAD --> TB["ThinkingBudgetState (思考预算闭合)"]
-    TB --> TOP["Temperature / Top-K / Top-P / Min-P"]
-    TOP --> GUMB["Triton gumbel_sample 与 topk_scores"]
+  CFG["控制面：grammar_init 异步编译<br/>external_launcher 退回同步防死锁"] --> SCH["调度面：AsyncScheduler 置位 pending<br/>execute_model 重叠 · sample 挂入 deferred_step"]
+  SCH --> MASK["位掩码构建：stride = 1 + K · 步末 rollback<br/>不设 pin_memory 防钉死页"]
+  MASK --> GPU_B["vLLM GPU：2D 网格 8192 分块写 -inf<br/>FlashInfer 融合 / Murmur3 Gumbel"]
+  MASK --> NPU_B["vLLM-Ascend NPU：VectorCore 1D + multibuffer=False<br/>310P CPU unpackbits · categorical_sample"]
+  GPU_B --> PIPE["MRV2 不可交换管线：NaN → Bias → Penalty<br/>→ BadWords → ThinkingBudget → Temp → Min-P"]
+  NPU_B --> PIPE
+  PIPE --> FE["前端 API Server：OutputProcessor 还原文本<br/>Parser.parse_delta & KimiK3 增量吐出 SSE"]
 ```
 
-采样链路中有三项顺序与快路径约束[^vllm-gpu-sampler][^vllm-think-budget]：
+下表按 5 个维度对照 `vLLM`（GPU）与 `vLLM-Ascend`（NPU）在结构化输出与采样管线上的实现差异：
 
-- **加法与乘法不可交换**：偏置必须先加，惩罚系数后按正负号缩放，调换顺序会改变最终符号与排序[^vllm-gpu-sampler]。
-- **故障诊断前置采集**：`get_num_nans` 必须在温度与惩罚缩放前执行，避免把上游溢出的 `NaN` 误判为采样错误[^vllm-gpu-sampler]。
-- **快路径跳过开销**：批次内全为无约束请求时，依据请求级标记 `needs_logits_processing` 直接跳过预处理[^vllm-gpu-sampler]。
+| 对照维度           | `vLLM`（`99b0b0b0`，GPU）                                         | `vLLM-Ascend`（`b776261`，NPU）                                        |
+| :----------------- | :---------------------------------------------------------------- | :--------------------------------------------------------------------- |
+| 语法后端与配置补丁 | 多后端 `backends` 字典共存；支持 `separators=(",", ":")` 紧凑输出 | 补丁禁止单引擎混用多后端；强制 `separators=None` 避 `xgrammar` 死循环  |
+| 调度与异步门控     | `WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR` + `deferred_step` 退避    | 完全复用上游 `EngineCore` 与 `AsyncScheduler` 调度状态机               |
+| 位掩码设备算子     | `copy_stream` + 2D 网格 `(num_masks, cdiv(V, 8192))` 写 `-inf`    | A2/A3/A5 改 1D VectorCore 持久核（`multibuffer=False`）；310P CPU 解包 |
+| 采样与思考预算算子 | FlashInfer / Murmur3 Gumbel 采样 + 原生 `_thinking_budget_kernel` | 替换 `categorical_sample`；重写无分支 `tl.where` 版思考缓存读取        |
+| 前端思考与工具解析 | `OutputProcessor` + `ParserEngine` + `KimiK3ToolParser` 增量切片  | 运行于前端主机进程，直接复用上游全套解析器                             |
 
-思考预算控制器 `ThinkingBudgetState`[^vllm-think-budget] 用于防止推理模型在思考区陷入循环并耗尽上下文。该模块在 **UVA（Unified Virtual Addressing，统一虚拟寻址）**常驻数组中为每条请求登记思考 token 上限。一旦预算耗尽，算子立刻屏蔽其余 token 并强制当前步采样闭合标签，结束思考进入正文。
+### 源码目录树与改码影响面
 
-## 思考链、约束输出与流式工具解析
-
-现代模型常把思考链与受约束的工具 JSON 混在同一条响应中输出。vLLM 用 `StructuredOutputManager` 内部的推理识别器（`ReasoningParser`）与 `AsyncScheduler` 状态门控，按图 4 状态机分阶段接管输出[^vllm-struct-mgr][^vllm-abs-reason][^vllm-abs-tool]。
-
-```mermaid caption="图 4：思考链、语法约束与工具调用前端流式解析协同状态机"
-stateDiagram-v2
-    [*] --> REASONING : 进入思考区间放行自由 token
-    REASONING --> CONTENT_GRAMMAR : 识别闭合或预算耗尽触发掩码
-    CONTENT_GRAMMAR --> TOOL_STREAM : Frontend ToolParser 增量提取调用参数
-    TOOL_STREAM --> [*] : 语法状态终止并结束 SSE 输出
-```
-
-在思考尚未闭合阶段，管理器默认不对自由思考 token 施加 JSON 语法约束，仅掩码拦截会提前跳入正文且语法非法的隐式结束 token[^vllm-struct-mgr]。当投机解码遇上思考结束与语法切换边界时，`trim_spec_tokens` 会剔除不合法的 Draft 后缀，避免状态机越界。
-
-在前端 `API Server` 进程中，增量解码器把还原出的文本与 token 切片交给 `ReasoningParser` 与 `ToolParser`。解析器维护流式缓冲游标，将输出实时拆分进 OpenAI SSE 响应的 `reasoning_content`、`tool_calls` 与 `content` 字段[^vllm-abs-reason][^vllm-abs-tool]。
-
-## 源码目录结构与双端适配对照
-
-结构化输出、采样器与流式解析横跨 `v1/structured_output/`、`v1/worker/gpu/`、前端 `reasoning/` 与 `tool_parsers/` 四个目录：
+下列核心目录树与改码影响面表供定位具体源码文件与改动边界时速查：
 
 ```text
 vllm/
+├── config/structured_outputs.py                  # StructuredOutputsConfig 配置与校验
 ├── v1/
+│   ├── engine/
+│   │   ├── core.py                               # add_request 编译入口与 deferred_step 延迟采样
+│   │   ├── output_processor.py                   # IncrementalDetokenizer 文本还原与停用词裁剪
+│   │   └── detokenizer.py                        # skip_special_tokens / spaces_between 空格开关
+│   ├── core/sched/
+│   │   ├── scheduler.py                          # WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR 阻塞检查
+│   │   └── async_scheduler.py                    # pending_structured_output_tokens 门控标志
 │   ├── structured_output/
-│   │   ├── __init__.py                 # StructuredOutputManager 异步编译与掩码填充
-│   │   ├── backend_xgrammar.py         # XGrammar 自动机与词表位掩码实现
-│   │   ├── backend_guidance.py         # Guidance 字节级文法后端
-│   │   └── backend_outlines.py         # Outlines FSM 与磁盘索引缓存
+│   │   ├── __init__.py                           # StructuredOutputManager 异步编译、掩码池与双阶段门控
+│   │   ├── request.py / utils.py                 # Future 包装、非锁页 allocate_token_bitmask 与正则超时
+│   │   └── backend_{xgrammar,guidance,outlines,lm_format_enforcer}.py
 │   └── worker/gpu/
-│       ├── structured_outputs.py       # copy_stream 与 _apply_grammar_bitmask_kernel
+│       ├── model_runner.py                       # sample() 入口、BatchShard 分片与位掩码调用
+│       ├── structured_outputs.py                 # copy_stream 与 _apply_grammar_bitmask_kernel
 │       └── sample/
-│           ├── sampler.py              # 有序 logits 管线组装与 fast-path 裁剪
-│           ├── penalties.py            # Triton _bincount 与惩罚缩放核函数
-│           └── thinking_budget.py      # UVA 思考预算计数与强制闭合
-├── reasoning/
-│   └── abs_reasoning_parsers.py        # ReasoningParser 思考标签识别与状态剥离
+│           ├── sampler.py                        # 不可交换预处理顺序、fast-path 与融合/Gumbel 路由
+│           ├── logit_bias.py / penalties.py / bad_words.py / min_p.py
+│           ├── thinking_budget.py                # 1024 冷扫缓存与强制闭合写入 1.0e9
+│           └── gumbel.py / batch_shard.py        # Murmur3 噪声与 TP 按请求分片采样
+├── parser/
+│   ├── abstract_parser.py                        # Parser.parse_delta 推理与工具双阶段编排
+│   └── engine/adapters.py                        # ParserEngine 推理与工具流式适配器
+├── reasoning/abs_reasoning_parsers.py            # ReasoningParser 思考标签与隐式结束符接口
 └── tool_parsers/
-    └── abstract_tool_parser.py         # ToolParser 增量流式工具参数提取基类
+    ├── abstract_tool_parser.py                   # ToolParser.adjust_request 与 structural_tag 注入
+    └── kimi_k3_tool_parser.py                    # Kimi K3 XTML 通道与按类型流式切片
+
+vllm_ascend/
+├── patch/platform/patch_structured_output.py     # 单后端校验拦截与 xgrammar separators 绕行
+├── patch/worker/patch_triton.py                  # 替换 bitmask、penalties、gumbel 与 thinking_budget
+├── ops/triton/apply_grammar_bitmask.py           # VectorCore 1D 持久核与 multibuffer=False
+├── ops/triton/sample/thinking_budget.py          # 无分支 return 与拆平链式 or 兼容核
+└── _310p/worker/v2/structured_outputs.py         # 310P CPU unpackbits + masked_fill_ 回退
 ```
 
-如图 5 所示，前端负责流式字段解析，EngineCore 汇总语法状态并输出打包位掩码，GPU 与昇腾 NPU 则在同一套张量接口上过滤位掩码并执行采样算子[^vllm-ascend-struct]：
+| 修改目标                   | `vllm` 核心文件                                         | `vllm-ascend` 核心文件                                   | 重点联动校验或关注符号                    |
+| :------------------------- | :------------------------------------------------------ | :------------------------------------------------------- | :---------------------------------------- |
+| 新增或调整语法编译器后端   | `v1/structured_output/__init__.py`、`backend_*.py`      | `patch/platform/patch_structured_output.py`              | 保持 `mask_stride` 契约与单后端补丁同步   |
+| 调整异步调度或投机裁剪逻辑 | `core/sched/async_scheduler.py`、`engine/core.py`       | —                                                        | `pending_structured_output_tokens` 与回滚 |
+| 改动位掩码或采样算子顺序   | `worker/gpu/structured_outputs.py`、`sample/sampler.py` | `ops/triton/apply_grammar_bitmask.py`、`patch_triton.py` | 守住 Bias → Penalty → Budget → Temp 顺序  |
+| 修改思考预算或闭合阈值     | `sample/thinking_budget.py`                             | `ops/triton/sample/thinking_budget.py`                   | 兼容多 token 闭合前缀与无分支 `tl.where`  |
+| 扩展模型工具流式解析协议   | `tool_parsers/*.py`、`parser/engine/adapters.py`        | —                                                        | 控制 `spaces_between_special_tokens` 开关 |
 
-```mermaid caption="图 5：结构化输出与采样解析的跨进程源码分层关系"
-flowchart TB
-  FE["API Server: OutputProcessor"] -->|"增量文本与 token"| API["ReasoningParser & ToolParser"]
-  SCH["EngineCore: StructuredOutputManager"] -->|"异步编译 & bitmask"| WRK["GPUWorker: StructuredOutputsWorker"]
-  WRK -->|"写 -inf"| SMP["sample/sampler.py & thinking_budget"]
-  SMP -->|"ModelRunnerOutput"| FE
+### 关键实现点的提交记录与验证状态
+
+下表基于本地上游仓库历史核验了核心特性与修复的引入记录（当前无加速卡环境，全部运行时测试均**未实测**）：
+
+| 关键实现点                     | 引入提交与 PR 编号                            | 对应单测文件                                                        | 验证状态与环境依赖             |
+| :----------------------------- | :-------------------------------------------- | :------------------------------------------------------------------ | :----------------------------- |
+| Kimi K3 XTML 参数流式切片      | `vllm` `99b0b0b0`（PR 67021）                 | `tests/tool_use/test_kimi_k3_tool_parser.py`                        | 源码核验，CPU 可测（未实测）   |
+| 取消 CPU 位掩码 `pin_memory`   | `vllm` `ae8144bc`（PR 68764）                 | `tests/v1/structured_output/test_grammar_backends.py`               | 源码核验，CPU 可测（未实测）   |
+| 异步调度深度与 `deferred_step` | `vllm` `949de058`（PR 64145）                 | `tests/v1/core/test_async_scheduler.py`                             | 源码核验，CPU 可测（未实测）   |
+| 单服务器混用多语法后端         | `vllm` `46d94c97`（PR 67335）                 | `tests/v1/structured_output/test_structured_output_manager.py`      | 源码核验，CPU 可测（未实测）   |
+| `ParserEngine` 流式解析适配器  | `vllm` `f7f17bcf`（PR 62728）                 | `tests/parser/test_abstract_parser.py`                              | 源码核验，CPU 可测（未实测）   |
+| Triton 位掩码与思考预算核      | 早于 `vllm` 浅克隆基线 `bb23c0a8`             | `tests/v1/worker/test_gpu_thinking_budget.py`                       | 源码核验，需 GPU（未实测）     |
+| 昇腾 `apply_grammar_bitmask`   | `vllm-ascend` `3649b8f`（PR 21685）及更早基线 | `tests/e2e/nightly/.../triton/test_apply_grammar_bitmask_triton.py` | 源码核验，需昇腾 NPU（未实测） |
+
+### 运行互斥、版本边界与上游单测
+
+> [!NOTE] 运行互斥、第三方依赖与黑盒边界
+>
+> 1. **分布式 `external_launcher` 互斥**：当分布式后端为 `external_launcher` 时，vLLM 强制关闭异步语法编译线程并退回同步编译，确保各 TP 卡上的 `Scheduler` 在相同步数放行请求，避免集合通信挂起[^vllm-struct-mgr]。
+> 2. **昇腾侧版本补丁边界**：`vllm-ascend@b776261` 的平台补丁会拦截单引擎混用多后端；同时由于 Ascend 所配 `xgrammar`（`0.2.7`/`0.2.8`）在处理 `separators=(",", ":")` 时会让小模型陷入逗号死循环，补丁将 `compile_json_schema` 的 `separators` 强行置为 `None`[^ascend-patch]。
+> 3. **黑盒组件核验边界**：`xgrammar`、`llguidance`（Rust）、`outlines_core`（Rust）内部的自动机构建与 `fill_next_token_bitmask` 实现，以及 FlashInfer JIT 采样算子属于外部二进制/三方库组件，本文源码核验止步于 vLLM 封装层与入参契约。
+
+在配备对应环境的仓库根目录下，可运行下列上游单测核对语法编译、异步延迟门控、位掩码 Triton 核与流式解析契约（受本地无加速卡环境限制，以下命令均**未实测**）：
+
+```bash
+# vLLM 控制面、异步调度门控、思考预算与 Kimi K3 流式解析单测（未实测）
+pytest tests/v1/structured_output/test_structured_output_manager.py \
+       tests/v1/core/test_async_scheduler.py \
+       tests/v1/worker/test_gpu_thinking_budget.py \
+       tests/tool_use/test_kimi_k3_tool_parser.py
+
+# vLLM-Ascend 结构化输出补丁、Triton 位掩码与思考预算单测（未实测）
+pytest tests/ut/patch/platform/test_patch_structured_output.py \
+       tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_apply_grammar_bitmask_triton.py \
+       tests/e2e/pull_request/one_card/test_thinking_budget.py
 ```
 
-在华为昇腾侧，`vllm-ascend` 在控制面与前端直接复用上游四套语法编译后端和解析器体系[^vllm-ascend-struct]，设备端通过 `PrivateUse1` 分发机制驱动 Triton 位掩码与采样算子。双端在约束管线各层的落地方式如下：
+至此，《vLLM 引擎核心架构》九章主线全部完结。我们从进程边界、分页 KV 缓存与连续批处理起步，一路追踪到 ModelRunner V2、DP 与 PD 协同、投机解码以及结构化采样与流式解析。
 
-| 管线环节             | GPU（`vllm` `99b0b0b0`）                             | 昇腾 NPU（`vllm-ascend` `b776261`）                     |
-| :------------------- | :--------------------------------------------------- | :------------------------------------------------------ |
-| 语法编译与位掩码生成 | `StructuredOutputManager` 多后端异步编译             | 复用同款后端与 `mask_stride` 契约[^vllm-ascend-struct]  |
-| 设备端位掩码施加     | `copy_stream` 异步拷贝 + Triton $8192$ 分块置 `-inf` | 同款 `StructuredOutputsWorker` + Triton-Ascend 原地过滤 |
-| 惩罚、思考预算与采样 | MRV2 `Sampler` 有序管线与 Gumbel 采样                | 复用 `Sampler` 契约并替换为 NPU 采样算子                |
-| 思考链与工具增量解析 | `API Server` 独立解析器按步拆分 SSE 字段             | 同款前端进程解析，不占用 NPU 算力                       |
+若想了解 vLLM 如何通过 OOT 插件接入华为昇腾 NPU 并改写采样算子，可继续阅读[《vLLM-Ascend 插件底座》](../../vllm-ascend/)。若想拆解 CUDA Graph 与 ACL Graph 如何把上述前向与采样封装进静态图，可阅读[《推理执行图：CUDA Graph 与 ACL Graph》](../../execgraph/)。准备部署上线并排查线上配置或乱码异常时，可对照[01 vLLM 启动配置、核心参数与调优](../../ops/01-vllm-launch-config-and-tuning/)与[03 GPU 性能观测与线上故障定位](../../ops/03-profiling-and-gpu-debugging/)。
 
-至此，《vLLM 引擎核心架构》九章主线全部完结。我们从进程拓扑、PagedAttention 块池、连续批调度与 ModelRunner V2 起步，一路拆解到 DP 协同、PD 传输、投机解码与结构化采样。
+[^vllm-cfg]: `vllm/config/structured_outputs.py:18-76`（Apache-2.0），`StructuredOutputsConfig` 字段定义、默认值与跨后端专属字段校验。
 
-若想了解 vLLM 如何通过 OOT 插件接入华为昇腾 NPU，可阅读[《vLLM-Ascend 插件底座》](../../vllm-ascend/)。若想拆解 CUDA Graph 与 ACL Graph 如何消除主机发射瓶颈，可阅读[《推理执行图：CUDA Graph 与 ACL Graph》](../../execgraph/)。若准备部署上线并定位性能抖动或偶发乱码，可对照[01 vLLM 启动配置、核心参数与调优](../../ops/01-vllm-launch-config-and-tuning/)与[03 GPU 性能观测与线上故障定位](../../ops/03-profiling-and-gpu-debugging/)。
+[^vllm-envs]: `vllm/envs.py:50, 210, 243-244, 267, 277`（Apache-2.0），定义 `VLLM_USE_FLASHINFER_SAMPLER`、`VLLM_V1_USE_OUTLINES_CACHE`、`VLLM_XGRAMMAR_CACHE_MB`、`VLLM_REGEX_COMPILATION_TIMEOUT_S`、`VLLM_ENFORCE_STRICT_TOOL_CALLING` 与 `VLLM_COMPUTE_NANS_IN_LOGITS`。
 
-[^vllm-gpu-struct]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/structured_outputs.py:12-134`（`GRAMMAR_BITMASK_BLOCK_SIZE = 8192`、`StructuredOutputsWorker` 与 Triton 位掩码核函数），Apache-2.0。
+[^vllm-struct-utils]: `vllm/v1/structured_output/utils.py:45-110, 152-235`（Apache-2.0），普通内存 `allocate_token_bitmask`（提交 `ae8144bc`）、`strip_speculative_padding`、正则超时防护 `compile_regex_with_timeout` 与 `OutlinesDiskCache`。
 
-[^vllm-struct-mgr]: `vllm`（commit `99b0b0b0`），`vllm/v1/structured_output/__init__.py:52-460`（`StructuredOutputManager` 线程池异步编译、`external_launcher` 防死锁同步分支、并行 `fill_bitmask` 阈值与 `trim_spec_tokens`），Apache-2.0。
+[^vllm-struct-mgr]: `vllm/v1/structured_output/__init__.py:52-526`（Apache-2.0），`StructuredOutputManager` 多后端懒加载（提交 `46d94c97`）、`external_launcher` 同步回退、大于 128 请求并行填表、`_masked_reasoning_ends`、`_get_constraint_bounds`、`_trim_spec_tokens` 与 `grammar_bitmask` 试推回滚。
 
-[^vllm-struct-backends]: `vllm`（commit `99b0b0b0`），`vllm/v1/structured_output/backend_xgrammar.py:38-250`、`backend_guidance.py`、`backend_outlines.py` 与 `backend_lm_format_enforcer.py`，另见 [vLLM 结构化输出文档](https://docs.vllm.ai/en/latest/features/structured_outputs/) 与官方 XGrammar 博客。
+[^vllm-struct-backends]: `vllm/v1/structured_output/backend_xgrammar.py:38-210`、`backend_guidance.py:132-285`、`backend_outlines.py:38-184` 与 `backend_lm_format_enforcer.py:43-145`（Apache-2.0），四大后端编译器、`XgrammarBackend` 双编译器与 `lm-format-enforcer` 弃用声明。
 
-[^vllm-gpu-sampler]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/sample/sampler.py:42-274`（`Sampler` 不可交换处理器列表、前置 `get_num_nans` 与 `may_mask_logits` 标记），Apache-2.0。
+[^vllm-core]: `vllm/v1/engine/core.py:746-871, 1288-1298`（Apache-2.0），`add_request` 触发 `grammar_init` 以及 `step_with_batch_queue` 对 `pending_structured_output_tokens` 挂起 `deferred_step` 延迟采样。
 
-[^vllm-think-budget]: `vllm`（commit `99b0b0b0`），`vllm/v1/worker/gpu/sample/thinking_budget.py:22-120`（`ThinkingBudgetState` 基于 `UvaBackedTensor` 的思考上限控制），Apache-2.0。
+[^vllm-req]: `vllm/v1/request.py:123-125, 427-434`（Apache-2.0），结构化请求初始状态设为 `RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR`。
 
-[^vllm-abs-reason]: `vllm`（commit `99b0b0b0`），`vllm/reasoning/abs_reasoning_parsers.py:26-235`（`ReasoningParser` 提取与流式结束判定接口），Apache-2.0。
+[^vllm-sched]: `vllm/v1/core/sched/scheduler.py:1101-1104, 1900-1902, 2310-2332, 2534-2545, 3066-3068, 3744-3756`（Apache-2.0），阻塞等待检查 `_handle_blocked_waiting_request`、异常隔离、`get_grammar_bitmask` 与 `accept_tokens` 推进。
 
-[^vllm-abs-tool]: `vllm`（commit `99b0b0b0`），`vllm/tool_parsers/abstract_tool_parser.py:43-150`（`ToolParser` 增量工具调用提取接口），Apache-2.0。
+[^vllm-async-sched]: `vllm/v1/core/sched/async_scheduler.py:18-62`（Apache-2.0），`AsyncScheduler._update_after_schedule` 置位 `pending_structured_output_tokens` 与 `has_structured_output_spec_decode`。
 
-[^vllm-ascend-struct]: `vllm-ascend`（commit `b776261`），`docs/source/user_guide/feature_guide/structured_output.md:1-19`（确认结构化输出功能与参数用法全面复用上游 vLLM），Apache-2.0。
+[^vllm-gpu-struct]: `vllm/v1/worker/gpu/structured_outputs.py:12-134`（Apache-2.0），`GRAMMAR_BITMASK_BLOCK_SIZE = 8192`、`StructuredOutputsWorker` 异步 `copy_stream` 与 Triton `_apply_grammar_bitmask_kernel`。
+
+[^ascend-bitmask]: `vllm_ascend/ops/triton/apply_grammar_bitmask.py:28-129`（Apache-2.0），`_ApplyGrammarBitmaskKernelLauncher` 将 2D 网格映射至 1D VectorCore 持久循环并设 `multibuffer=False`。
+
+[^ascend-patch]: `vllm_ascend/patch/worker/patch_triton.py:130-167` 与 `vllm_ascend/patch/platform/patch_structured_output.py:78-173`（Apache-2.0），替换设备端采样/掩码/思考预算 Triton 核，并在平台层拦截多后端混用与屏蔽 `xgrammar` 的 `separators` 参数。
+
+[^ascend-310p]: `vllm_ascend/_310p/worker/v2/structured_outputs.py:18-50`（Apache-2.0），昇腾 310P 在主机端用 `np.unpackbits(..., bitorder="little")` 解包并传布尔掩码执行 `masked_fill_`。
+
+[^vllm-mr]: `vllm/v1/worker/gpu/model_runner.py:1739-1819`（Apache-2.0），`GPUModelRunner.sample()` 串联可选 `BatchShard` 分片、语法位掩码注入与 `Sampler` / `RejectionSampler` 调用。
+
+[^vllm-batch-shard]: `vllm/v1/worker/gpu/sample/batch_shard.py:27-180`（Apache-2.0），按 `req_idx % TP_SIZE` 分片认领采样行后再汇合。
+
+[^vllm-gpu-sampler]: `vllm/v1/worker/gpu/sample/sampler.py:42-357`（Apache-2.0），`Sampler` 不可交换处理器列表、前置 `get_num_nans`、`needs_logits_processing` 快路径及融合/Gumbel 路由。
+
+[^vllm-logit-bias]: `vllm/v1/worker/gpu/sample/logit_bias.py:25-250`（Apache-2.0），`LogitBiasState` 处理 `allowed_token_ids`、`logit_bias` 与 `min_tokens` 停止词恢复逻辑。
+
+[^vllm-penalties]: `vllm/v1/worker/gpu/sample/penalties.py:26-218`（Apache-2.0），`PenaltiesState` 统计 prompt 掩码与输出词频并在投机验证行累加前缀 Draft 频次。
+
+[^vllm-gumbel]: `vllm/v1/worker/gpu/sample/gumbel.py:105-213, 393-489`（Apache-2.0），Murmur3 无状态随机数生成、8 阶泰勒展开 `_log1p_neg_stable` 与 `_DRAFT_NOISE_SALT` 偏移隔离。
+
+[^vllm-think-budget]: `vllm/v1/worker/gpu/sample/thinking_budget.py:22-424`（Apache-2.0），`ThinkingBudgetState` 基于 `UvaBackedTensor` 的 1024 块冷扫缓存、跨 Draft 拼接计数与 `1.0e9` 强制闭合写入。
+
+[^ascend-tb]: `vllm_ascend/ops/triton/sample/thinking_budget.py:9-125`（Apache-2.0），以 `tl.where` 消除 `_load_effective_token_ascend` 分支返回并拆平链式 `or` 条件。
+
+[^vllm-outproc]: `vllm/v1/engine/output_processor.py:733-920`（Apache-2.0），`OutputProcessor.process_outputs` 循环解词、停用词裁剪与请求输出组装。
+
+[^vllm-parser]: `vllm/parser/abstract_parser.py:860-990`（Apache-2.0），`Parser.parse_delta` 在前端流式状态机中衔接推理与工具提取两阶段。
+
+[^vllm-parser-adapter]: `vllm/parser/engine/adapters.py:35-253`（Apache-2.0），`ParserEngineReasoningAdapter` 与 `ParserEngineToolAdapter` 暴露 `engine_based_streaming` 统一引擎接口。
+
+[^vllm-detok]: `vllm/v1/engine/detokenizer.py:76-100` 与 `vllm/tool_parsers/kimi_k3_tool_parser.py:216-229`（Apache-2.0），说明 `skip_special_tokens` 与 `spaces_between_special_tokens` 取或后会向特殊控制符间插入空格。
+
+[^vllm-kimi-parser]: `vllm/tool_parsers/kimi_k3_tool_parser.py:84-562`（Apache-2.0，HEAD 提交 `99b0b0b0`），Kimi K3 XTML 通道正则解析、`partial=True` 流式游标、`string` 实时转义吐出与非字符串类型缓冲。

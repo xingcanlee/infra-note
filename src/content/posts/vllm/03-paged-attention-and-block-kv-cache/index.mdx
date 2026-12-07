@@ -1,6 +1,6 @@
 ---
 title: '03 PagedAttention 与分块 KV 缓存池'
-description: '静态连续预分配会导致近八成显存浪费。本文拆解 PagedAttention 两级寻址、V1 链式前缀哈希、逆序 LRU 队列与混合 KV 分组池。'
+description: '静态连续预分配会浪费近八成显存。本文沿初始化建池、链式哈希检索、逆序 LRU 驱逐到前向槽位写入的完整生命周期，拆解 PagedAttention 与 vLLM V1 块池实现。'
 series: { id: vllm, order: 4 }
 pubDate: 2026-10-15
 draft: false
@@ -8,135 +8,285 @@ tags: [vLLM, PagedAttention, KV Cache, Hybrid KV]
 toc: true
 ---
 
-在线大语言模型推理在解码阶段往往卡在 **HBM（High Bandwidth Memory，高带宽显存）**容量而非计算单元算力。以 130 亿参数的 OPT-13B 模型为例，在半精度 FP16 下每个 token 的键值向量需要 $2 \times 5120 \times 40 \times 2\text{ B} = 800\text{ KB}$ 显存，单条 $2048$ 长度的序列就会占满 $1.6\text{ GB}$ 空间[^paper-kv-size]。
+import { PrefixCacheLruExplainer } from './explainers/prefix-cache-lru';
 
-早期推理框架要求每个请求的 **KV Cache（Key-Value Cache，键值缓存）**在显存中连续存放。由于输出长度在请求到达时未知，框架只能按最大允许序列长度静态预分配整块张量，造成三类浪费[^paper-frag]：
+> 源码基准：`vllm@99b0b0b0`
+
+在线大语言模型推理在解码阶段往往卡在 **HBM（High Bandwidth Memory，高带宽显存）** 容量而非计算单元算力。以 130 亿参数的 OPT-13B 为例，在 FP16 半精度下每个 token 的键值向量需要 $2 \times 5120 \times 40 \times 2\text{ B} = 800\text{ KB}$ 显存，单条 $2048$ 长度序列就会占满 $1.6\text{ GB}$[^paper-kv-size]。
+
+早期推理框架要求每条请求的 **KV Cache（Key-Value Cache，键值缓存）** 在显存中连续存放。因为生成长度在请求到达时未知，框架只能按最大允许长度静态预分配整块张量，造成三类显存浪费[^paper-frag]：
 
 - **预留槽位浪费**：为尚未生成的未来 token 提前占位，长请求执行期间持续挤占并发槽位。
-- **内部碎片**：请求提前遇到结束符终止后，末尾未使用的预留空间直到释放前始终空转。
+- **内部碎片**：请求提前生成结束符终止后，末尾未使用的预留空间直到释放前始终闲置。
 - **外部碎片**：不同请求按各自最大长度切分显存，释放后留下的夹缝难以拼入新请求。
 
-实测表明，在这三类浪费叠加下，早期连续预分配策略的有效 KV 显存利用率最低仅 $20.4\%$[^paper-frag]。硬件算力明明还有余量，并发批量却因为显存被碎片锁死而无法放大。
+在这三类浪费叠加下，早期连续预分配的有效 KV 显存利用率最低仅 $20.4\%$[^paper-frag]。图 1 先从引擎启动建池与单步调度前向两个阶段，总览 **PagedAttention（分页注意力）** 与 vLLM V1 块池的完整生命周期。昇腾侧 `PA_NZ` 分形排布见[03 NPUWorker、分形缓存与 KV 层并行](../../vllm-ascend/03-npu-worker-runner-and-kv-layout/)，全注意力与滑窗层双端协同见[04 SWA 滑动窗口与混合 KV 管理](../../implementations/04-swa-hybrid-kv/)。
 
-## 逻辑块表与两级物理寻址
+![启动期完成 KV 规格页大小对齐与 BlockPool 建池并永久摘除 null_block，下方单步调度与设备前向三泳道串联链式哈希检索、touch 摘除、队头驱逐、逆序释放与 BlockTables 槽位写入](./diagrams/03-paged-kv-e2e-overview.drawio '图 1：PagedAttention 启动建池与单步调度前向三泳道总览')
 
-借鉴操作系统虚拟内存的分页思想，**PagedAttention（分页注意力）** 将连续逻辑 KV 空间切分为固定容量 $B_s$ 的逻辑块[^paper-paged]。每条请求维护独立的页表 `block_table`，映射到物理上不连续的显存块。
+## 启动期：分页规划、张量布局与块池初始化
 
-我们以 $16$ 块物理池（$B_0$ 至 $B_{15}$）来演示这一映射。设每块容纳 $B_s = 4$ 个 token，其中 $B_0$ 永久保留为只读零块 `null_block`。请求 A 带着 $7$ 个提示词 token 抵达时，需要 $\lceil 7 / 4 \rceil = 2$ 个逻辑块 $L_0, L_1$，调度器分配两个物理块并写入 `block_table_A = [7, 1]`[^paper-walkthrough]。
+### 逻辑分页与物理块池初始化
 
-首轮生成第 $8$ 个 token（下标 $t = 7$）时，$L_1$ 尚余 $1$ 个空槽，直接写入 $B_1$ 末槽；第二轮生成下标 $t = 8$ 时 $L_1$ 已满，调度器新配物理块 $B_3$，页表追加为 `[7, 1, 3]`。整条序列仅在最后一个未满块产生碎片，内部浪费不超过 $B_s - 1$ 个槽位。
+借鉴操作系统的虚拟内存分页思想，PagedAttention 将逻辑 KV 空间切分为固定容量 $B_s$ 的逻辑块[^paper-paged]。每条请求持有独立逻辑页表，映射到物理上离散存放的显存块，使内部浪费收敛到每条序列末块至多 $B_s - 1$ 个槽位。
 
-写入和读取阶段都要把一维逻辑位置 $t$ 换算成物理槽位下标。计算过程分为两步：先定位逻辑块号 $k$ 与块内偏移 $o$，再查 `block_table` 得到物理块号 $b$ 并拼出线性槽位索引 `slot_mapping`：
+在引擎启动期完成显存探测后，`BlockPool` 会一次性预分配所有 `KVCacheBlock` 元数据对象，避免推理热路径反复创建 Python 对象[^v1-lru-queue]。紧接着，构造器从空闲队列头部弹出物理编号 $0$ 的块并标记为只读哨兵 `null_block`，使可分配块从 $1$ 开始计数[^v1-sentinels]。
+
+我们用一组 $16$ 块物理池（$B_0$ 至 $B_{15}$，块容量 $B_s = 4$，$B_0$ 保留为空块哨兵）验证两级物理寻址。请求 A 携带 $7$ 个提示词抵达时，需要 $\lceil 7 / 4 \rceil = 2$ 个逻辑块 $L_0$ 与 $L_1$，调度器分配物理块并写入页表 `[7, 1]`[^paper-walkthrough]。
+
+首轮生成下标 $t = 7$ 时，$L_1$ 尚余 $1$ 个空槽，直接写入 $B_1$ 末槽。第二轮生成下标 $t = 8$ 时 $L_1$ 已满，调度器新配物理块 $B_3$，页表追加为 `[7, 1, 3]`。读写算子按如下两级公式把一维逻辑位置 $t$ 换算为物理槽位 `slot_mapping`：
 
 $$
 k = \lfloor t / B_s \rfloor, \quad b = \text{block\_table}[k], \quad o = t \bmod B_s, \quad \text{slot\_mapping}[t] = b \cdot B_s + o
 $$
 
-代入请求 A 的 $t = 5$ 验证：$k = \lfloor 5 / 4 \rfloor = 1$，查表得 $b = \text{block\_table}_A[1] = 1$，块内偏移 $o = 5 \bmod 4 = 1$，于是 `slot_mapping[5]` $= 1 \times 4 + 1 = 5$。当 $t = 8$ 落入新块时，$k = 2, b = 3, o = 0$，物理槽位跳至 $12$。图 1 对照了连续预分配碎片与这套两级寻址方案。
+代入请求 A 的 $t = 5$ 可算得 $k = 1$、$b = 1$、$o = 1$，落入物理槽 $5$；当 $t = 8$ 落入新块时，$k = 2$、$b = 3$、$o = 0$，物理槽位跳至 $12$。图 2 对照了连续预分配碎片与这套两级寻址方案。
 
-![连续预分配三种碎片与 PagedAttention 16 块池两级寻址架构](./diagrams/03-paged-kv-layout.drawio '图 1：连续预分配碎片与 PagedAttention 逻辑到物理块映射')
+![左侧展示传统连续预分配的预留、内部与外部碎片，右侧展示 PagedAttention 16 块物理池两级寻址、null_block 与 PAD_SLOT_ID 边界](./diagrams/03-paged-kv-layout.drawio '图 2：连续预分配碎片与 PagedAttention 两级物理寻址对照')
 
-## 分块注意力计算与张量布局演进
-
-允许物理块离散存放后，注意力算子不再扫描连续矩阵，而是沿着 `block_table` 逐块拉取键块 $K_j = (k_{(j-1)B_s+1}, \dots, k_{jB_s})$ 与值块 $V_j = (v_{(j-1)B_s+1}, \dots, v_{jB_s})$。论文第 4 式把单次查询 $q_i$ 对上下文的分块注意力写为[^paper-eq4]：
+允许物理块离散存放后，注意力算子沿着逻辑页表逐块拉取键块 $K_j = (k_{(j-1)B_s+1}, \dots, k_{jB_s})$ 与值块 $V_j = (v_{(j-1)B_s+1}, \dots, v_{jB_s})$。单次查询 $q_i$ 对上下文的分块注意力计算如下[^paper-eq4]：
 
 $$
 A_{ij} = \frac{\exp(q_i^\top K_j / \sqrt{d})}{\sum_{t=1}^{\lceil i / B_s \rceil} \exp(q_i^\top K_t \mathbf{1} / \sqrt{d})}, \quad o_i = \sum_{j=1}^{\lceil i / B_s \rceil} V_j A_{ij}^\top
 $$
 
-块大小 $B_s$ 需要在并行度与碎片率之间权衡。$B_s$ 过小会削弱单个 GPU Warp 沿序列维度的并行读取宽度，增加页表查表次数；$B_s$ 过大则会放大每条序列末块的尾部闲置，并降低前缀缓存的块级命中率。因此 GPU 后端（如 FlashAttention）常将默认块大小选在 $16$ 至 $64$ 之间[^fa-blocksize]。
+块大小 $B_s$ 决定访存合并度与尾部碎片率的平衡。$B_s$ 过小会缩短 GPU 线程束沿序列维的读取宽度并增加页表跳数；$B_s$ 过大则会放大末块尾部闲置并降低前缀复用粒度。因此 FlashAttention 后端常将核块大小选为 $16$ 的倍数，并在 Hopper FP8 场景下采用 $64$[^fa-blocksize]。
 
-在物理张量排布上，vLLM 经历过一次布局重构。初版手写算子为了配合线程组 $16$ 字节合并访存，将键缓存拆成五维形状 `[num_blocks, num_kv_heads, head_size/x, block_size, x]`，值缓存拆成四维。其中打包宽度 $x = 16 / \text{sizeof}(\text{dtype})$，FP16 下等于 $8$[^legacy-layout]。
+### 张量物理布局与混合页对齐
 
-现代 FlashAttention 后端则采用统一的底层块池 `[num_blocks, num_kv_heads, block_size, 2*head_size]`。前向先通过 `transpose(1, 2)` 与 `split` 切出四维视图 `[num_blocks, block_size, num_kv_heads, head_size]`。随后再由 `reshape_and_cache_flash` 按 `slot_mapping` 执行 Scatter 写入[^fa-layout]。
+在物理显存布局上，vLLM 经历过一次统一化重构。初版手写算子为配合 $16$ 字节合并访存，把键缓存拆为五维张量 `[num_blocks, num_kv_heads, head_size/x, block_size, x]`，其中打包宽度 $x = 16 / \text{sizeof}(\text{dtype})$，FP16 下等于 $8$[^legacy-layout]。
 
-若通过 vLLM-Ascend 部署在华为昇腾 NPU 上，受达芬奇架构分形访存约束，缓存布局会变为 `PA_NZ` 五维分形张量。具体对齐与搬运细节见《vLLM-Ascend 插件底座》中的[03 NPUWorker、分形缓存与 KV 层并行](../../vllm-ascend/03-npu-worker-runner-and-kv-layout/)。
+现代 FlashAttention 后端则采用统一的四维底层块池 `[num_blocks, num_kv_heads, block_size, 2*head_size]`[^fa-layout]。前向经转置与拆分得到形状 `[num_blocks, block_size, num_kv_heads, head_size]` 的键值视图，再由 `reshape_and_cache_flash` 按槽位离散写回[^fa-layout]。
 
-## Copy-on-Write 与前缀缓存复用
+当模型混排全注意力、**SWA（Sliding Window Attention，滑动窗口注意力）** 或 Mamba 状态层时，若按层类型拆出独立物理池，长短分布波动会导致单池提前耗尽而另一池积压空块。为此规划器在启动期按 **KVCacheGroup（KV 缓存分组）** 统一物理页字节长并共享单池[^hybrid-page]：
 
-多个请求共享同一段前缀时，只需让逻辑页表指向同一组物理块，并靠物理块引用计数 `ref_cnt` 保护内容不被覆写[^paper-sharing]。初版论文采用 **CoW（Copy-on-Write，写时复制）**处理并发分支，并行采样与束搜索分别可省下 $12\%$ 与最高 $55\%$ 显存。进入 vLLM V1 后，跨请求复用改由 **APC（Automatic Prefix Caching，自动前缀缓存）**主导，对象协作与索引结构如图 2 所示。
+- **整比模型**：$10$ 层全注意力配 $20$ 层 SWA（$1:2$），拆成 $1$ 个全注意力组与 $2$ 个 SWA 组，每组 $10$ 层。
+- **非整比模型**：如 Gemma-3-27B 含 $52$ 层 SWA 与 $10$ 层全注意力，按最小层数 $10$ 切组并在末组补齐 $8$ 个空位。
+- **异构状态层**：Mamba 单 token 状态较大，规划器放大注意力层的 `block_size` 或按块外主布局步幅对齐[^kv-planning]。
 
-```mermaid caption="图 2：KVCacheManager、BlockPool 与 KVCacheBlock 核心类关系"
+规划器输出 `KVCacheConfig` 后，运行时由 `KVCacheManager` 统领协调器、单类型管理器、`BlockPool` 与设备侧 `BlockTables`。图 3 展示了这组核心类的组合与继承关系。
+
+```mermaid caption="图 3：KVCacheManager、协调器、BlockPool 与 BlockTables 核心类关系"
 classDiagram
     direction TB
     class KVCacheManager {
-        +block_pool
+        +KVCacheCoordinator coordinator
+        +BlockPool block_pool
+        +get_computed_blocks()
         +allocate_slots()
         +free()
     }
+    class KVCacheCoordinator {
+        <<abstract>>
+        +single_type_managers
+        +find_longest_cache_hit()
+    }
+    class UnitaryKVCacheCoordinator
+    class HybridKVCacheCoordinator
     class BlockPool {
-        +free_block_queue
-        +cached_blocks
+        +FreeKVCacheBlockQueue free_block_queue
+        +BlockHashToBlockMap cached_block_hash_to_block
+        +KVCacheBlock null_block
         +touch()
+        +get_new_blocks()
+    }
+    class FreeKVCacheBlockQueue {
+        +fake_free_list_head
+        +fake_free_list_tail
+        +popleft_n()
+        +remove()
     }
     class KVCacheBlock {
         +int block_id
         +int ref_cnt
         +block_hash
-        +prev / next
     }
+    class BlockTables {
+        +StagedWriteTensor block_tables
+        +gather_block_tables()
+        +compute_slot_mappings()
+    }
+    KVCacheManager *-- KVCacheCoordinator
     KVCacheManager *-- BlockPool
-    BlockPool *-- KVCacheBlock : 链式前缀哈希与 O(1) 双向链表
+    KVCacheCoordinator <|-- UnitaryKVCacheCoordinator
+    KVCacheCoordinator <|-- HybridKVCacheCoordinator
+    BlockPool *-- FreeKVCacheBlockQueue
+    FreeKVCacheBlockQueue o-- KVCacheBlock
+    KVCacheManager ..> BlockTables : 传递物理块号增量
 ```
 
-V1 的页表与哈希缓存遵循两条约束。第一是 **Append-Only 页表**，运行中只允许尾部追加块，禁止中途替换已分配块[^v1-append-only]。第二是**满块缓存与减一上限**，仅写满 $B_s$ 个 token 的块写入缓存，检索上限截断在 `prompt_length - 1`[^v1-cap]，保证末个提示词必经前向算出 `Logits`。
+## 调度与检索：链式前缀哈希与多组交集
 
-标识每个满块的链式哈希把上一块 `parent_block_hash`（首块锚定全局常量）、当前块 token 序列与扩展隔离键拼成摘要[^v1-chain-hash]。隔离键按需注入多模态图像标识、LoRA 名称、多租户盐 `cache_salt` 与嵌入摘要[^v1-extra-keys]。默认 `sha256` 支持跨节点复现；选用非加密 `xxhash` 时会为初始锚点注入每进程随机种子，防止碰撞窥探[^v1-hash-algo]。
+### 链式哈希构造、隔离键与防溢出上限
 
-## 块释放队列与读写边界保护
+显存池初始化就绪后，新到达的推理请求进入调度器的前缀检索阶段。初版论文采用 **CoW（Copy-on-Write，写时复制）** 协同并行采样与束搜索，分别可节省 $12\%$ 与最高 $55\%$ 显存[^paper-sharing]。进入 vLLM V1 后，跨请求前缀复用交由 **APC（Automatic Prefix Caching，自动前缀缓存）** 主导，并围绕两项约束设计数据结构[^v1-append-only][^v1-cap]。
 
-前缀缓存把大量已完成请求释放的块留在显存里待命，但若每次驱逐还要遍历字典或维护堆，调度器在微秒级路径里就会出现抖动。为此 V1 直接把双向链表指针嵌入 `KVCacheBlock` 对象内部，构成零包装开销的 **LRU（Least Recently Used，最近最少使用）**空闲队列 `free_block_queue`[^v1-lru-queue]。
+首先是 **Append-Only 页表**约束：运行中的请求只允许尾部追加块，禁止中途替换已分配块号。当两个并发请求各自写满相同内容块时，索引表短暂允许同一哈希指向多个块，待请求结束后再消重[^v1-append-only]。其次是**满块缓存与减一上限**：只有写满 $B_s$ 个 token 的块才写入缓存，且检索上界截断在 `num_tokens - 1`，确保末个提示词必经前向算出 `Logits`[^v1-cap]。
 
-当请求命中已缓存前缀时，调度器调用 `touch` 把命中块的 `ref_cnt` 加 $1$。若该块原本处于空闲状态（`ref_cnt` 为 $0$），就直接靠前后指针在 $O(1)$ 时间内从链表摘除，避免后续分配误将其驱逐[^v1-touch]。
+每个满块的指纹由 `hash_block_tokens` 按前缀链式算得，输入依次包含前驱哈希、当前块 token 序列以及可选隔离键[^v1-chain-hash]。首块前驱锚定全局常量 `NONE_HASH`。默认 `sha256` 使用固定种子 `"vllm-none-hash"` 便于跨进程共享，而非加密的 `xxhash` 在未配置 `PYTHONHASHSEED` 时注入随机种子防碰撞窥探[^v1-hash-algo]。
 
-当请求结束调用 `free` 归还物理块时，调度器必须把列表**逆序**送回空闲队列[^v1-reverse-free]。如果一个块没有哈希（例如未写满的尾块或已淘汰的旧块），它会插回队列**头部**优先复用以保持空间局部性；已写入前缀哈希的块则按逆序追加到队列**尾部**。因为越靠后的块对应越长的历史前缀，在未来请求中被复用的概率越低，逆序挂尾能让长后缀深层块更早抵达队头被淘汰，尽量把高频共享的系统提示词首块留在池尾[^v1-free-policy]。
+同时，`generate_block_hash_extra_keys` 按块注入多模态标识与偏移、LoRA 名称与路径、首块专属 `cache_salt` 以及输入嵌入哈希[^v1-extra-keys]。
 
-除了块生命周期管理，前向计算和写回的边界越界也由两个专用常量提供保护[^v1-sentinels]。在读侧，占用物理编号 $0$ 的 `null_block` 在初始化时即从空闲队列永久移出[^v1-null-init]。当滑动窗口把早期块移出窗口，或静态图填充行需要占满批表时，页表对应槽位填入 $0$，保证注意力算子只读到全零安全区。
+单池共享下，不同分组必须避免相同 token 序列串用彼此的键值。因此 `BlockPool` 用 `make_block_hash_with_group_id` 把 $4$ 字节大端序 `group_id` 拼接在块哈希末尾构成复合键 `BlockHashWithGroupId`[^v1-chain-hash]，整体结构如图 4 所示。
 
-在写侧，静态图末尾 Padding、上下文并行非本地分片以及 Dummy 请求的槽位均被赋值为 `PAD_SLOT_ID = -1`[^v1-pad-slot]。写回算子 `reshape_and_cache_flash` 遇负下标直接跳过写回，防止污染有效物理块。图 3 概括了 `BlockPool` 在前缀命中、分配驱逐、逆序释放与读写边界保护之间的状态流转。
+![链式前缀哈希从 NONE_HASH 起步串联块 0 至块 2 并注入隔离键，检索止于末个 token 之前，下方展示 BlockHashWithGroupId 分组键编码与瞬态去重](./diagrams/03-chained-prefix-hash.drawio '图 4：链式前缀哈希编码、分组隔离键与 Append-Only 瞬态去重')
 
-```mermaid caption="图 3：BlockPool 分配、前缀命中摘除与逆序驱逐控制流"
-flowchart TB
-    REQ["新请求到达（上限 prompt_length - 1）"] --> LOOK{"链式哈希查缓存"}
-    LOOK -- "命中满块" --> TOUCH["touch() 从队列 O(1) 摘除，ref_cnt 加 1"]
-    LOOK -- "未命中" --> ALLOC["alloc() 从队列头弹出空闲块"]
-    ALLOC --> EVICT{"弹出块含旧哈希？"}
-    EVICT -- "是" --> DELH["清理旧键并重置 block_hash"]
-    EVICT -- "否" --> BIND["置 ref_cnt 为 1，写入 block_table"]
-    DELH --> BIND
-    TOUCH --> SLOT["生成 slot_mapping（填充槽置 -1）"]
-    BIND --> SLOT
-    SLOT --> FREE["请求结束或滑窗移出：free()"]
-    FREE --> REV{"块是否已缓存？"}
-    REV -- "未缓存" --> HEAD["插回队列头部（优先复用）"]
-    REV -- "已缓存" --> TAIL["逆序挂回队列尾部（尾块先驱逐）"]
+为了支撑运行期同内容多块的瞬态共存，同时避免字典容器拖累 Python 循环垃圾回收，`BlockHashToBlockMap` 将主映射字典显式移出 GC 追踪，仅在出现重复块时才启用辅助字典存放全部候选块编号[^v1-append-only]：
+
+```python
+# vllm/v1/core/block_pool.py:56-97 (GC 隔离主字典与瞬态重复块消重)
+        self._cache: dict[BlockHashWithGroupId, int] = gc_untrack({})
+        self._dup_ids: dict[BlockHashWithGroupId, dict[int, None]] = {}
+
+    def insert(self, key: BlockHashWithGroupId, block: KVCacheBlock) -> None:
+        block_id = self._cache.setdefault(key, block.block_id)
+        if block_id != block.block_id:
+            self._dup_ids.setdefault(key, {block_id: None})[block.block_id] = None
+
+    def pop(self, key: BlockHashWithGroupId, block_id: int) -> KVCacheBlock | None:
+        dup_ids = self._dup_ids.get(key)
+        if dup_ids is None:
+            if self._cache.get(key) != block_id:
+                return None
+            del self._cache[key]
+        else:
+            if dup_ids.pop(block_id, False) is False:
+                return None
+            self._cache[key] = next(iter(dup_ids))
+            if len(dup_ids) == 1:
+                del self._dup_ids[key]
+        return self._blocks[block_id]
 ```
 
-## 混合注意力分组与前缀命中对齐
+### 混合注意力双向交集检索
 
-越来越多模型（如 Gemma 2/3、Jamba、Llama 4）在同一网络里混排多种注意力算子。全注意力层必须保留全部历史块，而 **SWA（Sliding Window Attention，滑动窗口注意力）**层只需保留最近 `sliding_window` 个 token。若按注意力类型拆出多个物理内存池，显存容量又会重演静态切分时的跨池碎片。
+当模型同时包含全注意力组与 SWA 组时，SWA 组会把滑出窗口的历史块归还池中并填回 `null_block`，导致前缀缓存中存在空洞。若对 SWA 仍从左向右扫描，遇到首个空洞就会直接判为未命中。
 
-V1 混合缓存管理器的核心策略是让所有分组共享同一个物理块池，前提是每个 **KVCacheGroup（KV 缓存分组）** 拥有相同的物理页大小 $\text{page\_size} = \text{num\_layers} \times \text{block\_size} \times \text{kv\_hidden\_size}$[^hybrid-page]。针对不同层数比例，分组器采用三档对齐方式：
+为此 `HybridKVCacheCoordinator` 把各组检索编排为不动点收敛流程，并在排序时刻意把 `FullAttentionManager` 置顶[^v1-hybrid-coord]。全注意力具有向下封闭性，从左向右扫到首个未命中即可确定全局上界 $L_{\text{full}}$；随后 `SlidingWindowManager` 在 $[0, L_{\text{full}})$ 内从右向左扫描，只要凑够 $\lceil (\text{sliding\_window} - 1) / B_s \rceil$ 个连续块便立刻早退[^v1-hybrid-coord]。
 
-- **整比模型**：$10$ 层 Full 配 $20$ 层 SWA（$1:2$），拆成 $1$ 个 Full 组与 $2$ 个 SWA 组，每组 $10$ 层。
-- **非整比模型**：Gemma-3-27B 含 $52$ 层 SWA 与 $10$ 层 Full，按最小层数 $10$ 切组，末组补齐 $8$ 空位。
-- **异构状态层**：Mamba 单 token 状态更大，放大注意力层 `block_size` 使每页字节齐平。
+若 SWA 组收紧了上界，协调器直接把全注意力组已收集的块列表原地裁剪到一致的 token 边界，无需二次查表[^v1-hybrid-coord]。图 5 展示了混合分组的页长对齐与双向交集流程，图 6 则给出了 `KVCacheManager`、协调器与单一类型管理器之间的分层委托关系。
 
-共享单池后，缓存键空间从单纯的哈希值扩展为 `(block_hash, group_id)`，各组在前缀命中上各自独立检索再求一致前缀长度[^v1-hybrid-coord]。具体到最常见的 Full + SWA 混合模型，`HybridKVCacheCoordinator` 把两类管理器的检索顺序编排为一次双向交集扫描，如图 4 所示：
+![左侧展示不同注意力层按统一页大小合并 KVCacheGroup 共享单池，右侧展示 HybridKVCacheCoordinator 先 Full 左向右再 SWA 右向左并裁剪对齐的双向交集扫描](./diagrams/03-hybrid-kv-groups.drawio '图 5：混合 KV 统一页大小分组与双向交集检索流程')
 
-- **Full 左向右扫描**：遇首个 Miss 即终止，得到公共前缀长度上界 $L_{\text{full}}$。
-- **SWA 右向左扫描**：在 $[0, L_{\text{full}})$ 内凑够 $\lceil (\text{sliding\_window} - 1) / B_s \rceil$ 个连续块即提前终止扫描。
-- **裁剪对齐**：若 SWA 命中更短，则把 Full 已收集的尾部块裁剪到同一 token 边界。
+![vLLM 官方 HybridKVCacheCoordinator 混合 KV 缓存分层架构](./images/vllm-hybrid-kv-overview.png '图 6：KVCacheManager 到协调器与单一类型 KV 管理器的分层关系（来源 vLLM 官方文档，Apache-2.0）')
 
-![V1 链式前缀哈希、逆序 LRU 队列与混合 KV 分组池交互架构](./diagrams/03-hybrid-kv-groups.drawio '图 4：链式前缀哈希、逆序 LRU 队列与混合 KV 分组池')
+## 生命周期管理：逆序 LRU 队列与驱逐淘汰
 
-官方混合 KV 缓存管理器由 `KVCacheManager` 统领三类协调器与单一注意力管理器，如图 5 所示[^hybrid-page]。vLLM 与 vLLM-Ascend 源码如何在 GPU Triton 块表屏蔽、昇腾 `AscendBlockTables` 与算子路由中落地，详见[04 SWA 滑动窗口与混合 KV 管理](../../implementations/04-swa-hybrid-kv/)。
+### 嵌入式双向链表与命中摘除
 
-![vLLM 官方 HybridKVCacheCoordinator 混合 KV 缓存分层架构](./images/vllm-hybrid-kv-overview.png '图 5：KVCacheManager 到 HybridKVCacheCoordinator 与单一类型 KV 管理器分层关系（来源 vLLM 官方文档，Apache-2.0）')
+确定可复用的前缀块后，调度器在正式分配新块前必须先锁定这些命中块。若用标准库 `deque` 管理空闲池，不仅每个节点多一层包装分配，也无法在 $O(1)$ 时间内从队列中间摘除指定块[^v1-lru-queue]。
 
-## 参考实现与上游源码对照
+vLLM V1 因此把前后指针直接嵌入 `KVCacheBlock` 实例内部，并在 `FreeKVCacheBlockQueue` 两端预设编号为 $-1$ 的哨兵节点 `fake_free_list_head` 与 `fake_free_list_tail`[^v1-lru-queue]。链表操纵无需判断头尾空指针，也不产生任何额外堆分配。
 
-下面这段纯 Python 参考实现把 $16$ 块物理池（$B_s = 4$）、`null_block`、写掩码、链式哈希与逆序队列串在一起运行[^v1-src-all]。它同时也验证了 Full + SWA 双向交集的完整逻辑：
+当某条请求命中前缀缓存时，协调器先为所有分组调用 `BlockPool.touch`，再按需申请新块[^v1-hybrid-coord]。若命中块的引用计数 `ref_cnt` 原为 $0$，说明它正停留在空闲队列中充当待驱逐候选，`touch` 会立即调用链表摘除操作把它救出队列，防止本步或后续分组的 `get_new_blocks` 将其误淘汰[^v1-touch]：
+
+```python
+# vllm/v1/core/block_pool.py:696-716,783-792 (队头弹出驱逐与命中 O(1) 摘除)
+        ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        if self.enable_caching:
+            for block in ret:
+                if block.block_hash is not None:
+                    self._maybe_evict_cached_block(block)
+                assert block.ref_cnt == 0
+                block.ref_cnt = 1
+
+    def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
+        for block in blocks:
+            if block.is_null:
+                continue
+            if block.ref_cnt == 0:
+                self.free_block_queue.remove(block)
+            block.ref_cnt += 1
+```
+
+### 逆序释放、未缓存前置与队头驱逐
+
+请求生成结束或触发抢占释放时，`SingleTypeKVCacheManager.free` 剔除前导 `null_block` 后，故意把剩余列表按**逆序**传给 `BlockPool.free_blocks`[^v1-reverse-free]。因为在同一条提示词链条里，越靠后的块编码了越长的前缀上下文，未来跨请求撞中概率越低。
+
+`free_blocks` 将引用计数归零的物理块分流为两条归还路径[^v1-free-policy]。未写满的尾块、禁用缓存或已淘汰块不含哈希，通过 `prepend_n` 插回队列**头部**优先复用，保住尾部缓存块并提升局部性。保留前缀摘要的满块则通过 `append_n` 挂入队列**尾部**；因传入列表已逆序，深层后缀块排在浅层共享前缀之前，更早面临队头淘汰。
+
+图 7 在一个 6 块物理池（$B_1$ 至 $B_6$，块容量 $4$，$B_0$ 另作 `null_block`）中推演这一生命周期。推演依次覆盖请求 A 入池与逆序归还、请求 B 命中摘除并追加后缀，以及请求 C 耗尽空闲块时从队头驱逐并作废原哈希。
+
+<PrefixCacheLruExplainer
+  client:visible
+  title="图 7：6 块物理池的前缀命中摘除、逆序释放与队头驱逐推演"
+/>
+
+图 8 沿着 `Scheduler`、`KVCacheManager`、`BlockPool` 到 `BlockTables` 的真实函数调用链，汇总单步调度中检索、分配、释放与元信息同步的完整时序。
+
+```mermaid caption="图 8：单步调度从前缀检索、touch 摘除、逆序释放到 BlockTables 映射的调用时序"
+sequenceDiagram
+  participant SCH as Scheduler
+  participant KVM as KVCacheManager
+  participant CRD as Coordinator
+  participant BP as BlockPool / Queue
+  participant BT as BlockTables
+  SCH->>KVM: get_computed_blocks(req)
+  KVM->>CRD: find_longest_cache_hit(limit=num_tokens-1)
+  CRD->>BP: get_cached_block(hash, group_id)
+  SCH->>KVM: allocate_slots(req, num_new_tokens, hits)
+  KVM->>CRD: remove_skipped_blocks(processed - in_flight)
+  KVM->>BP: touch(hits) 升 ref_cnt 并 O(1) 摘除
+  KVM->>BP: get_new_blocks() 队头 popleft_n 并驱逐旧哈希
+  KVM->>BP: cache_full_blocks() 写满块登记哈希
+  SCH->>BT: append_block_ids() 暂存稀疏块表差量
+  SCH->>KVM: 请求结束或抢占时 free(req)
+  KVM->>BP: free_blocks(reversed(blocks)) 逆序挂尾 LRU
+```
+
+## 前向执行期：BlockTables 稀疏更新与读写边界保护
+
+### BlockTables 稀疏差量与 Triton 槽位计算
+
+调度阶段输出物理块号后，Worker 侧必须在进入注意力算子前组装设备端块表与槽位映射。在 **MRV2（ModelRunner V2，设备端常驻请求状态运行器）** 下，`BlockTables` 按请求常驻行索引维护各分组的 `StagedWriteTensor`[^v1-block-table]。
+
+`append_block_ids` 只把本步新增的 `(req_index, start, block_ids)` 差量写入暂存队列，随后 `apply_staged_writes` 在多分组下通过单次 `FusedStagedWriter` Kernel 原地提交，免除了 CPU 端全表重排[^v1-block-table]。
+
+进入前向执行前，模型运行器依次调用两个 Triton 算子完成输入组装[^v1-block-table]。`gather_block_tables` 按活动批次映射收集各请求块表，将超出实际请求数的静态图填充行清零，并在启用滑窗屏蔽时把早于窗口的旧块号置零。随后 `compute_slot_mappings` 算出一维线性槽位写入 `[num_groups, num_tokens_padded]`；若开启 `CP_SIZE != 1`，算子按交错步幅重算本地偏移并屏蔽非本卡分片[^v1-pad-slot]。
+
+下文切片展示了槽位映射核函数的边界处理核心：批次末尾多余线程块把静态图对齐间隙全部填为 `-1`，同时利用 `is_real_req` 拦住 Dummy 请求行对块表的越界读取[^v1-pad-slot]：
+
+```python
+# vllm/v1/worker/gpu/block_table.py:375-432 (静态图尾填 PAD 与槽位映射计算)
+    if batch_idx == tl.num_programs(1) - 1:
+        actual_num_tokens = tl.load(query_start_loc + batch_idx)
+        for i in range(actual_num_tokens, max_num_tokens, TRITON_BLOCK_SIZE):
+            offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
+            tl.store(slot_mapping_ptr + offset, PAD_ID, mask=offset < max_num_tokens)
+        return
+
+    req_state_idx = tl.load(idx_mapping + batch_idx)
+    is_real_req = req_state_idx >= 0
+    # ... 加载起止位置后按 TRITON_BLOCK_SIZE 循环处理本请求 token
+        block_indices = tl.where(mapping_enabled, local_positions // kv_block_size, 0)
+        block_offsets = local_positions % kv_block_size
+        block_numbers = tl.load(
+            block_table_ptr + req_state_idx * block_table_stride + block_indices,
+            mask=is_local & is_real_req,
+            other=0,
+        )
+        slot_ids = block_numbers * kv_block_size + block_offsets
+        if CP_SIZE != 1:
+            slot_ids = tl.where(is_local, slot_ids, PAD_ID)
+        slot_ids = tl.where(mapping_enabled & is_real_req, slot_ids, PAD_ID)
+        tl.store(slot_mapping_ptr + offset, slot_ids, mask=offset < end_idx)
+```
+
+在昇腾插件端，`AscendBlockTables` 继承上述管理块粒度与差量写入框架，仅将 `slot_mappings` 缓冲精度重写为 `int32` 以匹配 NPU 缓存写回算子契约[^ascend-bt]。
+
+### 读侧零块与写侧负下标哨兵边界
+
+整套前向读写安全由 `NULL_BLOCK_ID = 0` 与 `PAD_SLOT_ID = -1` 两道互补哨兵守住[^v1-sentinels]，如图 9 所示。
+
+![左侧展示 gather_block_tables 将滑出窗口旧块与填充行置为 null_block=0 阻断 NaN 传播，右侧展示 compute_slot_mappings 为真实本地 token 算槽位并为无效槽位置 PAD_SLOT_ID=-1 跳过写回](./diagrams/03-sentinel-slot-guard.drawio '图 9：读侧 null_block 与写侧 PAD_SLOT_ID 双端哨兵边界')
+
+在读侧，当 `gather_block_tables` 把滑出窗口的旧槽位与静态图填充行重定向至物理块 $0$ 后，即便注意力算子分块跨越窗口左边界读取，落入的也是恒定全零安全区，彻底切断被别请求复用块里的脏数据或 `NaN` 污染输出的可能[^v1-block-table]。
+
+在写侧，静态图末尾补齐槽、Dummy 请求（`idx_mapping = -1`）以及非本地上下文并行分片都会在 `slot_mapping` 中标为 `-1`。写回算子 `reshape_and_cache_flash` 遇到负槽位时直接跳过，避免无意覆盖任意有效物理块。
+
+### 可运行参考验证：链式哈希、逆序队列与混合交集
+
+为了直接复现并验算前文不变量，下文参考脚本在 $16$ 块物理池（$B_s = 4$、`null_block = 0`、`sliding_window = 9`）上运行[^v1-src-all]。脚本依次验证链式哈希、租户盐隔离、逆序释放、`touch` 摘除、双向交集以及 `slot_mapping` 计算：
 
 ```python
 import hashlib, pickle
@@ -228,7 +378,7 @@ print("tenant-b hit_len:", miss_len, "slot_mapping:", slots)
 assert hit_len == 12 and miss_len == 0 and slots == [4, 9, 15, -1]
 ```
 
-运行上述脚本，终端输出如下：
+运行上述脚本，实际终端输出如下：
 
 ```text
 free_q after reverse free: [5, 9, 10, 11, 12, 13, 14, 15, 4, 3, 2, 1, 8, 7, 6]
@@ -237,54 +387,132 @@ free_q after touch: [5, 9, 10, 11, 12, 13, 14, 15, 4, 8]
 tenant-b hit_len: 0 slot_mapping: [4, 9, 15, -1]
 ```
 
-观察输出结果：SWA 未缓存的块 $5$ 被前置到队头优先复用，Full 与 SWA 已缓存块则逆序挂入队尾。随后 `tenant-a` 凭借上限 $15$ 截断并命中 $12$ 个 token，SWA 跳过的块 $0$ 自动补入 `null_block`，而 `tenant-b` 因盐值变化全链失配。最终 `slot_mapping` 将位置 $5$ 落入物理槽 $9$，负值填充位保持 $-1$。
+SWA 未缓存块 $5$ 被前置到队头优先复用，Full 与 SWA 满块逆序挂入队尾。随后 `tenant-a` 受上限 $15$ 截断命中 $12$ 个 token，SWA 跳过的块 $0$ 自动补为 `null_block`，而 `tenant-b` 因盐值变化全链失配，最终位置 $5$ 落入物理槽 $9$ 并保持填充槽 $-1$。
 
-KV 显存至此已被虚拟化为可复用、支持混合分组且带读写哨兵保护的物理块池。下一章[04 连续批处理、Chunked Prefill 与统一调度](../04-continuous-batching-and-scheduler/)将回到调度层，拆解调度器如何用块池预算 token 配额并触发抢占恢复。
+## 附录：全链路总览、源码导航与改码核对
+
+图 10 把前四节串联成 PagedAttention 与 `BlockPool` 从启动建池、前缀检索、逆序队列流转到前向哨兵防护的四阶段总览。
+
+```mermaid caption="图 10：PagedAttention 与 BlockPool 四阶段全链路执行总览"
+flowchart TB
+  INIT["启动建池：KVCachePlanner 页对齐分组<br/>BlockPool 摘除 B0 并分配四维块池"] --> HASH["前缀检索：NONE_HASH 链式摘要与隔离键<br/>上界 num_tokens - 1 与双向交集扫描"]
+  HASH --> LRU["队列流转：touch() 原位摘除命中块<br/>free_blocks() 未缓存前置、满块逆序挂尾"]
+  LRU --> FWD["前向保护：StagedWrite 差量提交<br/>读侧 null_block=0 · 写侧 PAD_SLOT_ID=-1"]
+```
+
+### 源码目录树与改码影响面
+
+下列核心目录树与改码影响面表供定位源码文件或修改块管理逻辑时速查：
+
+```text
+vllm/v1/
+├── kv_cache_interface.py                     # KVCacheSpec、AttentionSpec、KVCacheGroup 与 KVCacheConfig
+├── request.py                                # get_max_cache_hit_length（num_tokens - 1 上限）
+├── core/
+│   ├── kv_cache_planning.py                  # get_kv_cache_groups 与统一页大小分配规划
+│   ├── kv_cache_config_builder.py            # KVCacheConfigBuilder 跨平台分组构建入口
+│   ├── kv_cache_manager.py                   # KVCacheManager（get_computed_blocks / allocate_slots / free）
+│   ├── kv_cache_coordinator.py               # Unitary / Hybrid / NoPrefixCache 协调器与不动点交集
+│   ├── single_type_kv_cache_manager.py       # FullAttentionManager、SlidingWindowManager 与逆序 free
+│   ├── block_pool.py                         # BlockPool、BlockHashToBlockMap 与部分块哈希晋升
+│   └── kv_cache_utils.py                     # KVCacheBlock、FreeKVCacheBlockQueue 与 hash_block_tokens
+├── worker/gpu/
+│   ├── block_table.py                        # BlockTables、_gather_block_tables_kernel 与槽位映射 Kernel
+│   ├── buffer_utils.py                       # StagedWriteTensor、FusedStagedWriter 与 UvaBufferPool
+│   └── model_runner.py                       # prepare_attn 调用块表收集与槽位生成
+└── attention/
+    ├── backends/flash_attn.py                # 核块大小协商与 reshape_and_cache_flash 写入
+    └── backends/utils.py                     # PAD_SLOT_ID = -1 与 NULL_BLOCK_ID = 0
+```
+
+| 修改目标             | 核心文件                                           | 重点联动校验或关注符号                                 |
+| :------------------- | :------------------------------------------------- | :----------------------------------------------------- |
+| 调整块大小或分页布局 | `kv_cache_interface.py`、`kv_cache_planning.py`    | `get_kv_cache_config_from_groups` 与算子对齐粒度       |
+| 扩展前缀哈希隔离键   | `kv_cache_utils.py`、`block_pool.py`               | `generate_block_hash_extra_keys`、`NONE_HASH` 种子契约 |
+| 修改淘汰顺序或部分块 | `block_pool.py`、`single_type_kv_cache_manager.py` | `FreeKVCacheBlockQueue`、逆序 `free` 与 `_dup_ids`     |
+| 变更混合组命中交集   | `kv_cache_coordinator.py`                          | `HybridKVCacheCoordinator.find_longest_cache_hit`      |
+| 调整前向掩码或槽位   | `worker/gpu/block_table.py`、`attention/backends/` | `gather_block_tables` 置零与 `PAD_SLOT_ID = -1`        |
+
+### 关键特性的上游提交溯源与单测入口
+
+下表核验了本地上游仓库历史中与块池、混合页布局、前向块表置零及投机哈希相关的近期演进提交（当前无加速卡环境，上游 `pytest` 均**未实测**）：
+
+| 关键实现点                      | 引入提交与 PR 编号      | 单测文件覆盖                                    | 验证状态           |
+| :------------------------------ | :---------------------- | :---------------------------------------------- | :----------------- |
+| 层紧凑布局放行混合页大小        | `3128d196`（PR #67941） | `tests/v1/core/test_kv_cache_planning.py`       | 源码核验（未实测） |
+| 移除 EAGLE 丢块并默认前瞻哈希   | `7fb48d15`（PR #66234） | `tests/v1/core/test_prefix_caching.py`          | 源码核验（未实测） |
+| KV 缩放后置零过时块表条目       | `01fb22ee`（PR #67966） | `tests/v1/core/test_kv_cache_config_builder.py` | 源码核验（未实测） |
+| 按 PP 阶段暴露每阶段 KV 元数据  | `8399da37`（PR #67998） | `tests/v1/core/test_kv_cache_utils.py`          | 源码核验（未实测） |
+| DCP 完整报告改用有效块大小      | `fcf5ffad`（PR #50118） | `tests/v1/core/test_prefix_caching.py`          | 源码核验（未实测） |
+| 部分前缀命中与 Mamba 共享检查点 | 早于浅克隆基线历史      | `tests/v1/core/prefix_cache/test_partial_*.py`  | 源码核验（未实测） |
+
+> [!NOTE] 运行互斥、在途保护与边界约束
+>
+> 1. **混合精度与 Mamba 块清零**：只要模型包含 Mamba 状态层或混合精度缓存，`KVCacheConfig` 会把 `needs_kv_cache_zeroing` 置为 `True`[^kv-planning]，通知管理器记录新分配块号并在使用前清零，防止残留状态污染。
+> 2. **异步在途与滑窗回收**：在异步调度或投机解码下，`KVCacheManager.allocate_slots` 传入 `remove_skipped_blocks` 的安全边界会扣除 `num_in_flight_tokens`[^v1-alloc-slots]，避免在途计算仍在读取的滑窗边缘块被提前回收覆写。
+> 3. **闭源组件边界**：本文所有调度、块池与 Triton 槽位核函数均在仓库开源路径实读核验；底层 `flash_attn` 预编译二进制库及昇腾 CANN `reshape_and_cache` 闭源实现未纳入核验。
+
+在具备对应测试依赖的仓库根目录下，可运行下列上游单测核验链式哈希、混合对齐、逆序驱逐与块表清零契约（受本地环境限制，以下命令均**未实测**）：
+
+```bash
+pytest tests/v1/core/test_prefix_caching.py \
+       tests/v1/core/test_kv_cache_planning.py \
+       tests/v1/core/test_single_type_kv_cache_manager.py \
+       tests/v1/core/prefix_cache/test_partial_prefix_cache_hits.py
+```
+
+KV 显存至此已被虚拟化为支持链式复用、逆序 LRU 淘汰、混合分组与双端哨兵保护的物理块池。下一章[04 连续批处理、Chunked Prefill 与统一调度](../04-continuous-batching-and-scheduler/)将回到调度器主循环，拆解调度器如何依托这套块池预算每步 token 配额并触发全量抢占。
 
 [^paper-kv-size]: Kwon et al., _Efficient Memory Management for Large Language Model Serving with PagedAttention_ (SOSP '23, [arXiv:2309.06180](https://arxiv.org/abs/2309.06180), CC BY 4.0), §3 “Large KV cache”。
 
-[^paper-frag]: 同上，§3.1 Fig. 2 与 Fig. 3 对比了预留槽、内部碎片与外部碎片，报告静态预分配的有效显存最低为 20.4%。
+[^paper-frag]: 同上，§3.1 Fig. 2 与 Fig. 3 对比了预留槽、内部碎片与外部碎片，报告静态预分配的有效显存利用率最低为 20.4%。
 
-[^paper-paged]: 同上，§4.1 与 §4.2 描述了以固定大小 KV 块与逻辑到物理 `block_table` 实现的非连续分页机制。
+[^paper-paged]: 同上，§4.1 与 §4.2 描述了固定容量 KV 块与逻辑到物理 `block_table` 的非连续分页机制。
 
 [^paper-walkthrough]: 同上，§4.3 Fig. 6 给出了 7 token 提示词映射到物理块 7、1，并在第 2 步解码新配物理块 3 的完整例示。
 
 [^paper-eq4]: 同上，§4.1 Eq. 4 给出了按块切分键值向量后分块计算 Softmax 与输出加权的数学形式。
 
-[^fa-blocksize]: 见 `vllm@99b0b0b0` 仓库 `vllm/v1/attention/backends/flash_attn.py:454-472` 中 `get_supported_kernel_block_sizes` 与 `get_preferred_block_size`（常见为 16 的倍数，SM90 FP8 等场景为 64）。
+[^fa-blocksize]: `vllm/v1/attention/backends/flash_attn.py:455-472`（Apache-2.0），`get_supported_kernel_block_sizes` 与 `get_preferred_block_size`（常规为 16 的倍数，SM90 FP8 等场景为 64）。
 
-[^legacy-layout]: 见 `vllm@99b0b0b0` 仓库 `docs/design/paged_attention.md:58-59` 与 `vllm/v1/attention/ops/paged_attn.py:17-29`（`PagedAttention.split_kv_cache`）。
+[^legacy-layout]: `docs/design/paged_attention.md:58-59` 与 `vllm/v1/attention/ops/paged_attn.py:17-29`（Apache-2.0），初版 `PagedAttention.split_kv_cache` 五维 K 与四维 V 布局。
 
-[^fa-layout]: 见 `vllm@99b0b0b0` 仓库 `vllm/v1/attention/backends/flash_attn.py:1359` 与 `1539-1558`（`kv_cache.transpose(1, 2).split(self.head_size, dim=-1)` 后调用 `reshape_and_cache_flash`）。
+[^fa-layout]: `vllm/v1/attention/backends/flash_attn.py:1539-1558`（Apache-2.0），`kv_cache.transpose(1, 2).split(self.head_size, dim=-1)` 后调用 `reshape_and_cache_flash`。
 
-[^paper-sharing]: 见 [arXiv:2309.06180](https://arxiv.org/abs/2309.06180) §3 与 §4.4：并行采样（Parallel Sampling）在提示词阶段共享可省 12% 显存，束搜索（Beam Search）最高可省 55% 显存，二者与共享前缀均通过 `ref_cnt` 与 CoW 协同。
+[^hybrid-page]: `docs/design/hybrid_kv_cache_manager.md:28-155`（Apache-2.0），统一页大小定义及整比、非整比与异构状态层三种分组策略。
 
-[^v1-append-only]: 见 `vllm@99b0b0b0` 仓库 `docs/design/prefix_caching.md:194` 与 `vllm/v1/core/block_pool.py:38-105`（`BlockHashToBlockMap` 通过 `_dup_ids` 允许短暂存在同哈希多块）。
+[^kv-planning]: `vllm/v1/core/kv_cache_planning.py:636-735, 960-1153` 与 `vllm/v1/kv_cache_interface.py:838-886`（Apache-2.0），`get_kv_cache_groups`、页大小统一与 `needs_kv_cache_zeroing` 标记。
 
-[^v1-cap]: 见 `vllm@99b0b0b0` 仓库 `vllm/v1/core/kv_cache_manager.py:310-321` 与 `vllm/v1/request.py:357-361`（`get_max_cache_hit_length` 将上限设为 `num_tokens - 1`）。
+[^paper-sharing]: 同前引论文 [arXiv:2309.06180](https://arxiv.org/abs/2309.06180) §3 与 §4.4：并行采样（Parallel Sampling）可省 12% 显存，束搜索（Beam Search）最高可省 55% 显存，均通过 `ref_cnt` 与 CoW 协同。
 
-[^v1-chain-hash]: 见 `vllm@99b0b0b0` 仓库 `vllm/v1/core/kv_cache_utils.py:697-727`（`hash_block_tokens`）。
+[^v1-append-only]: `docs/design/prefix_caching.md:194` 与 `vllm/v1/core/block_pool.py:38-105`（Apache-2.0），Append-Only 页表约束及 `BlockHashToBlockMap` 借助 `_dup_ids` 与 `gc_untrack` 支持瞬态多块共存。
 
-[^v1-extra-keys]: 见 `vllm@99b0b0b0` 仓库 `vllm/v1/core/kv_cache_utils.py:512-665`（`_gen_mm_extra_hash_keys`、`_gen_lora_extra_hash_keys`、`_gen_prompt_embeds_extra_hash_keys` 与 `generate_block_hash_extra_keys`）。
+[^v1-cap]: `vllm/v1/core/kv_cache_manager.py:280-321` 与 `vllm/v1/request.py:357-361`（Apache-2.0），`get_max_cache_hit_length` 将上限设为 `num_tokens - 1`。
 
-[^v1-hash-algo]: 见 `vllm@99b0b0b0` 仓库 `docs/design/prefix_caching.md:25-31` 与 `vllm/v1/core/kv_cache_utils.py:102-156`（`NONE_HASH`、`DEFAULT_NONE_HASH_SEED` 与 `resolve_none_hash_seed`），另见 [vLLM 前缀缓存设计文档](https://docs.vllm.ai/en/latest/design/prefix_caching/)。
+[^v1-chain-hash]: `vllm/v1/core/kv_cache_utils.py:58-77, 697-727, 918-1003`（Apache-2.0），`make_block_hash_with_group_id`、`hash_block_tokens` 与 `get_request_block_hasher`。
 
-[^v1-lru-queue]: 见 `vllm@99b0b0b0` 仓库 `vllm/v1/core/kv_cache_utils.py:160-200`（`KVCacheBlock`）与 `248-475`（`FreeKVCacheBlockQueue`）。
+[^v1-hash-algo]: `docs/design/prefix_caching.md:25-31` 与 `vllm/v1/core/kv_cache_utils.py:102-156`（Apache-2.0），`NONE_HASH`、`DEFAULT_NONE_HASH_SEED` 与 `resolve_none_hash_seed`。
 
-[^v1-touch]: 见 `vllm@99b0b0b0` 仓库 `vllm/v1/core/block_pool.py:774-793`（`BlockPool.touch`）。
+[^v1-extra-keys]: `vllm/v1/core/kv_cache_utils.py:512-665`（Apache-2.0），多模态、LoRA、`cache_salt` 与 `prompt_embeds` 扩展隔离键生成。
 
-[^v1-reverse-free]: 见 `vllm@99b0b0b0` 仓库 `vllm/v1/core/single_type_kv_cache_manager.py:729-738`（`free` 向 `block_pool.free_blocks` 传入 `reversed(...)`）。
+[^v1-hybrid-coord]: `vllm/v1/core/kv_cache_coordinator.py:704-808` 与 `vllm/v1/core/single_type_kv_cache_manager.py:878-958, 1150-1235`（Apache-2.0），`HybridKVCacheCoordinator.find_longest_cache_hit` 与 Full/SWA 双向早退扫描。
 
-[^v1-free-policy]: 见 `vllm@99b0b0b0` 仓库 `vllm/v1/core/block_pool.py:798-837`（`blocks_to_evict_first` 前置队头，`blocks_to_evict_last` 追加队尾）。
+[^v1-lru-queue]: `vllm/v1/core/kv_cache_utils.py:159-214, 248-509`（Apache-2.0），`KVCacheBlock` 与无包装 `FreeKVCacheBlockQueue` 哨兵双向链表。
 
-[^v1-sentinels]: 见 `vllm@99b0b0b0` 仓库 `vllm/v1/attention/backends/utils.py:55-56`（`PAD_SLOT_ID = -1`、`NULL_BLOCK_ID = 0`）。
+[^v1-touch]: `vllm/v1/core/block_pool.py:681-722, 774-792`（Apache-2.0），`BlockPool.get_new_blocks` 队头弹出驱逐与 `BlockPool.touch` 的 $O(1)$ 摘除。
 
-[^v1-null-init]: 见 `vllm@99b0b0b0` 仓库 `vllm/v1/core/block_pool.py:161-165`（`self.null_block = self.free_block_queue.popleft()`，`is_null = True`）。
+[^v1-reverse-free]: `vllm/v1/core/single_type_kv_cache_manager.py:709-737`（Apache-2.0），`pop_blocks_for_free` 剔除前导空块后按 `reversed(...)` 归还。
 
-[^v1-pad-slot]: 见 `vllm@99b0b0b0` 仓库 `vllm/v1/worker/gpu/block_table.py:247-290` 与 `352-432`（`_compute_slot_mappings_kernel` 将填充行、虚拟请求及非本地分片映射为 `PAD_ID = -1`）。
+[^v1-free-policy]: `vllm/v1/core/block_pool.py:798-839`（Apache-2.0），`blocks_to_evict_first` 前置队头与 `blocks_to_evict_last` 追加队尾。
 
-[^hybrid-page]: 见 `vllm@99b0b0b0` 仓库 `docs/design/hybrid_kv_cache_manager.md:28-155`（同页大小定义及三种分组策略），另见 [vLLM 混合 KV 缓存文档](https://docs.vllm.ai/en/latest/design/hybrid_kv_cache_manager/)。
+[^v1-alloc-slots]: `vllm/v1/core/kv_cache_manager.py:581-585`（Apache-2.0），`remove_skipped_blocks` 扣除 `num_in_flight_tokens` 的在途保护边界。
 
-[^v1-hybrid-coord]: 见 `vllm@99b0b0b0` 仓库 `vllm/v1/core/kv_cache_coordinator.py:565-809`（`HybridKVCacheCoordinator.find_longest_cache_hit`）与 `vllm/v1/core/single_type_kv_cache_manager.py:874-958,1068-1235`（`FullAttentionManager` 与 `SlidingWindowManager`）。
+[^v1-block-table]: `vllm/v1/worker/gpu/block_table.py:34-224, 293-348` 与 `vllm/v1/worker/gpu/model_runner.py:1701-1721`（Apache-2.0），`BlockTables` 稀疏暂存与 `_gather_block_tables_kernel` 滑窗置零。
 
-[^v1-src-all]: 本章参考实现精简自 `vllm@99b0b0b0` 的 `block_pool.py`、`kv_cache_utils.py`、`kv_cache_coordinator.py` 与 `single_type_kv_cache_manager.py`，可直接使用 Python 标准库独立运行验证。
+[^v1-pad-slot]: `vllm/v1/worker/gpu/block_table.py:247-290, 352-432`（Apache-2.0），`_compute_slot_mappings_kernel` 尾部填充与非本地分片映射为 `PAD_ID = -1`。
+
+[^ascend-bt]: `vllm_ascend/worker/v2/block_table.py:29-82`（Apache-2.0），`AscendBlockTables` 继承管理块粒度并将 `slot_mappings` 精度覆写为 `int32`。
+
+[^v1-sentinels]: `vllm/v1/attention/backends/utils.py:55-56` 与 `vllm/v1/core/block_pool.py:164-165`（Apache-2.0），`PAD_SLOT_ID = -1`、`NULL_BLOCK_ID = 0` 与 `null_block` 初始化摘除。
+
+[^v1-src-all]: 本章参考验证脚本精简自 `block_pool.py`、`kv_cache_utils.py`、`kv_cache_coordinator.py` 与 `single_type_kv_cache_manager.py`，可直接使用 Python 标准库独立运行。
