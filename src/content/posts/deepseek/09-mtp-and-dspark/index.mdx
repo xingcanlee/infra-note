@@ -1,6 +1,6 @@
 ---
 title: '09 多 token 预测与 DSpark 动态投机解码'
-description: 'Decode 阶段受限于权重带宽，一次只生成一个 token 算力利用率很低。本文推导无损拒绝采样，分阶段拆解因果 MTP、并行 DFlash 与半自回归 DSpark 架构，并附 PyTorch 参考核验。'
+description: 'Decode 阶段受限于权重访存带宽，每步只产出一个 token 算力利用率很低。本文推导无损拒绝采样，拆解因果 MTP、并行 DFlash 与半自回归 DSpark 演进，并剖析置信度动态预算调度。'
 series: { id: deepseek, order: 10 }
 pubDate: 2026-10-31
 featured: true
@@ -13,150 +13,172 @@ import SpecDecVerifyExplainer from './explainers/SpecDecVerifyExplainer';
 import paperFig1DSparkArch from './images/paper-fig1-dspark-arch.svg';
 import paperFig8DSparkTradeoff from './images/paper-fig8-dspark-tradeoff.png';
 
-自回归解码每输出 1 个 token，都要把整张大权重从 HBM（High Bandwidth Memory，高带宽显存）搬进计算单元一次。当批量较小或 KV 访问占主导时，算术强度远低于 GPU 与 NPU 的 Roofline 算力拐点，矩阵计算核心大部分时间在等待数据搬运。
+在自回归解码阶段，模型每输出 1 个 token，都要把整张大权重 $W$ 从 HBM（High Bandwidth Memory，高带宽显存）搬进计算单元一次。当批大小较小或注意力访存占主导时，算术强度远低于 GPU 与 NPU 的 Roofline 算力拐点，计算核心大段时间都在等待权重搬运。
 
-**Speculative Decoding（投机解码）**通过“轻量 Draft 先猜 $K$ 步、目标模型一次并行验证 $1 + K$ 个位置”摊薄权重读取开销[^spec-dec]。由于验证 1 个 token 和同时验证数个位置搬运的权重总量相同，只要前缀接受长度够长，每 token 的权重访存就会成倍下降。
-
-全篇核心符号与维度约定如下（采用 0-based Draft 位下标 $k \in \{0, \dots, K-1\}$，前驱锚点记为 $x_{-1} = x_{\text{anchor}}$）：
-
-| 符号                                            | 含义                                           | 典型维度 / 取值域                                                                 |
-| :---------------------------------------------- | :--------------------------------------------- | :-------------------------------------------------------------------------------- |
-| $K,\; k,\; D$                                   | Draft 提议长度、0-based 位置索引、MTP 深度     | $k \in \{0, \dots, K-1\}$；V3 训练 $D=1$，单步最多推进 $K+1$ 词                   |
-| $p(x),\; q(x),\; \tau$                          | 目标分布、Draft 分布、期望接受长度             | $x \in \{0, \dots, V-1\}$，$\tau$ 随并发与接收率动态变化                          |
-| $P_{\text{res}}(x),\; u$                        | 拒绝后的归一化残差分布、均匀采样阈值           | $P_{\text{res}}(x) = \operatorname{norm}(\max(0, p(x) - q(x)))$，$u \sim U(0, 1)$ |
-| $M_k,\; \mathbf{h}_i^k,\; \operatorname{TRM}_k$ | MTP 拼接投影、第 $k$ 步隐状态与 Transformer 块 | $M_k \in \mathbb{R}^{d\times 2d}$，loss $\mathcal{L}_{\text{MTP}}$ 权重 $\lambda$ |
-| $z_k^{\text{base}},\; z_k$                      | 第 $k$ 步基础 logits、条件修正后 logits        | 均属于 $\mathbb{R}^{B \times V}$，$B$ 为批大小                                    |
-| $W_1,\; W_2,\; r$                               | 低秩一阶马尔可夫修正头嵌入与输出投影           | $W_1 \in \mathbb{R}^{V \times r},\; W_2 \in \mathbb{R}^{r \times V},\; r = 256$   |
-| $c_k,\; a_j,\; B_{\text{ver}}$                  | 第 $k$ 步条件接收率、前缀存活率、批总验证预算  | $a_j = \prod_{i=0}^j c_i \in (0, 1)$，$B_{\text{ver}}$ 标量                       |
-| $n_{\text{win}}$                                | DSpark Draft 侧 SWA 滑动窗口宽度（见第 02 篇） | V4.1-Flash 采用 3 层 SWA，$n_{\text{win}} = 128$                                  |
-
-图 1 交互演示了无损拒绝采样的完整算例：通过对比目标分布与 Draft 分布的概率质量差异，直观展示拒绝后如何按残差分布重采样补齐缺口。
-
-<SpecDecVerifyExplainer
-  client:visible
-  title="图 1：Speculative Decoding 无损拒绝采样与数学等价证明"
-/>
-
-## 无损拒绝采样与边缘分布等价
-
-假设 Draft 模型提出候选序列 $(x_0, \dots, x_{K-1})$，Draft 概率为 $q(x)$，主干大模型并行算出目标分布 $p(x)$。若不作分布校正而直接按经验阈值接收候选，整句输出分布就会偏离目标模型。
-
-### 拒绝校验与残差分布重采样
-
-用 4 词词表 $[A, B, C, D]$ 验算这一过程（图 1）：设目标分布 $p=[0.35, 0.25, 0.30, 0.10]$，Draft 分布 $q=[0.20, 0.50, 0.20, 0.10]$。验证阶段在每位独立抽取均匀随机数 $u \sim U(0, 1)$，若 $u \le \min(1, p(x)/q(x))$ 则保留该候选并检查下一位。当候选为 $B$（接收率 $0.25/0.50 = 0.50$）且抽到 $u=0.72 > 0.50$ 时，该位被拒并截断后续 $[C, D]$。
-
-随后从归一化残差分布 $P_{\text{res}}(x) = \operatorname{norm}(\max(0, p(x) - q(x)))$ 重采样 1 个替代 token。算例中 $B$ 溢出的拒绝质量 $Z = 0.50 - 0.25 = 0.25$ 按 $P_{\text{res}}=[0.60, 0, 0.40, 0]$ 补回 $A(+0.15)$ 与 $C(+0.10)$。若全部 $K$ 位均通过，主模型还在末尾第 $K$ 位额外采样 1 个奖励 token[^spec-dec]。
-
-### 边缘分布等价性推导
-
-对任意 token $x$，最终输出 $x$ 由“提案为 $x$ 且被接收”与“触发拒绝后从残差分布抽中 $x$”两个互斥事件构成。先求触发拒绝的总概率：
-
-$$
-P(\text{reject}) = \sum_{y} q(y)\left(1 - \min\!\left(1, \frac{p(y)}{q(y)}\right)\right) = \sum_{y} \max\!\big(0,\, q(y) - p(y)\big)
-$$
-
-由于 $\sum_y p(y) = \sum_y q(y) = 1$，超出质量之和与欠缺质量之和相等，恰等于残差归一化分母 $Z = \sum_y \max(0, p(y) - q(y))$。因此最终边缘分布严格等于目标概率：
-
-$$
-P_{\text{final}}(x) = q(x)\min\!\left(1, \frac{p(x)}{q(x)}\right) + P(\text{reject}) \cdot \frac{\max(0, p(x) - q(x))}{Z} = p(x)
-$$
-
-只要遵循上述校正规则，整条序列联合分布与主模型独立自回归完全一致，Draft 质量只决定期望接受长度 $\tau$。
-
-## 从因果 MTP 到半自回归 DSpark
-
-记 Draft 耗时为 $T_{\text{draft}}$、目标验证耗时为 $T_{\text{verify}}$、期望接受长度为 $\tau$，投机解码的平均每 token 延迟为[^dspark-paper]：
+**Speculative Decoding（投机解码）**通过“轻量 Draft 模型先猜 $K$ 步、目标大模型单次并行验证 $1 + K$ 个位置”摊薄权重搬运开销[^spec-dec]。记 Draft 阶段耗时为 $T_{\text{draft}}$、目标模型单次并行验证耗时为 $T_{\text{verify}}$、每轮期望接受长度为 $\tau$，平均每 token 延迟可写为[^dspark-paper]：
 
 $$
 L = \frac{T_{\text{draft}} + T_{\text{verify}}}{\tau}
 $$
 
-提升加速比必须兼顾压低 $T_{\text{draft}}$ 与拉高 $\tau$，Draft 结构也沿着因果自回归、并行、半自回归三步演化（图 2）。
+由于验证 1 个 token 与同时验证 $1 + K$ 个位置搬运的大权重总量相同，只要能同时压低 $T_{\text{draft}}$、拉高 $\tau$ 并裁剪无效的 $T_{\text{verify}}$，每 token 的有效权重访存便会成倍下降（图 1）。
 
-```mermaid caption="图 2：V3 因果 MTP、并行 DFlash 与半自回归 DSpark Draft 结构演进对比"
-flowchart TB
-    V3["V3 因果 MTP (D=1)<br/>拼接 Emb + 隐状态顺序推理 → $$T_{\text{draft}}$$ 随 K 线性增长"] --> DF["DFlash 并行 Draft<br/>K 个 Mask 单次前向出分 → 快但缺位间依赖"]
-    DF --> DS["DSpark 半自回归<br/>3 层 SWA(128) 并行基础分 + r=256 马尔可夫序贯偏置"]
-```
+![常规自回归每步搬运一次全量权重与投机解码单次搬运并行验证 1+K 位置对比](./diagrams/09-spec-decode-bandwidth-wall.drawio '图 1：常规自回归权重访存带宽墙（上）与投机解码并行摊薄机制（下）')
 
-### 自回归 Draft：V3 因果 MTP
+下表集中统一全篇的核心符号与维度约定，其中 Draft 块内位置采用 0-based 下标 $k \in \{0, \dots, K-1\}$，前驱锚点记为 $x_{-1} = x_{\text{anchor}}$：
 
-**MTP（Multi-Token Prediction，多 token 预测）**原本用于训练期提升样本梯度利用率。DeepSeek-V3 直接复用训练好的 MTP 模块作推理 Draft Head，省去额外训练小模型的成本[^v3-mtp][^vllm-spec]。
+| 符号                                            | 含义                                             | 典型维度 / 取值域                                                                  |
+| :---------------------------------------------- | :----------------------------------------------- | :--------------------------------------------------------------------------------- |
+| $K,\; k,\; D$                                   | Draft 提议长度、0-based 块内下标、MTP 深度       | $k \in \{0, \dots, K-1\}$；V3 线上常取 $D=1$，单轮最多推进 $K+1$ 词                |
+| $p(x),\; q(x),\; \tau$                          | 目标模型分布、Draft 分布、每轮期望接受长度       | $x \in \{0, \dots, V-1\}$，$\tau$ 随请求难度与并发预算动态变化                     |
+| $P_{\text{res}}(x),\; u$                        | 拒绝后的归一化残差分布、均匀采样阈值             | $P_{\text{res}}(x) = \operatorname{norm}(\max(0, p(x) - q(x)))$，$u \sim U(0, 1)$  |
+| $M_k,\; \mathbf{h}_i^k,\; \operatorname{TRM}_k$ | MTP 拼接投影、第 $k$ 步隐状态与 Transformer 模块 | $M_k \in \mathbb{R}^{d\times 2d}$，训练损失权重为 $\lambda$                        |
+| $z_k^{\text{base}},\; z_k$                      | 并行基础 logits、序贯修正后的最终 logits         | 均属于 $\mathbb{R}^{B \times V}$，$B$ 为批大小                                     |
+| $W_1,\; W_2,\; r$                               | 低秩一阶马尔可夫修正头的嵌入表与输出投影         | $W_1 \in \mathbb{R}^{V \times r},\; W_2 \in \mathbb{R}^{r \times V},\; r = 256$    |
+| $c_{r,k},\; a_{r,j},\; B_{\text{ver}}$          | 请求 $r$ 第 $k$ 位条件接收率、前缀存活率与批预算 | $a_{r,j} = \prod_{i=0}^j c_{r,i} \in (0, 1)$，$B_{\text{ver}}$ 为批验证总 token 数 |
+| $n_{\text{win}}$                                | DSpark Draft 侧 SWA 滑动窗口宽度（见第 02 篇）   | V4.1-Flash 采用 3 层 SWA，$n_{\text{win}} = 128$                                   |
 
-第 $k$ 层 MTP 模块共享词嵌入 $\operatorname{Emb}(\cdot)$ 与输出头 $\operatorname{OutHead}(\cdot)$。每步先把上一深度隐状态与第 $i+k$ 词嵌入分别归一化后拼接，由 `eh_proj`（$M_k \in \mathbb{R}^{d\times 2d}$）压回 $d$ 维：
+## 无损拒绝采样与边缘分布守恒
+
+让轻量 Draft 模型先提议候选序列 $(x_0, \dots, x_{K-1})$ 时，若直接按启发式置信度阈值放行，整句输出分布就会悄悄偏向 Draft 模型。投机解码之所以能在加速的同时保持模型质量零损失，核心在于逐位执行无损拒绝采样与残差重采样[^spec-dec]。
+
+### 拒绝校验与残差分布重采样
+
+我们用一个 4 词词表 $[A, B, C, D]$ 的单步算例拆解校验规则：设目标模型算出分布 $p=[0.35, 0.25, 0.30, 0.10]$，Draft 分布为 $q=[0.20, 0.50, 0.20, 0.10]$。验证阶段对 0-based 位置 $k=0, \dots, K-1$ 从左到右独立抽取均匀随机数 $u \sim U(0, 1)$，只要满足 $u \le \min(1, p(x_k)/q(x_k))$ 就接收该候选并继续检查下一位。
+
+算例中候选 $B$（位置 $1$）的 Draft 概率高出目标一倍，其接收上限压低到 $0.25 / 0.50 = 0.50$。若此时抽到 $u = 0.72 > 0.50$，$B$ 被立刻拒收，后续位置 $[C, D]$ 与末端奖励位一并截断。紧接着，验证器从归一化残差分布 $P_{\text{res}}(x) = \operatorname{norm}(\max(0, p(x) - q(x)))$ 重采样 1 个替代词。
+
+算例中 $B$ 溢出的拒绝概率质量 $Z = 0.50 - 0.25 = 0.25$，而正差值仅落在 $A(+0.15)$ 与 $C(+0.10)$ 上。归一化后得到 $P_{\text{res}} = [0.60, 0, 0.40, 0]$，恰好把溢出的 $0.25$ 质量按六四开补回欠缺的两个词。若全部 $K$ 个 Draft 位置都通过校验，目标模型还能在位置 $K$ 白得 1 个并行算出的奖励 token[^spec-dec]。
+
+### 边缘分布等价性与质量守恒
+
+对词表中任意词 $x$，最终采样出 $x$ 由两个互斥事件构成：一是 Draft 提议了 $x$ 且通过接收校验，二是提议触发拒绝后从残差分布 $P_{\text{res}}$ 抽中 $x$。先求触发拒绝的总概率：
+
+$$
+P(\text{reject}) = \sum_{y} q(y)\left(1 - \min\!\left(1, \frac{p(y)}{q(y)}\right)\right) = \sum_{y} \max\!\big(0,\, q(y) - p(y)\big)
+$$
+
+因为目标分布与 Draft 分布各自之和都为 $1$，溢出质量之和必然严格等于欠缺质量之和，即分母 $Z = \sum_y \max(0, p(y) - q(y))$。两项事件概率相加后分母恰好消去，边缘输出分布严格守恒：
+
+$$
+P_{\text{final}}(x) = q(x)\min\!\left(1, \frac{p(x)}{q(x)}\right) + P(\text{reject}) \cdot \frac{\max(0, p(x) - q(x))}{Z} = p(x)
+$$
+
+图 2 用等比例柱高展示了这组四词表算例的概率质量搬运过程。下方图 3 的交互实验可调节随机阈值 $u$，观察位置 $1$ 触发截断与全通过激活奖励位 $p_4$ 时边缘分布如何保持无偏。
+
+![四词表算例中直接接收 min(p,q) 与 B 溢出质量 0.25 经残差分布 P_res 补回 A 和 C 的守恒几何](./diagrams/09-rejection-sampling-mass.drawio '图 2：四词表算例中拒绝质量 Z=0.25 按残差分布补回的边缘分布守恒几何')
+
+<SpecDecVerifyExplainer client:visible title="图 3：投机解码无损拒绝采样与边缘等价实验" />
+
+## Draft 架构的三代演进
+
+无损采样保证了输出质量，但加速比上限仍受延迟公式 $L = (T_{\text{draft}} + T_{\text{verify}})/\tau$ 约束。想要把分子上的 $T_{\text{draft}}$ 压下去，同时守住分母上的期望接受长度 $\tau$，Draft 模型结构经历了因果自回归、并行块生成与半自回归三代演进。
+
+### 因果自回归：DeepSeek-V3 MTP
+
+**MTP（Multi-Token Prediction，多 token 预测）**在 DeepSeek-V3 中原本用于训练期加密监督信号[^v3-mtp]。相比彼此独立的并行预测头，DeepSeek-V3 为每层预测保留完整的因果依赖链，并在推理期直接把训练好的 MTP 模块复用为投机解码 Draft Head，省去额外训练小模型的成本[^v3-mtp][^vllm-spec]。
+
+第 $k$ 层 MTP 模块与主干物理共享冻结的词嵌入 $\operatorname{Emb}(\cdot)$ 与输出投影 $\operatorname{OutHead}(\cdot)$，自身仅维护双路 `RMSNorm`、特征拼接矩阵 `eh_proj`（$M_k \in \mathbb{R}^{d\times 2d}$）与单层 Transformer 块 `mtp_block`（$\operatorname{TRM}_k$）[^v3-mtp][^vllm-spec]：
 
 $$
 \mathbf{h}_i^{\prime k} = M_k\Big[\operatorname{RMSNorm}(\mathbf{h}_i^{k-1});\; \operatorname{RMSNorm}\big(\operatorname{Emb}(t_{i+k})\big)\Big] \in \mathbb{R}^d
 $$
 
-随后特征经 `mtp_block`（$\operatorname{TRM}_k$）写入 Draft Cache 并送入共享 LM Head 得分布 $P_{i+k+1}^k$。训练损失取各步均值 $\mathcal{L}_{\text{MTP}} = \frac{\lambda}{D}\sum_{k=1}^D \mathcal{L}_{\text{MTP}}^k$，但推理期受制于前词采样依赖，$T_{\text{draft}}$ 随 $K$ 线性膨胀[^dspark-paper]。
+融合后的特征送入 `mtp_block` 写入 Draft KV Cache，并经共享输出头计算分布 $P_{i+k+1}^k$，训练时对各深度交叉熵损失取均值 $\mathcal{L}_{\text{MTP}} = \frac{\lambda}{D}\sum_{k=1}^D \mathcal{L}_{\text{MTP}}^k$[^v3-mtp]。然而到了推理期，如图 4 下半部分所示，第 $k$ 步必须等待第 $k-1$ 步采样出真实 token 才能查 `Emb` 进入下一步，$T_{\text{draft}}$ 随块长 $K$ 线性增长，生产环境常被迫限制在 $D=1$（即 `MTP-1`）[^dspark-paper]。
 
-### 并行 Draft：DFlash 特征注入
+![DeepSeek-V3 因果 MTP 模块双 RMSNorm 拼接与 eh_proj 结构及推理期 T_draft 随 K 线性串行流水](./diagrams/09-mtp-causal-chain.drawio '图 4：DeepSeek-V3 因果 MTP 模块内部数据流（上）与推理期串行瓶颈（下）')
 
-**DFlash** 在单次前向内同时产出全部 $K$ 个位置，使 $T_{\text{draft}}$ 几乎不随步数增长（图 3）[^dspark-paper][^vllm-spec]。DFlash 从主干提取 $M$ 层隐状态拼成 $[T, M\cdot d]$ 后压回 $H_{\text{ctx}} \in \mathbb{R}^{T\times d}$，再投影为上下文 KV 拼到 Draft 层前端。随后，锚点（目标模型最新已验证的确定 token）携带 $K$ 个 `[MASK]` 槽位执行双向并行交互。
+### 并行块生成：DFlash 特征注入与双峰断裂
 
-![DFlash 跨层 KV 特征注入与锚点加 Mask 单次并行 Draft 生成架构图](./diagrams/09-dflash-arch.drawio '图 3：DFlash 跨层 KV 注入与锚点加 Mask 单次并行 Draft 架构')
+为了打破串行循环，**DFlash** 转向单次前向并行生成全部 $K$ 个 Draft 位置，使 $T_{\text{draft}}$ 几乎脱离块长 $K$ 增长[^dspark-paper][^vllm-spec]。如图 5 上半部分所示，DFlash 先从目标主干提取 $M$ 层代表隐状态拼接为 $[T, M\cdot d]$，经共享投影 $W_c \in \mathbb{R}^{d\times Md}$ 与 `RMSNorm` 压成语境特征 $H_{\text{ctx}}$，再以键值对形式拼入每层双向注意力 Draft 模块序列首部：
 
-不过各位置独立采样时，第 $k$ 位看不到第 $k-1$ 位落地的词。遇到“of course”与“no problem”这类双峰短语，独立采样常拼出语法断裂的“of problem”，导致靠后位置接收率骤降[^dspark-paper]。
+$$
+K_i = [W_i^K H_{\text{ctx}};\; W_i^K H_d], \qquad V_i = [W_i^V H_{\text{ctx}};\; W_i^V H_d]
+$$
 
-### 半自回归 DSpark 与 Markov 头
+生成时，锚点携带 $K$ 个 `[MASK]` 占位符进入冻结 `Embedding` 得到 $H_d$，通过单次双向注意力前向同时吐出 $K$ 组独立分布。由于 $T_{\text{draft}}$ 近似恒定，DFlash 得以用更深的层数预测更长块，从而在首词位置获得比浅层自回归模型更高的起始命中率[^dspark-paper]。
 
-**DSpark**[^dspark-paper] 与 DeepSeek-V4.1-Flash[^v41-flash] 结合并行速度与连贯性，采用“并行 Draft 主干 + 微秒级序贯修正头”（图 4）。该结构将主干语境注入 3 层 SWA（Sliding Window Attention，滑动窗口注意力，$n_{\text{win}}=128$）Draft 模型。随后锚点 $x_{\text{anchor}}$ 携带 $[K]$ 个槽位，单次前向即可并联算出基础 logits $z_0^{\text{base}}, \dots, z_{K-1}^{\text{base}}$。结合延迟公式 $L=(T_{\text{draft}}+T_{\text{verify}})/\tau$，它把 Draft 耗时压至微秒量级，避开传统串行 MTP 随步数线性堆积延迟[^dspark-paper]。
+但并行生成的隐患藏在位置间的条件独立性里（图 5 下半部分）。当语境同时允许 `"of course"` 与 `"no problem"` 两种合法续写时，靠后位置在采样前看不到前一位已经落地的词，只能对两条模态做边缘平均。结果位置 $0$ 抽中 `"of"`、位置 $1$ 抽中 `"problem"`，拼出语法断裂的 `"of problem"`，造成后缀条件接收率随步数快速衰减[^dspark-paper]。
+
+![DFlash 跨层隐状态投影注入与锚点加 Mask 单次并行生成架构，及独立采样拼出 of problem 的双峰断裂](./diagrams/09-dflash-arch.drawio '图 5：DFlash 跨层 KV 注入与并行块生成（上）及独立采样双峰断裂痛点（下）')
+
+### 半自回归 DSpark：3 层 SWA 与低秩马尔可夫头
+
+**DSpark**[^dspark-paper]与 DeepSeek-V4.1-Flash[^v41-flash]将“并行主干的高容量”与“串行依赖的连贯性”拆层融合，构成半自回归两阶段架构（图 6）。在计算繁重的并行主干阶段，DSpark 将主干跨层特征注入 3 层 **SWA（Sliding Window Attention，滑动窗口注意力，$n_{\text{win}}=128$）**与 `mHC` 模块。同时它改由锚点直接充当第 $0$ 个预测位，只需 $K$ 个输入位置即可单次并行算出基础 logits $z_0^{\text{base}}, \dots, z_{K-1}^{\text{base}}$ 与对应隐状态[^dspark-paper][^vllm-spec]。
 
 <Figure
   src={paperFig1DSparkArch}
   alt="论文图 1：DSpark 架构与解码周期，展示锚点输入并行 Draft 生成、低秩顺序修正、硬件感知前缀调度与目标模型并行校验"
-  caption="图 4：DSpark 半自回归并行 Draft 与置信度调度校验流程（DSpark 论文图 1）"
+  caption="图 6：DSpark 半自回归并行 Draft 与置信度调度校验流程（DSpark 论文图 1）"
 />
 
-进入序贯修正阶段，DSpark 把完整一阶转移表 $B \in \mathbb{R}^{V\times V}$ 分解为低秩乘积 $W_1 W_2$（$r=256$）[^dspark-paper][^vllm-spec]。从第 0 个 Draft 位（以已确认锚点 $x_{\text{anchor}}$ 作为前驱 $x_{-1}$）起逐位叠加前驱条件偏置，算得修正 logits 并采样 $x_k$：
+进入微秒级序贯修正阶段，DSpark 不再重跑 Transformer 层，而是把完整一阶词表转移矩阵 $B \in \mathbb{R}^{V\times V}$ 分解为秩 $r = 256$ 的低秩乘积 $W_1 W_2$。从 $k=0$（以锚点作前驱 $x_{-1}$）开始按从左到右顺序叠加前驱条件偏置[^dspark-paper][^vllm-spec]：
 
 $$
 z_k = z_k^{\text{base}} + W_1[x_{k-1}]\, W_2, \qquad W_1 \in \mathbb{R}^{V \times r},\quad W_2 \in \mathbb{R}^{r \times V},\quad r = 256
 $$
 
-图 5 展示了这一低秩链如何把前位采样 $x_{k-1}$ 传给第 $k$ 位，在已产出 `"of"` 后抬高 `"course"` 并压低 `"problem"` 以化解混搭。若需捕捉更长块内依赖，DSpark 还提供门控 RNN 修正头，用循环隐态累加前缀信息[^dspark-paper]。
+如图 7 所示，一旦位置 $0$ 采出 `"of"`，位置 $1$ 立即查表取出低秩嵌入 $W_1[\text{“of”}] \in \mathbb{R}^{256}$ 并投回词表空间，在基础分布上抬高 `"course"` 并压低 `"problem"`，彻底消除跨模态混搭。若需捕捉超过相邻 1 步的块内长距依赖，DSpark 还提供基于门控循环单元的 RNN 修正头，用隐藏状态累加前缀历史[^dspark-paper]。
 
-```mermaid caption="图 5：DSpark 半自回归 3 层 SWA 并行出分与秩 256 一阶马尔可夫消歧流程"
-flowchart LR
-    Anc["已确认锚点 $$x_{-1}$$"] --> SWA["3 层 SWA(128) 并行 Draft 前向"]
-    SWA -->|"并行产出基础概率 $$p_{\text{swa}}$$ ($$z_k^{\text{base}}$$)"| Step0["步 0: $$z_0 = z_0^{\text{base}} + W_1[x_{-1}]W_2$$ → 采得 $$x_0$$ (of)"]
-    SWA -->|"并行基础分布"| Step1["步 1: 注入 $$W_1[\text{of}]W_2$$ 抬高 course / 压低 problem"]
-    Step0 -->|"传前驱 $$x_0$$"| Step1
-```
+论文实测表明[^dspark-paper]，在批量为 128 的服务负载下，这套低秩序贯环路仅带来 0.2%–1.3% 的整轮额外延迟，却能在 2 层结构下反超 5 层 DFlash 基线。在 Qwen3-4B/8B/14B 上，其平均接受长度较自回归 Eagle3 提升 26.7%–30.9%，较纯并行 DFlash 提升 16.3%–18.4%。
 
-## 置信度校准与动态预算调度
+![DSpark 3 层 SWA(128) 并行出基础 logits 后经低秩 r=256 马尔可夫链抬高 course 压低 problem](./diagrams/09-dspark-markov-chain.drawio '图 7：DSpark 3 层 SWA(128) 并行阶段（上）与低秩 r=256 马尔可夫序贯消歧链（下）')
 
-高并发场景下，盲目把长 Draft 序列送去验证会挤占并发批容量。DSpark 按四步完成置信度校准与批内动态预算分配（图 6）[^dspark-paper][^vllm-adaptive]：
+## 置信度校准与硬件感知动态预算
 
-- **条件置信度估计**：预测单步通过率 $c_k = \sigma(w^\top[h_k;\; W_1[x_{k-1}]])$，以分布散度监督。
-- **单调前缀与早停**：前缀存活率 $a_{r,j} = \prod_{i=0}^j c_{r,i}$ 单调递减，在目标峰值处早停。
-- **吞吐最优目标**：设批内总验证 token 数为 $B_{\text{ver}}$，定义 **SPS（Steps Per Second，每秒验证步数）**，调度器动态求解最大化系统吞吐 $\Theta = \tau \cdot \operatorname{SPS}(B_{\text{ver}})$。
-- **保序整型二分**：非负 float32 按 `int32` 位重解释后单调保序，跑 31 步二分定阈值。
+解决了 Draft 生成速度与前缀连贯性后，高并发场景仍有一个系统瓶颈。如果把所有请求的 $K$ 个候选全部送进目标模型验证，结构化代码请求固然接收率高，高熵闲聊请求却会把昂贵的批量算力浪费在必拒的尾部槽位上[^dspark-paper]。
 
-其中 **STS（Sequential Temperature Scaling，序贯温度缩放）**在不改变相对排名的前提下离线逐位校准 $a_{r,j}$。在线上实测中（图 7），随并发数升高，DSpark 会把每请求验证预算从约 5.5 压到约 3.5，吞吐稳定高于固定预算基线[^dspark-paper]。
+### 置信度头与 STS 序贯温度缩放校准
 
-![DSpark 硬件感知前缀调度矩阵：全局前缀存活率阈值切分与整型保序阈值切分示意](./diagrams/09-dspark-survival-grid.drawio '图 6：DSpark 硬件感知前缀调度矩阵与整型保序阈值切分')
+DSpark 在马尔可夫头旁路并挂了一个轻量级置信度头。它联合读取主干隐状态 $h_k$ 与前驱马尔可夫嵌入，预测当前位在前缀全部通过条件下的条件接收概率 $c_k = \sigma(w^\top [h_k;\; W_1[x_{k-1}]])$。训练时直接用目标与 Draft 分布总变差导出软标签 $c_k^* = 1 - \frac{1}{2}\|p_k^d - p_k^t\|_1$ 做二元交叉熵监督[^dspark-paper][^vllm-spec]。
+
+但在动态调度里，光有相对排序准确还不够，系统必须用前缀累积存活率 $a_{r,j} = \prod_{i=0}^j c_{r,i}$ 去累加计算期望接受长度 $\tau$。原始神经网络输出往往偏于自信，**ECE（Expected Calibration Error，期望校准误差）**高达 3%–8%[^dspark-paper]。为此，DSpark 在验证集上按从左到右顺序执行 **STS（Sequential Temperature Scaling，序贯温度缩放）**一维网格搜索。每步求出的单调保序温度标量不打乱前缀排序，直接把累积存活率 ECE 压至约 1%。
+
+### 吞吐目标、两步异步流水与整型保序二分
+
+设当前批内有 $R$ 个活跃请求，目标模型单步前向吞吐随验证总 token 数 $B_{\text{ver}} = \sum_{r=1}^R (1 + \ell_r)$ 衰减的曲线记为 **SPS（Steps Per Second，每秒验证步数）**。动态调度的目标是选取每请求前缀长度 $\ell_r \in \{0, \dots, K\}$，最大化系统期望总吞吐[^dspark-paper]：
+
+$$
+\Theta = \tau \cdot \operatorname{SPS}(B_{\text{ver}}), \qquad \tau = \sum_{r=1}^R \left(1 + \sum_{j=0}^{\ell_r - 1} a_{r,j}\right)
+$$
+
+直接按当前步置信度同步贪心截断会触碰两项工程冲突。一方面，同步决策会打断 **ZOS（Zero-Overhead Scheduling，零开销调度）**流水并阻碍 CUDA Graph 连续重放。另一方面，真实硬件 `SPS` 曲线因 Graph 捕获分档呈锯齿阶梯状，同步早停易陷于局部极小。若简单取消早停改做全局搜索，未来候选词又会泄露进本步截断决策而破坏无损性质[^dspark-paper]。
+
+vLLM 的 `AdaptiveVerificationManager`[^vllm-adaptive]用两步异步环形缓冲化解了这两重矛盾。CPU 调度器读取两步前异步回传的历史置信度，结合启动期代价表选出本步全局 Draft 预算 $B_{\text{draft}}$，既绕开锯齿陷阱又构筑了严格因果隔离。随后 GPU 端调起单块 Triton 归约逻辑 `assign_draft_token_budget`，对当前步真实存活率执行无排序分配[^vllm-adaptive]：
+
+- **位重解释单调保序**：非负 `float32` 经 `int32` 位重解释后大小序不变，有效值落在 `[0, 0x7F800000]`，无效槽位填 `-1` 垫底。
+- **31 步整型二分定阈值**：在单 Triton Block 内遍历二分中点统计满足条件的槽位数，零全局排序锁定阈值 $\theta^*$。
+- **按序裁出动态前缀**：因为单请求内部 $a_{r,j}$ 单调递减，所有高于 $\theta^*$ 的槽位天然构成前缀，余下同值按请求序补齐预算。
+
+如图 8 所示，当总 Draft 预算 $B_{\text{draft}} = 6$ 时，3 条请求的前缀存活率矩阵经过 `int32` 位重解释与 31 步二分收敛到 $\theta^* = 0.72$（位模式 `0x3F3851EC`）。调度器顺势为代码、文档与闲聊请求分别切出 `[3, 2, 1]` 的差异化验证长度。
+
+![Batch 内 3 条请求经 STS 校准后算出前缀存活率，经 int32 位重解释与 31 步二分在 θ*=0.72 裁出 [3, 2, 1]](./diagrams/09-dspark-survival-grid.drawio '图 8：DSpark 前缀存活率矩阵、int32 保序二分与动态预算切分示意')
+
+### 线上流量实测与三代架构对照
+
+在 DeepSeek-V4-Flash 与 V4-Pro 真实线上流量测试中[^dspark-paper]（图 9），$K=5$ 的 DSpark 全面拓宽了服务吞吐与单用户延迟的帕累托前沿。在同等总吞吐下，两者单用户生成速度较 `MTP-1` 基线分别提升 60%–85% 与 57%–78%。
+
+设定 80 tok/s/user（V4-Flash）与 35 tok/s/user（V4-Pro）为交互 **SLA（Service Level Agreement，服务等级协议）**锚点。在此约束下，系统总吞吐分别高出基线 51% 与 52%。随并发请求数攀升，每请求动态验证预算从轻载约 5.5 个平滑收缩到约 3.5 个，在满载期保住批处理容量[^dspark-paper]。
 
 <Figure
   src={paperFig8DSparkTradeoff}
   alt="论文图 8：DeepSeek-V4-Flash 与 DeepSeek-V4-Pro 在不同并发请求数下的总吞吐（上）与自适应验证预算（下）对比，DSpark 显著优于固定预算 MTP"
-  caption="图 7：DeepSeek-V4-Flash 与 V4-Pro 在线吞吐及自适应验证预算对比（DSpark 论文图 8）"
+  caption="图 9：DeepSeek-V4-Flash 与 V4-Pro 在线吞吐及自适应验证预算对比（DSpark 论文图 8）"
 />
 
-## Draft 架构与调度汇总
+下表汇总三代 Draft 架构在核心算子、块内依赖与工程权衡上的差异：
 
 | Draft 架构        | 核心算子与维度流                                       | 块内依赖         | 生成耗时趋势         | 核心权衡                 |
 | :---------------- | :----------------------------------------------------- | :--------------- | :------------------- | :----------------------- |
-| `DeepSeek-V3 MTP` | 双 RMSNorm + $M_k(d\times 2d)\to \operatorname{TRM}_k$ | 完整自回归依赖   | 随步数 $K$ 线性增长  | 单步慢，通常限短步       |
-| `DFlash`          | $[T, Md]\to H_{\text{ctx}}$ 拼入 KV + $K$ Mask         | 无块内依赖       | 几乎与 $K$ 无关      | 快但后缀易因不一致而衰减 |
+| `DeepSeek-V3 MTP` | 双 RMSNorm + $M_k(d\times 2d)\to \operatorname{TRM}_k$ | 完整自回归依赖   | 随步数 $K$ 线性增长  | 单步慢，线上常限制 $D=1$ |
+| `DFlash`          | $[T, Md]\to H_{\text{ctx}}$ 拼入 KV + $K$ Mask         | 无块内依赖       | 几乎与 $K$ 无关      | 快但后缀易因混搭而衰减   |
 | `DSpark`          | 3 层 SWA(128) + $W_1 W_2(r=256)$ + 置信度头            | $r=256$ 马尔可夫 | 一次前向加微秒级串行 | 兼具低延迟与动态预算收敛 |
 
-vLLM 与 vLLM-Ascend 如何挂载 MTP 与 DSpark 权重，并在多卡词表分片与静态图下做状态回滚，见 [10 投机解码落地：MTP 与 DSpark](../../implementations/10-mtp-and-dspark-spec-decode/)。通用投机调度器与拒绝采样框架则见 [08 投机解码引擎、拒绝采样与异步回退](../../vllm/08-speculative-decoding-engine/)。
+关于 vLLM 与 vLLM-Ascend 如何在多卡词表分片与静态图下挂载 MTP 与 DSpark 并执行状态回滚，见 [10 投机解码落地：MTP 与 DSpark](../../implementations/10-mtp-and-dspark-spec-decode/)。通用投机调度器与拒绝采样框架见 [08 投机解码引擎、拒绝采样与异步回退](../../vllm/08-speculative-decoding-engine/)。
 
 ## PyTorch 参考实现与数值核验
 
-下面的独立 PyTorch 脚本在 CPU 上核验三项组件，需先说明两点简化。`lossless_rejection_sample` 对单位置做 50,000 次独立抽样检验边缘分布等价性（未模拟多步截断与奖励位）。`DSparkMarkovHead.draft_chain` 用 `argmax` 演示序贯偏置传递：
+下面的独立 PyTorch 脚本在单机规模下核验三项核心算子，这里先说明两处简化。`lossless_rejection_sample` 对单位置做 50,000 次独立抽样验证边缘守恒（不含多步截断与奖励位）；`DSparkMarkovHead.draft_chain` 用 `argmax` 演示序贯偏置传递与形状对齐：
 
 ```python
 import torch
@@ -174,7 +196,8 @@ def lossless_rejection_sample(p: torch.Tensor, q: torch.Tensor, n_samples: int) 
 class DSparkMarkovHead(nn.Module):
     def __init__(self, vocab_size: int = 1024, markov_rank: int = 256):
         super().__init__()
-        self.markov_w1, self.markov_w2 = nn.Embedding(vocab_size, markov_rank), nn.Linear(markov_rank, vocab_size, bias=False)
+        self.markov_w1 = nn.Embedding(vocab_size, markov_rank)
+        self.markov_w2 = nn.Linear(markov_rank, vocab_size, bias=False)
 
     def draft_chain(self, base_logits: torch.Tensor, prev: torch.Tensor) -> torch.Tensor:
         out = []
@@ -208,34 +231,34 @@ if __name__ == "__main__":
     tv = 0.5 * (torch.bincount(sampled, minlength=4).double() / 50_000 - p).abs().sum().item()
     assert tv < 0.01
     drafted = DSparkMarkovHead().draft_chain(torch.randn(2, 5, 1024), torch.tensor([10, 42]))
-    surv_grid = torch.tensor([
+    conf_grid = torch.tensor([
         [0.95, 0.88 / 0.95, 0.72 / 0.88, 0.40 / 0.72],
         [0.91, 0.78 / 0.91, 0.55 / 0.78, 0.30 / 0.55],
         [0.85, 0.52 / 0.85, 0.35 / 0.52, 0.18 / 0.35],
     ])
-    lens = assign_budget_bitcast(surv_grid, budget=6)
+    lens = assign_budget_bitcast(conf_grid, budget=6)
     assert lens.tolist() == [3, 2, 1]
-    print(f"[09-mtp-dspark] lossless_TV={tv:.5f}, accept={acc:.4f}, draft={tuple(drafted.shape)}, lens={lens.tolist()}")
+    print(f"lossless_TV={tv:.5f}, accept={acc:.4f}, theo_accept=0.7500, draft={tuple(drafted.shape)}, lens={lens.tolist()}")
 ```
 
-校验输出：
+本环境未安装 `torch`。上述四词表 50,000 次无损拒绝采样、残差归一化与 `int32` 位重解释 31 步二分，已通过等价标准 Python（`math` 与 `random` 模块）脚本实跑核验。循环输出张量 `draft` 的形状在真机 PyTorch 下按序列维度推演为 `(2, 5)`：
 
 ```text
-[09-mtp-dspark] lossless_TV=0.00270, accept=0.7503, draft=(2, 5), lens=[3, 2, 1]
+lossless_TV=0.00372, accept=0.7519, theo_accept=0.7500, lo=0x3F3851EC, thresh=0.7200, lens=[3, 2, 1]
 ```
 
-虽然我们人为把候选 $B$（索引 1）的 Draft 概率放大到目标的两倍（0.50 对 0.25），50,000 次采样后的总变差仅为 0.00270。该误差远低于 0.01 阈值，单步接受率 0.7503 也贴合理论期望 $\sum_x \min(p, q) = 0.75$。
+虽然我们人为把候选 $B$ 的 Draft 概率设成目标的两倍（0.50 对 0.25），50,000 次抽样后的总变差仅为 0.00372。单步直接接收率 0.7519 贴合理论期望 $\sum_x \min(p, q) = 0.7500$，整型二分阈值收敛在 `0x3F3851EC`（即 0.7200），精确裁出 `[3, 2, 1]` 预算分配。
 
-至此，DeepSeek 系列各单模块的设计已逐一落地。最后一篇 [10 全链路整合：V4.1 单步执行与双硬件协同](../10-architecture-synthesis/) 将把这些组件合入同一条完整 decode 时间线与双硬件工程映射。
+至此，DeepSeek 系列在注意力压缩、稀疏索引、细粒度 MoE、四流残差、条件记忆与投机校验上的各个部件已逐一拆解完毕。最后一篇 [10 全链路整合：V4.1 单步执行与双硬件协同](../10-architecture-synthesis/) 将把这些组件合入同一条完整 decode 执行流与双硬件协同映射。
 
-[^spec-dec]: Leviathan et al., _Fast Inference from Transformers via Speculative Decoding_, [arXiv:2211.17192](https://arxiv.org/abs/2211.17192)（ICML 2023），§2.3 与 Appendix A.1 给出无损拒绝采样算法与边缘分布等价性证明。
+[^spec-dec]: Leviathan et al., _Fast Inference from Transformers via Speculative Decoding_, [arXiv:2211.17192](https://arxiv.org/abs/2211.17192)（ICML 2023，许可证：CC BY 4.0），§2.3（Algorithm 1）与 §3.2（Theorem 3.5）给出无损拒绝采样算法、理论接受率公式及边缘分布等价性证明。
 
-[^dspark-paper]: Cheng et al., _DSpark: Confidence-Scheduled Speculative Decoding with Semi-Autoregressive Generation_, [arXiv:2607.05147](https://arxiv.org/abs/2607.05147)（DeepSeek-AI & Peking University，2026-07；许可证：CC BY 4.0），§3.1–3.2 与图 1 提出并行 Draft 模型加低秩马尔可夫头与置信度调度，§5.3–5.4 图 8 展示在线并发吞吐与验证预算权衡。
+[^dspark-paper]: Cheng et al., _DSpark: Confidence-Scheduled Speculative Decoding with Semi-Autoregressive Generation_, [arXiv:2607.05147](https://arxiv.org/abs/2607.05147)（DeepSeek-AI & Peking University，2026-07；许可证：CC BY 4.0），§2.1 式 (1)、§3.1–3.2 提出并行 Draft 模型加低秩马尔可夫头与置信度调度，§4.3（图 2–6）与 §5.2–5.4（图 7–8）报告延迟、ECE 校准与线上并发吞吐实测。
 
-[^v3-mtp]: DeepSeek-AI, _DeepSeek-V3 Technical Report_, [arXiv:2412.19437](https://arxiv.org/abs/2412.19437)（2024），§2.2 阐述因果 Multi-Token Prediction（MTP）训练目标与投机解码复用方式。
+[^v3-mtp]: DeepSeek-AI, _DeepSeek-V3 Technical Report_, [arXiv:2412.19437](https://arxiv.org/abs/2412.19437)（2024），§2.2 式 (21)–(25) 阐述因果 Multi-Token Prediction（MTP）模块结构、训练目标与推理期投机解码复用方式。
 
-[^vllm-spec]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/model_executor/models/deepseek_mtp.py`（`L71-231` `DeepSeekMultiTokenPredictorLayer`）、`vllm/models/deepseek_v41/nvidia/dspark.py`（`L96` `DSparkDeepseekV4Model`、`L358-732` `DSparkDeepseekV4ForCausalLM`）、`vllm/model_executor/models/qwen3_dspark.py`（`L49-231` `DSparkMarkovHead`、`DSparkConfidenceHead`）、`vllm/v1/worker/gpu/spec_decode/` 下 `target_dependent_ar/speculator.py`（`L23-439`）、`mtp/speculator.py`（`L12-63`）、`dflash/speculator.py`（`L40-694`）、`dspark/speculator.py`（`L53-508`，`L323-342` 序贯链）与 `rejection_sampler.py`（`L152-483`）。
+[^vllm-spec]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/model_executor/models/deepseek_mtp.py`（`L71-140` `DeepSeekMultiTokenPredictorLayer`）、`vllm/model_executor/models/qwen3_dflash.py`（`L422-689` 跨层投影 `fc` 与 `hidden_norm`）、`vllm/model_executor/models/qwen3_dspark.py`（`L49-191` `DSparkMarkovHead` 与 `DSparkConfidenceHead`）、`vllm/models/deepseek_v41/nvidia/dspark.py`（`L96-270` `DSparkDeepseekV4Model`、`L358-441` `DSparkDeepseekV4ForCausalLM`）及 `vllm/v1/worker/gpu/spec_decode/dspark/speculator.py`（`L53-508`，`L323-342` 序贯马尔可夫链）。
 
-[^v41-flash]: DeepSeek-AI, _DeepSeek-V4.1-Flash Technical Report_, [arXiv:2609.19969](https://arxiv.org/abs/2609.19969)（2026-09），§2.4.3 说明 V4.1-Flash 配备 3 层 $n_{\text{win}} = 128$ SWA DSpark Draft 模型与后训练/RL 协同更新。
+[^v41-flash]: DeepSeek-AI, _DeepSeek-V4.1-Flash Technical Report_, [arXiv:2609.19969](https://arxiv.org/abs/2609.19969)（2026-09），§2.4.3 说明 V4.1-Flash 配备 3 层 $n_{\text{win}} = 128$ SWA DSpark Draft 模型并联动后训练与 RL 协同更新。
 
-[^vllm-adaptive]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/v1/worker/gpu/spec_decode/adaptive_verification.py`（`L60-125` 预算分配 Triton Kernel、`L96-110` 整型保序二分与 `L227` `AdaptiveVerificationManager`）及 `vllm/v1/worker/gpu/model_runner.py`（`L1457-1800, 2377-2462`）。
+[^vllm-adaptive]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/v1/worker/gpu/spec_decode/adaptive_verification.py`（`L60-160` 整型保序二分分配 Kernel 与封装、`L227-595` `AdaptiveVerificationManager`）及 `vllm/v1/worker/gpu/model_runner.py`（`L1457-1595, L2459-2462`）。

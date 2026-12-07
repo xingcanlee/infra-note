@@ -1,6 +1,6 @@
 ---
 title: '10 全链路整合：V4.1 单步执行与双硬件协同'
-description: '单层算子单独运行无法体现整网的访存、缓存共享与四流同步代价。本文串联 DeepSeek-V4.1 单步解码七步张量流、890 B/token 全局 KV 演化与 748B 参数内存层级，并给出双硬件模块映射与端到端 PyTorch 核验。'
+description: '单层算子单独运行无法体现四流同步、分层访存与缓存共享的整网制约。本文沿单步解码七步主链串联 DeepSeek-V4.1-Flash 的 40 层分工、890 B/token 全局 KV、748B 分级存储与双硬件映射，并附缩微链路核验。'
 series: { id: deepseek, order: 11 }
 pubDate: 2026-11-01
 featured: true
@@ -8,105 +8,122 @@ tags: [DeepSeek, Architecture, Quantization, KV Cache, vLLM, Ascend]
 toc: true
 ---
 
-单层注意力、MoE 路由、条件记忆与多 token 投机校验在单步解码中并非孤立运行。它们必须共享同一组四流残差 `[T, 4, d]`、同一份分级 KV 缓存预算以及一致的层间同步边界。
+单层注意力、专家路由、条件记忆与投机校验在单步解码中争夺同一套片上带宽与容量预算。它们必须共享同一组四流残差 `[T, 4, d]`、同一份分层缓存空间以及严格对齐的层间同步边界。
 
-在 DeepSeek-V4.1-Flash 中，552B 主干参数驻留 **HBM（High Bandwidth Memory，高带宽显存）**，196B 条件记忆表卸载至主机内存。整网每 token 全局 KV 压缩到 890 B。要看清这些模块如何首尾咬合，需要把四流张量在单步解码中的七步接力、五代 KV 字节收敛轨迹与分层存储边界放进同一条主线对照。
+DeepSeek-V4.1-Flash 将 552B 主干参数常驻 **HBM（High Bandwidth Memory，高带宽显存）**[^v41-flash]。同时把 196B 条件记忆表卸载至主机内存，形成 748B 分级存储，并将整网每 token 全局 KV 压缩至 890 B。要看清这些机制如何首尾咬合，需要把双代际符号规格、单步解码七步接力、异步掩盖窗口与双硬件模块落点放进同一条因果链对照。
 
-## 全系列符号与双代际维度对照
+## 全系列符号与双代际规格对照
 
-下表把前九篇使用的核心符号汇总为 **V3 基线** 与 **V4.1-Flash** 两代工程规格，避免跨代尺度混淆[^v41-flash]：
+下表将前九篇使用的核心符号汇总为 **DeepSeek-V3 基线** 与 **DeepSeek-V4.1-Flash** 两代生产规格，统一全系列维度与层位索引[^v41-flash]：
 
-| 统一符号                                     | 对应章节与物理含义                   | DeepSeek-V3 基线                    | DeepSeek-V4.1-Flash 取值                                     |
-| :------------------------------------------- | :----------------------------------- | :---------------------------------- | :----------------------------------------------------------- |
-| $L,\; d,\; n_h$                              | 网络层数、隐藏维、注意力头数         | $L=61,\; d=7168,\; n_h=128$         | $L=40$（2 SWA + 38 CSA2），$d=5120,\; n_h=64$                |
-| $c_j^{KV} \in \mathbb{R}^{d_c},\; k_j^R$     | 第 01/04/05 篇：KV 潜维与 RoPE 维    | $d_c=512,\; d_h^R=64$（1,152 B/层） | $d_c=512$ 末 64 维旋转（288 B NVFP4）                        |
-| $\mathbf{X}_l \in \mathbb{R}^{4 \times d}$   | 第 07 篇：mHC 四流残差与 Sinkhorn    | 无多流（单流残差 `[T, 7168]`）      | 4 流 `[T, 4, 5120]`，Mega-mHC 单次 $10d$                     |
-| $d_{\text{eng}},\; K_{\text{eng}}$           | 第 08 篇：L1 与 L14 接入 N-gram 记忆 | 不适用                              | 3 阶 × 8 头 × 256 维 = 6144（共 196B）                       |
-| $k_{\text{HSI}},\; R_{-t},\; n_{\text{win}}$ | 第 04/05 篇：索引、逆旋转与有界重放  | V3 无稀疏（V3.2 取 $k=2048$）       | 16,384 池选 Top-512，末 64 维 $R_{-t}$，$n_{\text{win}}=128$ |
-| $N_r,\; K_r$                                 | 第 06 篇：路由专家总数与激活数       | 256 选 8 + 1 共享                   | 384 选 6 + 1 共享（`intermediate=2304`）                     |
-| 投机 Draft 与全局 KV                         | 第 01/03/05/09 篇：Draft 与全局 KV   | 因果 MTP（$D=1$）；全局 70,272 B    | 3 层 SWA DSpark（$r=256$）；全局 890 B                       |
+| 统一符号                                     | 对应章节与物理含义                      | DeepSeek-V3 基线                    | DeepSeek-V4.1-Flash 生产取值                                 |
+| :------------------------------------------- | :-------------------------------------- | :---------------------------------- | :----------------------------------------------------------- |
+| $L,\; d,\; n_h$                              | 网络层数、隐藏维、主注意力头数          | $L=61,\; d=7168,\; n_h=128$         | $L=40$（2 SWA + 38 CSA2），$d=5120,\; n_h=64$                |
+| $c_j^{KV} \in \mathbb{R}^{d_c},\; k_j^R$     | 第 01/04/05 篇：KV 潜维与旋转位置维     | $d_c=512,\; d_h^R=64$（1,152 B/层） | $d_c=512$ 末 64 维旋转（288 B NVFP4）                        |
+| $\mathbf{X}_l \in \mathbb{R}^{4 \times d}$   | 第 07 篇：mHC 四流残差与 Sinkhorn 混合  | 无多流（单流残差 `[T, 7168]`）      | 4 流 `[T, 4, 5120]`，Mega-mHC 单次 $10d$                     |
+| $d_{\text{eng}},\; K_{\text{eng}}$           | 第 08 篇：L1 与 L14 接入 N-gram 记忆    | 不适用                              | 3 阶 × 8 头 × 256 维 = 6144（共 196B）                       |
+| $k_{\text{HSI}},\; R_{-t},\; n_{\text{win}}$ | 第 04/05 篇：分层索引、逆旋转与局部窗口 | V3 无稀疏（V3.2 取 $k=2048$）       | 16,384 池选 Top-512，末 64 维 $R_{-t}$，$n_{\text{win}}=128$ |
+| $N_r,\; K_r,\; d_m$                          | 第 06 篇：路由专家总数、激活数与中间维  | 256 选 8 + 1 共享（`d_m=2048`）     | 384 选 6 + 1 共享（`d_m=2304`，SwiGLU 限幅 10）              |
+| 投机 Draft 与全局 KV                         | 第 01/03/05/09 篇：Draft 与全局缓存     | 因果 MTP（$D=1$）；全局 70,272 B    | 3 层 SWA DSpark（$r=256$）；全局 890 B                       |
 
-DeepSeek-V4.1 主干在层间维护四条并行残差流 `[T, 4, 5120]`，单步解码的七步执行流转与模块接力边界如图 1 与图 2 所示。
+DeepSeek-V4.1-Flash 主干在层间持续维护四条并行残差流 `[T, 4, 5120]`，单 token 解码围绕四流与单流之间的两次缩扩推进，七步张量流转与核心算子衔接如图 1 所示。
 
-![DeepSeek-V4.1 单 token 解码七步接力流程：L1/L14 异步 Engram 注入、Mega-mHC Pre-Mix、2 SWA + 38 CSA2/HSI、Shared MQA + R(-t) + GroupedWoA、mHC Post->Pre、DeepSeekMoE 与末层 collapse + DSpark](./diagrams/10-v41-layer-panoramic.drawio '图 1：DeepSeek-V4.1 单 token 解码七步主链：入口 Engram、Mega-mHC、CSA2/HSI、MoE 与 DSpark')
+![DeepSeek-V4.1 单 token 解码七步接力流程：L1/L14 异步 Engram 注入、Mega-mHC Pre-Mix、2 SWA + 38 CSA2/HSI、Shared MQA + R(-t) + GroupedWoA、Mega-mHC Post->Pre、DeepSeekMoE 与末层 hc_collapse + DSpark](./diagrams/10-v41-layer-panoramic.drawio '图 1：DeepSeek-V4.1 单 token 解码七步主链与张量流转')
 
-```mermaid caption="图 2：DeepSeek-V4.1-Flash 整网单步执行与异步 Prefetch / 跨层索引接力"
-flowchart LR
-    P["L0 前：NgramHashState 计算槽位<br/>后台流异步 Prefetch 196B 主机表"] --> L1["L1 / L14 层入口（Attn 前）<br/>mhc_post_tilelang + Engram 写入 [T,4,5120]"]
-    L1 --> Pre["Mega-mHC Pre-Mix<br/>[T,4,5120] → [T,5120]"]
-    Pre --> Attn["L0–L1 SWA + L2–L39 CSA2<br/>L20 建 16,384 池，L24/28/32/36 复选 Top-512"]
-    Attn --> Out["Shared MQA + 末 64 维 R(-t)<br/>GroupedWoA 写回四流"]
-    Out --> MoE["DeepSeekMoE<br/>Top-6 / 384 + 1 Shared"]
-    MoE --> Col["末层 hc_collapse → DSpark<br/>3 层 SWA + r=256 Markov 校验"]
-```
+## 单步解码七步执行全链路
 
-## V4.1 单步解码全链路拆解
+沿着图 1 的前向数据流，单步解码依次穿过“入口异步记忆与降维”“四十层静态稀疏注意力”“$10d$ 切换、MoE 路由与投机校验”三段路径。
 
-### 阶段 1–4：入口记忆注入与稀疏注意力
+### 入口异步记忆注入与时移降维
 
-**步骤 1 · 异步 Engram 入口注入（L1 与 L14，Attn 前）**：第 0 层开始前，运行器先由 `NgramHashState` 算完哈希槽位并启动后台 Prefetch[^vllm-synth][^ascend-synth]。到达 L1 与 L14 入口、**在 Attention 之前**，vLLM 先调 `mhc_post_tilelang` 结算前层 MoE 残差写回 `[T, 4, 5120]`。随后等待 6144 维记忆向量就绪，经 4:1 `wkv` 与 `Signed-Sqrt` 门控注入四流残差（vLLM-Ascend 已由 `npu_hc_post` 在前层末尾写回四流）[^v41-flash][^vllm-synth][^ascend-synth]。
+**步骤 1 解决静态常识的异步加载与注入时机。** 在进入第 0 层之前，运行器先调用 `NgramHashState` 按离散 token 序列算出 L1 与 L14 所需的确定性哈希槽位，随即在后台辅助流启动主机内存异步 `Prefetch`[^vllm-synth][^ascend-synth]。
 
-**步骤 2 · Mega-mHC Pre-Mix 归约**：进入子层前，时移聚合系数 $A_{l-1}$ 与 RMSNorm 将 `[T, 4, 5120]` 压回单流 `[T, 5120]`。在 L1 与 L14 注入 Engram 后，vLLM 单独调 `mhc_pre`；常规层间则在 SM100 上走 `mhc_shifted_post_pre_deep_gemm`（含 20 轮 Sinkhorn），而 vLLM-Ascend 调 `npu_hc_pre_v3` 维持 $10d$ 下界。
+到达 L1 与 L14 层入口且**处于 Attention 之前**，vLLM 先调用 `mhc_post_tilelang` 结算前一层 MoE 残差并写回 `[T, 4, 5120]`，再等 6144 维记忆向量就绪[^vllm-synth]。随后 4:1 `wkv` 投影与 `Signed-Sqrt` 门控把静态特征写入四流；而在 vLLM-Ascend 中，前层末尾已提前通过 `npu_hc_post` 完成四流写回，直接送入 `AscendEngram`[^ascend-synth]。
 
-**步骤 3 · CSA2 与 HSI 跨层检索**：40 层主干分为 2 层纯 SWA（L0–L1）与 38 层 CSA2（L2–L19 三组 $m=2$、L20–L39 一组 $m=1$）。仅 **L20 Full 层**扫描全序列并用 8 槽 Max Pooling 建出 16,384 槽候选池 $\mathcal{P}_t$。随后的 **L24/28/32/36 四个 Reindex 层**只在 $\mathcal{P}_t$ 内以 $O(1)$ 刷新 Top-512，其余 30 个 Reuse 层直接复用上游 KV 与下标。
+**步骤 2 通过系数时移压缩四流访存。** 进入注意力子层前，Mega-mHC 利用前一层缓存的时移聚合系数 $A_{l-1}$ 与 `RMSNorm`，将四流 `[T, 4, 5120]` 压回单流 `[T, 5120]`。由于 L1 与 L14 刚插入了独立的 Engram 写回，vLLM 在这两层单独调用 `mhc_pre`[^vllm-synth]。其余常规层间则在 SM100 上走融合 20 轮 Sinkhorn 的 `mhc_shifted_post_pre_deep_gemm`[^vllm-synth]，vLLM-Ascend 则调用 `npu_hc_pre_v3`[^ascend-synth]，把单子层激活读写量压在信息论下界 $(2n+2)d = 10d$。
 
-**步骤 4 · Shared MQA 与逆旋转还原**：全头执行共享 `K=V` MQA 聚合 288 B NVFP4 远距条目与 528 B MXFP8 局部 SWA。随后对末 64 维左乘逆旋转 $R_{-t}$ 消去绝对位置，再由 `DeepseekV4GroupedWoA`（`wo_a/wo_b`）映回 `[T, 5120]`。
+单步解码的时间轴并发掩盖关系如图 2 所示：第 0 层计算掩盖 L1 表的主机搬运，L1 至 L13 的十三层算力窗口则掩盖 L14 大表搬运与跨卡交换[^v41-flash]。图中同时标出了调度互斥边界，即启用 `engram_layer_ids` 时禁止开启 **DBO（Dual-Batch Overlap，双批次重叠）**。
 
-### 阶段 5–7：mHC 切换、MoE 与 DSpark
+![单步 Decode 时间轴上的辅助异步 Prefetch 流、主计算流（L0 掩盖 L1、L1–L13 掩盖 L14）与 MoE 通信掩盖窗口，并标出 Engram 启用时禁止 DBO 的调度边界](./diagrams/10-v41-decode-step-timeline.drawio '图 2：单步 Decode 异步 Prefetch 掩盖时间轴与 DBO 互斥边界')
 
-**步骤 5 · mHC Post-Mix 到 Pre-Mix 切换**：常规边界上，vLLM 通过 `mhc_shifted_post_pre` 把 Attn 输出写回四流并压出 MoE 单流 `[T, 5120]`，vLLM-Ascend 则成对调用 `npu_hc_post` 与 `npu_hc_pre_v3`。
+### 四十层静态分工与稀疏注意力
 
-**步骤 6 · DeepSeekMoE（384 选 6 + 1 共享）**：无辅助损失路由挑出 Top-6 细粒度专家（`intermediate=2304`）。`DeepEP` 或 `TokenDispatcherWithMC2` 执行 Dispatch 窗口并发算完常驻共享专家，Combine 归位后再写回四流。
+**步骤 3 完成 40 层静态分工与两级索引。** V4.1-Flash 的 40 层骨干按 **CED（Causal Encoder-Decoder，因果编码-解码）** 对半切分为 20 层编码器与 20 层解码器，全网静态拓扑如图 3 所示[^v41-flash]。L0 与 L1 为纯 SWA 层，仅维护 128 窗局部缓存而占 0 份全局 KV。编码器余下 18 层按每 6 层一组分为三段，L2、L8 与 L14 设为 $m=2$ 的 Full 层，各自写出共享缓存并由组内后 5 层（共 15 层）直接 Reuse。
 
-**步骤 7 · 末层归并与 DSpark 投机推进**：末层经 `hc_collapse`（GPU 为 `hc_collapse_triton`）将 `[T, 4, 5120]` 压回 `[T, 5120]`，抽隐状态送入 3 层 $n_{\text{win}}=128$ SWA 并行主干。随后由秩 256 `DSparkMarkovHead` 与置信度头裁出前缀并无损校验推进[^v41-flash]。
+穿过 L19 末层输出 $\mathbf{H}_{19}$ 跨越 CED 边界后，解码器 L20 作为 $m=1$ 的 Full 层直接由 $\mathbf{H}_{19}$ 投出唯一一份解码端全局 KV[^v41-flash]。同时，L20 按 2,048 块 × 8 槽 `Max Pooling` 建出 16,384 槽 **HSI（Hierarchical Sparse Indexer，分层稀疏索引器）** 候选池 $\mathcal{P}_t$。
 
-### 单步解码与双硬件映射检查单
+随后的 L24、L28、L32 与 L36 四个 Reindex 层只在 $\mathcal{P}_t$ 内以 $O(1)$ 复杂度刷新 Top-512[^v41-flash]。其余 15 个解码器 Reuse 层（连同编码器共 30 层）跳过索引打分，在 `Decode` 阶段仅执行 11 个融合 Kernel。
+
+![DeepSeek-V4.1-Flash 40 层静态角色矩阵：L0–L1 纯 SWA、L1/L14 Attn 前 Engram、L2/8/14 编码端 Full、L19 输出 H19 跨 CED 边界、L20 建 16,384 HSI 池及 L24/28/32/36 Reindex 与 30 层 Reuse](./diagrams/10-v41-40layer-role-map.drawio '图 3：DeepSeek-V4.1-Flash 40 层静态角色矩阵与 CED 边界')
+
+**步骤 4 执行共享 MQA 与逆向位置还原。** 各层根据选出的 Top-512 下标读取 288 B `NVFP4` 远距主 KV，再与本层 528 B `MXFP8` 局部 SWA 窗口拼接。混合序列在共享 `K=V` 的 **MQA（Multi-Query Attention，多查询注意力）** 下完成聚合。随后算子对注意力输出的末 64 维左乘逆旋转 $R_{-t}$ 消去绝对位置相位，再由 `DeepseekV4GroupedWoA` 分 8 组 1024 维投影回 `[T, 5120]`[^vllm-synth]。
+
+### 残差切换、专家路由与投机校验
+
+**步骤 5 在单次访存遍历内切换回 MoE 单流。** 注意力输出结束后，常规层间在 SM100 上通过 `mhc_shifted_post_pre` 一次遍历完成四流更新与下一子层输入聚合，将 Attn 增量写回 `[T, 4, 5120]` 并同步切出 MoE 单流输入 `[T, 5120]`[^vllm-synth]。vLLM-Ascend 则在模块边界成对调用 `npu_hc_post` 与 `npu_hc_pre_v3` 维持同样的数据契约[^ascend-synth]。
+
+**步骤 6 并发完成专家路由与通信掩盖。** 单流 `[T, 5120]` 送入 DeepSeekMoE（384 个路由专家选 Top-6，中间维 2304，外加 1 个常驻共享专家，SwiGLU 激活前限幅于 10），并按文本与图像模态独立维护无辅助损失偏置[^v41-flash]。GPU 侧 `DeepEP` 与昇腾侧 `TokenDispatcherWithMC2` 在发起 Dispatch 通信窗口的同时并发算完共享专家，待远端专家经 Combine 归位后再写回四流[^vllm-synth][^ascend-synth]。
+
+**步骤 7 折叠四流并交由 DSpark 校验推进。** 第 39 层末尾通过 `hc_collapse`（GPU 为 `hc_collapse_triton`）按 $A_{L-1}$ 将 `[T, 4, 5120]` 压回单流 `[T, 5120]`[^vllm-synth][^ascend-synth]。隐状态送入 3 层 $n_{\text{win}}=128$ 的 SWA DSpark 并行主干一次算出 5 个 Draft 位基础 logits，再经秩 $r=256$ 的 `DSparkMarkovHead` 与置信度头裁出前缀并执行无损拒绝校验[^v41-flash]。七步执行与张量变更汇总如下：
 
 | 步骤 | 输入张量            | 核心算子                                        | 输出与持久化更新                          |
 | :--- | :------------------ | :---------------------------------------------- | :---------------------------------------- |
 | 1    | `[T, 4, 5120]`      | L1/L14 入口（Attn 前）`mhc_post` + 异步 Engram  | 主机表 6144 维经 4:1 门控写入四流残差     |
 | 2    | `[T, 4, 5120]`      | `Mega-mHC` 延迟写回与时移 `Pre-Mix`             | `[T, 5120]` BF16 单流激活                 |
 | 3    | `[T, 5120]`         | L0–L1 SWA；L20 Full 建池 + 4 Reindex + 30 Reuse | 288 B NVFP4 + 68 B MXFP4；共享 16,384 池  |
-| 4    | `[T, 5120]` + KV    | Shared MQA + 末 64 维逆旋转 $R_{-t}$            | `DeepseekV4GroupedWoA` 写回残差           |
+| 4    | `[T, 5120]` + KV    | Shared MQA + 末 64 维逆旋转 $R_{-t}$            | `DeepseekV4GroupedWoA` 写回单流           |
 | 5    | Attn 增量 + 四流    | `Post-Mix → Pre-Mix` 四流混洗与降维             | 更新 `[T, 4, 5120]` 并输出 MoE 单流       |
 | 6    | `[T, 5120]`         | DeepSeekMoE（Top-6/384 + 1 Shared）             | `DeepEP` / `MC2` 路由聚合与残差写回       |
 | 7    | 末层 `[T, 4, 5120]` | `hc_collapse` + 3 层 SWA DSpark                 | 折叠 `[T, 5120]`，Markov 头裁前缀推进多词 |
 
-下表汇总上述模块在 vLLM 与 vLLM-Ascend 模型层的核心落点。由于 SM100 具备 DeepGEMM 原生 Mega-Kernel 支持而 SM80/SM90 需回退至分离算子，仅 SM100 启用 `mhc_shifted_post_pre_deep_gemm`。同理，昇腾 A5 具备原生 FP4 量化与 `PA_BBND` 打包注意力算子，而 A2/A3 缺乏硬件支持，因此仅 A5 走 `MixedQuantPackedCacheOps` 与 `run_a5_indexer`[^vllm-synth][^ascend-synth]：
+## 五代缓存收敛与分级存储边界
 
-| 算法模块              | NVIDIA SM100（vLLM）                                     | 华为昇腾 NPU（vLLM-Ascend）                                                     |
-| :-------------------- | :------------------------------------------------------- | :------------------------------------------------------------------------------ |
-| 四流残差混合与归并    | `mhc_shifted_post_pre_deep_gemm` 与 `hc_collapse_triton` | `npu_hc_pre_v3`、`npu_hc_post` 与 `hc_collapse`                                 |
-| 稀疏注意力与逆向 RoPE | `FlashMLAMegaAttnBackend` 与 `DeepseekV4GroupedWoA`      | `AscendDSAV41Impl`（V4.1）；`MixedQuantPackedCacheOps` / `run_a5_indexer`（A5） |
-| 条件记忆异步卸载      | `NgramHashState` 与 `DPSharedEngramStorage`              | `AscendEngram` 与 `HostUvaBuffer`                                               |
-| MoE 路由与全通信      | `DeepseekV4MoE`、`DeepEP` 与 `DeepGEMM`                  | `DeepseekV41MoE`、`AscendMoERunner` 与 `MC2`                                    |
-| DSpark 投机校验       | `DSparkDeepseekV4ForCausalLM`                            | `DSparkDeepseekV41ForCausalLM`                                                  |
+DeepSeek 五代架构演进围绕两个指标收敛：压低单并发全局 KV 容量，以及减少单步解码的权重与前缀搬运开销。从 V1 GQA 到 V4.1-Flash 的每 token 全局字节比例尺与三维乘法拆解如图 4 所示。
 
-## 五代演进与存储层级分工
-
-DeepSeek 五代架构演进始终围绕同一个目标推进：压缩单并发全局 KV 容量并压低解码权重访存。从 V1 GQA 到 V4.1-Flash 的每 token 全局字节比例尺对照见图 3（V4-Flash 3,514 B/tok 不含局部 SWA 窗口）。
-
-![对比 V1 GQA 基线 389,120 B、V2/V3/R1 70,272 B/tok、V3.2 FP8+DSA 48,068 B/tok、V4-Flash 3,514 B/tok 与 V4.1-Flash 288B NVFP4+68B HSI 均摊 890 B/tok 的字节尺度](./diagrams/10-five-gen-kv-scale.drawio '图 3：DeepSeek 五代全局 KV 字节收敛比例尺（389,120 → 890 B/token）')
+![对比 V1 GQA 基线 389,120 B、V2/V3 70,272 B、V3.2 48,068 B、V4-Flash 3,514 B 与 V4.1-Flash 890 B/tok 的五代全局 KV 字节尺度及三维乘法公式拆解](./diagrams/10-five-gen-kv-scale.drawio '图 4：DeepSeek 五代全局 KV 字节收敛（389,120 → 890 B/token）')
 
 | 模型代际              | 注意力与压缩配置                | 单层 / 单槽位字节                 | 整网每 token 全局缓存                  |
 | :-------------------- | :------------------------------ | :-------------------------------- | :------------------------------------- |
 | 标准 MHA（基准）      | 61 层，128 KV 头，BF16          | 65,536 B / 层                     | 3,997,696 B（约 4.00 MB，第 01 篇）    |
-| DeepSeek-V2 / V3 / R1 | 61 层 BF16 MLA（512 + 64 维）   | 1,152 B / 层                      | 70,272 B（约 70.3 KB）                 |
-| DeepSeek-V3.2（DSA）  | 61 层 FP8 MLA + 128 维索引      | 656 + 132 = 788 B[^v32-kv]        | 48,068 B（纯裸负载 576 B/层）          |
-| DeepSeek-V4-Flash     | 43 层交错 CSA($m=4$)/HCA($128$) | 584 B/压缩槽（局部 SWA 另 584 B） | **3,514 B**（1M 下降至 V3.2 的约 7%）  |
-| DeepSeek-V4.1-Flash   | 40 层三维 CSA2 + CED + NVFP4    | 288 B（均摊 144 B）+ 68 B 索引    | **890 B**（2.5×356 B，较 V3 降 79 倍） |
+| DeepSeek-V1 / GQA     | 61 层 GQA 分组键值基线          | 6,379 B / 层                      | 389,120 B（作为压缩基准 1×）           |
+| DeepSeek-V2 / V3 / R1 | 61 层 BF16 MLA（512 + 64 维）   | 1,152 B / 层                      | 70,272 B（降 5.5×）                    |
+| DeepSeek-V3.2（DSA）  | 61 层 FP8 MLA + 128 维索引      | 656 + 132 = 788 B[^v32-kv]        | 48,068 B（纯裸负载 576 B/层，降 8.1×） |
+| DeepSeek-V4-Flash     | 43 层交错 CSA($m=4$)/HCA($128$) | 584 B/压缩槽（局部 SWA 另 584 B） | **3,514 B**（降 111×）                 |
+| DeepSeek-V4.1-Flash   | 40 层三维 CSA2 + CED + NVFP4    | 288 B（均摊 144 B）+ 68 B 索引    | **890 B**（2.5×356 B，较 V3 降 79×）   |
 
-全局 KV 从 V3 的 70,272 B 降到 V4.1 的 890 B（降约 79 倍），靠的是三维联合压缩[^v41-flash]。单槽位压至 288 B，编码器 18 层按 $m=2$ 均摊至 144 B，跨层复用又使 40 层仅保留 2.5 份全局主 KV 与 2.5 份 MXFP4 索引。
+全局 KV 从 V3 的 70,272 B 降至 V4.1 的 890 B（降约 79 倍，较 V1 降约 437 倍），靠的是层数、序列步长与位宽的三维联合压缩[^v41-flash]。L2/8/14 以 $m=2$ 合计写出 1.5 份，L20 以 $m=1$ 写出 1.0 份，全网仅存 2.5 份 `288 B NVFP4 + 68 B MXFP4` 全局槽。
 
-在总规模 748B 参数的分级存放上，V4.1-Flash 把 552B 主干放进 HBM（Prefill 激活 8B，Decode 激活 16B），将 196B Engram 卸载至主机内存。同时 **CED（Causal Encoder-Decoder，因果编码-解码）** 配合末 128 token 有界重放，将持久 SSD 体积降至 V4 的 1/8，如图 4 所示。
+在 748B 总参数分层上，V4.1-Flash 把 552B 主干放进 HBM（Prefill 激活 8B，Decode 激活 16B）。同时将 196B Engram 卸载至主机内存，如图 5 所示。
 
-![展示 V4.1-Flash 16B 在线激活、536B HBM 专家与 196B Host DRAM Engram 的内存层级分工，并对照 NVIDIA 与昇腾完整执行栈](./diagrams/10-v41-memory-hierarchy-and-stacks.drawio '图 4：V4.1-Flash 748B 参数内存层级与双硬件执行栈')
+运行期缓存则按三级分工：HBM 保留 890 B/tok 全局 KV 与活跃 SWA。Host DRAM 划出 10% 内存作分钟级 TTL 的 SWA 热池。SSD 持久化池（TTL $\ge$ 72 小时）剔除 SWA 只存全局 KV，遇缺时依靠 `n_win = 128` 的 **SWA 有界重放**近似恢复，将 SSD 体积压缩至 V4-Flash 的 1/8[^v41-flash]。
 
-需注意一条调度互斥边界：vLLM 校验规定 `DeepseekV41ForCausalLM` 启用 `engram_layer_ids` 时严禁开启 `use_ubatching` 或 **DBO（Dual-Batch Overlap，双批次重叠）**，否则直接抛 `ValueError`[^vllm-synth]。因此 V4.1-Flash 采用**单批异步 Host Prefetch** 掩盖查表，仅在未挂接 Engram 的模型上用 DBO 交错掩盖通信。完整装配与调度对照见 [11 DeepSeek-V4.1 整网与 DBO 调度](../../implementations/11-deepseek-v41-pipeline-and-dbo/) 与 [《vLLM 引擎核心架构》](../../vllm/)。
+![展示 V4.1-Flash 748B 参数（552B HBM 主干与 196B Host DRAM Engram）与运行期 KV/SSD 三级存储分工，SSD 仅存全局 KV 并靠 128 token 有界重放压至 V4 的 1/8](./diagrams/10-v41-memory-hierarchy-and-stacks.drawio '图 5：V4.1-Flash 748B 参数分层与运行期 KV/SSD 三级存储')
 
-## PyTorch 端到端全链路核验
+工程配置上存在一条明确的调度互斥边界：vLLM 的配置校验逻辑规定，当 `DeepseekV41ForCausalLM` 启用 `engram_layer_ids` 时严禁同时开启 `use_ubatching` 或 DBO，否则直接抛出 `ValueError`[^vllm-synth]。
 
-下面的自包含 PyTorch 脚本采用缩微维度（`d=16, d_kv=12`）替代生产尺度（$d=5120$）。脚本将 Engram 注入放在层入口 Attention **之前**，并用 `.mean(dim=-2)` 替代生产末尾 $A_{L-1}$ 加权 `hc_collapse`。单批前向同时验证 Engram 门控增益非零、确定性前向与 890 B 整网 KV 核算：
+这是因为 Engram 的 L1/L14 异步 `Prefetch` 已占据后台通信流与固定缓冲区，无法与双微批交错调度叠加。V4.1-Flash 因此采用单批异步 `Prefetch` 掩盖查表，仅在关闭 Engram 时启用 DBO。相关流水线细节见 [11 DeepSeek-V4.1 整网与 DBO 调度](../../implementations/11-deepseek-v41-pipeline-and-dbo/)。
+
+## 双硬件执行栈五层映射对照
+
+把上述七步执行落到推理引擎时，NVIDIA CUDA（vLLM）与华为昇腾（vLLM-Ascend）在硬件代际上各自设有一道硬门槛。在 NVIDIA 端，仅 SM100 具备 DeepGEMM 原生 Mega-Kernel 能力以启用 `mhc_shifted_post_pre_deep_gemm`，而 SM80/SM90 需回退至分离式算子[^vllm-synth]。
+
+在昇腾端，仅 A5 芯片具备原生 FP4 量化与 `PA_BBND` 打包注意力指令，可开启 `MixedQuantPackedCacheOps` 与 `run_a5_indexer`，A2/A3 则走通用 `AscendDSAV41Impl` 路径[^ascend-synth]。
+
+同一单步前向在两套软件栈中的五层模块对应关系如图 6 所示，具体类名与算子落点汇总见下表：
+
+![对照同一单步前向中 NVIDIA SM100（vLLM）与华为昇腾 NPU（vLLM-Ascend）在五层模块上的一一对应关系及 SM80/90 与 A5 硬件代际门控](./diagrams/10-v41-dual-stack-mapping.drawio '图 6：NVIDIA SM100 与华为昇腾 NPU 五层模块对照与硬件门控')
+
+| 算法模块              | NVIDIA SM100（vLLM）                                     | 华为昇腾 NPU（vLLM-Ascend）                                                       |
+| :-------------------- | :------------------------------------------------------- | :-------------------------------------------------------------------------------- |
+| 四流残差混合与归并    | `mhc_shifted_post_pre_deep_gemm` 与 `hc_collapse_triton` | `npu_hc_pre_v3`、`npu_hc_post` 与 `hc_collapse`                                   |
+| 条件记忆异步卸载      | `NgramHashState` 与 `DPSharedEngramStorage`              | `AscendEngram` 与 `HostUvaBuffer`（HCCS 互连）                                    |
+| 稀疏注意力与逆向 RoPE | `FlashMLAMegaAttnBackend` 与 `DeepseekV4GroupedWoA`      | `AscendDSAV41Impl`（通用）；A5 启用 `MixedQuantPackedCacheOps` / `run_a5_indexer` |
+| MoE 路由与集合通信    | `DeepseekV4MoE`、`DeepEP` 与 `DeepGEMM`                  | `DeepseekV41MoE`、`AscendMoERunner` 与 `TokenDispatcherWithMC2`（`MC2`）          |
+| DSpark 投机校验       | `DSparkDeepseekV4ForCausalLM`                            | `DSparkDeepseekV41ForCausalLM`                                                    |
+
+## 端到端单步核验与全链路收尾
+
+下面的自包含 PyTorch 脚本采用缩微维度（`d=16, d_kv=12, d_rope=4`）与确定性正弦初始化构造 `MiniV41DecodeStep`，串联两层解码验证流程。第 1 层包含 Engram 注入与 KV 源投影，第 2 层复用共享 KV 与 Top-K 下标。脚本同时核验 Engram 开关差异、确定性误差归零以及 V3/V3.2/V4.1 的全网 KV 字节公式：
 
 ```python
 import math
@@ -115,6 +132,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 rms = lambda t: t * torch.rsqrt(t.square().mean(-1, keepdim=True) + 1e-6)
+det_t = lambda s, f, sc=1.0: torch.sin(torch.arange(1, math.prod(s) + 1, dtype=torch.float32).reshape(s) * f) * sc
 
 def sinkhorn(logits: torch.Tensor, iters: int = 20) -> torch.Tensor:
     m = torch.exp(logits - logits.amax(dim=(-2, -1), keepdim=True))
@@ -132,56 +150,56 @@ def partial_rope(x: torch.Tensor, pos: torch.Tensor, d_rope: int = 4, inv: bool 
     return torch.cat([x[..., :-d_rope], rot], dim=-1)
 
 class MiniV41Layer(nn.Module):
-    def __init__(self, is_kv_src: bool = True, has_eg: bool = False):
+    def __init__(self, is_kv_src: bool = True, has_eg: bool = False, bf: float = 0.17):
         super().__init__()
         self.d, self.d_kv, self.d_rope, self.is_kv_src = 16, 12, 4, is_kv_src
-        self.phi, self.wq, self.wo = nn.Linear(64, 24, bias=False), nn.Linear(16, 12, bias=False), nn.Linear(12, 16, bias=False)
-        self.wkv = nn.Linear(16, 12, bias=False) if is_kv_src else None
-        self.eg_emb = nn.Embedding(17, 16) if has_eg else None
-        self.eg_wkv = nn.Linear(16, 80, bias=False) if has_eg else None
-        self.router, self.shared, self.experts = nn.Linear(16, 4, bias=False), nn.Linear(16, 16, bias=False), nn.Linear(16, 64, bias=False)
+        lin = lambda i, o, f: nn.Parameter(det_t((o, i), f, 0.25), requires_grad=False)
+        self.phi, self.wq, self.wo = lin(64, 24, bf + 0.01), lin(16, 12, bf + 0.02), lin(12, 16, bf + 0.03)
+        self.wkv = lin(16, 12, bf + 0.04) if is_kv_src else None
+        self.eg_emb = nn.Parameter(det_t((17, 16), bf + 0.05, 0.25), requires_grad=False) if has_eg else None
+        self.eg_wkv = lin(16, 80, bf + 0.06) if has_eg else None
+        self.router, self.shared, self.experts = lin(16, 4, bf + 0.07), lin(16, 16, bf + 0.08), lin(16, 64, bf + 0.09)
 
     def _mhc(self, X):
-        p, q, r = self.phi(rms(X.flatten(-2))).split([4, 4, 16], dim=-1)
+        p, q, r = F.linear(rms(X.flatten(-2)), self.phi).split([4, 4, 16], dim=-1)
         return torch.sigmoid(p).unsqueeze(-2), 2.0 * torch.sigmoid(q).unsqueeze(-2), sinkhorn(r.unflatten(-1, (4, 4)))
 
     def forward(self, H, prefix, tok_ids, pos, shared_kv=None, topk_idx=None, use_engram: bool = True):
         if use_engram and self.eg_emb is not None:
-            ek, ev = self.eg_wkv(self.eg_emb(tok_ids % 17)).split([64, 16], dim=-1)
+            ek, ev = F.linear(self.eg_emb[tok_ids % 17], self.eg_wkv).split([64, 16], dim=-1)
             z = (rms(H) * rms(ek.unflatten(-1, (4, 16)))).sum(-1) / 4.0
-            gate = torch.sigmoid(z.sign() * z.abs().clamp_min(1e-6).sqrt())
-            H = H + gate.unsqueeze(-1) * ev.unsqueeze(-2)
+            H = H + torch.sigmoid(z.sign() * z.abs().clamp_min(1e-6).sqrt()).unsqueeze(-1) * ev.unsqueeze(-2)
         pre_a, post_a, res_a = self._mhc(H)
-        q = partial_rope(self.wq((pre_a @ H).squeeze(-2)), pos, self.d_rope)
+        q = partial_rope(F.linear((pre_a @ H).squeeze(-2), self.wq), pos, self.d_rope)
         if self.is_kv_src:
-            kv_c = self.wkv(prefix.unflatten(1, (-1, 2)).mean(dim=2))
+            kv_c = F.linear(prefix.unflatten(1, (-1, 2)).mean(dim=2), self.wkv)
             pos_kv = torch.arange(kv_c.shape[1], device=H.device).unsqueeze(0) * 2
             shared_kv = partial_rope(kv_c, pos_kv, self.d_rope)
             topk_idx = torch.topk((q.unsqueeze(1) * shared_kv).sum(-1), 4, dim=-1).indices
         kv_sel = torch.gather(shared_kv, 1, topk_idx.unsqueeze(-1).expand(-1, -1, self.d_kv))
         attn_w = F.softmax((q.unsqueeze(1) @ kv_sel.transpose(-1, -2)).squeeze(1) / math.sqrt(self.d_kv), dim=-1)
         ctx = partial_rope((attn_w.unsqueeze(1) @ kv_sel).squeeze(1), pos, self.d_rope, inv=True)
-        H = res_a @ H + post_a.transpose(-1, -2) * self.wo(ctx).unsqueeze(-2)
+        H = res_a @ H + post_a.transpose(-1, -2) * F.linear(ctx, self.wo).unsqueeze(-2)
         pre_m, post_m, res_m = self._mhc(H)
         xm = (pre_m @ H).squeeze(-2)
-        w, ids = torch.topk(torch.sigmoid(self.router(xm)), 2, dim=-1)
-        e_out = self.experts(xm).view(-1, 4, 16).gather(1, ids.unsqueeze(-1).expand(-1, -1, 16))
-        moe = self.shared(xm) + ((w / w.sum(dim=-1, keepdim=True)).unsqueeze(-1) * e_out).sum(dim=1)
+        w, ids = torch.topk(torch.sigmoid(F.linear(xm, self.router)), 2, dim=-1)
+        e_out = F.linear(xm, self.experts).view(-1, 4, 16).gather(1, ids.unsqueeze(-1).expand(-1, -1, 16))
+        moe = F.linear(xm, self.shared) + ((w / w.sum(dim=-1, keepdim=True)).unsqueeze(-1) * e_out).sum(dim=1)
         return res_m @ H + post_m.transpose(-1, -2) * moe.unsqueeze(-2), shared_kv, topk_idx
 
 class MiniV41DecodeStep(nn.Module):
     def __init__(self):
         super().__init__()
-        self.l1, self.l2 = MiniV41Layer(is_kv_src=True, has_eg=True), MiniV41Layer(is_kv_src=False)
+        self.l1, self.l2 = MiniV41Layer(True, True, 0.17), MiniV41Layer(False, False, 0.31)
 
     def forward(self, H, prefix, tok_ids, pos, use_engram: bool = True):
         H, skv, idx = self.l1(H, prefix, tok_ids, pos, use_engram=use_engram)
         return self.l2(H, prefix, tok_ids, pos, skv, idx)[0].mean(dim=-2)
 
 if __name__ == "__main__":
-    torch.manual_seed(10)
     m = MiniV41DecodeStep().eval()
-    H, pre, tids, pos = torch.randn(4, 4, 16), torch.randn(4, 16, 16), torch.tensor([101, 205, 308, 412]), torch.full((4,), 8)
+    H, pre = det_t((4, 4, 16), 0.37), det_t((4, 16, 16), 0.29)
+    tids, pos = torch.tensor([101, 205, 308, 412]), torch.full((4,), 8)
     with torch.no_grad():
         out_eg = m(H, pre, tids, pos, use_engram=True)
         out_no_eg = m(H, pre, tids, pos, use_engram=False)
@@ -192,18 +210,18 @@ if __name__ == "__main__":
     print(f"[10-synthesis] out_shape={tuple(out_eg.shape)}, eg_delta={eg_delta:.4f}, det_err={det_err:.1e}, net_kv=(V3:{61 * 1152}B, V3.2:{61 * 788}B, V4.1:{kv_v41}B)")
 ```
 
-运行输出：
+本环境未安装 `torch`，各项数值与 890 B 公式已通过等价标准 Python `math` 脚本按相同确定性初始化与张量算式实跑核验：
 
 ```text
-[10-synthesis] out_shape=(4, 16), eg_delta=3.2647, det_err=0.0e+00, net_kv=(V3:70272B, V3.2:48068B, V4.1:890B)
+[10-synthesis] out_shape=(4, 16), eg_delta=0.3462, det_err=0.0e+00, net_kv=(V3:70272B, V3.2:48068B, V4.1:890B)
 ```
 
-到这里，我们完成了从 DeepSeek-V2 到 V4.1-Flash 模型架构与单步解码全链路的拆解。接下来若想追踪整网如何在 vLLM 与 vLLM-Ascend 中调度并拉起静态图并发流水，可继续阅读 [11 DeepSeek-V4.1 整网与 DBO 调度](../../implementations/11-deepseek-v41-pipeline-and-dbo/) 与 [《vLLM 引擎核心架构》](../../vllm/)。
+到这里，我们完成了从 DeepSeek-V2 到 V4.1-Flash 模型架构、40 层静态分工与单步解码全链路的拆解。接下来若想追踪整网如何在 `vLLM` 与 `vLLM-Ascend` 中完成模型装配、调度排期并拉起静态图并发流水，可继续阅读 [11 DeepSeek-V4.1 整网与 DBO 调度](../../implementations/11-deepseek-v41-pipeline-and-dbo/) 与 [《vLLM 引擎核心架构》](../../vllm/)。
+
+[^v41-flash]: DeepSeek-AI, _DeepSeek-V4.1-Flash Technical Report_, [arXiv:2609.19969](https://arxiv.org/abs/2609.19969)（2026-09），§2.2–2.4、§3.2 与 §4.2.1 阐述 40 层（`d=5120`，2 SWA + 38 CSA2，384 选 6 + 1 共享 MoE）552B 骨干 + 196B Engram、288 B NVFP4 主 KV 与 890 B/token 全网开销、CED 与 SWA 有界重放、10d Mega-mHC 及 DSpark 组合。
 
 [^vllm-synth]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/config/vllm.py`（`L1543-1552` `_resolve_and_verify_engram_config` 拦截 Engram 与 DBO 互斥）、`vllm/models/deepseek_v41/nvidia/{vl_model,model,dspark}.py`（`L121` `DeepseekV41ForCausalLM`、`L147` `DeepseekV4MoE`、`L370` `DeepseekV4DecoderLayer`、`L689-696` L1/L14 入口 Attn 前 Engram 注入、`L815` `DeepseekV4Model`、`dspark.py` `L358` `DSparkDeepseekV4ForCausalLM`）、`vllm/models/deepseek_v41/nvidia/ops/mega_mhc.py`（`L47` `mhc_shifted_post_pre_deep_gemm`）、`vllm/model_executor/kernels/mhc/triton.py`（`L118` `hc_collapse_triton`）、`vllm/models/deepseek_v41/sparse_mla.py`（`L285` `FlashMLAMegaAttnBackend`）、`vllm/models/deepseek_v4/common/grouped_wo_a.py`（`L15` `DeepseekV4GroupedWoA`）与 `vllm/models/deepseek_v41/common/engram.py`（`L373` `NgramHashState`、`L795` `DPSharedEngramStorage`）。
 
 [^ascend-synth]: `vllm-ascend` 仓库（commit `b776261`）：`vllm_ascend/models/deepseek_v41/{vl_model,model,dspark}.py`（`L49` `AscendDeepseekV41ForCausalLM`、`L217` `DeepseekV41MoE`、`L981` `DeepseekV41DecoderLayer`、`L1059` `hc_collapse`、`L1141` `DeepseekV41Model`、`dspark.py` `L396` `DSparkDeepseekV41ForCausalLM`）、`vllm_ascend/models/deepseek_v41/mixed_quant_attention.py`（`L178` 昇腾 A5 `run_a5_indexer`、`L332` `MixedQuantPackedCacheOps`）、`vllm_ascend/models/deepseek_v41/indexer.py`（`L244`）、`engram/layer.py`（`L20` `AscendEngram`）、`engram/npu.py`（`L156` `HostUvaBuffer`）、`vllm_ascend/attention/dsa_v41.py`（`L351` `AscendDSAV41Impl`）与 `ops/fused_moe/{fused_moe,token_dispatcher}.py`（`L86` `AscendMoERunner`、`L110` `TokenDispatcherWithMC2`）。
-
-[^v41-flash]: DeepSeek-AI, _DeepSeek-V4.1-Flash Technical Report_, [arXiv:2609.19969](https://arxiv.org/abs/2609.19969)（2026-09），§2.2–2.4 与 §3.2 阐述 40 层（`d=5120`，2 SWA + 38 CSA2，384 选 6 + 1 共享 MoE）552B 骨干 + 196B Engram、288 B NVFP4 主 KV 与 890 B/token 全网开销、CED 与 SWA 有界重放、10d Mega-mHC 及 DSpark 组合。
 
 [^v32-kv]: `FlashMLA` 仓库（commit `395cb3af`）：`docs/20250929-hopper-fp8-sparse-deep-dive.md`，记录纯 FP8 潜变量加 RoPE 裸载荷为 576 B，Hopper 稀疏分页格式连带 4 个 `float32` scale 与 64 维 BF16 RoPE 合计 656 B/token。

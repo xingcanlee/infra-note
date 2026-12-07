@@ -167,7 +167,7 @@ export function buildMoeRoutingAlignSteps(): Step<MoeRoutingAlignState>[] {
 }
 
 export default function MoeRoutingAlignExplainer({
-  title = '图 3：DeepSeekMoE 无辅助损失偏置路由与块对齐机制',
+  title = '图 4：DeepSeekMoE 无辅助损失偏置路由与块对齐交互推演',
 }: {
   title?: string;
 }) {
@@ -341,7 +341,7 @@ export default function MoeRoutingAlignExplainer({
             </div>
 
             <StageBlock
-              title="按专家分块对齐矩阵（block_size = 4 · 仅含同专家与 $-1$ 哨兵）"
+              title="按专家分块对齐矩阵（block_size = 4 · sorted_token_ids 填 numel 哨兵）"
               badge={isAlign ? '按专家分块对齐' : '重排前路由缓冲（按 Token 顺序）'}
               tone={isAlign ? 'done' : 'neutral'}
             >

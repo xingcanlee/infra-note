@@ -58,6 +58,9 @@ import SinkNsaRouteExplainer, {
 import DsaLightningIndexExplainer, {
   buildDsaLightningIndexSteps,
 } from '@/content/posts/deepseek/03-dsa/explainers/dsa-lightning-index';
+import CsaHcaRingExplainer, {
+  buildCsaHcaRingSteps,
+} from '@/content/posts/deepseek/04-csa-and-hca/explainers/csa-hca-ring';
 import MhcSinkhornExplainer, {
   buildMhcSinkhornSteps,
 } from '@/content/posts/deepseek/07-mhc/explainers/mhc-sinkhorn';
@@ -171,6 +174,13 @@ const ALL_EXPLAINERS: ExplainerEntry[] = [
     buildSteps: buildDsaLightningIndexSteps,
   },
   {
+    name: 'CsaHcaRing',
+    kind: 'step',
+    tier: 'html',
+    Component: CsaHcaRingExplainer,
+    buildSteps: buildCsaHcaRingSteps,
+  },
+  {
     name: 'MoeRoutingAlign',
     kind: 'step',
     tier: 'html',
@@ -228,10 +238,10 @@ const ALL_EXPLAINERS: ExplainerEntry[] = [
   },
 ];
 
-describe('all 19 two-tier interactive explainers', () => {
-  it('covers 19 explainers across 2 tiers (16 html + 3 math)', () => {
-    expect(ALL_EXPLAINERS).toHaveLength(19);
-    expect(ALL_EXPLAINERS.filter((e) => e.tier === 'html')).toHaveLength(16);
+describe('all 20 two-tier interactive explainers', () => {
+  it('covers 20 explainers across 2 tiers (17 html + 3 math)', () => {
+    expect(ALL_EXPLAINERS).toHaveLength(20);
+    expect(ALL_EXPLAINERS.filter((e) => e.tier === 'html')).toHaveLength(17);
     expect(ALL_EXPLAINERS.filter((e) => e.tier === 'math')).toHaveLength(3);
   });
 

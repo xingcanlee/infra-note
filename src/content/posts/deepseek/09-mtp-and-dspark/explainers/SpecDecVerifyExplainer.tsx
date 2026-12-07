@@ -84,13 +84,13 @@ export function buildSpecDecVerifySteps(): Step<SpecDecVerifyState>[] {
         uThreshold: 0.35,
       },
       caption:
-        '当 $u \\le 0.50$ 时全部 4 个候选均通过校验，并由末端已算出的 $p_5$ 额外采样第 5 个奖励 token。',
+        '当 $u \\le 0.50$ 时全部 4 个候选均通过校验，并由末端 0-based 位置 4 的 $p_4$ 额外采样奖励 token。',
     },
   ];
 }
 
 export default function SpecDecVerifyExplainer({
-  title = '图 1：投机解码无损拒绝采样与数学等价证明',
+  title = '图 3：投机解码无损拒绝采样与边缘等价实验',
 }: {
   title?: string;
 }) {
@@ -104,7 +104,7 @@ export default function SpecDecVerifyExplainer({
 
   const caption = isRejected
     ? `位置 $1$（$D_1$）的候选 $B$ 提议概率高出 $0.25$（$q=0.50 > p=0.25$），随机阈值 $u=${u.toFixed(2)} > 0.50$ 将其拒收并截断 $C,D$；多出的 $Z=0.25$ 拒绝质量按 $P_{\\text{res}}=[0.60, 0, 0.40, 0]$ 补回 $A(+0.15)$ 与 $C(+0.10)$，最终分布保持等于目标 $p(x)$。`
-    : `随机阈值 $u=${u.toFixed(2)}$ 未超过所有位置的接收上限 $\\min(1,p/q)$（最低为 $B$ 的 $0.50$），4 个 Draft token 全部通过校验并额外生成第 5 个 Bonus token；长期统计下，直接接收与残差补齐之和同样保持等于 $p(x)$。`;
+    : `随机阈值 $u=${u.toFixed(2)}$ 未超过所有位置的接收上限 $\\min(1,p/q)$（最低为 $B$ 的 $0.50$），4 个 Draft token 全部通过校验并额外生成位置 4 的奖励 token；长期统计下，直接接收与残差补齐之和同样保持等于 $p(x)$。`;
 
   const slotItems: SlotItem[] = [
     { id: 'd0', label: '$D_0$: A', value: '1.00', sublabel: '必接收', tone: 'done', active: true },
@@ -137,7 +137,7 @@ export default function SpecDecVerifyExplainer({
     {
       id: 'bonus',
       label: 'Bonus',
-      value: isRejected ? '—' : '$p_5$',
+      value: isRejected ? '—' : '$p_4$',
       sublabel: isRejected ? '未触发奖励' : '末端奖励采样',
       tone: (isRejected ? 'neutral' : 'done') as AnyTone,
       dimmed: isRejected,
@@ -188,7 +188,7 @@ export default function SpecDecVerifyExplainer({
         title={
           isRejected
             ? '1. 并行校验与后缀截断：$D_1$ 触发拒收后沿残差补抽'
-            : '1. 并行校验全通过：激活第 5 个 Bonus 位置'
+            : '1. 并行校验全通过：激活末端奖励位置 $D_4$'
         }
         items={slotItems}
         columns={5}

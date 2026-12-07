@@ -38,7 +38,7 @@ describe('mla-decode-absorb 5-step equivalence invariants', () => {
   it('renders clean SSR markup', () => {
     const html = renderToStaticMarkup(
       createElement(MlaDecodeAbsorbExplainer, {
-        title: '图 5：MLA Decode 五步双向矩阵吸收推演',
+        title: '图 4：MLA Decode 五步双向矩阵吸收推演',
       }),
     );
     expect(html).toContain('wisp-explainer');

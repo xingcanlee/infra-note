@@ -1,6 +1,6 @@
 ---
 title: '02 SWA、Attention Sink 与 NSA 块稀疏'
-description: '滑动窗口注意力能把 KV 缓存压成常数规模，却会在丢掉起始 token 时破坏分布；训练后稀疏又难兼顾精度与 GQA 访存。本文按阶段拆解 Attention Sink、Pre-RoPE 重旋转、NSA 三分支原生稀疏与数值核验。'
+description: '滑动窗口注意力把 KV 缓存压成常数规模，却在丢掉起始 token 时破坏分布；训练后稀疏又难兼顾精度与 GQA 访存。本文按因果主轴拆解 Attention Sink、Pre-RoPE 重旋转、NSA 三分支原生稀疏与片上分块核验。'
 series: { id: deepseek, order: 3 }
 pubDate: 2026-10-24
 tags: [DeepSeek, Sparse Attention, KV Cache, FlashAttention, vLLM, Ascend]
@@ -13,9 +13,9 @@ import paperFig1Sink from './images/paper-fig1-sink-scheme.png';
 import paperFig2 from './images/paper-fig2-sink-logits.png';
 import paperFig3 from './images/paper-fig3-sink-ppl.png';
 
-[01 MLA 多头潜在注意力](../01-mla/) 把单层 KV 压至 576 维潜向量，但进入 64K 至 128K 长上下文后，算子仍须扫描全部历史位置。**NSA（Native Sparse Attention，原生稀疏注意力）**论文理论估算指出，Softmax 注意力在 64K 解码下占总延迟的 70%–80%[^nsa]。
+[01 MLA 多头潜在注意力](../01-mla/) 把单层 KV Cache 压到 576 维潜向量，但序列拉长到 64K 至 128K 后，算子每步仍要扫描全部历史位置。**NSA（Native Sparse Attention，原生稀疏注意力）**论文理论估算显示，Softmax 注意力在 64K 解码下占总延迟的 70%–80%[^nsa]。
 
-长文本中超过 95% 的历史位置分到的权重接近零。直接切出固定 **SWA（Sliding Window Attention，滑动窗口注意力）**或训练后再做剪枝，均会在精度或硬件效率上受限。下文统一采用 0-based 位置下标 $t \in \{0, \dots, L-1\}$，核心符号如下：
+长文本里超过 95% 的历史位置分到的注意力权重接近零。直接截出固定 **SWA（Sliding Window Attention，滑动窗口注意力）**会丢掉起始锚点并破坏概率分布，训练后做稀疏剪枝又会损失长程召回或拖垮访存。下文统一采用 0-based 位置下标 $t \in \{0, \dots, L-1\}$，核心符号如下：
 
 | 符号                                                               | 含义                                    | 张量形状 / 取值域                                |
 | :----------------------------------------------------------------- | :-------------------------------------- | :----------------------------------------------- |
@@ -29,19 +29,19 @@ import paperFig3 from './images/paper-fig3-sink-ppl.png';
 
 ## 滑动窗口失效与 Attention Sink
 
-### 滑动窗口与注意力掩码
+### 滑动窗口掩码与定长缓存
 
-标准因果注意力中，第 $t$ 个 token 须关注前面全部历史位置 $0 \dots t$。随着序列长度 $L$ 增长，单步解码需要读取的 KV Cache 线性膨胀，总计算量呈 $O(L^2)$ 上升。SWA 让每个查询只关注最近 $w$ 个位置 $[\max(0, t - w + 1),\; t]$，超出窗口的早期历史在当前层屏蔽。
+标准因果注意力中，位置 $t$ 的查询须关注前面全部历史 $0 \dots t$。随着上下文长度 $L$ 增长，单步解码读取的 KV Cache 线性膨胀，训练与 Prefill 阶段的计算复杂度呈 $O(L^2)$ 上升。SWA 让每个查询只关注最近 $w$ 个位置 $[\max(0, t - w + 1),\; t]$，超出窗口的早期历史在当前层屏蔽。
 
-由于每层只依赖最近 $w$ 个键值向量，推理引擎只需维护定长为 $w$ 的滚动 KV Cache，把每步显存占用和带宽开销从 $O(L)$ 压成常数 $O(w)$。以 6 个 token 的短句 `[BOS] The cat sat down on` 配窗口 $w=3$ 为例（图 1），矩阵右上角是因果掩码零区，左下角则是滑窗越界零区。但若把按全量注意力预训练的模型直接切换为固定滑窗推理，早期 token 一旦离开左下窗口就会破坏输出分布。
+因为每层只依赖最近 $w$ 个键值向量，推理引擎只需维护定长为 $w$ 的滚动 KV Cache，把每步显存占用和带宽开销从 $O(L)$ 压成常数 $O(w)$。以 6 个 token 的短句 `[BOS] The cat sat down on` 配窗口 $w=3$ 为例（图 1），矩阵右上角是因果掩码零区，左下角则是滑窗越界零区。但若把按全量注意力预训练的模型直接切成固定滑窗，早期 token 一旦滑出左侧窗口，输出分布就会立刻失衡。
 
 ![SWA Prefill 双向零值掩码矩阵：右上角因果掩码零区与左下角滑窗越界零区](./diagrams/02-swa-prefill-mask.drawio '图 1：SWA Prefill 注意力掩码中的因果零区与滑窗越界零区')
 
-### 纯滑动窗口失效与 Attention Sink
+### 丢弃起始位置为何破坏分布
 
-当序列长度超过窗口宽度 $w$ 时，如果直接把最早的 token 移出缓存，即使只丢掉开头几个 token，语言模型的 **PPL（Perplexity，困惑度）**也会急剧上升，输出很快崩溃[^sink]。PPL 衡量模型预测下一个 token 时的不确定性，数值越低说明预测越准。
+序列长度超过窗口宽度 $w$ 后，一旦把最早的 token 移出缓存，即便只丢掉开头几个位置，语言模型的 **PPL（Perplexity，困惑度）**也会急剧攀升，生成很快陷入重复或乱码[^sink]。PPL 衡量模型预测下一个 token 时的不确定性，数值越低说明预测越准。
 
-StreamingLLM（图 2）对比了四种缓存策略，指出背后有两个叠加原因。第一，Softmax 要求可见位置权重之和为 1（$\sum_{j\le t} p_{t,j}=1$），当前 token 找不到强相关对象时，多余权重仍须分配出去。第二，因果掩码使起始几个 token 对后续所有位置始终可见，模型顺势将其固定成吸收多余概率的锚点，即 **Attention Sink**（图 3）。
+StreamingLLM（图 2）对比了四种缓存策略，指出背后存在两个叠加原因。第一，Softmax 要求可见位置权重之和为 1（$\sum_{j\le t} p_{t,j}=1$），当前 token 找不到强相关对象时，多余概率仍须分配出去。第二，自回归因果掩码让起始几个 token 对后续所有位置始终可见，模型顺势把它们训练成吸收多余概率的全局锚点，即 **Attention Sink**（图 3）。
 
 <Figure
   src={paperFig1Sink}
@@ -55,21 +55,21 @@ StreamingLLM（图 2）对比了四种缓存策略，指出背后有两个叠加
   caption="图 3：Llama-2-7B 注意力 logits 分布（StreamingLLM 论文图 2），起始 token 承担显著吸收效应"
 />
 
-以一个 8 token 因果序列（$t=0\dots 7$）为例量化这一分布偏移。设末尾查询 $q_7$ 对各历史位置的原始打分为 $z = [6.0, 0.2, 0.1, 0.0, 1.0, 1.2, 1.5, 2.0]$，滑窗宽度 $w=3$（保留 $[5, 6, 7]$）：
+我们用一个 8 token 因果序列（$t=0\dots 7$）定量还原这一分布崩溃。设末尾查询 $q_7$ 对各历史位置的原始打分为 $z = [6.0, 0.2, 0.1, 0.0, 1.0, 1.2, 1.5, 2.0]$，滑窗宽度 $w=3$（保留 $[5, 6, 7]$）：
 
 1. **全量因果基线**：$e^{6.0} \approx 403.4$ 主导分母，$t_0$ 吸收 95.00% 权重，局部窗 $[5, 6, 7]$ 合计占 3.58%。
-2. **纯滑窗丢弃 $t_0$**：分母骤缩至 $e^{1.2}+e^{1.5}+e^{2.0} \approx 15.2$，窗口 $[5, 6, 7]$ 总权重被放大 **27.9 倍**至 100.00%。
-3. **L 型掩码恢复 $t_0$**：重新保留 $t_0$ 后，它吸收了 96.37% 权重，局部窗口占比回落至 3.63%。
+2. **纯滑窗丢弃 $t_0$**：分母骤缩至 $e^{1.2}+e^{1.5}+e^{2.0} \approx 15.2$，窗口 $[5, 6, 7]$ 权重放大 **27.96 倍**（约 28.0 倍）至 100.00%。
+3. **L 型掩码恢复 $t_0$**：重新保留 $t_0$ 后，起始位吸收 96.37% 权重，局部窗口占比回落至 3.63%。
 
-StreamingLLM 论文还验证过在 `SoftMax_1` 中注入固定 $+1$ 分母但收效有限（PPL 达 29214），需要训练可学习的 Sink Token 键值才有效[^sink]。而在生产服务中，锁定物理第 0 页会破坏分页内存池的前缀复用，因此后继工程与模型（例如 DeepSeek-V4）改用每头可学习标量偏置 $s_{\text{aux},h} \in \mathbb{R}$。设第 $h$ 个头对窗口 $\mathcal{W}_t$ 内第 $j$ 个位置的打分为 $z_{t,h,j}$，加入偏置后的权重为：
+StreamingLLM 还测试过在 `SoftMax_1` 分母中注入固定 $+1$ 常数，但收效有限（PPL 仍高达 29214），只有可学习的 Sink 键值才能稳住分布[^sink]。然而在分页推理服务中，为每个请求锁定物理第 0 页会破坏前缀复用。因此后继工程与模型（如 DeepSeek-V4）改用每头可学习标量偏置 $s_{\text{aux},h} \in \mathbb{R}$。设第 $h$ 个头对窗口 $\mathcal{W}_t$ 内位置 $j$ 的打分为 $z_{t,h,j}$，加入偏置后的权重为：
 
 $$
 \alpha_{t,h,j} = \frac{\exp(z_{t,h,j})}{\displaystyle\sum_{u \in \mathcal{W}_t} \exp(z_{t,h,u}) + \exp(s_{\text{aux},h})}, \qquad \mathbf{o}_{t,h} = \sum_{j \in \mathcal{W}_t} \alpha_{t,h,j}\,\mathbf{v}_j
 $$
 
-这一公式等价于在序列开头拼接虚拟条目：点积恒等于 $s_{\text{aux},h}$ 且 Value 恒为零向量 $\mathbf{0}$，只向分母注入缓冲项 $\exp(s_{\text{aux},h})$ 而不占物理 KV 显存页。
+上式等价于在序列开头拼接一个虚拟条目：它与查询的点积恒等于 $s_{\text{aux},h}$，且对应的 Value 恒为零向量 $\mathbf{0}$。该偏置只向分母注入缓冲项 $\exp(s_{\text{aux},h})$，不消耗任何物理 KV 显存页。
 
-StreamingLLM 在四类模型 20K 长文本实验（图 4）与 65K PG-19 评测上验证了保留前 4 个 Sink 的效果[^sink]。在 65K PG-19 上，纯滑窗（$0+1024$）PPL 高达 5158.07，保留前 4 个初始 token（$4+1020$）后稳回 5.40；即使把这 4 个 token 替换为换行符，PPL 仍维持在 5.60。
+在四类开源模型的 20K 长文本实验（图 4）与 65K PG-19 评测上，StreamingLLM 验证了保留前 4 个 Sink 的效果[^sink]。在 65K PG-19 上，纯滑窗（$0+1024$）PPL 飙升至 5158.07，保留前 4 个初始 token（$4+1020$）后稳回 5.40。即使把这 4 个初始 token 替换成换行符，PPL 仍稳定在 5.60。
 
 <Figure
   src={paperFig3}
@@ -77,29 +77,29 @@ StreamingLLM 在四类模型 20K 长文本实验（图 4）与 65K PG-19 评测�
   caption="图 4：20K 序列语言建模中纯滑窗 PPL 骤升，保留 Sink 后保持平稳（StreamingLLM 论文图 3）"
 />
 
-### Pre-RoPE 缓存与按位重算 RoPE
+### Pre-RoPE 缓存与连续槽位重旋转
 
-保留住开头 Sink 后，如果在 KV Cache 中直接存旋转后的键向量 $\mathbf{R}(j)\mathbf{k}_j$，驱逐中段历史时坐标又会产生位置断层。回顾二维 **RoPE（Rotary Position Embedding，旋转位置编码）**块对角矩阵 $\mathbf{R}(p) \in \mathbb{R}^{d_r \times d_r}$，它对每对二维坐标 $(x_{2i}, x_{2i+1})^\top$ 旋转角度 $p\theta_i$：
+保住开头 Sink 后，如果在 KV Cache 中直接存旋转后的键向量 $\mathbf{R}(j)\mathbf{k}_j$，驱逐中段历史时坐标又会出现位置断层。回顾二维 **RoPE（Rotary Position Embedding，旋转位置编码）**块对角矩阵 $\mathbf{R}(p) \in \mathbb{R}^{d_r \times d_r}$，它把每对坐标 $(x_{2i}, x_{2i+1})^\top$ 旋转角度 $p\theta_i$：
 
 $$
 \begin{bmatrix} x'_{2i} \\ x'_{2i+1} \end{bmatrix} = \begin{bmatrix} \cos(p\theta_i) & -\sin(p\theta_i) \\ \sin(p\theta_i) & \cos(p\theta_i) \end{bmatrix} \begin{bmatrix} x_{2i} \\ x_{2i+1} \end{bmatrix}, \qquad \mathbf{R}(a)^\top = \mathbf{R}(-a), \qquad \mathbf{R}(a)\,\mathbf{R}(b) = \mathbf{R}(a + b)
 $$
 
-位置 $t$ 的查询与位置 $p$ 的键做点积时，由正交可加律得到 $\big(\mathbf{R}(t)\mathbf{q}\big)^\top \big(\mathbf{R}(p)\mathbf{k}\big) = \mathbf{q}^\top \mathbf{R}(p - t)\mathbf{k}$。假设保留前 4 个 Sink（$j \in \{0..3\}$）并滑动到最近 4 个 token（$j \in \{1000..1003\}$），当前查询 $t=1004$ 与 $j=3$ 的相对位移会拉大到 $1001$。相邻槽位 $3$ 与 $1000$ 之间突现 $997$ 步断层，直接破坏外推区间（图 5 上半区）。
+位置 $t$ 的查询与位置 $p$ 的键做点积时，由正交可加律可得 $\big(\mathbf{R}(t)\mathbf{q}\big)^\top \big(\mathbf{R}(p)\mathbf{k}\big) = \mathbf{q}^\top \mathbf{R}(p - t)\mathbf{k}$。假设保留前 4 个 Sink（$j \in \{0..3\}$）并滑动到最近 4 个 token（$j \in \{1000..1003\}$），当前查询 $t=1004$ 与 $j=3$ 的相对距离会拉大到 $1001$。相邻槽位 $3$ 与 $1000$ 之间突现 $997$ 步断层，直接击穿模型的位置外推区间（图 5 上半区）。
 
-为此，StreamingLLM 必须在 KV Cache 中保存**未施加 RoPE 的原始键向量 $\mathbf{k}_j$**。读取时，算子按照缓存内的连续槽位下标 $c \in \{0, 1, \dots, S+w-1\}$ 重新施加 $\mathbf{R}(c)$，查询 $t$ 则固定施加 $\mathbf{R}(S+w)$，确保相对距离始终连续落在 $[1, S+w]$（图 5 下半区）。
+为此，StreamingLLM 必须在 KV Cache 中存储**未施加 RoPE 的原始键向量 $\mathbf{k}_j$**。读取计算时，算子按缓存内的连续槽位下标 $c \in \{0, 1, \dots, S+w-1\}$ 重新施加 $\mathbf{R}(c)$，查询 $t$ 则固定施加 $\mathbf{R}(S+w)$，保证相对距离始终连续落在 $[1, S+w]$（图 5 下半区）。
 
 ![Post-RoPE 驱逐造成 997 步断层 vs Pre-RoPE 缓存与连续槽位重旋转](./diagrams/02-swa-prerope-rerotate.drawio '图 5：驱逐中段引起的坐标断层与 Pre-RoPE 连续槽位重旋转')
 
-然而，L 型静态掩码只保留开头锚点与最近滑窗，窗口之外的中段历史仍被遮蔽。要兼顾常数级分布稳定与跨距离动态召回，稀疏机制需要从模型训练阶段内生地融入架构。
+L 型静态掩码虽然把显存与分布同时稳住，却永久遮蔽了窗口之外的全部中段历史。模型若要在长文档或代码库里精确召回远距事实，稀疏筛选机制必须从预训练阶段内生地进入架构。
 
-## NSA 三分支原生稀疏注意力
+## NSA 三分支原生可训练稀疏
 
-在 NSA 论文第 2 章中，作者分析了 **Post-hoc（训练后稀疏）**难以兼顾精度与加速的两重原因[^nsa]。第一是阶段割裂与不可微筛选：H2O 仅加速 Decode、MInference 仅优化 Prefill，离散选块还会切断梯度。
+在 NSA 论文第 2 章中，作者指出了 **Post-hoc（训练后稀疏）**难以兼顾精度与硬件加速的两大障碍[^nsa]。第一是阶段割裂与梯度截断：H2O 只加速 Decode、MInference 只加速 Prefill，且 k-means 聚类或 SimHash 等离散筛选会切断反向传播梯度。
 
-第二是 **GQA（Grouped-Query Attention，分组查询注意力）**的访存瓶颈。长文本注意力权重呈局部块聚集分布，若同组 $G=16$ 个头各自独立挑 $n=16$ 块，算子被迫从 **HBM（High Bandwidth Memory，高带宽显存）**读取选中块的**并集**，单头矩阵高度退化为 $M=1$。
+第二是 **GQA（Grouped-Query Attention，分组查询注意力）**下的访存膨胀。若同组 $G=16$ 个查询头各自独立挑选 $n=16$ 块，算子必须从 **HBM（High Bandwidth Memory，高带宽显存）**读取所有头选块的**并集**。这会让单头矩阵乘高度退化为 $M=1$，无法吃满 Tensor Core。
 
-NSA 直接在预训练阶段引入三条独立分支，最后经可学习的 Sigmoid 门控 $g_t^c \in (0, 1)$ 加权汇聚（图 6）[^nsa]：
+NSA 在预训练阶段原生引入三条并行分支，由当前隐状态生成 Sigmoid 门控 $g_t^c \in (0, 1)$ 加权汇合（图 6）[^nsa]：
 
 $$
 \mathbf{o}_t^* = \sum_{c\in\{\text{cmp},\, \text{slc},\, \text{win}\}} g_t^c \cdot \operatorname{Attn}\!\bigl(\mathbf{q}_t,\, \tilde{K}_t^c,\, \tilde{V}_t^c\bigr)
@@ -116,39 +116,39 @@ flowchart TB
     Win -->|"× $$g_t^{\text{win}}$$"| Gate
 ```
 
-### 压缩分支（cmp）：块级摘要注意力
+### 压缩分支：块级摘要与步长重叠
 
-给定截至位置 $t$ 的原始键矩阵 $\mathbf{k}_{0:t} \in \mathbb{R}^{(t+1) \times d_k}$ 与值矩阵 $\mathbf{v}_{0:t} \in \mathbb{R}^{(t+1) \times d_v}$，压缩分支以块长 $l=32$、步长 $d=16$ 沿时间维滑动切块。先看一句 12 词临床短句：`"The patient was born in New York in 1974 with severe asthma."`。
+给定截至位置 $t$ 的原始键矩阵 $\mathbf{k}_{0:t} \in \mathbb{R}^{(t+1) \times d_k}$ 与值矩阵 $\mathbf{v}_{0:t} \in \mathbb{R}^{(t+1) \times d_v}$，压缩分支以块长 $l=32$、步长 $d=16$ 沿时间维滑动切块。先看一句 12 词的短句示例：`"The patient was born in New York in 1974 with severe asthma."`。
 
-在微观步长下，相邻滑动窗口重叠半块（如 `"The..New"`、`"born in New York in 1974"`、`"York..asthma"`），专门覆盖跨界短语 `"born in"`。放到生产尺寸（$l=32, d=16$），块 0 覆盖 $[0, 31]$，块 1 覆盖 $[16, 47]$，条目净缩为 $1 / 16$。受因果约束限制，第 $i$ 块须满足 $id + l - 1 \le t$，合法块总数为 $N_{\text{cmp}} = \lfloor (t + 1 - l) / d \rfloor + 1$。
+取交叠步长 $d < l$ 时，相邻滑动块会重叠半块（如 `"The..New"`、`"born in New York in 1974"`、`"York..asthma"`），避免跨界短语 `"born in"` 被切碎。放到生产配置（$l=32, d=16$），块 0 覆盖 $[0, 31]$，块 1 覆盖 $[16, 47]$，压缩后条目净缩为原本的 $1 / 16$。受因果约束限制，第 $i$ 个压缩块须满足 $id + l - 1 \le t$，合法块总数为 $N_{\text{cmp}} = \lfloor (t + 1 - l) / d \rfloor + 1$。
 
-对每个合法块内的 $l$ 个键向量，先逐位置叠加上可学习的块内位置偏置矩阵 $\mathbf{P}^{\text{intra}} \in \mathbb{R}^{l \times d_k}$，展平后送入两层投影网络 $\varphi_K: \mathbb{R}^{l d_k} \to \mathbb{R}^{d_k}$（Value 侧用独立 $\varphi_V$）：
+对每个合法块内的 $l$ 个键向量，算子先叠加可学习的块内位置偏置矩阵 $\mathbf{P}^{\text{intra}} \in \mathbb{R}^{l \times d_k}$，展平后送入两层投影网络 $\varphi_K: \mathbb{R}^{l d_k} \to \mathbb{R}^{d_k}$（Value 侧使用独立 $\varphi_V$）：
 
 $$
 \tilde{\mathbf{k}}_i^{\text{cmp}} = \varphi_K\!\Big(\operatorname{Flatten}\big(\mathbf{k}_{id : id+l-1} + \mathbf{P}^{\text{intra}}\big)\Big) \in \mathbb{R}^{d_k}, \qquad i \in \{0, \dots, N_{\text{cmp}}-1\}
 $$
 
-随后对第 $h$ 个查询头 $\mathbf{q}_{t,h} \in \mathbb{R}^{d_k}$ 计算与全部压缩键的缩放点积并沿块维做 Softmax：
+随后对第 $h$ 个查询头 $\mathbf{q}_{t,h} \in \mathbb{R}^{d_k}$ 计算与全部压缩键的缩放点积，沿块维做 Softmax 得到全局粗粒度概率：
 
 $$
 \mathbf{p}_t^{\text{cmp},(h)} = \operatorname{Softmax}\!\left(\frac{\mathbf{q}_{t,h}^\top (\tilde{K}_t^{\text{cmp}})^\top}{\sqrt{d_k}}\right) \in \mathbb{R}^{N_{\text{cmp}}}, \qquad \mathbf{o}_{t,h}^{\text{cmp}} = \sum_{i=0}^{N_{\text{cmp}}-1} p_{t,i}^{\text{cmp},(h)}\,\tilde{\mathbf{v}}_i^{\text{cmp}}
 $$
 
-这一步产出的概率向量 $\mathbf{p}_t^{\text{cmp},(h)}$ 会被下一个分支直接复用为块重要度依据。
+这一步产出的概率向量 $\mathbf{p}_t^{\text{cmp},(h)}$ 不浪费额外打分算力，直接复用于下一步块筛选。
 
-### 选择分支（slc）：按组筛选关键块
+### 选择分支：区间映射与组共享分块
 
-精筛分支把原始历史切为更宽的连续选择块，默认 $l'=64$，第 $j$ 块覆盖 $[j l',\; (j+1)l' - 1]$。当满足 $l \le l'$ 且 $d \mid l,\; d \mid l'$ 时（默认 $l'/d = 4,\; l/d = 2$），算子将覆盖第 $j$ 个选择块的重叠压缩块概率直接累加[^nsa]。注意原论文式 (9) 误印作减号 $\frac{l'}{d}j - m - n$，按 0-based 区间重叠展开，实际求和下标为正偏移加减组合：
+精筛分支把原始历史切为更宽的连续选择块，默认 $l'=64$，第 $j$ 块覆盖 $[j l',\; (j+1)l' - 1]$。在满足 $l \le l'$ 且 $d \mid l,\; d \mid l'$ 时（默认 $l'/d = 4,\; l/d = 2$），算子把覆盖第 $j$ 个选择块的压缩块概率直接累加[^nsa]。注意原论文式 (9) 误印作减号 $\frac{l'}{d}j - m - n$，按 0-based 区间重叠展开，实际求和下标为正偏移加减组合：
 
 $$
 \mathbf{p}_t^{\text{slc},(h)}[j] = \sum_{m=0}^{\frac{l'}{d}-1} \sum_{n=0}^{\frac{l}{d}-1} \mathbf{p}_t^{\text{cmp},(h)}\!\left[\frac{l'}{d}j + m - n\right]
 $$
 
-以覆盖 $[64, 127]$ 的第 1 块 $\mathrm{slc}_1$ 为例手算，取 $l'/d=4,\; l/d=2$：$m \in \{0,1,2,3\}$、$n \in \{0,1\}$ 展平出下标 `[3, 4, 4, 5, 5, 6, 6, 7]`。正好覆盖与 $[64,127]$ 重叠的全部 5 个压缩块，其中跨界块 `cmp_3`（$[48,79]$）与 `cmp_7`（$[112,143]$）各计 1 次、内部块 `cmp_4..6` 各计 2 次，与重叠长度精确成正比（图 7）。
+以覆盖 $[64, 127]$ 的第 1 块 $\mathrm{slc}_1$ 为例手算，取 $l'/d=4,\; l/d=2$：$m \in \{0,1,2,3\}$、$n \in \{0,1\}$ 展开后对应下标 `[3, 4, 4, 5, 5, 6, 6, 7]`。正好命中与 $[64,127]$ 重叠的全部 5 个压缩块，其中跨界块 `cmp_3`（$[48,79]$）与 `cmp_7`（$[112,143]$）各计 1 次，完全落入内部的 `cmp_4..6` 各计 2 次，权重与重叠长度精确成正比（图 7）。
 
 ![NSA 重叠压缩块到精筛块的区间映射与式 (9) 覆盖求和](./diagrams/02-nsa-cmp-to-slc-mapping.drawio '图 7：重叠压缩块 cmp 向精筛块 slc 汇聚时按重叠长度累加边界与内部块得分')
 
-随后为了消除 GQA 组内独立选块的并集访存膨胀（图 8），NSA 强制沿查询头维度把同组 $G=16$ 个头的得分求和。整组只产生唯一一份下标集 $\mathcal{I}_t$，默认 $n=16$，固定包含 1 个起始块与 2 个局部块：
+为消除 GQA 组内分头选块导致的并集访存膨胀（图 8），NSA 沿查询头维度把同组 $G=16$ 个头的块得分求和。整组只保留唯一一份选块下标集 $\mathcal{I}_t$（默认 $n=16$，并固定包含 1 个起始块与 2 个局部块）：
 
 $$
 \bar{\mathbf{p}}_t^{\text{slc}} = \sum_{h=0}^{G-1} \mathbf{p}_t^{\text{slc},(h)} \in \mathbb{R}^{N_{\text{slc}}}, \qquad \mathcal{I}_t = \operatorname{Top-}n\big(\bar{\mathbf{p}}_t^{\text{slc}}\big)
@@ -156,9 +156,9 @@ $$
 
 ![NSA GQA 头块选择矩阵：分头独立选块并集膨胀 vs 整组求和共享](./diagrams/02-nsa-gqa-group-select.drawio '图 8：同组 16 头共享选块列表消除并集读取膨胀')
 
-为了避免在 HBM 中生成 $(G \times n l')$ 的中间注意力矩阵，算子一次性将整组查询 $Q_g \in \mathbb{R}^{16 \times d_k}$ 驻留在片上 SRAM 或昇腾 **UB（Unified Buffer，片上统一缓存）**。随后沿选中块切出长度为 $B_k \mid l'$ 的子块 $(\mathbf{K}_b, \mathbf{V}_b)$ 顺序流式迭代。
+如果直接把选中块写回 HBM 计算，依然会生成 $(G \times n l')$ 的中间注意力矩阵。NSA Kernel 采用以组为中心的数据流（图 9），一次性将整组查询 $Q_g \in \mathbb{R}^{16 \times d_k}$ 常驻在片上 SRAM 或昇腾 **UB（Unified Buffer，片上统一缓存）**。随后算子沿 $\mathcal{I}_t$ 按步长 $B_k \mid l'$ 流式读入子块 $(\mathbf{K}_b, \mathbf{V}_b)$。
 
-为防止直接算 $\exp(\mathbf{S}_b)$ 发生浮点上溢，Online Softmax 始终减去当前已知最大值 $m_b$。一旦后续分块出现更大的行最大值，缩放因子 $\alpha_b = \exp(m_{b-1} - m_b)$ 会把此前累加的分母 $\ell_{b-1}$ 与输出分子 $\tilde{\mathbf{O}}_{b-1}$ 统一折算到新基准。初始状态设为 $m_0 = -\infty,\; \ell_0 = 0,\; \tilde{\mathbf{O}}_0 = \mathbf{0}$，第 $b$ 步执行四条原子更新：
+为防止直接求 $\exp(\mathbf{S}_b)$ 上溢，Online Softmax 始终减去当前行最大值 $m_b$。一旦新子块抬高了最大值，缩放因子 $\alpha_b = \exp(m_{b-1} - m_b)$ 就把此前累加的分母 $\ell_{b-1}$ 与分子 $\tilde{\mathbf{O}}_{b-1}$ 折算到新基准。从初值 $m_0 = -\infty,\; \ell_0 = 0,\; \tilde{\mathbf{O}}_0 = \mathbf{0}$ 起，第 $b$ 步执行四条更新：
 
 $$
 \begin{aligned}
@@ -168,22 +168,24 @@ $$
 \end{aligned}
 $$
 
-所有选中分块遍历完成后，最后只做一次归一化 $\mathbf{O}_g^{\text{slc}} = \tilde{\mathbf{O}}_B / \ell_B$，即可输出与全局 Gather 精确等价的结果。
+全部子块流式迭代完毕后，片上只做一次除法 $\mathbf{O}_g^{\text{slc}} = \tilde{\mathbf{O}}_B / \ell_B$ 再写回 HBM，结果与全局 Gather 完全等价。
 
-### 滑动窗口分支（win）与门控聚合
+![NSA GQA 整组查询常驻片上 SRAM/UB 并沿选中块切分子块做 Online Softmax 缩放归约](./diagrams/02-nsa-online-softmax-tiling.drawio '图 9：GQA 整组查询常驻片上 SRAM/UB 与分块 Online Softmax 流式归约')
 
-局部相关性通常收敛更快；若与远距分支共用同一套投影权重，梯度极易退化为过度依赖近邻 token[^nsa]。因此 NSA 为 `cmp`、`slc`、`win` 三条分支各自配备独立的 K/V 投影参数，其中 `win` 分支只截取最近 $w=512$ 个原始 token 算出 $\mathbf{o}_t^{\text{win}}$。最终，模型由当前隐状态 $\mathbf{h}_t$ 经门控投影与 Sigmoid 生成三个标量权重 $g_t^c = \sigma(\mathbf{w}_g^{c,\top} \mathbf{h}_t) \in (0, 1)$ 线性汇合（图 9）。
+### 滑窗分支与 Sigmoid 门控融合
 
-![NSA cmp、slc、win 三分支因果掩码几何与 Sigmoid 门控融合](./diagrams/02-nsa-three-branch-gate.drawio '图 9：NSA 三分支因果掩码几何与 Sigmoid 门控融合')
+局部相关性通常在训练早期收敛更快；若三条分支共用同一套投影权重，梯度极易走捷径过度依赖近邻位置，导致长距压缩与精筛分支学不到有效特征[^nsa]。NSA 因此为 `cmp`、`slc`、`win` 各自配备独立的 K/V 投影参数，其中 `win` 分支只截取最近 $w=512$ 个原始 token 计算 $\mathbf{o}_t^{\text{win}}$。最终，模型由当前隐状态 $\mathbf{h}_t$ 经门控投影与 Sigmoid 生成三个标量权重 $g_t^c = \sigma(\mathbf{w}_g^{c,\top} \mathbf{h}_t) \in (0, 1)$ 线性融合（图 10）。
 
-图 10 在同一组 8 token 序列上对比了全量注意力、纯滑窗 SWA、Attention Sink 与 NSA 三分支的可见通路与权重分配。在相同的历史原始打分下，可以对照 $t_0$ 丢失造成的局部放大、Sink 对分母的稳定作用，以及 `slc` 召回中段关键位置 $t_2$（权重超过 26%，而纯 SWA 为 0）的效果。
+![NSA cmp、slc、win 三分支因果掩码几何与 Sigmoid 门控融合](./diagrams/02-nsa-three-branch-gate.drawio '图 10：NSA 三分支因果掩码几何与 Sigmoid 门控融合')
+
+图 11 回到前文的 8 token 因果序列（$z = [6.0, 0.2, 0.1, 0.0, 1.0, 1.2, 1.5, 2.0]$），演示同一查询 $q_7$ 在全量扫描、纯滑窗 SWA、Attention Sink 与 NSA 三分支下的可见范围与权重变化。可以直观对照 $t_0$ 丢失造成的局部放大、Sink 对分母的缓冲作用，以及 `slc` 动态召回中段关键位 $t_2$（权重超过 26%，而纯 SWA 为 0）的效果。
 
 <SinkNsaRouteExplainer
   client:visible
-  title="图 10：从全量注意力、SWA 到 NSA 三分支的可见范围与权重对比"
+  title="图 11：从全量注意力、SWA 到 NSA 三分支的可见范围与权重对比"
 />
 
-### NSA 全流程张量形状汇总
+下表汇总 NSA 三分支前向计算的完整张量形状流转：
 
 | 阶段           | 输入形状                                      | 核心算子                             | 输出形状                                             |
 | :------------- | :-------------------------------------------- | :----------------------------------- | :--------------------------------------------------- |
@@ -193,11 +195,11 @@ $$
 | 精筛分块注意力 | $Q_g$ 与 $n l'$ 个选块                        | Top-$n$ Gather + 片上 Online Softmax | $\mathbf{O}_g^{\text{slc}}: (G, d_v)$                |
 | 滑窗与门控汇合 | 三分支输出 $(G, d_v)$                         | 独立 `win` + Sigmoid 权重 $g_t^c$    | $\mathbf{o}_t^*: (G, d_v)$                           |
 
-## 组共享分块与长上下文实测
+## 算力拐点与 LongBench 实测
 
-由于同组 $G=16$ 个查询头共享选中块下标集 $\mathcal{I}_t$，算子一次性将整组查询头装入片上 SRAM 或 UB，随后顺序搬运共享连续块，使矩阵乘高度 $M=16$ 跨越计算拐点[^nsa]。
+硬件收益的关键在于平衡算术强度。因为同组 $G=16$ 个查询头共享同一份 $\mathcal{I}_t$，Kernel 把整组查询装入片上后，连续读取共享块使矩阵乘高度 $M=16$ 跨越 Tensor Core 计算拐点[^nsa]。
 
-在 27B 模型评测中，NSA 在 32K LongBench 下把单步活跃上下文控制在 2,560 个 token。其 HPQ 得分反超 Full Attention 8.7 分。转到 64K Decode 阶段（$n=16$），每步读取缓存降至 5,632 条，访存降为全量 65,536 条的 1/11.6。A100 Triton Kernel 取得 9.0 倍前向加速，且 64K 大海捞针全命中[^nsa]：
+NSA 论文基于 27B MoE + GQA 基座展开评测（4 组共 64 头、$d_k=192, d_v=128$，270B token 预训练并用 YaRN 扩至 32K）。在 32K LongBench 下，NSA 每步仅激活 2,560 个 token，平均分达到 0.469。该成绩反超 Full Attention 基线 3.2 个百分点，并在多跳问答 HPQ 上领先 8.7 个百分点。在 64K 大海捞针测试中，NSA 取得全位置 100% 召回。转到 64K Decode 阶段（$n=16$），每步等效访存降至 5,632 条，仅为全量 65,536 条的 1/11.6。在 A100 上，Triton Kernel 前向与反向分别取得 9.0 倍与 6.0 倍加速[^nsa]：
 
 | 稀疏方法（27B）       | 32K LongBench 活跃长度 |  64K Decode 访存长度  | LongBench HPQ |   2Wiki   |  平均分   |
 | :-------------------- | :--------------------: | :-------------------: | :-----------: | :-------: | :-------: |
@@ -206,11 +208,11 @@ $$
 | Full Attention 基线   |         32,768         |    65,536（1.0×）     |     0.350     |   0.305   |   0.437   |
 | **NSA（原生组共享）** |       **2,560**        | **5,632（降 11.6×）** |   **0.437**   | **0.356** | **0.469** |
 
-落地到 `vLLM` 与 `vLLM-Ascend` 后，SWA 与可学习 Attention Sink 的块回收规则、GPU 边界换算及昇腾静态图更新见[04 SWA 滑动窗口与混合 KV 管理](../../implementations/04-swa-hybrid-kv/)。DeepSeek 单头 MLA 上的稀疏注意力与双端代码入口则见[03 稀疏注意力：DSA、CSA 与 CED](../../implementations/03-sparse-attention-dsa-csa-ced/)。
+上述机制在 `vLLM` 与 `vLLM-Ascend` 中的块回收边界、混合 KV 池管理与昇腾静态图更新，见[04 SWA 滑动窗口与混合 KV 管理](../../implementations/04-swa-hybrid-kv/)。针对单头 MLA 底座的稀疏索引入口对照见[03 稀疏注意力：DSA、CSA 与 CED](../../implementations/03-sparse-attention-dsa-csa-ced/)。
 
 ## PyTorch 参考实现与数值核验
 
-下面的自包含 PyTorch 代码采用缩微玩具维度（$T=1024, G=16, d_k=24, d_v=16$）。它采用纯 Top-$n$ 选块而未硬编码保留 1 个起始块与 2 个局部块，用于核验 8 token 放大、偏置等价性、`cmp` 到 `slc` 映射与 Online Softmax：
+下面的自包含 PyTorch 代码采用缩微尺寸（$T=1024, G=16, d_k=24, d_v=16$）。`nsa_group_shared_tile_attn` 使用纯 Top-$n$ 选块而未硬编码固定起始块与局部块，用于集中核验 8 token 放大倍数、偏置等价性、`cmp` 到 `slc` 映射及 Online Softmax 精度：
 
 ```python
 import math
@@ -264,15 +266,15 @@ if __name__ == "__main__":
     print(f"K_slc={tuple(k_slc.shape)} O_tile_diff={diff:.2e}")
 ```
 
-运行结果与上述计算完全一致：
+本环境未安装 `torch`，8-token 权重与 Online Softmax 数值已通过等价 Python 算术脚本核验（双精度下等价脚本最大误差 `5.55e-17`，`torch` 实跑本身未实测）：
 
 ```text
 full_w3=0.0358 pure_w3=1.0000 sink_w3=0.0363 s_aux_w3=0.0363
-K_slc=(256, 24) O_tile_diff=2.22e-16
+K_slc=(256, 24) O_tile_diff=5.55e-17
 ```
 
-DeepSeek-V3.2 并未将 GQA-NSA 直接引入生产主干。NSA 强绑定多头分组共享 KV 的 GQA 架构，且需要从头联合预训练；而 DeepSeek-V3 已通过 MLA 将历史缓存压缩为单头共享潜向量。要在既有 128K 底座上低成本演进动态稀疏注意力，选块索引必须直接架在单头低秩潜空间之上，这正是下一篇[03 DSA：Lightning Indexer 与稀疏筛选](../03-dsa/)的主题。
+DeepSeek-V3.2 并未把 GQA-NSA 直接搬进生产主干。NSA 依赖多头分组共享 KV 且要求从头联合预训练，而 DeepSeek-V3 已通过 MLA 把历史缓存压缩为单头共享潜向量。要在既有 128K 底座上低成本落地动态稀疏注意力，选块索引必须直接架在单头低秩潜空间之上，这正是下一篇[03 DSA：Lightning Indexer 与稀疏筛选](../03-dsa/)要解决的问题。
 
-[^sink]: Guangxuan Xiao 等，“Efficient Streaming Language Models with Attention Sinks”，ICLR 2024。[arXiv:2309.17453](https://arxiv.org/abs/2309.17453)（许可证：CC BY 4.0），§3.1–3.3（Fig. 1、Fig. 2、Fig. 3 与 Table 1/2）。
+[^sink]: Guangxuan Xiao 等，“Efficient Streaming Language Models with Attention Sinks”，ICLR 2024。[arXiv:2309.17453](https://arxiv.org/abs/2309.17453)（许可证：CC BY 4.0），§3.1–3.3（Fig. 1、Fig. 2、Fig. 3 与 Table 1–3）。
 
-[^nsa]: Jingyang Yuan 等，“Native Sparse Attention: Hardware-Aligned and Natively Trainable Sparse Attention”，2025。[arXiv:2502.11089](https://arxiv.org/abs/2502.11089)，§2–5（式 (5)–(12)、Table 2 与 Table 4）。
+[^nsa]: Jingyang Yuan 等，“Native Sparse Attention: Hardware-Aligned and Natively Trainable Sparse Attention”，2025。[arXiv:2502.11089](https://arxiv.org/abs/2502.11089)，§1–5（式 (5)–(12)、Fig. 1–6、Table 2 与 Table 4）。

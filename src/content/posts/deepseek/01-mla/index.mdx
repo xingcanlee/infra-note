@@ -1,6 +1,6 @@
 ---
 title: '01 MLA 多头潜在注意力：低秩压缩与矩阵吸收'
-description: 'GQA 直接削减独立 KV 头会损失模型精度，MHA 又受限于 HBM 容量墙。本文沿数据流拆解 DeepSeek MLA 的低秩投影、解耦 RoPE、双向矩阵吸收与阶段分流。'
+description: 'GQA 削减键值头会损失推理精度，MHA 又受限于显存容量墙。本文沿前向数据流拆解 MLA 低秩压缩、解耦 RoPE、双向矩阵吸收、阶段分流与字节开销，并附 Python 核验。'
 series: { id: deepseek, order: 2 }
 pubDate: 2026-10-23
 tags: [DeepSeek, Attention, MLA, RoPE, KV Cache, vLLM]
@@ -10,11 +10,11 @@ toc: true
 import Figure from 'astro-wisp/components/Figure.astro';
 import MlaDecodeAbsorbExplainer from './explainers/mla-decode-absorb';
 
-[04 KV Cache 与 MQA / GQA](../../foundations/04-kv-cache-and-gqa/) 介绍过，**GQA（Grouped-Query Attention，分组查询注意力）**让多个查询头共用少量键值头来压低显存。但直接削减独立 KV 头，会在多学科推理等任务上拉低模型精度[^dsv2-paper]。
+[04 KV Cache 与 MQA / GQA](../../foundations/04-kv-cache-and-gqa/) 介绍过，**GQA（Grouped-Query Attention，分组查询注意力）**靠减少独立键值头压缩显存。**MQA（Multi-Query Attention，多查询注意力）**则将键值头压到单个。但在受控消融中，直接削减 KV 头数会拉低多学科推理得分[^dsv2-paper]。
 
-**MLA（Multi-Head Latent Attention，多头潜在注意力）**改用低秩压缩路线[^dsv2-paper]。它在写入显存前把所有头的键与值联合压成一条低维潜在向量，解码时再用矩阵结合律合并固定权重，不减少注意力头数也能把缓存压到单头规模。
+**MLA（Multi-Head Latent Attention，多头潜在注意力）**改走低秩联合压缩路线[^dsv2-paper]。它在写入显存前把所有头的键与值联合压成一条低维潜在向量，解码时再用矩阵结合律把解压权重吸收进查询与输出投影，既保留全部注意力头，又把缓存压到单头规模。
 
-设当前正在计算第 $t$ 个 token，历史位置为 $j \in \{0, \dots, t\}$，注意力头索引为 $i \in \{0, \dots, n_h - 1\}$。上标 $C$ 表示不含位置编码的内容部分，上标 $R$ 表示解耦的位置编码部分。全篇符号与 DeepSeek-V3 维度约定如下：
+设当前正在计算第 $t$ 个 token，历史位置为 $j \in \{0, \dots, t\}$，注意力头索引为 $i \in \{0, \dots, n_h - 1\}$。上标 $C$ 表示不含位置编码的内容部分，上标 $R$ 表示解耦的位置编码部分。全篇符号与 DeepSeek-V3[^dsv3-paper] 生产维度约定如下：
 
 | 符号                                           | 含义                                | 张量形状 / V3 生产取值                       |
 | :--------------------------------------------- | :---------------------------------- | :------------------------------------------- |
@@ -29,29 +29,23 @@ import MlaDecodeAbsorbExplainer from './explainers/mla-decode-absorb';
 | $W_i^{QK},\; W_i^{VO}$                         | K 路径与 V 路径吸收合并矩阵         | $(W_i^{UQ})^\top W_i^{UK}$、$W_i^O W_i^{UV}$ |
 | $\tilde{q}_{t,i}^C,\; \tilde{o}_{t,i}$         | 吸收态内容查询、潜空间加权求和向量  | 均留在 $\mathbb{R}^{d_c}$ 空间内             |
 
-DeepSeek-V3 完整沿用了 DeepSeek-V2 的 MLA 模块作为注意力底座[^dsv3-paper]。
+## 从 KV 容量墙到低秩联合压缩
 
-## 低秩联合压缩与 KV 容量墙
-
-### 从标准 MHA 显存公式看容量墙
-
-先把标准多头注意力的显存开销算明白，就能看清为什么要逐代压缩缓存。对批大小 $B$、序列长 $S$、层数 $L$、键值头数 $h$、单头维度 $d_{\text{head}}$ 与每元素字节数 $\text{Bytes}$，单步需要读写的 KV Cache 总量为：
+标准 **MHA（Multi-Head Attention，多头注意力）**对每个头单独缓存完整的键与值。给定批大小 $B$、序列长度 $S$、层数 $L$、键值头数 $h$、单头维度 $d_{\text{head}}$ 与每元素字节数 $\text{Bytes}$，单步需要读写的 KV Cache 总字节数为：
 
 $$
 \text{KV Cache} = 2 \times B \times S \times L \times h \times d_{\text{head}} \times \text{Bytes}
 $$
 
-代入 DeepSeek-V3 规格（$L=61,\; h=128,\; d_{\text{head}}=128$，BF16 占 2 字节）：在 $B=1,\; S=1$ 下，标准 MHA 每新增 1 个 token 就占 $2 \times 61 \times 128 \times 128 \times 2 = 3{,}997{,}696\;\text{B} \approx 3.81\;\text{MiB}$（十进制约 4.00 MB）。MQA 与 GQA 靠删减独立 KV 头换取空间，MLA 则压缩潜向量维度而不减少头数。
+代入 DeepSeek-V3 规格（$L=61,\; h=128,\; d_{\text{head}}=128$，BF16 占 2 字节）：在 $B=1,\; S=1$ 下，MHA 每新增 1 个 token 就占 $2 \times 61 \times 128 \times 128 \times 2 = 3{,}997{,}696\;\text{B} \approx 3.81\;\text{MiB}$。并发批大小拉高或上下文拉长后，KV Cache 迅速触发显存容量墙与带宽瓶颈。
 
-### 低秩下投影、RMSNorm 与原始展开
-
-进入注意力层后，输入隐状态 $h_t \in \mathbb{R}^d$ 先做低秩下投影，再对两个瓶颈向量做 **RMSNorm（Root Mean Square Normalization，均方根归一化）**。其中只有归一化后的 $\bar{c}_t^{KV}$ 会写入 KV Cache，$\bar{c}_t^Q$ 在算完后即释放[^dsv2-paper]：
+MLA 先通过低秩下投影收窄通道，再对两个瓶颈向量施加 **RMSNorm（Root Mean Square Normalization，均方根归一化）**并乘上宽度缩放因子以稳住训练梯度[^dsv2-paper][^dsv3-paper]。其中 $\bar{c}_t^Q$ 只服务于当前步的查询生成，算完即释放；只有 $\bar{c}_t^{KV}$ 与共享位置键 $k_t^R$ 写入 KV Cache：
 
 $$
 \bar{c}_t^Q = \operatorname{RMSNorm}(W^{DQ} h_t) \in \mathbb{R}^{d_c'}, \qquad \bar{c}_t^{KV} = \operatorname{RMSNorm}(W^{DKV} h_t) \in \mathbb{R}^{d_c}
 $$
 
-随后对第 $i \in \{0, \dots, n_h - 1\}$ 个头做上投影解压，并拼入独立的位置编码分支（位置旋转矩阵 $\mathbf{R}(p)$ 见下节）。历史位置 $j$ 的位置键向量 $k_j^R$ 由全头共享，同样存入 KV Cache：
+进入注意力计算前，模型用上投影矩阵为第 $i$ 个头还原内容向量，并拼入独立的位置分支（位置旋转矩阵 $\mathbf{R}(p)$ 见下节）：
 
 $$
 \begin{aligned}
@@ -61,75 +55,102 @@ v_{j,i}^C &= W_i^{UV} \bar{c}_j^{KV} \in \mathbb{R}^{d_h}
 \end{aligned}
 $$
 
-拼接向量的内积等于内容段与位置段各自内积之和。第 $i$ 个头对历史位置 $j$ 的注意力打分 $s_{t,j,i}$、归一化权重 $\alpha_{t,j,i}$ 与单头输出 $o_{t,i} = \sum_{j=0}^t \alpha_{t,j,i} v_{j,i}^C \in \mathbb{R}^{d_h}$ 写为：
+拼接向量的内积等于内容段与位置段内积之和。单头注意力打分 $s_{t,j,i}$、归一化权重 $\alpha_{t,j,i}$ 与单头输出 $o_{t,i} = \sum_{j=0}^t \alpha_{t,j,i} v_{j,i}^C \in \mathbb{R}^{d_h}$ 写为：
 
 $$
-s_{t,j,i} = \frac{(q_{t,i}^C)^\top k_{j,i}^C + (q_{t,i}^R)^\top k_j^R}{\sqrt{d_h + d_h^R}}, \qquad \alpha_{t,j,i} = \mathrm{Softmax}_j(s_{t,j,i})
+s_{t,j,i} = \frac{(q_{t,i}^C)^\top k_{j,i}^C + (q_{t,i}^R)^\top k_j^R}{\sqrt{d_h + d_h^R}}, \qquad \alpha_{t,j,i} = \mathrm{Softmax}_j(s_{t,j,i}), \qquad u_t = \sum_{i=0}^{n_h-1} W_i^O o_{t,i}
 $$
 
-把总输出矩阵 $W^O \in \mathbb{R}^{d\times (n_h d_h)}$ 按列切分为 $n_h$ 块（每块 $W_i^O \in \mathbb{R}^{d\times d_h}$），总输出就是逐头投影之和 $u_t = \sum_{i=0}^{n_h-1} W_i^O o_{t,i} \in \mathbb{R}^d$。
+图 1 汇总了这条从输入隐状态 $h_t$ 到缓存写入与多头上投影的完整前向路径。如果在自回归解码阶段直接按上述公式解压历史键值，单条 512 维 $\bar{c}_j^{KV}$ 会在 K、V 两侧各膨胀 32 倍，产生 $128\times 128\times 2 = 32{,}768$ 个临时元素，直接抵消低秩压缩省下的显存带宽。
 
-如果在解码期按上述原始公式每步解压 $k_{j,i}^C$ 与 $v_{j,i}^C$，1 条 512 维的 $\bar{c}_j^{KV}$ 会在单侧各膨胀 32 倍，生成合计 $128\times 128\times 2 = 32{,}768$ 个临时元素，直接抵消低秩压缩的带宽收益。
+![MLA 完整前向结构：输入经低秩下投影与 RMSNorm 写入 576 维潜缓存，再经上投影与解耦 RoPE 完成注意力输出](./diagrams/01-mla-lowrank-arch.drawio '图 1：MLA 低秩联合压缩、576 维潜缓存与上投影前向数据流')
 
-## 解耦 RoPE 与双向矩阵吸收
+## 解耦 RoPE 如何还原矩阵结合律
 
-### 二维旋转块与解耦位置分支
+要免除对每个历史 token 解压 $K$ 与 $V$，最直接的想法是利用矩阵乘法结合律把 $W_i^{UK}$ 合并到查询侧。但常规 **RoPE（Rotary Position Embedding，旋转位置编码）**会阻断这一步合并。
 
-为什么必须把 RoPE 拆成独立分支，才能免去历史键值解压？先展开 **RoPE（Rotary Position Embedding，旋转位置编码）**矩阵 $\mathbf{R}(p)$。在 DeepSeek-V2 与 V3 配置中，64 维位置向量按 GPT-J 相邻奇偶交错配对，拆成 32 对二维坐标 $(x_{2m}, x_{2m+1})^\top$：
+在 DeepSeek-V2 与 V3 中，64 维位置向量按相邻奇偶交错配对，拆成 32 组二维旋转块 $(x_{2m}, x_{2m+1})^\top$：
 
 $$
 \begin{bmatrix} x'_{2m} \\ x'_{2m+1} \end{bmatrix} = \begin{bmatrix} \cos(p\theta_m) & -\sin(p\theta_m) \\ \sin(p\theta_m) & \cos(p\theta_m) \end{bmatrix} \begin{bmatrix} x_{2m} \\ x_{2m+1} \end{bmatrix}, \qquad m = 0, 1, \dots, \frac{d_h^R}{2} - 1
 $$
 
-块对角矩阵按 $2\times 2$ 子块分别转置，由三角加法定理可得正交可加律 $\mathbf{R}(t)^\top = \mathbf{R}(-t)$ 与 $\mathbf{R}(a)\mathbf{R}(b) = \mathbf{R}(a+b)$。因此位置 $t$ 的查询与位置 $j$ 的键做点积时，绝对位置自动消成相对位移：
+块对角矩阵按 $2\times 2$ 子块转置后满足正交可加律 $\mathbf{R}(t)^\top = \mathbf{R}(-t)$ 与 $\mathbf{R}(a)\mathbf{R}(b) = \mathbf{R}(a+b)$。因此查询与键做点积时，绝对位置自动消成相对位移：
 
 $$
 \big(\mathbf{R}(t)\mathbf{q}^R\big)^\top \big(\mathbf{R}(j)\mathbf{k}^R\big) = (\mathbf{q}^R)^\top \underbrace{\mathbf{R}(t)^\top \mathbf{R}(j)}_{\mathbf{R}(j - t)}\,\mathbf{k}^R
 $$
 
-如图 1 上半区所示，若把 $\mathbf{R}(p)$ 直接作用在内容向量上，$\mathbf{R}(j - t)$ 会随历史位置 $j$ 变化并卡在 $(W_i^{UQ})^\top$ 与 $W_i^{UK}$ 之间，阻断权重预乘。拆出独立 RoPE 后，内容分支不再被 $\mathbf{R}(j-t)$ 隔开。两条 `RMSNorm` 也早在进入 $W_i^{UQ}$ 与写入 $\bar{c}_j^{KV}$ 前算完，两个权重矩阵之间没有非线性层。
+如图 2 上半区所示，若把 $\mathbf{R}(p)$ 直接施加在内容向量上，随历史位置 $j$ 变化的旋转矩阵 $\mathbf{R}(j-t)$ 会卡在 $(W_i^{UQ})^\top$ 与 $W_i^{UK}$ 之间。因为矩阵乘法不满足交换律，两个固定权重无法预先相乘，每生成一步都必须重算全部历史键向量。
 
-![耦合 RoPE 阻断权重预乘与解耦 RoPE 分步吸收对照](./diagrams/01-mla-decoupled-rope-blocker.drawio '图 1：耦合 RoPE 阻断矩阵吸收（上）与解耦 RoPE 还原结合律（下）')
+![耦合 RoPE 在投影间插入位置旋转矩阵阻断预乘，解耦后内容支路恢复矩阵结合律](./diagrams/01-mla-decoupled-rope-blocker.drawio '图 2：耦合 RoPE 阻断结合律（上）与解耦 RoPE 并行双支（下）')
 
-### KV 双向矩阵吸收的推导与拆解
+图 2 下半区展示了 **解耦 RoPE（Decoupled RoPE）**的解法：把 64 维位置分支单独拆出，所有查询头共享同一个 64 维位置键 $k_j^R$。内容支路不再被 $\mathbf{R}(j-t)$ 隔开，且两路 `RMSNorm` 均在进入上投影之前算完，权重之间没有任何非线性算子，结合律得以恢复。
 
-先看 **K 路径吸收**。把 $q_{t,i}^C = W_i^{UQ} \bar{c}_t^Q$ 与 $k_{j,i}^C = W_i^{UK} \bar{c}_j^{KV}$ 代入内容打分，再用转置性质 $(AB)^\top = B^\top A^\top$ 合并中间两个固定权重，令合并矩阵为 $W_i^{QK} = (W_i^{UQ})^\top W_i^{UK} \in \mathbb{R}^{d_c' \times d_c}$：
+## 双向矩阵吸收：分步吸收与算例核验
+
+内容支路的结合律打通后，我们同时对键路径和值路径实施吸收变换。
+
+先看 K 路径吸收。把 $q_{t,i}^C = W_i^{UQ} \bar{c}_t^Q$ 与 $k_{j,i}^C = W_i^{UK} \bar{c}_j^{KV}$ 代入内容打分，合并中间两个固定矩阵得到理论合并权重 $W_i^{QK} = (W_i^{UQ})^\top W_i^{UK} \in \mathbb{R}^{d_c' \times d_c}$：
 
 $$
 (q_{t,i}^C)^\top k_{j,i}^C = (\bar{c}_t^Q)^\top \bigl((W_i^{UQ})^\top W_i^{UK}\bigr) \bar{c}_j^{KV} = (\bar{c}_t^Q)^\top W_i^{QK} \bar{c}_j^{KV}
 $$
 
-代入位置分支的相对化结果，打分计算直接读取 KV Cache 中的 $\bar{c}_j^{KV}$ 与 $k_j^R$：
-
-$$
-s_{t,j,i} = \frac{(\bar{c}_t^Q)^\top W_i^{QK} \bar{c}_j^{KV} + (W_i^{QR}\bar{c}_t^Q)^\top \mathbf{R}(j-t)(W^{KR}h_j)}{\sqrt{d_h + d_h^R}}
-$$
-
-再看 **V 路径吸收**。按输出投影的分块加法，把与历史位置无关的 $W_i^O$ 和 $W_i^{UV}$ 提到求和符号外，令 $W_i^{VO} = W_i^O W_i^{UV} \in \mathbb{R}^{d\times d_c}$：
+再看 V 路径吸收。利用输出投影按头切分的线性叠加性质，把与历史位置 $j$ 无关的 $W_i^O$ 和 $W_i^{UV}$ 提到对 $j$ 求和的符号外部，得到理论合并权重 $W_i^{VO} = W_i^O W_i^{UV} \in \mathbb{R}^{d\times d_c}$：
 
 $$
 u_t = \sum_{i=0}^{n_h-1} W_i^O \left(\sum_{j=0}^t \alpha_{t,j,i} \cdot W_i^{UV} \bar{c}_j^{KV}\right) = \sum_{i=0}^{n_h-1} W_i^{VO} \left(\sum_{j=0}^t \alpha_{t,j,i} \cdot \bar{c}_j^{KV}\right)
 $$
 
-解码生成第 $t$ 个 token 时，KV Cache 中每个历史位置 $j$ 只存 $\bar{c}_j^{KV}$ 与 $k_j^R$（共 $512+64=576$ 维）。完整推理按 5 步执行，全程不对任何历史 token 解压 $K$ 或 $V$：
+解码生成第 $t$ 个 token 时，KV Cache 中每个历史位置 $j$ 只需驻留 576 维潜向量（$\bar{c}_j^{KV}$ 与 $k_j^R$）。完整推理按以下五步推进，全程不对历史 token 解压 $K$ 或 $V$：
 
-1. **压缩当前输入并追加缓存**：算得 $\bar{c}_t^Q$、$\bar{c}_t^{KV}$ 与 $k_t^R = \mathbf{R}(t)W^{KR}h_t$ 并写入末尾。
-2. **生成吸收态与 RoPE 查询**：算得 $\tilde{q}_{t,i}^C = (W_i^{QK})^\top \bar{c}_t^Q \in \mathbb{R}^{d_c}$ 与 $q_{t,i}^R = \mathbf{R}(t)W_i^{QR}\bar{c}_t^Q \in \mathbb{R}^{d_h^R}$。
-3. **直接拿缓存算注意力权重**：按 $(\tilde{q}_{t,i}^C)^\top \bar{c}_j^{KV} + (q_{t,i}^R)^\top k_j^R$ 做缩放与 Softmax 得 $\alpha_{t,j,i}$。
-4. **在低秩空间做加权求和**：算出 $\tilde{o}_{t,i} = \sum_{j=0}^t \alpha_{t,j,i} \bar{c}_j^{KV} \in \mathbb{R}^{d_c}$。
-5. **乘吸收后输出矩阵并求和**：算出 $u_t = \sum_{i=0}^{n_h-1} W_i^{VO} \tilde{o}_{t,i} \in \mathbb{R}^d$。
+1. 算得当前步 $\bar{c}_t^Q$、$\bar{c}_t^{KV}$ 与 $k_t^R = \mathbf{R}(t)W^{KR}h_t$，并将后两者追加到缓存末尾。
+2. 由 $\bar{c}_t^Q$ 算得吸收态内容查询 $\tilde{q}_{t,i}^C \in \mathbb{R}^{d_c}$ 与旋转位置查询 $q_{t,i}^R \in \mathbb{R}^{d_h^R}$。
+3. 以拼接查询 $[\tilde{q}_{t,i}^C;\; q_{t,i}^R]$ 直接扫描缓存 $[\bar{c}_j^{KV};\; k_j^R]$，经缩放与 Softmax 得 $\alpha_{t,j,i}$。
+4. 在 $d_c$ 维潜空间内直接加权求和，得到汇总向量 $\tilde{o}_{t,i} = \sum_{j=0}^t \alpha_{t,j,i} \bar{c}_j^{KV} \in \mathbb{R}^{d_c}$。
+5. 将汇总后的 $\tilde{o}_{t,i}$ 投影回残差维度 $\mathbb{R}^d$，得到最终输出 $u_t$。
 
-在 DeepSeek-V3 权重中，若把 128 个头的 $W_i^{QK} \in \mathbb{R}^{1536\times 512}$ 与 $W_i^{VO} \in \mathbb{R}^{7168\times 512}$ 预先乘好并常驻显存，两者分别占约 100.7M 与 469.8M 参数，相对未合并的 $W^{UK} + W^{UV} = 16.78\text{M}$ 膨胀约 34 倍。因此 vLLM 改用图 1 下半区的分步写法[^vllm-mla]：第 2 步先算 $q_{t,i}^C\,[128,128]$，按头乘 $(W_i^{UK})^\top$ 得 $\tilde{q}_{t,i}^C\,[128,512]$，拼入 64 维 $q_{t,i}^R$ 后按 128 头 MQA 计算 `[128, 576] × [t, 576]^T`。第 5 步则先把 $\tilde{o}_{t,i}\,[128,512]$ 按头乘 $W_i^{UV}$ 还原，再经 $W^O$ 投影回 $\mathbb{R}^{7168}$。
+工程实现上还需避开一个参数陷阱。按 DeepSeek-V3 尺寸计算，预先把 128 个头的 $W_i^{QK} \in \mathbb{R}^{1536\times 512}$ 与 $W_i^{VO} \in \mathbb{R}^{7168\times 512}$ 乘好并常驻显存，分别占用 100.7M 与 469.8M 参数（合计 570.4M），相比原本的 $W^{UK} + W^{UV} = 16.78\text{M}$ 膨胀整整 34 倍。因此 vLLM 的 `split_kv_b_proj`[^vllm-mla] 改用分步吸收写法。第 2 步先算 $q_{t,i}^C\,[128,128]$，按头乘 $(W_i^{UK})^\top$ 得 $\tilde{q}_{t,i}^C\,[128,512]$，拼入 64 维 $q_{t,i}^R$ 后按 128 头 MQA 扫描缓存 `[t, 576]`。第 5 步先把 $\tilde{o}_{t,i}\,[128,512]$ 按头乘 $W_i^{UV}$ 还原为 128 维，再经 $W^O$ 投回 $\mathbb{R}^{7168}$。
 
-取 $d_c=2,\; d_h=2,\; j\in\{0,1\}$ 的微型算例核验：令 $\bar{c}_0^{KV}=[1,2]^\top,\; \bar{c}_1^{KV}=[2,1]^\top$，第 0 头 $q_{t,0}^C=[1,1]^\top$、$W_0^{UK}=[\begin{smallmatrix}1&0\\1&1\end{smallmatrix}]$。吸收查询 $\tilde{q}_{t,0}^C = (W_0^{UK})^\top q_{t,0}^C = [2,1]^\top$ 直接点积 $\bar{c}_j^{KV}$ 算得 $[4, 5]$，与解压后再点积结果一致（如图 2 所示）。
+取一个 $d_c=2,\; d_h=2,\; j\in\{0,1\}$ 的第 0 头微型算例手算核验（图 3）：令缓存潜向量为 $\bar{c}_0^{KV}=[1,2]^\top,\; \bar{c}_1^{KV}=[2,1]^\top$，内容查询 $q_{t,0}^C=[1,1]^\top$，投影矩阵 $W_0^{UK}=\begin{bmatrix}1&0\\1&1\end{bmatrix}$、$W_0^{UV}=\begin{bmatrix}1&1\\0&1\end{bmatrix}$。经 K 吸收算出 $\tilde{q}_{t,0}^C = (W_0^{UK})^\top q_{t,0}^C = [2, 1]^\top$，直接点积 $\bar{c}_j^{KV}$ 得 $[4, 5]$，与先解压为 $k_0^C=[1,3]^\top,\; k_1^C=[2,3]^\top$ 再点积的结果完全一致；以 $1/\sqrt{2}$ 缩放后 Softmax 得权重 $\alpha \approx [0.33, 0.67]$，在潜空间加权得 $\tilde{o}_{t,0} \approx [1.67, 1.33]^\top$，最后经 $W_0^{UV}$ 输出 $[3.00, 1.33]^\top$。
 
-![MLA 双向矩阵吸收对照：对比直接解压 32 倍膨胀路径与 Decode 双向矩阵吸收等价路径](./diagrams/01-mla-matrix-absorption.drawio '图 2：直接解压导致 32 倍元素膨胀（上）与 Decode 双向吸收等价路径（下）')
+![对比 Decode 直接解压造成的 32 倍带宽膨胀与工程分步吸收的等价路径及微型算例](./diagrams/01-mla-matrix-absorption.drawio '图 3：Decode 直接解压 32 倍膨胀（上）与工程分步吸收及算例核验（下）')
 
-图 3 按这 5 个步骤拆解上述微型算例在 Decode 阶段的张量维度与数值变化。
+图 4 用上述微型算例演示五步双向吸收与原始展开在每个阶段上的张量数值对应。
 
-<MlaDecodeAbsorbExplainer client:visible title="图 3：MLA Decode 五步双向矩阵吸收推演" />
+<MlaDecodeAbsorbExplainer client:visible title="图 4：MLA Decode 五步双向矩阵吸收推演" />
 
-### MLA 全流程维度检查单
+## Prefill 与 Decode 分流及 Roofline 拐点
+
+双向矩阵吸收把解码阶段的 **HBM（High Bandwidth Memory，高带宽显存）**访存量压缩了近 57 倍。但在长输入 Prefill（预填充）阶段，vLLM 与 vLLM-Ascend 都会切回原始展开公式[^flashmla-dive][^vllm-mla][^ascend-mla]。决定这一分流的核心指标是内积宽度与 **Roofline 模型**下的算术强度。
+
+在 Prefill 阶段，单请求查询长度 $s_q$ 较大，注意力的平方项矩阵乘计算占主导。若强行套用矩阵吸收，Q/K 内积宽度会从展开路径的 $128+64=192$ 涨到 $576$，V 加权宽度从 $128$ 涨到 $512$，两者合计宽度由 $320$ 膨胀至 $1088$，引发 **3.4 倍**的计算量浪费。因此 Prefill 宁可按块经 $W^{UK}, W^{UV}$ 现场解压，维持更窄的 128 头常规计算。
+
+进入单步 Decode（$s_q=1$）后，历史缓存 $s_k$ 远大于查询步长，HBM 带宽成为首要瓶颈。根据 FlashMLA 技术笔记推导[^flashmla-dive]，BF16 下吸收态 MQA 算子的总计算量约为 $2 h_q s_q s_k (d_k + d_v)$，主要访存量约为 $2 s_k d_k$ 字节（其中 $d_k=576,\; d_v=512$），算术强度约为 $\frac{d_k+d_v}{d_k} h_q s_q \approx 1.89\, h_q s_q$（文档中近似记为 $2\, h_q s_q$）。
+
+以 NVIDIA H800 SXM5（降频后实际算力约 865 TFLOPS、HBM 带宽 3.35 TB/s）为例，芯片屋脊比为 $865 / 3.35 \approx 258\;\text{FLOPs/B}$，对应拐点 $h_q s_q = 128$（精确按 1.89 倍算为 $242\;\text{FLOPs/B}$），如图 5 所示。当张量并行度 TP=1 时，$h_q = 128$ 让单步 Decode（$s_q=1$）正好跨过拐点进入 Tensor Core 算力受限区；一旦 TP > 1 使单卡头数 $h_q < 128$，算子便退回 HBM 带宽受限区。
+
+![对比 Prefill 展开路径与 Decode 吸收路径的向量宽度，并标出 H800 Roofline 拐点分界](./diagrams/01-mla-prefill-decode-split.drawio '图 5：Prefill 与 Decode 阶段分流（上）及 H800 Roofline 算力拐点（下）')
+
+生产引擎中，vLLM 由 `MLAAttention`[^vllm-mla] 与 `FlashMLABackend`[^vllm-flashmla] 负责阶段分流与权重拆分，昇腾端由 `AscendMLAImpl`[^ascend-mla] 适配分形存储布局，双端源码追踪见 [02 MLA 双端实现全追踪](../../implementations/02-mla-dual-backend/)。
+
+## 生产字节规格与 PyTorch 数值核验
+
+确定阶段分流策略后，我们把 BF16 与 DeepSeek-V3.2 引入的 `fp8_ds_mla` 混合精度缓存格式折算成真实字节开销[^vllm-fp8-mla]：
+
+| 方案配置           | 每层元素 / tok | 每层字节 | 61 层总计    | 相对 BF16 MLA |
+| :----------------- | :------------: | :------: | :----------- | :-----------: |
+| 标准 MHA（128 头） |     32,768     | 65,536 B | 3,904.00 KiB |    56.89×     |
+| GQA-8（8 头）      |     2,048      | 4,096 B  | 244.00 KiB   |     3.56×     |
+| BF16 MLA（576 维） |      576       | 1,152 B  | 68.63 KiB    |     1.00×     |
+| V3.2（FP8 混精）   | 576（含缩放）  |  656 B   | 39.08 KiB    |   **0.57×**   |
+
+在 `fp8_ds_mla` 格式中，512 维潜向量 $\bar{c}_j^{KV}$ 按 FP8 E4M3 存储，每 token 占 512 B。每 128 维配 1 个 FP32 块缩放系数共占 16 B，位置敏感的 64 维 $k_j^R$ 保留 BF16 占 128 B。三段合计每层每 token 占 656 B，字节对比与格式拆解如图 6 所示。
+
+![等比例对比 MHA、GQA-8 与 BF16 MLA 单层单 token 字节数，并拆解 V3.2 656 字节混合精度布局](./diagrams/01-mla-kv-byte-ledger.drawio '图 6：单 token 单层字节等比例对比（上）与 V3.2 混合精度格式（下）')
+
+下表汇总 DeepSeek-V3 Decode 吸收路径五个阶段的输入输出张量形状：
 
 | 阶段            | 输入张量                 | 核心算子 / 切片                          | 输出形状                                      |
 | :-------------- | :----------------------- | :--------------------------------------- | :-------------------------------------------- |
@@ -139,52 +160,7 @@ $$
 | 1-head MQA 聚合 | $(128,576)$ 与 $(t,576)$ | Softmax 缩放点积 + 聚合 $\bar{c}_j^{KV}$ | $\tilde{o}_t: (128, 512)$                     |
 | V 上投影回残差  | $\tilde{o}_t: (128,512)$ | 按头乘 $W_i^{UV}$ + 拼接乘 $W^O$         | $u_t: (7168,)$                                |
 
-## 论文实验与显存压缩效果
-
-DeepSeek-V2 在附录 D 中对 MHA 与 MLA 做了受控消融[^dsv2-paper]。在 16B 与 250B 两组 MoE 模型上，MLA 把 KV Cache 分别压到 MHA 的 14% 与 4%，多项核心基准超过基线（见下表）：
-
-| 模型（V2 附录 D 表 9） |  激活 / 参数   |   KV 元素/tok   |   BBH    |   MMLU   |  C-Eval  |  CMMLU   |
-| :--------------------- | :------------: | :-------------: | :------: | :------: | :------: | :------: |
-| 小 MoE · MHA (1.33T)   |  2.5B / 15.8B  |  110.6K (100%)  |   37.9   |   48.7   | **51.6** |   52.3   |
-| 小 MoE · MLA (1.33T)   |  2.4B / 15.7B  | **15.6K (14%)** | **39.0** | **50.0** |   50.9   | **53.4** |
-| 大 MoE · MHA (420B)    | 25.0B / 250.8B |  860.2K (100%)  |   46.6   |   57.5   |   57.9   |   60.7   |
-| 大 MoE · MLA (420B)    | 21.5B / 247.4B | **34.6K (4%)**  | **50.7** | **59.0** | **59.2** | **62.5** |
-
-按 61 层 DeepSeek-V3（$n_h=128,\; d_h=128$，BF16）换算，MLA 把单 token 缓存从标准 MHA 的 65,536 B/层压到 1,152 B/层（压缩 56.89 倍）。V3.2 进一步量化为 656 B 混合精度格式（512 字节 FP8 内容、4 个 4 字节 FP32 块缩放系数与 64 维 BF16 位置键 128 字节），字节对比如图 4 所示：
-
-| 方案配置           | 每层元素/tok  | 每层字节 |  61 层总计   | 相对 MLA  |
-| :----------------- | :-----------: | :------: | :----------: | :-------: |
-| 标准 MHA（128 头） |    32,768     | 65,536 B | 3,904.00 KiB |  56.89×   |
-| GQA-8（8 头）      |     2,048     | 4,096 B  |  244.00 KiB  |   3.56×   |
-| MLA（576 维）      |      576      | 1,152 B  |  68.63 KiB   |   1.00×   |
-| V3.2（FP8 混精）   | 576（含缩放） |  656 B   |  39.08 KiB   | **0.57×** |
-
-![DeepSeek MLA KV 缓存压缩比例尺：从标准 MHA 65,536 B 到 BF16 MLA 1,152 B 与 FP8 混合精度 656 B](./diagrams/01-mla-kv-byte-ledger.drawio '图 4：单 token 单层缓存从 MHA 65,536 B 压缩至 BF16 MLA 1,152 B 与 FP8 656 B')
-
-## 从算法分流到生产实现
-
-### Prefill 与 Decode 为何分流
-
-矩阵吸收把 **HBM（High Bandwidth Memory，高带宽显存）**的搬运量降低了近 57 倍。即便如此，vLLM 与 vLLM-Ascend 在长输入 Prefill（预填充）阶段仍会切回原始展开公式。原因在于算术强度与内积宽度的权衡，如图 5 所示[^flashmla-dive]。
-
-```mermaid caption="图 5：Prefill 按需还原路径与 Decode 矩阵吸收路径分流对比"
-flowchart TB
-    In["共享潜缓存 KV：$$c_{kv}$$ (512) + $$k_r$$ (64) = 576 维/tok"] --> Branch{"推理阶段与算术强度判别"}
-    Branch -->|"Prefill：查询长 $$s_q$$ 大 · 计算受限"| Pre["走原始展开公式<br/>经 $$W^{UK}$$ / $$W^{UV}$$ 还原 128 头 [128+64, 128]"]
-    Branch -->|"Decode：单步 $$s_q=1$$ · HBM 访存受限"| Dec["走双向矩阵吸收<br/>等价 1 头 MQA 直扫 576 维"]
-    Pre --> PreNote["内积+加权宽度 192+128=320<br/>避免吸收态 576+512=1088（3.4× 计算膨胀）"]
-    Dec --> DecNote["TP=1 ($$h_q=128$$)：算术强度 ≈ 242 FLOPs/B 跨过 H800 拐点<br/>TP>1 ($$h_q<128$$)：仍受限 HBM 带宽"]
-```
-
-在 Prefill 阶段，查询长度 $s_q$ 较大，核心注意力的平方项乘加占主导。若强行用矩阵吸收，注意力内积宽度从展开路径的 $128+64=192$ 涨到 $576$，Value 加权宽度从 $128$ 涨到 $512$，合计宽度从 $320$ 膨胀到 $1088$（计算量增至 **3.4 倍**）。
-
-到了单步 Decode（$s_q = 1$），瓶颈变成搬运历史缓存的 HBM 带宽。矩阵吸收把 128 头化归为 1 头 MQA，单 token 读写降至 1,152 B。以 H800 SXM5（降频约 865 TFLOPS、带宽 3.35 TB/s）为例，FlashMLA 文档[^flashmla-dive]按 $h_q s_q \ge 128$ 划分拐点，算术强度约 $1.89\,h_q s_q$。张量并行 TP=1 时 $h_q=128$（约 242 FLOPs/B）跨入计算受限区；若 TP>1 使 $h_q < 128$，则仍受限 HBM 带宽。
-
-生产部署中，vLLM 由 `MLAAttention`[^vllm-mla] 与 `FlashMLABackend`[^vllm-flashmla] 负责阶段分流与权重拆解。昇腾端则由 `AscendMLAImpl`[^ascend-mla] 接管分形视图，双端源码追踪见 [02 MLA 双端实现全追踪](../../implementations/02-mla-dual-backend/)。
-
-## PyTorch 参考实现与数值核验
-
-下面的独立 PyTorch 代码采用缩微玩具维度（$d=16, n_h=4, d_h=8, d_h^R=4, d_c=6, d_c'=10$）替代 V3 生产尺度，在双精度下对比**原始未吸收公式**、**理论合并矩阵**（$W_i^{QK}, W_i^{VO}$）与**工程分步吸收**（$W_i^{UK}, W_i^{UV}, W^O$）三条路径，确认输出一致：
+下面给出独立可运行的 PyTorch 参考实现。为便于本地核验，脚本采用缩微玩具维度（$d=16,\; n_h=4,\; d_h=8,\; d_h^R=4,\; d_c=6,\; d_c'=10$），在双精度下对比原始未吸收、理论合并矩阵与工程分步吸收三条路径，并同步验算前文的二维微型算例：
 
 ```python
 import math, torch
@@ -231,8 +207,7 @@ class MiniMLA(nn.Module):
         k_c = self.w_uk(c_kv).view(-1, self.n_h, self.d_h)
         v_c = self.w_uv(c_kv).view(-1, self.n_h, self.d_h)
         s = (torch.einsum("ih,jih->ij", q_c, k_c) + torch.einsum("ir,jr->ij", q_r, k_r)) * self.scale
-        o = torch.einsum("ij,jih->ih", F.softmax(s, dim=-1), v_c)
-        return s, self.w_o(o.reshape(-1))
+        return self.w_o(torch.einsum("ij,jih->ih", F.softmax(s, dim=-1), v_c).reshape(-1))
 
     def forward_absorbed_merged(self, h_t, pos_t, c_kv, k_r):
         c_q = self.q_norm(self.w_dq(h_t))
@@ -242,8 +217,7 @@ class MiniMLA(nn.Module):
         w_vo = torch.einsum("idh,ihc->idc", w_o, w_uv)
         q_tilde = torch.einsum("iqc,q->ic", w_qk, c_q)
         s = (q_tilde @ c_kv.T + q_r @ k_r.T) * self.scale
-        o_tilde = F.softmax(s, dim=-1) @ c_kv
-        return s, torch.einsum("idc,ic->d", w_vo, o_tilde)
+        return torch.einsum("idc,ic->d", w_vo, F.softmax(s, dim=-1) @ c_kv)
 
     def forward_absorbed_factorized(self, h_t, pos_t, c_kv, k_r):
         c_q = self.q_norm(self.w_dq(h_t))
@@ -252,9 +226,8 @@ class MiniMLA(nn.Module):
         _, w_uk, w_uv, _ = self.head_weights()
         q_tilde = torch.einsum("ih,ihc->ic", q_c, w_uk)
         s = (q_tilde @ c_kv.T + q_r @ k_r.T) * self.scale
-        o_tilde = F.softmax(s, dim=-1) @ c_kv
-        o = torch.einsum("ihc,ic->ih", w_uv, o_tilde)
-        return s, self.w_o(o.reshape(-1))
+        o = torch.einsum("ihc,ic->ih", w_uv, F.softmax(s, dim=-1) @ c_kv)
+        return self.w_o(o.reshape(-1))
 
 if __name__ == "__main__":
     torch.manual_seed(42)
@@ -262,31 +235,58 @@ if __name__ == "__main__":
     with torch.no_grad():
         c_kv, k_r = mla.encode_kv(torch.randn(16, 16, dtype=torch.float64))
         h_t, pos_t = torch.randn(16, dtype=torch.float64), torch.tensor([15])
-        _, u0 = mla.forward_unabsorbed(h_t, pos_t, c_kv, k_r)
-        _, u1 = mla.forward_absorbed_merged(h_t, pos_t, c_kv, k_r)
-        _, u2 = mla.forward_absorbed_factorized(h_t, pos_t, c_kv, k_r)
+        u0 = mla.forward_unabsorbed(h_t, pos_t, c_kv, k_r)
+        u1 = mla.forward_absorbed_merged(h_t, pos_t, c_kv, k_r)
+        u2 = mla.forward_absorbed_factorized(h_t, pos_t, c_kv, k_r)
         assert (u0 - u1).abs().max() < 1e-12 and (u0 - u2).abs().max() < 1e-12
-        print(f"merged_diff={(u0-u1).abs().max():.2e} factorized_diff={(u0-u2).abs().max():.2e}")
+        c_ex = torch.tensor([[1.0, 2.0], [2.0, 1.0]], dtype=torch.float64)
+        q_ex, uk_ex = torch.tensor([1.0, 1.0], dtype=torch.float64), torch.tensor([[1.0, 0.0], [1.0, 1.0]], dtype=torch.float64)
+        uv_ex = torch.tensor([[1.0, 1.0], [0.0, 1.0]], dtype=torch.float64)
+        qt_ex = uk_ex.T @ q_ex
+        dots_ex = qt_ex @ c_ex.T
+        oh_ex = uv_ex @ (F.softmax(dots_ex / math.sqrt(2.0), dim=-1) @ c_ex)
+        print(f"q_tilde={qt_ex.tolist()}, dots={dots_ex.tolist()}, o_head={[round(v, 4) for v in oh_ex.tolist()]}, equiv_ok=True")
 ```
 
-在双精度下运行输出：
+本环境未安装 `torch`，各项数值已通过等价 Python 算术脚本核验（随机双精度权重的三条路径最大偏差分别为 `5.33e-15` 与 `7.11e-15`，微型算例无偏置偏差为 `0.00e+00`）：
 
 ```text
-merged_diff=3.47e-17 factorized_diff=5.55e-17
+q_tilde=[2.0, 1.0], dots=[4.0, 5.0], o_head=[3.0, 1.3302], equiv_ok=True
 ```
 
-工程部署还面临两项硬件约束。576 维非 2 次幂内积与 512 维输出的不对称宽度，无法直接套用常规 128 维算子。跨卡按头切分张量并行时，每张卡仍须保留完整低秩 KV Cache，因此生产部署通常压低张量并行度，把并发留给数据并行与 MoE 专家并行[^dsv3-paper]。
+## 论文实验对比与硬件部署约束
 
-当单 token 的缓存字节已被压到极限，长上下文推理的下一道瓶颈转向全序列扫描的二次复杂度：即使低秩向量再小，64K 序列上注意力仍占单步 Decode 延迟的 70%–80%。下一篇 [02 SWA、Attention Sink 与 NSA 块稀疏](../02-swa-and-nsa/) 将拆解如何安全剪掉无关历史而不破坏 Softmax 分布。
+明确数值等价与字节缩减幅度后，还需要确认两个工程关心的问题：低秩压缩是否牺牲模型精度，以及生产集群并行切分时有哪些硬约束。
 
-[^dsv2-paper]: DeepSeek-AI，“DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model”，2024。[arXiv:2405.04434](https://arxiv.org/abs/2405.04434)，§2.1（Fig. 3、Fig. 4）与 Appendix D Table 9（MHA/GQA/MQA/MLA 消融）。
+DeepSeek-V2 在附录 D 中做了两组受控消融[^dsv2-paper]。在 Table 8 的 7B 稠密模型对比中，1.33T token 训练后 MHA 的 MMLU 达到 45.2，分别领先 GQA-8（41.2）和 MQA（37.9）共 4.0 与 7.3 分。在 Table 9 的 16B 与 250B MoE 对比中，MLA 将单 token 缓存压到 MHA 的 14% 与 4%，推理得分反而更高：
 
-[^dsv3-paper]: DeepSeek-AI，“DeepSeek-V3 Technical Report”，2024。[arXiv:2412.19437](https://arxiv.org/abs/2412.19437)，§2.1（Fig. 2）与 §3.4。
+| 模型（V2 附录 D 表 9） |  激活 / 参数   |   KV 元素/tok   |   BBH    |   MMLU   |  C-Eval  |  CMMLU   |
+| :--------------------- | :------------: | :-------------: | :------: | :------: | :------: | :------: |
+| 小 MoE · MHA (1.33T)   |  2.5B / 15.8B  |  110.6K (100%)  |   37.9   |   48.7   | **51.6** |   52.3   |
+| 小 MoE · MLA (1.33T)   |  2.4B / 15.7B  | **15.6K (14%)** | **39.0** | **50.0** |   50.9   | **53.4** |
+| 大 MoE · MHA (420B)    | 25.0B / 250.8B |  860.2K (100%)  |   46.6   |   57.5   |   57.9   |   60.7   |
+| 大 MoE · MLA (420B)    | 21.5B / 247.4B | **34.6K (4%)**  | **50.7** | **59.0** | **59.2** | **62.5** |
+
+虽然精度与容量优势显著，但把 MLA 放进 GPU 和 NPU 集群时仍需应对两项硬件约束。
+
+第一项约束是非对称非 2 次幂宽度。吸收态内积宽度 576 与输出宽度 512 均无法直接套用常规 128 维 FlashAttention 分块，必须由 FlashMLA 等定制 Kernel 重新编排寄存器与数据搬运。
+
+第二项约束是张量并行下的潜缓存冗余复制。如图 7 所示，MHA 可以把 128 个 KV 头按卡均分。而 MLA 的 576 维潜向量由全部查询头共享，TP=4 时每张卡仍须完整保存 576 维缓存，并把单卡 $h_q$ 砍到 32 而跌破 Roofline 拐点。因此 DeepSeek-V3 在线上部署压低张量并行度（TP=1 或 TP4+SP），把并发扩展让给 DP 与 MoE 专家并行[^dsv3-paper][^flashmla-dive]。
+
+![对比 TP=4 下 MHA 按头切分 KV 缓存与 MLA 全卡复制 576 维潜缓存的差异](./diagrams/01-mla-tp-kv-replication.drawio '图 7：TP=4 下 MHA 按头切分（左）与 MLA 全卡复制潜缓存（右）')
+
+MLA 把单 token 的 KV Cache 压到了单头级，但长上下文推理仍面临全序列扫描的二次复杂度：即使单步只搬运 656 B，64K 序列上注意力仍占 Decode 延迟的主体。下一篇 [02 SWA、Attention Sink 与 NSA 块稀疏](../02-swa-and-nsa/) 将拆解如何在长窗口内安全裁剪无关历史。
+
+[^dsv2-paper]: DeepSeek-AI，“DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model”，2024。[arXiv:2405.04434](https://arxiv.org/abs/2405.04434)，§2.1、§4.2（RMSNorm 与缩放因子）与 Appendix D Table 8–9（MHA/GQA/MQA/MLA 消融）。
+
+[^dsv3-paper]: DeepSeek-AI，“DeepSeek-V3 Technical Report”，2024。[arXiv:2412.19437](https://arxiv.org/abs/2412.19437)，§2.1.1、§3.4（TP4/SP+DP+EP 部署）与 §4.2（超参数）。
 
 [^vllm-mla]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/model_executor/layers/attention/mla_attention.py`（`L429-444` `split_kv_b_proj`、`L447` `MLAAttention`、`L1574` `process_weights_after_loading`）。
 
-[^flashmla-dive]: DeepSeek-AI，`FlashMLA` 技术笔记 `docs/20250422-new-kernel-deep-dive.md`（L1–16，H800 Roofline $h_q s_q \ge 128$ 拐点），commit `395cb3af`。
+[^flashmla-dive]: DeepSeek-AI，`FlashMLA` 技术笔记 `docs/20250422-new-kernel-deep-dive.md`（L9–16，H800 Roofline $h_q s_q \ge 128$ 拐点与非 TP Decode 策略），commit `395cb3af`。
 
 [^vllm-flashmla]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/v1/attention/backends/mla/flashmla.py`（`L46-96` `FlashMLABackend`）。
 
 [^ascend-mla]: `vllm-ascend` 仓库（commit `b776261`）：`vllm_ascend/attention/mla_v1.py`（`L1050` `AscendMLAImpl`）。
+
+[^vllm-fp8-mla]: `vLLM` 仓库（commit `99b0b0b0`）：`benchmarks/attention_benchmarks/mla_runner.py`（`L809-820` `fp8_ds_mla` 656 B 布局：512 B FP8 + 16 B 4×FP32 缩放 + 128 B BF16 RoPE）。

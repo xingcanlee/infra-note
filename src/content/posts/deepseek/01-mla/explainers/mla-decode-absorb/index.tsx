@@ -38,7 +38,7 @@ const MODE_OPTIONS = [
 ] as const;
 
 export default function MlaDecodeAbsorbExplainer({
-  title = '图 5：MLA Decode 五步双向矩阵吸收推演',
+  title = '图 4：MLA Decode 五步双向矩阵吸收推演',
 }: MlaDecodeAbsorbExplainerProps) {
   const [mode, setMode] = useState<MlaPathMode>('absorbed');
   const steps = useMemo<Step<MlaDecodeAbsorbState>[]>(() => buildMlaDecodeAbsorbSteps(), []);
