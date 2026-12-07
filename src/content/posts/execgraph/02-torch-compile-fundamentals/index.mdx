@@ -1,114 +1,342 @@
 ---
 title: '02 PyTorch 编译栈：分段融合与发射上限'
-description: '小算子在 Eager 模式下既增加主机发射开销，又反复读写显存。本篇拆解 FX 与 Core ATen IR、TorchDynamo 图捕获、Custom Op 避免图中断及 GPU/NPU 后端分叉。'
+description: '小算子在 Eager 模式下触发频繁 HBM 读写与主机发射开销。本文沿变长批量推理在 TorchDynamo、AOTAutograd 与分段后端中的编译与重放路径，对照 vLLM 与 vLLM-Ascend 的静态图衔接实现。'
 series: { id: execgraph, order: 3 }
 pubDate: 2026-09-29
 draft: false
-tags: [torch.compile, PyTorch, Architecture]
+tags: [torch.compile, PyTorch, vLLM, vLLM-Ascend, Architecture]
+toc: true
 ---
 
 import Figure from 'astro-wisp/components/Figure.astro';
-import vllmBlogGraphBreak from './images/vllm-blog-graph-break.png';
-import vllmBlogPiecewiseSplit from './images/vllm-blog-piecewise-split.png';
+import vllmTorchCompileFlow from './images/vllm-torch-compile-flow.png';
+import vllmDynamicShapesTlparse from './images/vllm-dynamic-shapes-tlparse.png';
 
-[第 1 章](../01-heterogeneous-streams-and-events/)中的异步队列可以隐藏 CPU 发射等待，却无法减少算子总数。在 PyTorch **Eager（逐算子即时执行模式）** 下，每个算子都要付一次主机发射耗时 $T_{\text{launch}}$。同时碎片算子每算一步都要把中间结果写回 **HBM（High Bandwidth Memory，高带宽显存）** 再重读。
+> 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261` ｜ `torch_npu@d09e29e`
 
-以大模型前馈网络常见的 SwiGLU（$\text{SiLU}(a) \odot b$）为例，设输入批量 $B = 8$、半隐维 $D = 5120$、BF16 单片张量占 $80\,\text{KB}$。Eager 下先算 `silu` 读 $a$ 写中间值，再算 `mul` 读中间值与 $b$ 写输出，来回需要 5 趟 HBM 搬运（共 $400\,\text{KB}$）。
+[第 1 章](../01-heterogeneous-streams-and-events/)中的异步队列能遮盖主机发射等待，却无法减少算子总数。在 PyTorch **Eager（逐算子即时执行模式）** 下，每个算子都要付一次主机发射耗时 $T_{\text{launch}}$。同时碎片算子每算一步都要把中间结果写回 **HBM（High Bandwidth Memory，高带宽显存）** 再重读。
 
-`torch.compile` 能把 `silu` 与 `mul` 融进同一个 Kernel，将 5 趟 HBM 搬运减至 3 趟（$240\,\text{KB}$），并合并部分发射指令。但由于动态注意力算子无法静态展开成纯张量循环，整网只能按注意力切段编译，外层仍需设备静态图消除残余发射开销。
+以大模型前馈网络常见的 SwiGLU（$\text{SiLU}(a) \odot b$）为例，设批量 $B = 8$、半隐维 $D = 5120$、BF16 单片张量占 $80\,\text{KB}$。Eager 下先算 `silu` 读 $a$ 写中间值，再算 `mul` 读中间值与 $b$ 写输出，来回需要 5 趟 HBM 搬运（共 $400\,\text{KB}$）。
 
-## Dynamo 如何把字节码转为计算图
+`torch.compile` 能把 `silu` 与 `mul` 融进同一个 Kernel，将 5 趟 HBM 搬运减至 3 趟（$240\,\text{KB}$）。然而动态注意力算子需要按请求读取变长 KV 块表，无法静态展开成纯张量循环。整网只能按注意力切段编译，跨段边界仍残留主机发射，因此外层必须衔接设备静态图。图 1 按编译期与运行期双泳道，对照 vLLM（GPU）与 vLLM-Ascend（NPU）的整网编译与分段重放路径。
 
-Python 是动态解释语言，编译器要把张量算子从模型代码里提取出来，首先要解决字节码拦截问题。
+![编译期通过 PEP 523 与 TorchDynamo 提取 FX 图并按 splitting_ops 切段，GPU 走 TorchInductor，NPU 走 npugraph_ex 或图融合 Pass；运行期 PiecewiseBackend 按总 token 数分发静态图子段与 Eager 注意力](./diagrams/02-compile-e2e-overview.drawio '图 1：vLLM 与 vLLM-Ascend 的编译期切段与运行期分段重放双泳道')
 
-### PEP 523 与 Graph Break
+## 启动期：配置选项、类体系与整图捕获
 
-PyTorch 2 在 ASPLOS 2024 论文[^pytorch2-paper]中系统阐述了 `torch.compile`。通过 **TorchDynamo** 与 **TorchInductor**，该方案在 180 多个模型上相对 Eager 取得推理 2.27 倍、训练 1.41 倍的几何平均加速。
+### 编译配置项与核心类关系
 
-编译前端通过两个基础机制提取计算图。**`PEP 523`** 是 CPython 暴露的底层钩子，允许在 Python 函数运行前拦截并替换字节码。**`FX` 图（`torch.fx.GraphModule`）** 是 PyTorch 的 Python 级显式计算图，由输入、算子与输出节点构成，方便程序遍历切分。
+在推理服务启动阶段，vLLM 通过 `--compilation-config`（简写 `-cc`）解析 `CompilationConfig` 与 `PassConfig`，控制编译模式、动态形状策略与融合 Pass[^vllm-cfg]。vLLM-Ascend 则通过 **OOT（Out-of-Tree，硬件插件外挂）** 接口替换编译后端与 Pass 管理器，并在 `--additional-config` 下补充昇腾专属开关[^ascend-cfg][^ascend-plat]：
 
-工作流程如图 1 所示：TorchDynamo 用 `PEP 523` 拦截函数字节码，遇到张量运算不立即求值，而是逐行记成 FX 图[^vllm-compile-doc]。一旦遇到 `print(x.item())`、`torch.save` 或未知 C 扩展，就会触发 **`Graph Break`（计算图中断）**（图 2）。此时编译器把前段 `g(x)` 与后段 `h(x)` 拆开编译，中间退回 Python 执行断点[^vllm-tc-blog]。
+| 配置项                         | 所属配置与默认值                            | 作用说明                                            |
+| :----------------------------- | :------------------------------------------ | :-------------------------------------------------- |
+| `mode`                         | `CompilationConfig`（`VLLM_COMPILE`）       | 选定编译器工作模式；支持无编译、原生与分段后端      |
+| `backend`                      | `CompilationConfig`（`""`）                 | 默认映射 `inductor`；昇腾 OOT 覆写为编译接口类      |
+| `dynamic_shapes_config`        | `CompilationConfig`（`BACKED`）             | 控制 `SymInt` 类别、`evaluate_guards` 与 32 位索引  |
+| `splitting_ops`                | `CompilationConfig`（注意力算子表）         | 指定图切分边界；设为空列表则保留整图给全图静态捕获  |
+| `compile_sizes` / 区间端点     | `CompilationConfig`（`None`）               | 配置静态尺寸调优列表与符号形状编译区间              |
+| `use_inductor_graph_partition` | `CompilationConfig`（`None`）               | 开启后推迟到 Inductor 代码生成期切段                |
+| `pass_config`                  | `PassConfig`（`eliminate_noops=True`）      | 开关自定义 IR 清理、Norm 量化与通信融合 Pass        |
+| `cudagraph_mode`               | `CompilationConfig`（`FULL_AND_PIECEWISE`） | 控制全图与分段静态图捕获策略；昇腾直接复用枚举      |
+| `enable_npugraph_ex`           | `AscendCompilationConfig`（`True`）         | 开启昇腾 FX 图优化后端；310P 无硬件能力位自动关闭   |
+| `enable_static_kernel`         | `AscendCompilationConfig`（`False`）        | 按捕获档位预编译静态形 `aclnn` 算子                 |
+| `enable_super_kernel`          | `AscendCompilationConfig`（`False`）        | 依赖静态 Kernel，启用算子级调度合并优化             |
+| `fuse_norm_quant` 等三项开关   | `AscendCompilationConfig`（`True`）         | 控制回退模式下 Norm 量化、QK-Norm-RoPE 与缩放加融合 |
 
-```mermaid caption="图 1：TorchDynamo 字节码捕获、Dynamo Guard 校验与 Graph Break 切分路径"
-flowchart TD
-    F["PEP 523 拦截 Python 栈帧"] --> G{"命中已有<br/>Dynamo Guard?"}
-    G -->|"命中"| R["直达缓存编译产物"]
-    G -->|"未命中"| T["符号追踪字节码生成 FX 图"]
-    T --> D{"遇数据依赖或<br/>.item() 断点?"}
-    D -->|"是 (Graph Break)"| S["截断子图下发 -> Python 执行断点"]
-    S --> T
-    D -->|"否"| A["完整 FX Subgraph 移交 AOTAutograd"]
+进入模型构建前，vLLM-Ascend 的 `NPUPlatform` 在硬件配置校准阶段关闭 TorchInductor，将编译后端指向 `AscendCompiler`[^ascend-plat]。
+
+随后它按静态图模式调整 `splitting_ops`：处于 `PIECEWISE` 分段模式时追加 `vllm::mla_forward` 与 `vllm::dsa_forward` 等昇腾注意力算子，处于 `FULL` 全图模式时清空该列表以防重复编译静态 Kernel[^ascend-plat]。
+
+模型类挂载上，模型主干通过 `@support_torch_compile` 装饰器将 `TorchCompileWithNoGuardsWrapper` 注入基类元组[^vllm-dec]。vLLM 与 vLLM-Ascend 的核心编译类关系如图 2 所示，其中 `CompilerInterface` 统一向上层 `CompilerManager` 屏蔽 GPU Inductor 与昇腾后端的实现差异[^vllm-ci][^ascend-ci]。
+
+```mermaid caption="图 2：vLLM 与 vLLM-Ascend 编译栈核心类与后端接口关系"
+classDiagram
+  direction TB
+  class TorchCompileWithNoGuardsWrapper {
+    +aot_compile()
+    +bytecode_hook()
+    +__call__()
+  }
+  class VllmBackend {
+    +CompilerManager compiler_manager
+    +split_gm
+    +configure_post_pass()
+  }
+  class PiecewiseBackend {
+    +compile_ranges
+    +compile_sizes
+    +range_entries
+    +__call__()
+  }
+  class CompilerInterface {
+    <<interface>>
+    +compile_factors()
+    +compile()
+    +load()
+  }
+  class InductorStandaloneAdaptor {
+    +standalone_compile()
+    +AlwaysHitShapeEnv
+  }
+  class AscendCompiler {
+    +npugraph_ex_compile()
+    +fusion_pass_compile()
+  }
+  class PostGradPassManager {
+    +NoOpEliminationPass
+    +RMSNormQuantFusionPass
+  }
+  class GraphFusionPassManager {
+    +AddRMSNormQuantFusionPass
+    +MatmulReduceScatterFusionPass
+  }
+  TorchCompileWithNoGuardsWrapper --> VllmBackend : compiles full FX graph
+  VllmBackend *-- PiecewiseBackend : builds per subgraph
+  VllmBackend *-- CompilerInterface : delegates via CompilerManager
+  CompilerInterface <|-- InductorStandaloneAdaptor
+  CompilerInterface <|-- AscendCompiler
+  VllmBackend o-- PostGradPassManager : GPU passes
+  VllmBackend o-- GraphFusionPassManager : Ascend fallback passes
 ```
 
-<Figure
-  src={vllmBlogGraphBreak}
-  alt="vLLM 博客示意图：f(x) 中包含 torch.save 不支持操作时发生 Graph Break，切分为编译子图 g(x)、Eager 执行 torch.save 与编译子图 h(x)"
-  caption="图 2：遇到不支持操作触发 Graph Break 时将函数切分为两段编译子图与中间 Eager 执行（来源 vLLM 官方博客）"
-/>
-
-### 动态批大小：SymInt 与 Guard 陷阱
-
-推理服务的批大小每步都在跳变，上一毫秒 4 个解码 token，下一毫秒变为 512 个 Prefill token。若编译时把维度写死为常量，每遇到新长度就得重新编译数秒，导致在线服务卡顿。
-
-为此，PyTorch 用 **Symbolic Shapes（`SymInt`，符号整数）** 代表动态维度，并用 **`Dynamo Guard`**（运行时守卫条件）核对请求尺寸是否匹配缓存产物。vLLM 的图捕获与缓存流程如图 3 所示，用诊断工具 **`tlparse`** 定位的 Guard 异常堆栈见图 4[^vllm-debug-doc]。
-
-| 符号机制                     | 运行时行为与约束                 | 在线风险与规避手段                      |
-| :--------------------------- | :------------------------------- | :-------------------------------------- |
-| **Backed `SymInt` (`s0`)**   | 已知输入尺寸；分支注入取模 Guard | 取模失效触发重新编译，用 `tlparse` 排查 |
-| **Unbacked `SymInt` (`u0`)** | `nonzero()` 等数据依赖动态维     | 视图或尺寸校验触发 Graph Break          |
-| **0/1 步长特化**             | 0 维或 1 维默认固化成字面常量    | `bs=1` 反复抖动；启用无 Guard 模式跳过  |
-
-![vLLM 编译分段与动态形状符号守卫 tlparse 诊断视图](./images/vllm-torch-compile-flow.png '图 3：vLLM 中 TorchDynamo 捕获、按 Attention 分段切图、后端缓存与外层静态图包装链路（来源 vLLM 官方文档，Apache-2.0）')
-
-![tlparse 中因模余条件分支泄漏出的动态 Guard 堆栈](./images/vllm-dynamic-shapes-tlparse.png '图 4：调试工具 tlparse 暴露出的由 % 128 对齐分支注入的符号 Guard 堆栈，这类隐蔽守卫常导致动态批大小反复重新编译（来源 vLLM 官方文档，Apache-2.0）')
-
-图 4 展示了一个常见陷阱：只要代码里出现 `if num_tokens % 128 == 0:`，Dynamo 就会自动注入取模约束。一旦出现第 129 个 token，缓存就会失效并重新编译。默认的 **0/1 步长特化** 还会把 `bs = 1` 单独特化，请求在单条与多条间波动时便会反复重新编译。
-
-为此，vLLM 在顶层封装了 **`TorchCompileWithNoGuardsWrapper`** 做无 Guard 整图追踪。它跳过常规 Guard 校验与 `bs = 1` 步长特化，整个模型只编译 1 份通用 FX 图，把变长分发留给后端处理。
-
-## AOTAutograd 与算子融合流水线
-
-拿到 FX 图之后，编译器通过 **AOTAutograd** 把 FX 计算图降级为面向后端的 **IR（Intermediate Representation，中间表示）**。它先用只记形状不占显存的 **FakeTensor** 跑一遍维度推导，确认各节点张量形状匹配。
-
-接着执行 **Functionalization（函数化）**：把类似 `x.add_(y)` 的原地修改重写成无副作用的 **Core ATen IR** 节点[^vllm-compile-doc]。**ATen** 是 PyTorch 底层数千个 C++ 算子的集合，Core ATen IR 把它们归约为两百多个核心基础原语，方便各类硬件后端对齐适配。
-
-完成降级的 Core ATen IR 在 NVIDIA GPU 与华为昇腾 NPU 上走向两条路线，分叉如图 5 所示[^ascend-compile-doc]。GPU 侧的 **`TorchInductor`** 用 **`Triton`**（Python 风格算子编程语言）直接生成融合代码。
-
-昇腾侧则关闭 Inductor，默认由 **`npugraph_ex`**（昇腾编译期 FX 图优化层）或 **`GraphFusionPassManager`** 执行图模式替换 **Pass**。这些 Pass 把匹配的算子组合替换为 CANN 单算子 `aclnn` 或 `NNAL` 融合算子[^ascend-pass]。
-
-![PyTorch 前端降级链及 GPU Inductor 与昇腾 AscendCompiler 后端分叉架构](./diagrams/02-compile-ir-and-backends.drawio '图 5：PyTorch 前端 FX 提取、splitting_ops 切段与 GPU/NPU 双端融合代码生成路径')
-
-| 后端比较维度 | NVIDIA GPU（`TorchInductor`）               | Ascend NPU（`AscendCompiler`）             |
-| :----------- | :------------------------------------------ | :----------------------------------------- |
-| 核心优化方式 | 全局分析与 **Loop Fusion（循环融合）**      | 关闭 Inductor；FX 模式替换或 `npugraph_ex` |
-| 产物运行形态 | 生成 Triton 或 CUDA 算子，减少 HBM 读写     | 替换为 CANN `aclnn` 或 NNAL 融合算子       |
-| 共同调度边界 | 逐段生成编译产物，外层需 `CUDAGraphWrapper` | 按 `splitting_ops` 切段，接 `ACLGraph`     |
-
-在 GPU 上，`TorchInductor` 把相邻逐元素与归约算子直接编译成一段 Triton 代码。
-
-在昇腾上，`vllm-ascend` 的 `AscendCompiler` 默认走 `npugraph_ex` 优化 FX 图。关闭 `enable_npugraph_ex` 时，则退回 `GraphFusionPassManager` 做模式替换[^ascend-compile-doc][^ascend-pass]。
-
-`GraphFusionPassManager` 注册了四类融合 Pass。计算融合包含 `AddRMSNormQuantFusionPass`、`QKNormRopeFusionPass` 与 `MulsAddFusionPass`。通信融合则由 `MatmulReduceScatterFusionPass` 负责。
-
-## 为什么编译到头仍绕不开静态执行图
-
-即使前后段算子已经完成融合，注意力计算（如 PagedAttention 或 `AscendDSAV41Impl`）仍无法静态编译。它每一步都要按请求动态读取变长 KV 块表，无法静态展开成纯张量循环。
-
-为了不触发被动 Graph Break，vLLM 先用 **Custom Op**（自定义不透明算子）封装注意力，并配套 `fake_impl` 与 `mutates_args` 声明。前端由此一次捕获整网，后端再按 `splitting_ops` 调 `split_graph` 切开（图 6）[^vllm-v1-blog][^vllm-tc-blog]。
-
-夹在注意力之间的投影与 MLP 编译成独立产物并套上静态执行图，注意力算子保持 Eager 动态调度，同时用自定义 Pass 融合激活与量化。这种分段编译与轻量调度可带来最高 1.7 倍吞吐提升，编译产物可缓存到磁盘。不过，跨注意力的 `AttnQuantFusionPass` 等全局 Pass 需关闭 `splitting_ops` 才能生效[^vllm-tc-blog]。
+图 3 展示了 vLLM 官方文档概括的四阶段标准流水线：前端先做整图捕获，再按注意力切段编译成可缓存产物，最后在各子段外侧包上静态执行图包装器[^vllm-compile-doc][^vllm-debug-doc]。
 
 <Figure
-  src={vllmBlogPiecewiseSplit}
-  alt="vLLM 博客示意图：前端捕获计算图后按 attention 切出前后段，后端编译为 artifact_0 与 artifact_1 并各自在外层套用设备静态图执行"
-  caption="图 6：vLLM 按注意力算子切段编译并在子图外侧自动包装静态执行图（来源 vLLM 官方博客）"
+  src={vllmTorchCompileFlow}
+  alt="vLLM 官方架构图：步骤 1 为整图捕获，步骤 2 按 attention 切分子图，步骤 3 经 Inductor 编译并加自定义 Pass 生成可缓存产物，步骤 4 在子图外包上 CUDAGraphs wrapper"
+  caption="图 3：vLLM 中 TorchDynamo 捕获、按注意力切段编译、磁盘缓存与外层静态图包装四阶段流水线（来源 vLLM 官方文档，Apache-2.0）"
 />
 
-按 40 层 **DeepSeek-V4.1-Flash** 解码单步估算，就算后端融合把每层 28 个零散算子压成 10 个融合算子，40 层加起来依然要 CPU 发起 400 次指令发射。图 7 按四步拆解了 Eager 发射、Dynamo 分段编译与 `Dynamo Guard` 校验、Inductor 融合以及 40 层残余 CPU 发射开销的数量级变化。
+### 字节码拦截、Graph Break 与无 Guard 追踪
 
-![torch.compile 分段编译、Inductor 算子融合与 40 层残余 CPU 发射开销对比](./diagrams/02-compile-split-fusion.drawio '图 7：torch.compile 分段编译、降低 HBM 访存与 40 层残余发射开销对比')
+Python 是动态解释语言，PyTorch 2 在 ASPLOS 2024 论文[^pytorch2-paper]中提出了基于 `PEP 523` 的字节码拦截方案。`PEP 523` 是 CPython 暴露的帧求值钩子，允许 **TorchDynamo** 在函数执行前改写字节码，并在 180 多个模型上取得推理 2.27 倍的几何平均加速。
 
-下面的纯 CPU Python 脚本按单次发射 $12\,\mu\text{s}$、单融合算子设备耗时 $8.5\,\mu\text{s}$ 估算，量化对比 SwiGLU 的 HBM 访存降幅、0/1 特化重新编译次数以及 40 层模型的残余主机发射耗时：
+TorchDynamo 追踪张量算子并生成 Python 级显式计算图 **`FX`（`torch.fx.GraphModule`）**。一旦代码出现 `.item()` 同步读取、`torch.save` 或未知 C 扩展，前端就会触发 **`Graph Break`（计算图中断）**，将函数撕成两段独立子图并退回 Python 栈帧执行断点[^vllm-tc-blog]。
+
+为了避免被动中断，vLLM 将复杂的注意力计算封装为 PyTorch **Custom Op（自定义不透明算子）**，例如 `unified_attention_with_output`[^vllm-attn]。注册时只需通过 `mutates_args` 声明被原地写入的输出张量，再配合 `fake_impl` 描述输出形状，TorchDynamo 就能把整层前向看作一个连续计算图。两种边界的处理差异如图 4 所示。
+
+![左侧默认 torch.compile 遇 .item() 或同步操作触发被动 Graph Break 并在 0/1 步长或取模分支处反复重新编译；右侧 vLLM 用 Custom Op 声明注意力边界并借助 guard_filter_fn 跳过全部 Guard](./diagrams/02-dynamo-graph-break-and-guards.drawio '图 4：被动 Graph Break 与 Custom Op 无 Guard 整图追踪机制对照')
+
+捕获整图之后，线上推理还面临批大小逐毫秒跳变的难题。PyTorch 使用 **Symbolic Shapes（`SymInt`，符号整数）** 代表动态维度，并通过 **`Dynamo Guard`**（运行时守卫条件）检查每次输入的形状约束是否满足缓存前提[^vllm-debug-doc]。
+
+| 动态形状配置类型        | 符号行为与步长特化规则                        | 线上风险与适用场景                       |
+| :---------------------- | :-------------------------------------------- | :--------------------------------------- |
+| `BACKED`（默认）        | 使用已知尺寸 `s0`；默认做 0/1 步长特化        | 忽略 Guard 求极致性能；依赖 `split` 稳健 |
+| `UNBACKED`              | 使用无支持值 `u0`；严禁添加 Guard 与 0/1 特化 | 若条件分支未显式兼容可能触发数据依赖报错 |
+| `BACKED_SIZE_OBLIVIOUS` | 将已知符号按无支持符号路径处理                | 避开 0/1 特化且保留大部分视图融合优化    |
+
+即便标出了动态维度，业务代码里一条隐蔽分支仍会毁掉缓存复用。如图 5 的官方 `tlparse` 诊断截图所示，代码中一句 `if M % 128 != 0:` 会让 TorchDynamo 注入取模 Guard `Eq(Mod(s72, 128), 0)`[^vllm-debug-doc]。一旦请求长度不再整除 128，原生模式就会触发数秒的在线重新编译。
+
+<Figure
+  src={vllmDynamicShapesTlparse}
+  alt="tlparse 诊断页面截图：在 Guards added fast 列表中高亮显示 Eq(Mod(s72, 128), 0)，追溯到量化算子内对 M 对 128 取模的分支判断"
+  caption="图 5：tlparse 诊断工具暴露出由取模分支泄漏出的符号 Guard 堆栈，配合 evaluate_guards 可在开发期定位隐蔽重新编译诱因（来源 vLLM 官方文档，Apache-2.0）"
+/>
+
+为此，vLLM 在模型封装层引入了 `TorchCompileWithNoGuardsWrapper`[^vllm-dec][^vllm-wrap]。下面的源码切片展示了它如何在首次调用时按配置标出动态维度，并在 `torch.compile` 阶段用 `guard_filter_fn` 丢弃所有运行时 Guard 检查：
+
+```python
+# vllm/compilation/decorators.py & wrapper.py (标记动态维与跳过运行时 Guard)
+if ds_type == DynamicShapesType.UNBACKED:
+    torch._dynamo.decorators.mark_unbacked(arg, dim, hint_override=arg.size()[dim])
+else:
+    torch._dynamo.mark_dynamic(arg, dims)
+# ... TorchCompileWithNoGuardsWrapper.__init__ 中配置 guard_filter_fn
+if self.evaluate_guards:
+    options["guard_filter_fn"] = lambda x: [entry.guard_type == "SHAPE_ENV" for entry in x]
+elif hasattr(torch.compiler, "skip_all_guards_unsafe"):
+    options["guard_filter_fn"] = torch.compiler.skip_all_guards_unsafe
+else:
+    options["guard_filter_fn"] = lambda x: [False for _ in x]
+self._compiled_callable = torch.compile(
+    compiled_ptr, fullgraph=True, dynamic=False, backend=backend, options=options
+)
+```
+
+这样设置后，模型在预热阶段只执行 1 次 TorchDynamo 追踪。若开启环境变量 `VLLM_USE_BYTECODE_HOOK`，包装器还会直接缓存改写后的 Python 字节码，后续调用彻底绕过 TorchDynamo 分发框架[^vllm-wrap]。
+
+### 编译期追踪、分段切图与编译缓存时序
+
+首次前向触发 `VllmBackend` 后，框架会先把当前环境因素、配置摘要、后端因素和 `traced_files`（通过挂钩内联调用收集的所有模型源文件）合并成哈希目录[^vllm-ci]。随后 `split_graph` 按 `splitting_ops` 把完整的 FX 图切分成若干计算子图和注意力隔离节点，再由 `PiecewiseCompileInterpreter` 遍历每个子图构建 `PiecewiseBackend` 并提前编完所有预设形状范围[^vllm-ci]。
+
+图 6 完整串起了从模型装饰器拦截、无 Guard 追踪、FX 切段到按形状范围预编译的启动期调用时序：
+
+```mermaid caption="图 6：启动期无 Guard 整图追踪、split_graph 切段与缓存构建时序"
+sequenceDiagram
+  participant M as Model (__call__)
+  participant W as NoGuardsWrapper
+  participant D as TorchDynamo
+  participant B as VllmBackend
+  participant P as PiecewiseBackend
+  participant C as Inductor / AscendCompiler
+  M->>W: 首次进入，标记 SymInt 动态维
+  W->>D: torch.compile(fullgraph=True, skip_all_guards)
+  D->>B: 产出整网 FX 图与 traced_files
+  B->>B: decompose_size_nodes + split_graph 切段
+  loop 遍历非 splitting_ops 子图
+    B->>P: PiecewiseCompileInterpreter 实例化
+    P->>C: 预编译 compile_sizes 与 compile_ranges
+    C-->>P: 返回 callable 与缓存句柄
+  end
+  B-->>W: generate_execution_code 拼接子图并写盘
+```
+
+在切图前，`split_graph` 还会做两项结构清理[^vllm-ci]。它先将 `x.size()` 拆解成逐维 `sym_size.int` 节点，防止整组 `torch.Size` 对象跨越子图边界导致函数化降级报错。接着把 `operator.getitem` 归入生产方子图并合并仅含空张量分配的子图，避免生成无计算意义的空静态图[^vllm-ci]。
+
+## 运行期贯穿样本：变长输入追踪、切分与动态分发
+
+### 样本切分结果与常驻状态管理
+
+启动期将所有分段编译产物写进 `RangeEntry` 缓存表后，服务即可接收在线请求。下面取一条 1 层 Transformer 解码样本走通运行期分发路径：输入隐状态维度 $D = 5120$、SwiGLU 中间维 $2D = 10240$、精度 BF16。假设后端配置 `compile_sizes` 为 `[1, 8]`、`compile_ranges` 为 `[Range(1, 16), Range(17, 128)]`，我们连续送入三个总 token 数不同的请求批次：$T = 1$（单请求解码）、$T = 8$（小批量均一解码）与 $T = 64$（Chunked Prefill 切片）。
+
+三个批次依次进入由 `codegen.py` 生成的拼接函数 `execution_fn`[^vllm-ci]。如图 7 所示，该函数顺序调用三个子模块。其中 `submod_0` 承担前置 RMSNorm、QKV 投影与位置编码。
+
+随后的 `submod_1` 隔离出 `unified_attention_with_output`，在 Eager 路径下按请求的 KV 块表动态调度。末段 `submod_2` 承担输出投影、残差加规范化与 SwiGLU 前馈网络。
+
+![贯穿样本 T=1、8、64 流经拼接函数 execution_fn：submod_0 与 submod_2 走分段编译与静态图，submod_1 保持 Eager 注意力；右侧 PiecewiseBackend 按运行时 T 精确命中单值桶或回退符号范围产物](./diagrams/02-piecewise-split-dispatch.drawio '图 7：贯穿样本 T ∈ {1, 8, 64} 的分段切分结构与 PiecewiseBackend 范围分发路径')
+
+当 $T = 1$ 或 $T = 8$ 抵达 `submod_0` 与 `submod_2` 时，`PiecewiseBackend` 直接路由到对应单值静态尺寸 `[1, 1]` 与 `[8, 8]` 的调优产物。当 $T = 64$ 抵达时，由于未单独配置静态尺寸，分发器落入符号区间 `[17, 128]` 的通用动态形状产物，全程不触发任何编译停顿[^vllm-pw]。
+
+下表汇总了贯穿运行期状态管理与缓存隔离的核心数据结构及其生命周期[^vllm-dec][^vllm-ci][^vllm-pw][^ascend-ci]：
+
+| 核心状态或缓存结构  | 数据形态与存储位置                    | 何时构建与刷新                      | 在分发与缓存中的作用                              |
+| :------------------ | :------------------------------------ | :---------------------------------- | :------------------------------------------------ |
+| `traced_files`      | `set[Path]`，驻留 `CompilationConfig` | 首次追踪时通过字节码内联钩子收集    | 任意源码改动时使哈希目录失效，触发重新编译        |
+| `sym_shape_indices` | `list[int]`，驻留 `PiecewiseBackend`  | `PiecewiseCompileInterpreter` 抽取  | 定位输入参数列表里总 token 数 $T$ 所在的槽位索引  |
+| `range_entries`     | `dict[Range, RangeEntry]`             | 启动期由构造函数一次性填满          | 存储 `[1, 1]`、`[8, 8]` 等单值与符号区间可执行体  |
+| `input_buffers`     | `list[Tensor \| None]`，驻留闭包      | `cudagraph_copy_inputs=True` 时分配 | 为静态图重放提供固定显存地址并原位拷贝 $T$ 行输入 |
+| `kernel_side_table` | 进程内 Triton Ascend 注册表           | 昇腾子图含 Triton 算子时注册        | 索引不可跨进程序列化，命中时强制跳过磁盘写缓存    |
+
+### 分段重放时序与分发源码切片
+
+如果外层同时启用了静态执行图，运行期调用会在拼接函数内部穿过静态图包装器。图 8 沿着 `ModelRunner` 到各段后端包装器的真实调用链，展示 $T \in \{1, 8, 64\}$ 的单步前向重放时序：
+
+```mermaid caption="图 8：运行期单步前向经 execution_fn、静态图包装器与 PiecewiseBackend 的调用时序"
+sequenceDiagram
+  participant MR as ModelRunner
+  participant EF as execution_fn (codegen)
+  participant CG as CUDAGraph / ACLGraphWrapper
+  participant PB as PiecewiseBackend
+  participant AT as unified_attention (Eager)
+  MR->>EF: 传入当前步张量 [T, 5120]
+  EF->>CG: 调用 submod_0（runtime_mode 判断）
+  CG->>PB: 命中 RangeEntry（T=1/8 走单值，64 走区间）
+  PB-->>CG: 返回或由静态图直接重放输出
+  CG-->>EF: 得到 Q/K/V 中间激活
+  EF->>AT: 透传进入 Eager 注意力并写输出缓冲
+  AT-->>EF: 返回注意力输出
+  EF->>CG: 调用 submod_2 执行 SwiGLU 与下投影
+  CG-->>MR: 返回当前层隐状态
+```
+
+下面切出 `split_graph` 与 `PiecewiseBackend` 的核心分发源码（省略辅助日志与序列化分支）。可以看出，子图切分与运行期尺寸路由全部通过纯 Python 字典和整型索引完成，几乎没有额外主机调度开销[^vllm-ci][^vllm-pw]：
+
+```python
+# vllm/compilation/backends.py:586-619 & piecewise_backend.py:342-379 (切段标注与运行期形状路由)
+subgraph_id = 0
+for node in graph.graph.nodes:
+    if node.op in ("output", "placeholder"):
+        continue
+    if node.op == "call_function" and node.target == operator.getitem:
+        if node.args[0].op != "placeholder":
+            node_to_subgraph_id[node] = node_to_subgraph_id[node.args[0]]
+            continue
+    if should_split(node, splitting_ops):
+        subgraph_id += 1
+        node_to_subgraph_id[node] = subgraph_id
+        split_op_graphs.append(subgraph_id)
+        subgraph_id = subgraph_id - 1 if should_split(node.next, splitting_ops) else subgraph_id + 1
+    else:
+        node_to_subgraph_id[node] = subgraph_id
+
+# PiecewiseBackend 运行期路由（先查 compile_sizes 单值桶，再落入 compile_ranges）
+def _find_range_for_shape(self, runtime_shape: int) -> RangeEntry | None:
+    if self.compile_sizes is None:
+        return None
+    if runtime_shape in self.compile_sizes:
+        return self.range_entries[Range(start=runtime_shape, end=runtime_shape)]
+    for range in self.compile_ranges:
+        if runtime_shape in range:
+            return self.range_entries[range]
+    return None
+```
+
+拿到无 Guard 的纯张量段 `submod_0` 与 `submod_2` 后，下一步需要将它们降级成真正减少 HBM 往返的底层融合算子。正是在这一步，GPU 与昇腾 NPU 走出了两条截然不同的编译器路线。
+
+## 降级与双端融合：Inductor 与昇腾图优化
+
+### AOTAutograd 函数化与 Core ATen IR 降级
+
+FX 计算图面向前端用户语义，里面仍混杂了 `x.add_(y)` 这类原地修改张量的操作。如果直接在这层做循环融合或算子重排，极易破坏张量别名之间的读写依赖。
+
+因此，无论是 GPU 还是 NPU 路径，进入硬件后端前都会先经过 **AOTAutograd** 流水线[^vllm-compile-doc]。编译器先用只记录形状和数据类型、不分配实际显存的 **FakeTensor** 跑一遍符号维度推导。随后执行 **Functionalization（函数化）**：将原地写操作改写为无副作用的纯函数算子搭配视图拷贝，并把数千个 PyTorch 算子统一归约为两百余个 **Core ATen IR** 基础原语[^vllm-compile-doc]。
+
+### GPU 侧：后向 Pass 与 TorchInductor
+
+在 NVIDIA GPU 侧，Core ATen IR 先流经 `VllmIRInplaceFunctionalizationPass`，消除冗余拷贝并交由 `PostGradPassManager` 运行自定义模式融合 Pass[^vllm-pass]。该管理器依次尝试 `NoOpEliminationPass`（清理冗余 reshape，防阻断融合）、`AllReduceFusionPass`、`RMSNormQuantFusionPass` 与 `ActivationQuantFusionPass`[^vllm-pass]。
+
+随后 **TorchInductor** 接管子图并执行垂直与水平循环融合，将 `silu` 与 `mul` 等逐元素算子编译成 Triton 代码或 CUDA C++ Kernel[^vllm-ci]。
+
+在产物缓存上，vLLM 默认优先选用 `InductorStandaloneAdaptor`，调用 PyTorch 的 `standalone_compile` 将融合产物保存为跨进程可复用的二进制文件[^vllm-ci]。由于各 `Range` 编译发生在 TorchDynamo 之外，适配器通过注入哑对象 `AlwaysHitShapeEnv` 让多形状缓存查询始终命中[^vllm-ci]。
+
+图 9 总结了上述 IR 降级链以及 GPU 与昇腾两条后端的分叉架构。在默认 FX 层切图模式下，跨注意力算子的融合（例如将注意力输出直接融合后续量化 `AttnQuantFusionPass`）无法看到注意力节点另一侧。开启 `use_inductor_graph_partition` 后，切分被推迟到代码生成期，自定义 Pass 由此可以跨越注意力边界生效[^vllm-cfg][^vllm-tc-blog]。
+
+![PyTorch 前端经 FakeTensor 与函数化降级为 Core ATen IR 后分叉：左侧 GPU 经 PostGradPassManager 与 TorchInductor 生成 Triton 代码；右侧昇腾关闭 Inductor 并由 AscendCompiler 分流至 npugraph_ex 或 GraphFusionPassManager](./diagrams/02-compile-ir-and-backends.drawio '图 9：Core ATen IR 降级路径与 GPU TorchInductor / 昇腾 AscendCompiler 双端后端分叉')
+
+### 昇腾 NPU 侧：图融合路径与缓存保护
+
+在华为昇腾 NPU 侧，`vllm-ascend` 关闭 TorchInductor，由 `AscendCompiler` 依据硬件能力位 `HardwareCapability.NPUGRAPH_EX` 分两条路线降级 Core ATen IR[^ascend-cfg][^ascend-ci][^ascend-hw]。
+
+默认路径（`enable_npugraph_ex` 开启，支持 A2 / A3 / A5）调用 `npugraph_ex` 后端，将可融合子图模式替换为 CANN 单算子 `aclnn` 或 NNAL 融合算子。配置阶段显式传入 `force_eager=True` 与 `inplace_pass=False`：前者把静态图捕获留给外层 ACL Graph，后者关闭恢复原地写优化以防 `gelu` 回退 CPU[^ascend-ci]。
+
+若开启 `enable_static_kernel`，后端还会按静态图档位预编译静态形算子。同时系统自动将 `TopKV2`、`QuantBatchMatmulV3` 等 6 类不兼容算子加入黑名单[^ascend-ci]。
+
+回退路径（`enable_npugraph_ex` 关闭，含 310P 自动降级）通过 `fusion_pass_compile` 运行 `GraphFusionPassManager`[^ascend-passmgr]。该管理器按硬件能力位注册了 `AddRMSNormQuantFusionPass`、`QKNormRopeFusionPass` 与 `MulsAddFusionPass`。
+
+开启昇腾序列并行时，管理器还会挂载 `MatmulReduceScatterFusionPass`。该 Pass 把矩阵乘、行填充与 `ReduceScatter` 合并为 `npu_mm_reduce_scatter_base`[^ascend-mmrs]。
+
+昇腾在工程落地中还绕开了两处棘手的编译器与缓存陷阱（图 10）。其一，所有自定义融合模式继承 `BasePattern` 时都会挂载同流校验函数 `extra_stream_scope_check`[^ascend-pattern][^ascend-chk]。只要匹配子图内的节点带有不同的 `stream_label`（例如通信与计算位于不同流），Pass 立即拒绝融合，防止破坏跨流并发语义[^ascend-chk]。
+
+其二，当子图内部包含自定义 Triton Ascend 算子时，后端会在生成代码里插入 `triton_kernel_wrapper` 调用，并在进程内的 `kernel_side_table` 登记核函数编号[^ascend-ci]。如果把该代码写入磁盘缓存并在新进程加载，新进程的注册表为空，会直接触发 `AssertionError`。
+
+为此，`AscendCompiler` 钩住了底层代码生成函数，一旦扫描到 `triton_kernel_wrapper` 就跳过落盘缓存，并在加载缺失时触发本地重新编译[^ascend-ci]。此外，昇腾 Triton 编译器 `bishengir` 在同一算子内混排二分搜索与长循环时容易触发缓冲区释放崩溃（如 Engram 哈希算子被迫拆出独立定位 Kernel）[^ascend-bisheng]。
+
+![左侧展示 MatmulReduceScatterFusionPass 合并三算子前需经过 extra_stream_scope_check 同流校验；右侧展示 npugraph_ex 扫描 py_code 中的 triton_kernel_wrapper 跳过写入磁盘缓存以避开跨进程 kernel_side_table 报错](./diagrams/02-ascend-fusion-and-cache.drawio '图 10：昇腾 FX 计算通信融合跨流防线与 Triton 算子缓存跳过保护机制')
+
+下面切出 `vllm-ascend` 的编译配置与缓存防线源码（省略 `torchair` 旧版兼容分支），展示 `force_eager=True`、`inplace_pass=False` 与 `triton_kernel_wrapper` 检测的真实逻辑[^ascend-ci]：
+
+```python
+# vllm_ascend/compilation/compiler_interface.py:151-156, 237-260 (后端安全参数与缓存跳过保护)
+options: dict[str, Any] = {
+    "force_eager": True,
+    "inplace_pass": False,
+    "clone_input": False,
+    "clone_output": False,
+}
+# ... 在 npugraph_ex_compile 中劫持 _NpuFxCompiler._get_compiled_gm
+def patched_get_compiled_gm(self, graph, example_inputs):
+    compiled_gm = _original_get_compiled_gm(self, graph, example_inputs)
+    if cache_path:
+        py_code = compiled_gm.get_code()
+        if py_code:
+            if "triton_kernel_wrapper" in py_code:
+                logger.info("Skipping npugraph_ex cache for graph containing Triton kernels: %s", cache_path)
+            else:
+                os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+                with open(cache_path, "w") as f:
+                    f.write(py_code)
+    return compiled_gm
+```
+
+### 40 层模型的残余发射瓶颈量化验证
+
+无论是 GPU 上的 TorchInductor 还是昇腾上的 `npugraph_ex`，编译融合主要消灭的是**逐元素中间张量的 HBM 读写**与局部算子碎片。一旦遇到大型矩阵乘（GEMM）或分布式集合通信边界，编译器仍须分别下发算子指令。
+
+按 40 层 **DeepSeek-V4.1-Flash** 解码单步估算：融合把每层 28 个零散算子压到 10 个，40 层依然要 CPU 连续执行 400 次指令发射。图 11 按等比宽度直观对比了 SwiGLU 访存降幅与 40 层残余主机发射耗时的数量级落差。
+
+![上方 80 KB 等宽格子对比 SwiGLU 从 5 趟 400 KB 降为融合后 3 趟 240 KB；下方等比条形图显示 40 层模型编译融合后主机发射仍占 4,800 us，是设备执行耗时 3,400 us 的 1.41 倍](./diagrams/02-compile-split-fusion.drawio '图 11：SwiGLU 访存搬运降幅与 40 层模型编译融合后的残余主机发射瓶颈等比对照')
+
+下面的纯 CPU Python 脚本按单次发射 $12\,\mu\text{s}$、单融合算子设备耗时 $8.5\,\mu\text{s}$ 估算（与贯穿样本 $B = 8, D = 5120$ 一致）。它量化验证 SwiGLU 访存节省、0/1 特化与无 Guard 的重新编译次数差异，以及 40 层残余主机耗时：
 
 ```python
 from dataclasses import dataclass
@@ -147,8 +375,8 @@ def eval_guards(batches: list[int], zero_one_spec: bool) -> int:
             recompiles += 1
     return recompiles
 
-re_01 = eval_guards([4, 8, 1, 16, 1], zero_one_spec=True)
-re_sym = eval_guards([4, 8, 1, 16, 1], zero_one_spec=False)
+re_01 = eval_guards([1, 8, 64, 1, 8], zero_one_spec=True)
+re_sym = eval_guards([1, 8, 64, 1, 8], zero_one_spec=False)
 
 n_layers, ops_eager, ops_fused = 40, 28, 10
 eager_host_us = n_layers * ops_eager * 12.0
@@ -160,7 +388,7 @@ print(f"[Guard Recompiles] 0/1_spec={re_01} vs uniform_dynamic={re_sym}")
 print(f"[40L V4.1-Flash] EagerHost={eager_host_us:.0f}us, CompiledHost={compiled_host_us:.0f}us vs Dev={compiled_dev_us:.0f}us ({compiled_host_us/compiled_dev_us:.2f}x)")
 ```
 
-估算输出显示，融合把逐元素访存削减了 40%，主机发射耗时从 $13440\,\mu\text{s}$ 降至 $4800\,\mu\text{s}$。对比 $3400\,\mu\text{s}$ 的设备执行耗时，主机发射仍占设备执行时间的 1.41 倍：
+输出结果显示，融合把逐元素访存削减了 40%，主机发射从 $13440\,\mu\text{s}$ 降至 $4800\,\mu\text{s}$。对比 $3400\,\mu\text{s}$ 的设备执行时间，主机发射仍占设备时间的 1.41 倍，因此外层必须叠合设备静态图才能跨过发射瓶颈：
 
 ```text
 [FX Nodes] total=7, ops=['x', 'w_gate', 'chunk', 'silu', 'mul', 'w_down', 'add']
@@ -169,59 +397,146 @@ print(f"[40L V4.1-Flash] EagerHost={eager_host_us:.0f}us, CompiledHost={compiled
 [40L V4.1-Flash] EagerHost=13440us, CompiledHost=4800us vs Dev=3400us (1.41x)
 ```
 
-## 源码对照：分段后端与昇腾编译
+到这里，一条推理请求在 `torch.compile` 栈中的前端捕获、分段编译与双端融合路径已经打通。下文汇总了全流程分叉、仓库目录树、改码影响面、真实上游提交记录与测试入口，方便源码定位与联调核查。
 
-在 `vllm` 与 `vllm-ascend` 中，切分出来的每一段静态子图都交由对应的后端管理器按形状区间分别编译和缓存，核心类关系如图 8 所示[^vllm-pw][^ascend-ci][^ascend-pass]。
+## 附录：vLLM 与 vLLM-Ascend 编译栈总览与源码导航
 
-```mermaid caption="图 8：vLLM 分段编译后端与 vllm-ascend 融合通道核心类关系"
-classDiagram
-    class PiecewiseBackend {
-        +compile_ranges
-        +compile_sizes
-        +RangeEntry
-        +create_concrete_args()
-    }
-    class AscendCompiler {
-        +compile_factors()
-        +initialize_cache()
-        +compile()
-        +load()
-    }
-    class GraphFusionPassManager {
-        +AddRMSNormQuantFusionPass
-        +QKNormRopeFusionPass
-        +MatmulReduceScatterFusionPass
-    }
-    class npugraph_ex_compile {
-        <<function>>
-        +patched_get_compiled_gm()
-    }
+图 12 汇总了 PyTorch 编译栈从装饰器拦截、分段切图、双端降级融合到外层静态图衔接的四阶段执行分叉：
 
-    PiecewiseBackend --> AscendCompiler : delegates Ascend subgraph
-    AscendCompiler --> GraphFusionPassManager : fallback when npugraph_ex off
-    AscendCompiler --> npugraph_ex_compile : lowers when npugraph_ex on
+```mermaid caption="图 12：vLLM 与 vLLM-Ascend 编译栈四阶段执行分叉总览"
+flowchart TB
+  CFG["1. 装饰器与配置<br/>mark_dynamic + guard_filter_fn"] --> CAP["2. 整图捕获与切分<br/>Custom Op 边界 + split_graph"]
+  CAP --> GPU["3a. GPU：PostGradPassManager<br/>TorchInductor 生成 Triton / CUDA"]
+  CAP --> NPU["3b. NPU：npugraph_ex 或 Pass<br/>替换 aclnn / NNAL + 跳过 Triton 缓存"]
+  GPU --> RUN["4. PiecewiseBackend 范围分发<br/>外层衔接 CUDA Graph / ACL Graph"]
+  NPU --> RUN
 ```
 
-昇腾编译通道在 `npugraph_ex_compile` 里设置了跨进程缓存保护[^ascend-ci]。若子图包含自定义 Triton Ascend 算子，代码会依赖进程内注册的 `kernel_side_table` 索引，跨进程反序列化缓存会报错。
+下表按 5 个维度对照 vLLM 与 vLLM-Ascend 在编译链路上的工程差异：
 
-因此编译器检测到 `triton_kernel_wrapper` 时会跳过磁盘写缓存，加载缺失时由 `AscendCompiler.load` 触发本地重新编译。同时编译配置传入 `force_eager=True`，让 `npugraph_ex` 只优化 FX 图而不自行录制，将图捕获留给外层 ACLGraph。
+| 对照维度       | `vLLM`（GPU）                                                 | `vLLM-Ascend`（NPU）                                                     |
+| :------------- | :------------------------------------------------------------ | :----------------------------------------------------------------------- |
+| 配置与入口挂载 | `@support_torch_compile` 注入包装器；`CompilationConfig` 校验 | `NPUPlatform` OOT 替换后端与 Pass 管理器；`AscendCompilationConfig`      |
+| 动态维与 Guard | `mark_dynamic` / `mark_unbacked` + `skip_all_guards_unsafe`   | 复用前端无 Guard 追踪；图端关 `inplace_pass` 避 CPU 回退                 |
+| 分段与分区策略 | `split_graph` 或推迟至 Inductor `custom_should_partition_ops` | `use_inductor=False`；分段追加 MLA/DSA，`FULL` 清空防重复编译            |
+| 算子融合与生成 | `PostGradPassManager` + `TorchInductor` 编译 Triton / CUDA    | `npugraph_ex` 或 `GraphFusionPassManager` 替换 `aclnn` / NNAL            |
+| 缓存与图外兜底 | `InductorStandaloneAdaptor` 二进制缓存 + `AlwaysHitShapeEnv`  | 含 `triton_kernel_wrapper` 时跳过写盘；`force_eager=True` 留给 ACL Graph |
 
-要消除残余的数千微秒主机发射开销，必须把整段指令拓扑固化到驱动侧实现单次发射。[第 3 章：CUDA Graph 原理：流捕获、四边界与条件节点](../03-cuda-graph-fundamentals/)将拆解设备静态图的录制机制与四道硬件约束。
+### 源码目录树与改码影响面
 
-[^vllm-compile-doc]: 参阅 `vllm` 架构设计文档 `docs/design/torch_compile.md` 与调试指南 `docs/design/debug_vllm_compile.md`。
+下列核心目录树与改码影响面表供定位具体源码文件时速查：
 
-[^vllm-debug-doc]: 参阅 `vllm` 文档 `docs/design/debug_vllm_compile.md` 对 `BACKED`、`UNBACKED` 与 `BACKED_SIZE_OBLIVIOUS` 动态维守卫的讨论。
+```text
+vllm/
+├── config/compilation.py                     # CompilationConfig、PassConfig 与 splitting_ops 解析
+├── model_executor/
+│   ├── custom_op.py                          # CustomOp 平台分发与 PluggableLayer OOT 替换
+│   └── layers/attention/attention.py         # unified_attention_with_output 自定义算子注册
+└── compilation/
+    ├── decorators.py / wrapper.py            # @support_torch_compile 与无 Guard 追踪包装器
+    ├── backends.py / codegen.py              # VllmBackend、split_graph 与 execution_fn 生成
+    ├── piecewise_backend.py                  # PiecewiseBackend 与 RangeEntry 运行期分发
+    ├── compiler_interface.py                 # InductorAdaptor、InductorStandaloneAdaptor 与 AlwaysHitShapeEnv
+    ├── partition_rules.py                    # Inductor 代码生成期分区规则注册
+    └── passes/                               # PostGradPassManager 与 RMSNormQuant 等融合 Pass
 
-[^ascend-compile-doc]: 参阅 `vllm-ascend` 设计文档 `docs/source/developer_guide/Design_Documents/npugraph_ex.md` 及特性手册 `docs/source/user_guide/feature_guide/graph_mode.md`。
+vllm_ascend/
+├── platform.py                               # NPUPlatform OOT 编译入口与 splitting_ops 扩展
+├── ascend_config.py                          # AscendCompilationConfig 与 310P 自动降级校验
+├── device/hardware_profile.py                # NPUGRAPH_EX 与各代际图融合 HardwareCapability
+└── compilation/
+    ├── compiler_interface.py                 # AscendCompiler、npugraph_ex_compile 与 Triton 缓存跳过
+    ├── graph_fusion_pass_manager.py          # GraphFusionPassManager（fallback 路径）
+    └── passes/
+        ├── base_pattern.py                   # BasePattern（双注册至本地匹配器与 npugraph_ex）
+        ├── mm_reduce_scatter_fusion_pass.py  # MatmulReduceScatterFusionPass 计算通信融合
+        └── utils/npugraph_ex_utils_check.py  # extra_stream_scope_check 跨流阻断
 
-[^ascend-ci]: 参阅 `vllm-ascend` 源码 `vllm_ascend/compilation/compiler_interface.py`（L207–435 `npugraph_ex_compile`、`AscendCompiler` 与 `kernel_side_table` 缓存跳过）。
+torch_npu/
+└── npu/npugraph_ex/                          # 对外部 npugraph_ex 编译与 cache_compile 接口的轻量胶水层
+```
 
-[^ascend-pass]: 参阅 `vllm-ascend` 源码 `vllm_ascend/compilation/graph_fusion_pass_manager.py`（L28–79 `GraphFusionPassManager`）及 `passes/norm_quant_fusion_pass.py`。
+| 修改目标                | `vllm` 核心文件                                           | `vllm-ascend` 核心文件                                        | 重点联动校验或关注符号                             |
+| :---------------------- | :-------------------------------------------------------- | :------------------------------------------------------------ | :------------------------------------------------- |
+| 新增动态图切分算子      | `config/compilation.py`、`compilation/partition_rules.py` | `platform.py`                                                 | 确保注意力输出走 `mutates_args` 与 `fake_impl`     |
+| 调整无 Guard 或缓存键   | `compilation/decorators.py`、`wrapper.py`、`backends.py`  | `compilation/compiler_interface.py`                           | `compile_factors` 哈希一致性与 `traced_files`      |
+| 增删自定义 FX 融合 Pass | `compilation/passes/pass_manager.py`                      | `compilation/graph_fusion_pass_manager.py`、`base_pattern.py` | `extra_stream_scope_check` 与 `HardwareCapability` |
+| 修改昇腾静态形编译档位  | `config/compilation.py`                                   | `compilation/compiler_interface.py`、`ascend_config.py`       | 黑名单算子列表与 `enable_super_kernel` 依赖        |
 
-[^vllm-pw]: 参阅 `vllm` 源码 `vllm/compilation/piecewise_backend.py`（L37–160 `create_concrete_args`、`RangeEntry` 与 `PiecewiseBackend`）。
+### 关键实现点的文档、提交记录与验证状态
 
-[^pytorch2-paper]: Jason Ansel et al., _PyTorch 2: Faster Machine Learning Through Dynamic Python Bytecode Transformation and Graph Compilation_, [ASPLOS 2024](https://doi.org/10.1145/3620665.3640366)，提出 TorchDynamo、TorchInductor 并在 180 余个模型上验证推理 2.27 倍、训练 1.41 倍几何平均加速。
+下表基于本地上游仓库提交历史核验了关键设计演进与对应单测入口（当前无加速卡环境，全部硬件执行均**未实测**）：
 
-[^vllm-tc-blog]: Luka Govedič et al., [Introduction to torch.compile and How It Works with vLLM](https://blog.vllm.ai/2025/08/20/torch-compile.html)（vLLM 官方博客，2025-08-20），阐释 Graph Break 切图、`splitting_ops`、自定义 Pass、磁盘缓存与 `AttnQuantFusionPass` 取舍。
+| 关键实现点                    | 相关上游文档                        | 引入提交与 PR 编号                  | 单测文件覆盖                                      | 验证状态与硬件依赖              |
+| :---------------------------- | :---------------------------------- | :---------------------------------- | :------------------------------------------------ | :------------------------------ |
+| 非编译路径隔离 Inductor 导入  | `docs/design/torch_compile.md`      | `vllm` `de12dcef`（PR 69520）       | `tests/compile/test_decorator.py`                 | 源码核验，需 GPU 运行（未实测） |
+| 字节码钩子定位绑定模型实例    | `docs/design/debug_vllm_compile.md` | `vllm` `d2da27eb`（PR 68717）       | `tests/compile/test_wrapper.py`                   | 源码核验，需 GPU 运行（未实测） |
+| 默认自定义算子幂等启用        | `docs/design/torch_compile.md`      | `vllm` `711c3781`（PR 67166）       | `tests/compile/test_config.py`                    | 源码核验（未实测）              |
+| RoPE 算子接入 vLLM IR         | `docs/design/vllm_ir.md`            | `vllm` `6092bb9b`（PR 58838）       | `tests/compile/test_rotary_embedding_compile.py`  | 源码核验，需 GPU（未实测）      |
+| `PIECEWISE` 启用静态 Kernel   | `Design_Documents/npugraph_ex.md`   | `vllm-ascend` `dffa216`（PR 21921） | `tests/ut/compilation/test_compiler_interface.py` | 源码核验，可 CPU stub（未实测） |
+| MLA 解码接入 `UpdatableGraph` | `feature_guide/graph_mode.md`       | `vllm-ascend` `3f78e12`（PR 21329） | `tests/ut/compilation/test_acl_graph.py`          | 源码核验，需 NPU（未实测）      |
 
-[^vllm-v1-blog]: vLLM Team, [vLLM V1: A Major Upgrade to vLLM's Core Architecture](https://blog.vllm.ai/2025/01/27/v1-alpha-release.html)（vLLM 官方博客，2025-01-27），介绍 `torch.compile` 与 Piecewise CUDA Graphs 组合实现最高 1.7 倍吞吐提升。
+### 互斥条件、闭源边界与上游单测
+
+> [!NOTE] 运行互斥、编译约束与开闭源边界
+>
+> 1. **能力降级与特性互斥**：`enable_super_kernel` 依赖 `enable_static_kernel`，后者依赖 `enable_npugraph_ex=True`；Ascend 310P 不具备 `NPUGRAPH_EX` 能力位，会在初始化校验时自动关闭这三项[^ascend-cfg][^ascend-hw]。若启用 `fuse_attn_quant` 且未打开 `use_inductor_graph_partition`，则无法与 `PIECEWISE` 分段图共存；多机 DP 下选用 `deepep_high_throughput` 后端时，图模式强制降级为 `NONE`[^vllm-cfg]。
+> 2. **调试 Guard 与跨进程缓存约束**：开启 `evaluate_guards=True` 时必须关闭字节码钩子（`VLLM_USE_BYTECODE_HOOK=0`）且不可与 `UNBACKED` 动态形状混用[^vllm-wrap]。昇腾后端若检测到子图含 `triton_kernel_wrapper`，必须跳过落盘缓存，防止跨进程查找进程内注册表 `kernel_side_table` 崩溃[^ascend-ci]。
+> 3. **开闭源核验边界**：PyTorch 编译前端（TorchDynamo / AOTAutograd / TorchInductor）、`vllm/compilation/`、`vllm_ascend/compilation/` 与 `torch_npu/npu/npugraph_ex/` 胶水层均属开源代码并经源码实读核验。而独立包 `npugraph_ex`（外部 `torchair` 组件）底层图优化实现、`bishengir-compile`（昇腾 Triton 编译器二进制）以及 CANN `aclnn` / `NNAL` 闭源算子库未包含在本地源码仓内，本文核验止步于 `vllm-ascend` 与 `torch_npu` 的接口契约。
+
+在配备对应硬件或完整依赖的仓库根目录下，可运行下列上游单测核验无 Guard 追踪、分段切图、范围分发与昇腾编译配置契约（受本地无加速卡环境限制，以下命令均**未实测**）：
+
+```bash
+# vLLM 端装饰器、分段切图、编译范围与缓存接口测试（未实测）
+pytest tests/compile/test_decorator.py \
+       tests/compile/test_graph_partition.py \
+       tests/compile/test_compile_ranges.py \
+       tests/compile/test_compiler_interface.py
+
+# vLLM-Ascend 端静态 Kernel 档位、Pass 管理器与 MMRS 融合单测（未实测）
+pytest tests/ut/compilation/test_compiler_interface.py \
+       tests/ut/compilation/test_graph_fusion_pass_manager.py \
+       tests/ut/compilation/test_mm_reduce_scatter_fusion_pass.py
+```
+
+编译融合解决了小算子碎片访存与单段内联，但跨注意力边界依然保留了数百次主机发射。要进一步把整段甚至整网的发射指令固化进硬件队列，必须借助设备侧静态执行图。[第 3 章：CUDA Graph 原理：流捕获、四边界与条件节点](../03-cuda-graph-fundamentals/)将从底层流捕获机制出发，拆解静态图的录制流程与四道硬件边界。
+
+[^pytorch2-paper]: Jason Ansel et al., _PyTorch 2: Faster Machine Learning Through Dynamic Python Bytecode Transformation and Graph Compilation_, [ASPLOS 2024](https://doi.org/10.1145/3620665.3640366)，提出基于 `PEP 523` 的 TorchDynamo 与 TorchInductor，并在 180 余个模型上验证推理 2.27 倍、训练 1.41 倍几何平均加速。
+
+[^vllm-tc-blog]: Luka Govedič et al., [Introduction to torch.compile and How It Works with vLLM](https://blog.vllm.ai/2025/08/20/torch-compile.html)（vLLM 官方博客，2025-08-20），阐释 Graph Break 切图、`splitting_ops`、自定义 Pass 与 `AttnQuantFusionPass` 取舍。
+
+[^vllm-compile-doc]: `vllm/docs/design/torch_compile.md:1-285`（Apache-2.0），阐述 vLLM 编译缓存目录结构、`BACKED`/`UNBACKED`/`BACKED_SIZE_OBLIVIOUS` 动态形状语义及分段编译设计。
+
+[^vllm-debug-doc]: `vllm/docs/design/debug_vllm_compile.md:1-200`（Apache-2.0），介绍 `TORCH_TRACE`、`tlparse` 诊断流程及取模分支 Guard 泄漏分析；对应官图见 `docs/assets/design/debug_vllm_compile/`。
+
+[^vllm-cfg]: `vllm/config/compilation.py:37-51, 224-273, 433-488, 491-986, 1350-1467, 1743-1748`（Apache-2.0），定义 `CompilationMode`、`PassConfig`、`DynamicShapesConfig`、`CompilationConfig`、默认 `_attention_ops` 与 `set_splitting_ops_for_v1`。
+
+[^vllm-dec]: `vllm/compilation/decorators.py:122-261, 351-777`（Apache-2.0），实现 `@support_torch_compile` 装饰器、`_mark_dynamic_inputs` 符号维度标注、`traced_files` 内联钩子与 AOT 编译产物加载。
+
+[^vllm-wrap]: `vllm/compilation/wrapper.py:79-243`（Apache-2.0），实现 `TorchCompileWithNoGuardsWrapper`，配置 `guard_filter_fn` 跳过运行时 Guard 并可选开启 `VLLM_USE_BYTECODE_HOOK`。
+
+[^vllm-attn]: `vllm/model_executor/layers/attention/attention.py:592-631, 838-874`（Apache-2.0），将注意力主路径注册为 `unified_attention_with_output` 不透明 Custom Op，通过 `mutates_args` 标注就地输出。
+
+[^vllm-ci]: `vllm/compilation/backends.py:506-655, 714-804, 832-1351`、`vllm/compilation/codegen.py:21-163` 与 `vllm/compilation/compiler_interface.py:134-173, 267-478`（Apache-2.0），实现 `_decompose_size_nodes`、`split_graph`、`PiecewiseCompileInterpreter`、`VllmBackend`、`AlwaysHitShapeEnv` 与 `InductorStandaloneAdaptor`。
+
+[^vllm-pw]: `vllm/compilation/piecewise_backend.py:37-192, 244-379`（Apache-2.0），实现 `create_concrete_args`、`RangeEntry` 预编译管理与运行期 `_find_range_for_shape` 形状分发。
+
+[^vllm-pass]: `vllm/compilation/passes/pass_manager.py:96-250`（Apache-2.0），编排 `PostGradPassManager` 下 `NoOpEliminationPass`、`AllReduceFusionPass`、`RMSNormQuantFusionPass` 与 `ActivationQuantFusionPass` 等后向图 Pass。
+
+[^ascend-cfg]: `vllm_ascend/ascend_config.py:121-178`（Apache-2.0），定义 `AscendCompilationConfig` 开关依赖校验与不支持芯片的自动降级逻辑。
+
+[^ascend-plat]: `vllm_ascend/platform.py:223-236, 1429-1594`（Apache-2.0），通过 OOT 覆写 `get_compile_backend` 与 `get_pass_manager_cls`，并在 `_setup_compile_backend` 中扩展 `splitting_ops` 与关闭 Inductor。
+
+[^ascend-hw]: `vllm_ascend/device/hardware_profile.py:136-181, 384-393, 474-497, 541-555`（Apache-2.0），定义 `NPUGRAPH_EX` 与各代际图融合 `HardwareCapability`，310P 未授位自动回退。
+
+[^ascend-ci]: `vllm_ascend/compilation/compiler_interface.py:50-72, 122-282, 284-435` 与 `torch_npu/npu/npugraph_ex/__init__.py:1-34`（Apache-2.0），实现 `AscendCompiler`、`npugraph_ex_compile` 跳过 `triton_kernel_wrapper` 写缓存与静态 Kernel 黑名单。
+
+[^ascend-passmgr]: `vllm_ascend/compilation/graph_fusion_pass_manager.py:28-79`（Apache-2.0），实现回退路径下的 `GraphFusionPassManager` 四类融合 Pass 装配。
+
+[^ascend-mmrs]: `vllm_ascend/compilation/passes/mm_reduce_scatter_fusion_pass.py:245-300`（Apache-2.0），定义 `MatmulReduceScatterFusionPass` 将矩阵乘、填充与 `ReduceScatter` 融合为 `npu_mm_reduce_scatter_base`。
+
+[^ascend-pattern]: `vllm_ascend/compilation/passes/base_pattern.py:26-85`（Apache-2.0），定义 `BasePattern` 将模式双注册至本地 `PatternMatcherPass` 与全局 `npugraph_ex` 后端。
+
+[^ascend-chk]: `vllm_ascend/compilation/passes/utils/npugraph_ex_utils_check.py:23-53`（Apache-2.0），实现 `extra_stream_scope_check` 拦截跨不同 `stream_label` 的算子融合。
+
+[^ascend-bisheng]: `vllm_ascend/ops/triton/engram_hash.py:8-24`（Apache-2.0），注释记录 Ascend `bishengir` 后端在二分搜索与哈希主体合核时触发缓冲释放异常。

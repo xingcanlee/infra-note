@@ -1,121 +1,123 @@
 ---
 title: '01 异构执行流：硬件队列、跨流同步与发射瓶颈'
-description: '小批量解码时 CPU 逐算子等待会阻塞硬件流水。本文拆解 SQ/CQ 与 Doorbell 硬件队列、TS 调度器、单流保序、多流竞态与发射气泡仿真。'
+description: '小批量解码常受阻于主机发射开销与跨流显存竞态。本文沿单步执行与双流同步路径，对照 CUDA Stream/Event 与昇腾 aclrtStream、ExternalEvent 及多流工程落地。'
 series: { id: execgraph, order: 2 }
 pubDate: 2026-09-28
 draft: false
-tags: [Architecture, ACL Graph, CANN, CUDA, Roofline]
+tags: [Architecture, CUDA, CANN, ACL Graph, vLLM, vLLM-Ascend]
+toc: true
 ---
+
+> 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261` ｜ `cann-runtime@1954820` ｜ `torch_npu@d09e29e`
 
 import StreamEventPipelineExplainer from './explainers/stream-event-pipeline';
 
-大模型推理节点由主机 CPU 运行 Python 调度代码。设备侧 GPU（Graphics Processing Unit，图形处理器）或 NPU（Neural Processing Unit，神经网络处理器）执行矩阵运算。两者位于总线两侧，单次跨总线控制往返以微秒计。
+大模型推理节点由主机 CPU 运行 Python 调度代码，设备侧 GPU 或 NPU 执行矩阵计算与显存搬运[^cann-model]。两者分居总线两侧，单次跨总线控制往返以微秒计。如果 CPU 每发射一个算子就原地等待它算完，主从两侧就会交替空转。
 
-如果 CPU 每下发一个算子就等它算完，主机和设备就会交替空转。为此，异构运行时软件栈普遍采用 **Asynchronous Execution Model（异步执行模型）**：CPU 把任务写入队列并写门铃寄存器通知设备，随后立刻返回执行后续 Python 代码。
+以 40 层 **DeepSeek-V4.1-Flash** 小批量 **Decode（自回归解码）** 为例，设备算力耗时约 4.7 毫秒。而整网约 1120 次算子按单次 $10\,\mu\text{s}$ 发射计算，主机开销达 11.2 毫秒[^v41-stream]。为了遮盖发射延迟并重叠计算与通信，CUDA 与 CANN 普遍采用 **Asynchronous Execution Model（异步执行模型）**，如图 1 所示。启动期一次性创建流与同步句柄，运行期主机连续向不同队列投递任务并借跨流事件汇合。
 
-## Host 写 Doorbell 与设备拉取队列
+![启动期一次创建设备上下文、显式流与硬同步句柄，运行期主机持续向主计算流与旁路流异步写队列，借 E_f 与 E_j 事件实现算子与通信重叠并免除主机阻塞](./diagrams/01-hetero-e2e-overview.drawio '图 1：异构执行流启动资源绑定与单步三泳道异步重叠总览')
 
-CUDA Runtime 与 CANN Runtime 在主从两侧各维护一套环形任务通道。整个流程按“主机填单、门铃通知、设备消费、回写回执”四步推进，如图 1 和图 2 所示[^cann-model]。
+## 异步通道：硬件队列、环境变量与流事件体系
 
-```mermaid caption="图 1：Host 异步写 SQE 与 Device 调度器解耦执行时序"
+### 硬件队列、环境变量与默认流陷阱
+
+在硬件抽象层，NVIDIA GPU 与华为昇腾 NPU 采用高度对称的主从解耦路径。昇腾侧调用 `aclnnMatMul` 等算子时，前端请求先进入 `torch_npu` 主机异步队列 **TaskQueue**。随后 CANN Runtime 将任务打包为定长描述符 `SQE`，推入物理 **SQ（Submission Queue，提交队列）**[^cann-model]。CPU 写一次 **Doorbell（门铃寄存器）** 尾指针便立刻返回继续执行 Python。
+
+设备侧 **`TS`（Task Scheduler，任务调度器）** 收到门铃信号后按序取出 `SQE`，驱动 `AICore` 算完矩阵再写回 **HBM（High Bandwidth Memory，高带宽显存）**。
+
+任务完成后，设备向 **CQ（Completion Queue，完成队列）** 回写状态码[^cann-model]。NVIDIA GPU 则把命令写入 **Pinned Memory（锁页内存）** 映射的 **Pushbuffer**，交由 `GPU Command Processor` 与 Hyper-Q 硬件连接引擎仲裁执行。
+
+双端队列深度、并发连接数与异步队列行为受以下关键配置和环境变量约束[^sqcq-cap][^stream-doc][^npu-opts][^vllm-ascend-tune]：
+
+| 配置或环境变量                | 所属栈与默认行为                         | 对并发调度与图捕获的影响                              |
+| :---------------------------- | :--------------------------------------- | :---------------------------------------------------- |
+| `CUDA_DEVICE_MAX_CONNECTIONS` | CUDA Hyper-Q 硬件工作队列数，默认 8      | 设为 1 时多流折叠串行；`vllm` 未覆写                  |
+| `CUDA_LAUNCH_BLOCKING`        | CUDA 调试开关，默认 0                    | 设为 1 时每次发射同步阻塞，吞吐骤降                   |
+| `ASCEND_LAUNCH_BLOCKING`      | `torch_npu` 同步发射开关，默认 0         | 设为 1 退化为单算子阻塞，仅作排障[^npu-opts]          |
+| `TASK_QUEUE_ENABLE`           | `torch_npu` 异步队列，默认 1（可选 0/2） | 设为 2 不可与 ACL Graph 图捕获并用[^vllm-ascend-tune] |
+| `PER_STREAM_QUEUE`            | `torch_npu` 按流独立任务队列，默认 0     | 开启后跨流等待需核对入队就绪状态[^npu-opts]           |
+| `HCCL_OP_EXPANSION_MODE`      | 昇腾集合通信展开模式，可选 `"AIV"`       | 切为 AIV 向量核直调 RoCE，避开 AI CPU 瓶颈            |
+| `RT_DEVICE_SQCQ_RES_MAX_NUM`  | `cann-runtime` 池级常量，固定 `1024U`    | 单卡物理 SQ/CQ 超限报 207008 错误[^sqcq-cap]          |
+| `aclrtCreateStreamWithConfig` | CANN 显式流创建接口，带标志与优先级      | 逻辑流上限：A2/A3/950 为 1984，310P 限 1024           |
+
+图 2 汇总了主机侧 `Pushbuffer / TaskQueue` 敲响 `Doorbell` 后，两条逻辑流如何映射到设备侧独立物理 `SQ/CQ` 通道并由硬件事件池仲裁放行。
+
+![主机侧将任务写入 Pushbuffer 或 TaskQueue 后敲响 Doorbell 门铃寄存器，设备侧按 Stream 映射到物理 SQ0 与 SQ1 通道并借助硬同步原语池完成跨流等待](./diagrams/01-host-device-sqcq-arch.drawio '图 2：主机异步构建任务描述符与设备侧 SQ/CQ 双流调度结构')
+
+规划流资源之外，生产推理还必须避开 **Default Stream（隐式默认流）**。多线程共用默认流时，算子顺序取决于主机线程调度次序[^stream-doc]。CUDA Graph 与 ACL Graph 也都禁止直接捕获全局默认流，框架必须在初始化阶段显式创建计算、复制与通信流。另外，`vllm_ascend.utils.current_stream()` 会缓存当前流引用，避免每次调用重复构造 Python 流对象[^ascend-utils]。
+
+### CUDA 与 CANN 运行时类体系及绑定时序
+
+在软件封装层，`cann-runtime` 的 `DeviceSqCqPool` 集中管理单卡 1024 组物理 SQ/CQ，并支持释放后留在池中复用[^sqcq-cap]。向上到 `torch_npu`，流分为原生 `Stream`、外部流包装与跳过异步队列的同步发射流；事件则分为通用 `Event` 与遗留的 `ExternalEvent`[^torch-streams][^npu-stream]。
+
+上层框架则按职责拆出四类生产辅助流：全图更新流 `update_stream`、异步拷贝流 `copy_stream`、异步预加载流和共享专家计算流 `shared_experts_calculation_stream`[^vllm-prefetch][^ascend-mr2][^ascend-engram-model][^ascend-utils]。图 3 展示了从底层资源池到上层推理辅助流的类依赖关系。
+
+```mermaid caption="图 3：cann-runtime 物理队列池、torch_npu 流事件类与双端辅助流关系"
+classDiagram
+    class DeviceSqCqPool {
+        +RT_DEVICE_SQCQ_RES_MAX_NUM = 1024U
+        +AllocSqCq()
+        +FreeSqCq(FreePolicy)
+    }
+    class Stream {
+        +record_event()
+        +wait_stream()
+        +synchronize()
+    }
+    class Event {
+        +bool external
+        +record(stream)
+        +wait(stream)
+    }
+    class ExternalEvent {
+        +record(stream)
+        +wait(stream)
+        +reset(stream)
+    }
+    class AscendRunnerStreams {
+        +update_stream
+        +num_computed_tokens_stream
+        +_engram_prepare_stream
+        +shared_experts_calculation_stream
+    }
+    Stream --> DeviceSqCqPool : binds physical SQ/CQ
+    Stream ..> Event : cross-stream barrier
+    Stream ..> ExternalEvent : legacy resettable wait
+    AscendRunnerStreams *-- Stream : allocates aux streams
+    AscendRunnerStreams ..> Event : syncs ACL Graph & D2H
+```
+
+流与事件并非在构造对象时就占用设备硬资源。调用 `aclrtCreateEvent` 时不分配硬件槽位，直到首次调用 `aclrtRecordEvent` 才向设备申请资源（A2/A3/950 单卡上限 65536，310P 限 1023）[^event-doc]。此外，旧版 `ACL_EVENT_EXTERNAL` 仅支持单次等待且在 CANN 9.3.0 标为废弃。新版 `Event(external=True)` 改用 `aclrtCreateEventExWithFlag`，并在首次调用时按捕获状态自动锁定底层标志[^cann-acl-event][^torch-npu-ev]，如图 4 所示。
+
+```mermaid caption="图 4：流创建、Event 延迟分配与 Event(external=True) 标志锁定代码时序"
 sequenceDiagram
-    participant H as Host 线程
-    participant Q as SQ / Doorbell
-    participant D as TS 调度器
-    participant CQ as CQ 队列
-    H->>Q: 1. 写入 Args 与 SQE
-    H->>Q: 2. 写 Doorbell 立刻返回
-    Note over H: 继续执行后续 Python
-    Q-->>D: 3. 按 FIFO 拉取 SQE
-    D->>D: 4. 派发计算或 DMA
-    D->>CQ: 5. 写回 HBM 后回报 CQ
+    participant PY as Python / vLLM
+    participant NP as torch_npu NPUEvent
+    participant ACL as cann-runtime (src/acl)
+    participant DEV as Device 硬件池
+    PY->>NP: torch.npu.Event(external=True)
+    NP->>ACL: aclrtCreateEventExWithFlag(ACL_EVENT_SYNC)
+    Note over ACL: 暂不占用硬件 Event 槽位
+    PY->>NP: event.record(stream)
+    alt 处于 ACL Graph Capture 状态
+        NP->>ACL: aclrtRecordEventWithFlag(ACL_EVENT_RECORD_EXTERNAL)
+        ACL->>DEV: 锁定为图内外部事件节点
+    else 处于普通 Eager 状态
+        NP->>ACL: LaunchRecordEventTask (ACL_EVENT_RECORD_DEFAULT)
+        ACL->>DEV: 首次 record 申请硬件槽位
+    end
 ```
 
-![Host 异步入队与硬件 SQ/CQ 调度通道](./diagrams/01-host-device-sqcq-arch.drawio '图 2：主机异步构建任务描述符与设备侧 SQ/CQ 双流调度结构')
+## 贯穿样本：双流同步、发射气泡与同步陷阱
 
-### 硬件队列里的核心角色
+### 贯穿四算子样本与四态交互推演
 
-先对照昇腾与 NVIDIA 生态的三个基础组件：**CANN** 是昇腾计算软件栈（对应 CUDA），**AICore** 是矩阵计算单元（对应 GPU SM），**HCCL** 是多卡通信库（对应 NCCL）。
+为了把单流保序、跨流并发、发射气泡与主机同步阻断放在同一尺度上对照，我们取一组 4 算子主干子层与 1 条旁路任务 `S1`。分析发射气泡时，再把末尾第 4 步拆成两段，使 5 算子总有效计算保持为 $26\,\mu\text{s}$。
 
-主从之间通过五类部件完成异步入队与回执[^cann-model]：
+在单流排队下，主机在 $48\,\mu\text{s}$ 内写完 4 步描述符即可释放控制权。设备主计算流按投入顺序执行共耗时 $72\,\mu\text{s}$，无需显式屏障。把耗时 $44\,\mu\text{s}$ 的 `S1`（如 `AllReduce` 或 Engram 异步查表）拆到旁路流后，主流在 $26\,\mu\text{s}$ 发射分叉事件放行副流，并与第二步计算重叠执行，最后借汇合事件把第四步推迟至 $70\,\mu\text{s}$ 安全启动。
 
-- **`SQ` 与 `SQE`**：主从共享的环形提交队列（Submission Queue），`SQE` 为定长任务描述符。
-- **`Doorbell`（门铃寄存器）**：映射到主机地址空间的寄存器，写入新尾指针后通知设备拉取任务。
-- **`TS`（Task Scheduler，任务调度器）**：昇腾控制核固件，解析描述符并派发任务，对应 `GPU Command Processor`。
-- **`DMA`（Direct Memory Access）**：在主机内存与设备显存间异步搬运数据，不占用计算单元。
-- **`CQ`（Completion Queue，完成队列）**：设备回报任务状态与错误码的环形队列，主机同步时等待其回执。
-
-### Pushbuffer 与 SQ/CQ 硬件路径
-
-在昇腾 NPU 上调用 `aclnnMatMul` 时，驱动先把请求存进主机侧异步线程队列 **TaskQueue**，再打包成 `SQE` 任务描述符推入物理 `SQ`。CPU 随后写入 **Doorbell** 并立刻返回。
-
-设备端 `TS` 固件收到信号后从队列头取出描述符，调度 `AICore` 算完矩阵并写回 **HBM（High Bandwidth Memory，高带宽显存）**，再向 `CQ` 写完成状态。NVIDIA GPU 的路径结构对称，只是把任务命令顺序写入由 **Pinned Memory（锁页内存）**映射的命令缓冲 **Pushbuffer**。只要队列里提前排有待算任务，主机侧约 10 微秒的入队开销就会被设备执行遮盖，不会打断硬件连续计算。
-
-### 队列硬件上限与隐式默认流陷阱
-
-`cann/runtime` 源码与官方手册对单卡队列和流数量设置了硬性上限[^sqcq-cap][^stream-doc]：
-
-| 硬件平台与层级           | 容量上限与约束                       | 对图捕获与并发调度的影响 |
-| :----------------------- | :----------------------------------- | :----------------------- |
-| CANN Runtime 池级常量    | `RT_DEVICE_SQCQ_RES_MAX_NUM = 1024U` | 超限触发 207008 资源报错 |
-| Atlas A2 / A3 / 950PR/DT | 单卡上限 1984 条逻辑 Stream          | 需控制计算与通信流总数   |
-| Atlas 推理 / 200I/500 A2 | 1024 / 512 条 Stream                 | 边缘节点须及时释放闲置流 |
-
-控制流总数之外，上线代码还必须避开 **Default Stream（隐式默认流）**：
-
-- 多线程共用默认流时，算子执行次序受主机线程调度影响，容易出现偶发竞态。
-- CUDA Graph 与 ACL Graph 默认都禁止直接捕获全局默认流。
-- 初始化阶段应调用 `aclrtCreateStream` 或 `torch.npu.Stream()`，显式创建计算流、通信流与异步 Prefetch 流。
-
-## 单流保序与多流竞态：Event 如何同步
-
-为说明跨流依赖何时需要显式同步，我们取一组 4 算子子层：`K1 RMSNorm` 耗时 $4\,\mu\text{s}$、`K2 QKV` 耗时 $6\,\mu\text{s}$、`K3 Attention` 耗时 $8\,\mu\text{s}$、`K4 OutProj` 耗时 $5\,\mu\text{s}$。旁路通信或异步 Prefetch 任务 `S1` 耗时 $26\,\mu\text{s}$。
-
-### 单流顺序执行，双流为何读到脏数据
-
-同一条 Stream 内部按 **FIFO（First-In First-Out，先进先出）**顺序执行。只要 `K1` 到 `K4` 先后投入同一队列 `SQ0`，设备调度器就会等 `K1` 写回显存再启动 `K2`，算子之间无需同步屏障。
-
-把计算与通信拆进两条队列后，两条 SQ 会按各自调度进度并发推进。例如 DeepSeek-V4.1-Flash 在第 1、14 层用副流异步搬运 Engram 记忆表，或让主干计算与 `AllReduce` 并行[^v41-stream]。如果 `K4` 依赖 `S1` 的结果却缺少屏障，运行更快的 `SQ0` 就会在 `S1` 写回前读到旧显存。
-
-### 四种同步原语对比与 Fork-Join 拓扑
-
-协调跨流依赖应选用设备控制面的轻量原语，避免调用阻塞 CPU 线程的 `aclrtSynchronizeStream`[^event-doc][^notify-doc][^torch-streams]。`Event` 面向通用跨流依赖与主机等待；`Notify` 是昇腾片上更轻量的核间硬件信号字，用于静态图收尾和条件子图唤醒：
-
-| 原语          | 核心 API                                    | 单卡上限           | 同步阻断行为             |
-| :------------ | :------------------------------------------ | :----------------- | :----------------------- |
-| Stream Sync   | `aclrtSynchronizeStream` / `.synchronize()` | 随 Stream 生命周期 | 阻塞 CPU 线程等 CQ 返回  |
-| Event         | `aclrtRecordEvent` / `aclrtStreamWaitEvent` | 65536              | 跨流依赖，仅阻断目标流   |
-| Notify        | `aclrtRecordNotify` / `WaitAndResetNotify`  | 8192 / 65535       | 纯设备级轻量任务握手信号 |
-| ExternalEvent | `torch_npu.npu.ExternalEvent`               | 捕获绑定后复用     | 跨静态图与外部更新流等待 |
-
-图 3 对比了单流排队、多流并行与 Event 同步、小批量发射气泡以及主机同步陷阱 4 种调度状态下的 Host 与双流泳道时序。
-
-<StreamEventPipelineExplainer
-  client:visible
-  title="图 3：单流排队、多流 Event 同步、发射气泡与主机同步陷阱时序对比"
-/>
-
-工程上的多流并发通常采用封闭的 **Fork-Join 有向无环图**，如图 4 所示。主流算出前置结果后发射 `Record(E_fork)` 放行副流，副流收尾前发射 `Record(E_join)`，主流 `Wait(E_join)` 汇合后再执行 `DownProj`。静态图录制也只放行这种有明确起点和汇合点的封闭结构。
-
-```mermaid caption="图 4：多流 Fork-Join 并发重叠与跨流 Event 依赖 DAG（有向无环图）"
-flowchart TD
-    N["S0: Norm"] --> FE["S0: Record(E_fork)"]
-    FE --> MG["S0: GEMM_Gate"]
-    FE -.->|"分叉释放"| WF["S1: Wait(E_fork)"]
-    WF --> AR["S1: AllReduce / Engram"]
-    AR --> JE["S1: Record(E_join)"]
-    MG --> WJ["S0: Wait(E_join)"]
-    JE -.->|"汇合屏障"| WJ
-    WJ --> DP["S0: DownProj"]
-```
-
-## 主机发射开销瓶颈与纯 CPU 仿真
-
-Horace He 在性能综述[^horace-brrr]中把深度学习耗时拆成三类约束：算力受限、带宽受限与 **Overhead（发射开销受限）**。
-
-在 **Prefill（预填充）** 阶段，大矩阵乘法通常持续数百微秒到数毫秒，算子耗时远超 CPU 发射耗时，系统受限于算力或显存带宽。进入小批量 **Decode** 阶段后，单算子降至 $4$–$8\,\mu\text{s}$，主机每次组装参数并写队列仍要 $10$–$15\,\mu\text{s}$，系统转为发射开销主导[^pytorch-cg-blog]。
-
-对包含 $K$ 个算子的顺序单流，单步端到端耗时与硬件有效占空比满足：
+进入小批量解码时，单算子耗时缩水到 $4$–$8\,\mu\text{s}$，主机每次写队列仍耗时 $T_{\text{launch}} = 12\,\mu\text{s}$[^pytorch-cg-blog]。对含 $K$ 个算子的顺序流，端到端耗时与硬件有效占空比满足：
 
 $$
 \begin{aligned}
@@ -124,9 +126,54 @@ T_{\text{step}} &\approx T_{\text{launch}} + (K - 1)\max(T_{\text{launch}},\, T_
 \end{aligned}
 $$
 
-只要 $T_{\text{launch}} > T_{\text{kernel}}$，硬件算完一个算子后就会停下来等下一条指令，队列中出现空闲气泡。放大到 40 层 DeepSeek-V4.1-Flash 单步，整网约 1120 次发射按每次 $10\,\mu\text{s}$ 计算，CPU 发射总耗时达 11.2 毫秒，超过设备侧 4.7 毫秒的计算时间。
+当 $T_{\text{launch}} > T_{\text{kernel}}$ 时，设备算完一个算子就停下等待下一条指令，有效占空比跌至 $40.0\%$。如果热路径中还插入了 `aclrtSynchronizeStream` 或标量回读，主机直接停在 $24\,\mu\text{s}$ 等待 `CQ` 完成，队列随之排空并破坏图捕获。图 5 按同一时间轴交互推演这四种调度状态下的 Host 与双流泳道表现。
 
-下面的纯 CPU 脚本把前文第 4 步拆分为投影和输出两个算子（5 算子单流共 $26.0\,\mu\text{s}$），按事件时钟模拟单流气泡与双流 Fork-Join 的重叠收益：
+<StreamEventPipelineExplainer
+  client:visible
+  title="图 5：单流排队、多流 Event 同步、发射气泡与主机同步陷阱时序对比"
+/>
+
+下表汇总了异构双流同步流水线中最核心的五类控制句柄与原语[^event-doc][^notify-doc][^torch-streams]：
+
+| 句柄或同步原语               | 生命周期与单卡硬件上限         | 同步阻塞与图捕获特性                   | 在流水线中的核心职责                 |
+| :--------------------------- | :----------------------------- | :------------------------------------- | :----------------------------------- |
+| `Stream` / `aclrtStream`     | 显式创建，复用池或 A2/A3 1984  | 队列内严格 FIFO，跨队列并发            | 承载计算、D2H/H2D 复制与通信指令流   |
+| `Event` / `aclrtEvent`       | 首次 `record` 申请，上限 65536 | 仅阻断等待流不阻断 CPU，禁捕获普通全局 | 构造 Fork-Join 跨流依赖与耗时计时    |
+| `Notify` / `aclrtNotify`     | 8192（A2/A3）或 65535（950）   | 纯设备侧轻量核间信号，支持跨进程导出   | 静态图 `EndGraph` 收尾与条件子图唤醒 |
+| `ExternalEvent` / 原生外部型 | 捕获态绑定外部边后复用         | 跨图外辅助流与图内槽位，旧版需 `reset` | 护持 `TaskGrp` 更新与 Engram 查表    |
+| `Tensor.record_stream()`     | 随跨流事件与内存分配器绑定     | 插入隐藏 Event 延迟块回收              | 防止异步读取尚未结束时显存被覆写     |
+
+### 跨流显存复用竞态与 Host 同步阻塞点
+
+跨流并发不仅要防计算读写顺序错误，更隐蔽的故障来自内存分配器复用。vLLM 的 `AsyncOutput` 单元测试专门复现过这一竞态[^vllm-async-test]。主计算流算出张量后把引用交给 `copy_stream` 异步拷贝。若未保留引用或未调用 `record_stream`，Python 临时引用离开作用域后，Caching Allocator 会认为该块已空闲。此时主计算流紧接着发起下一个 Kernel，直接复用同一块显存并将其覆写，导致 `copy_stream` 读出错误数据（图 6）。
+
+![未调用 record_stream 时 Caching Allocator 提前把块交还主计算流导致新 Kernel 覆写正在拷贝的数据；调用 record_stream 后分配器插入跨流 Event 延迟释放直到副流读完](./diagrams/01-record-stream-lifecycle.drawio '图 6：跨流显存提前回收竞态与 record_stream 延迟释放保护对照')
+
+另一类导致双端退化的瓶颈，来自热路径中的隐式主机同步与硬件连接数限制（图 7）。调用 `synchronize()`、读取标量 `.item()`、隐式回拷 `.cpu()` 或触发动态形状 `nonzero()`，都会迫使 CPU 停下等待 `CQ` 回执，同时引发 `torch.compile` 计算图中断与静态图捕获失败[^vllm-dp-utils][^ascend-mr2]。
+
+在硬件队列映射层，NVIDIA Hyper-Q 的环境变量 `CUDA_DEVICE_MAX_CONNECTIONS` 控制逻辑 CUDA 流映射到硬件工作队列的上限（默认 8）。一旦外部框架为强制严格通信序将其设为 1，物理硬件上两条独立的计算流与复制流会被折叠进同一队列，出现无法并发重叠的假串行化。
+
+![上方展示热路径调用 .item() 或 .cpu() 迫使主机阻塞等待 CQ 完成并中止图捕获；下方对照 CUDA_DEVICE_MAX_CONNECTIONS 为 8 时的双流并发与设为 1 时的单队列假串行化](./diagrams/01-host-sync-and-max-conn.drawio '图 7：热路径隐式主机同步排空流水线与连接受限假串行化对照')
+
+把防覆写保护、Fork-Join 事件边与静态图收尾串成代码执行顺序，完整的跨流防竞争握手协议如图 8 所示。
+
+```mermaid caption="图 8：Fork-Join 跨流防竞争与静态图 ExternalEvent 握手代码时序"
+sequenceDiagram
+    participant M as 主计算流 (Main)
+    participant ALLOC as Caching Allocator
+    participant AUX as 辅助流 (Copy/Prepare)
+    M->>M: 1. 产出输入张量并写入缓冲区
+    M--)AUX: 2. Fork: aux.wait_stream(main)
+    M->>ALLOC: 3. tensor.record_stream(aux) 锁定复用
+    AUX->>AUX: 4. 异步拷贝或查表写入固定缓冲
+    AUX--)M: 5. Join: event.record(aux)
+    M->>M: 6. wait_event(event) / ExternalEvent.reset()
+    M->>ALLOC: 7. 副流事件就绪后释放块回缓冲池
+```
+
+### 离散时序模型边界与发射开销算术核验
+
+为直观量化前文发射气泡公式与双流重叠收益，下面给出一段纯 CPU 可运行的离散事件时序算术模型。这段代码仅做给定算子耗时与主机发射间隔下的静态推演，不涉及真实 GPU/NPU 驱动调用或硬件壁钟测量：
 
 ```python
 from dataclasses import dataclass
@@ -139,7 +186,7 @@ class Task:
     wait_event: str | None = None
     record_event: str | None = None
 
-def simulate_streams(tasks: list[Task], launch_us: float = 12.0) -> dict:
+def simulate_streams(tasks: list[Task], launch_us: float) -> dict:
     host_clk, stream_avail, event_ready, timeline = 0.0, {}, {}, []
     for t in tasks:
         host_clk += launch_us
@@ -167,72 +214,259 @@ dual = [
 r1, r2 = simulate_streams(single, 12.0), simulate_streams(dual, 10.0)
 print(f"[Single Eager] Host={r1['host']:.1f}us, Makespan={r1['makespan']:.1f}us, Active={r1['eff']:.2%}")
 print(f"[Fork-Join]    Host={r2['host']:.1f}us, Makespan={r2['makespan']:.1f}us, Active={r2['eff']:.2%}")
-for n, s, enq, st, ed in r2["tl"]:
-    print(f"  {n:8s} stream={s} enq={enq:5.1f}us start={st:5.1f}us end={ed:5.1f}us")
 ```
 
-运行输出显示：单流有效计算共 $26.0\,\mu\text{s}$，在 $12.0\,\mu\text{s}$ 的发射间隔下总跨度拉长到 $65.0\,\mu\text{s}$，硬件有效占空比为 40.00%。改为双流 Fork-Join 重叠后占空比升至 94.12%，`K5_Out` 在 `E_join` 屏障约束下延后到 $56.0\,\mu\text{s}$ 启动：
+上述算术推演输出与图 5 中“发射气泡”模式的量化结果一致：5 算子共 $26.0\,\mu\text{s}$ 有效计算在 $12.0\,\mu\text{s}$ 发射间隔下跨度被拉长到 $65.0\,\mu\text{s}$（占空比仅 `40.00%`），而通过双流重叠可将算术占空比提升至 `94.12%`：
 
 ```text
 [Single Eager] Host=60.0us, Makespan=65.0us, Active=40.00%
 [Fork-Join]    Host=40.0us, Makespan=68.0us, Active=94.12%
-  K1_Norm  stream=S0 enq= 10.0us start= 10.0us end= 14.0us
-  K2_QKV   stream=S0 enq= 20.0us start= 20.0us end= 42.0us
-  S1_Side  stream=S1 enq= 30.0us start= 30.0us end= 56.0us
-  K5_Out   stream=S0 enq= 40.0us start= 56.0us end= 68.0us
 ```
 
-## 源码锚点：物理队列池与外部事件抽象
+## 双端切片：CUDA 与昇腾多流工程落地
 
-在底层源码中，`cann/runtime` 用 `DeviceSqCqPool` 集中管理单卡 1024 组物理 SQ/CQ 槽位，并支持延迟释放复用[^sqcq-cap]。
+### 底层 C++ 外部事件与 PyTorch 绑定切片
 
-在 `Ascend/pytorch` 中，PyTorch 接口区分普通 `Event` 与可重置的 `ExternalEvent`（二者并列继承同一底层事件基类）。从 CANN 9.3.0 起，PyTorch 还支持原生 `Event(external=True)`，支持多流等待且无需重置[^torch-streams]，类关系如图 5 所示。
+在 CANN 与 PyTorch 绑定底层，常规事件与静态图外部事件在 C++ 层完成了语义对齐。`cann-runtime` 通过带标志接口 `aclrtRecordEventWithFlag` 与 `aclrtStreamWaitEventWithFlag` 接收外部记录和等待标志，并强制外部等待超时只能为 0[^cann-acl-stream][^cann-acl-event]。
 
-```mermaid caption="图 5：cann/runtime 物理队列池与 torch_npu 异步流/事件抽象类关系"
-classDiagram
-    class DeviceSqCqPool {
-        +RT_DEVICE_SQCQ_RES_MAX_NUM = 1024U
-        +AllocSqCq()
-        +BatchAllocSqCq()
-        +FreeSqCq(FreePolicy)
+在 `torch_npu` 绑定中，旧版 `ExternalEvent` 依赖 32 字节设备内存值写与单次等待约束。每次复用前必须显式 `reset()` 且不支持耗时统计。从 CANN 9.3.0 起，官方推荐改用原生 `Event(external=True)`：首次调用时按是否处于捕获态自动锁定模式，在普通态复用 `AsyncTaskQueue` 并免除 `reset()`（图 9）[^torch-streams][^torch-npu-ev]。
+
+![上方展示旧版 32 B 内存槽 ExternalEvent 每次单流等待后必须显式 reset 且禁计时；下方展示 CANN 9.3.0 原生 Event(external=True) 在首次调用时按捕获态锁定图内外部标志或普通异步队列模式](./diagrams/01-external-event-modes.drawio '图 9：旧版 32 B 值写 ExternalEvent 与 CANN 9.3.0 原生标志锁定机制对照')
+
+下面分别摘取 `cann-runtime` 与 `torch_npu` 中外部事件标志分发的真实 C++ 实现切片[^cann-acl-event][^torch-npu-ev]：
+
+```cpp
+// cann-runtime/src/acl/aclrt_impl/event.cpp:108-128 (ACL 外部事件记录标志分流)
+aclError aclrtRecordEventWithFlagImpl(aclrtEvent event, aclrtStream stream, uint32_t flag)
+{
+    ACL_PROFILING_REG(acl::AclProfType::AclrtRecordEventWithFlag);
+    ACL_REQUIRES_NOT_NULL_WITH_INPUT_REPORT(event);
+    ACL_CHECK_INVALID_VALUE_WITH_DESC(
+        (flag == ACL_EVENT_RECORD_DEFAULT) || (flag == ACL_EVENT_RECORD_EXTERNAL),
+        acl::GetEventOperationFlagDesc(flag, true).c_str(), "flag", ...);
+    if (flag == ACL_EVENT_RECORD_DEFAULT) {
+        return aclrtRecordEventImpl(event, stream);
     }
-    class Stream {
-        +record_event()
-        +wait_stream()
-        +synchronize()
-    }
-    class Event {
-        +bool external
-        +record(stream)
-        +wait(stream)
-        +synchronize()
-    }
-    class ExternalEvent {
-        +record(stream)
-        +wait(stream)
-        +reset(stream)
-    }
-    Stream --> DeviceSqCqPool : binds hardware SQ/CQ
-    Stream ..> Event : orders cross-stream edge
-    Stream ..> ExternalEvent : graph-safe resettable event
+    ACL_REQUIRES_RTS_OK(rtEventRecordWithFlag(static_cast<rtEvent_t>(event), static_cast<rtStream_t>(stream), flag));
+    return ACL_SUCCESS;
+}
+
+// torch_npu/csrc/core/npu/NPUEvent.cpp:176-187 (按 Stream Capture 状态自动锁定标志)
+auto captureStatus = c10_npu::currentStreamCaptureStatusMayInitCtx();
+uint32_t recordFlag =
+    (captureStatus != c10_npu::CaptureStatus::None) ? ACL_EVENT_RECORD_EXTERNAL : ACL_EVENT_RECORD_DEFAULT;
+if (recordFlag == ACL_EVENT_RECORD_EXTERNAL) {
+    aclError ret = c10_npu::acl::AclrtRecordEventWithFlag(event_, stream.stream(), recordFlag);
+    TORCH_CHECK(ret == ACL_ERROR_NONE, "External event: in-graph record failed with ACL error ", ret, ...);
+}
 ```
 
-异步队列消除了 CPU 同步等待，但算子拆得太碎时依然卡在主机发射开销。开启 `torch.compile` 能把多个小算子融合成更大粒度，减少发射次数与显存往返，但遇到动态注意力或控制流仍会触发图切段。编译器在何处切图、又能省下多少发射次数，在[第 2 章：PyTorch 编译栈：分段融合与发射上限](../02-torch-compile-fundamentals/)继续展开。
+### vLLM 异步复制、Offload 预加载与防覆写落地
 
-[^cann-model]: 参阅 `cann/runtime` 官方文档 `docs/zh/quick_start/Runtime_programming_model.md`，描述主机异步入队、Stream 队列 FIFO 保证及 Event/Notify 同步。
+在 NVIDIA GPU 侧，`vllm` 围绕 `AsyncOutput` 与 `PrefetchOffloader` 落地了两条典型的辅助流同步模式[^vllm-async][^vllm-prefetch]。
 
-[^sqcq-cap]: 参阅 `cann/runtime` 源码 `src/runtime/core/src/device/device_sq_cq_pool.hpp` 第 23 行常量 `RT_DEVICE_SQCQ_RES_MAX_NUM = 1024U` 及 `DeviceSqCqPool` 类定义。
+`GPUModelRunner` 在初始化阶段创建 `output_copy_stream`。`AsyncOutput` 使用 `torch.Event(blocking=True)` 避开主机忙轮询驱动锁，在等待主流之后发射 `non_blocking=True` 拷贝，并将源张量保留在对象属性中防提前回收[^vllm-async]。
 
-[^stream-doc]: 参阅 `cann/runtime` API 手册 `docs/zh/api_ref/06_stream_management.md`，列出各代昇腾产品的 Stream 创建上限。
+在权重异步预加载路径上，`PrefetchOffloader` 创建专属 `copy_stream`。每次预加载先用分叉事件让 `copy_stream` 等待主流（兼容 CUDA Graph 捕获），传输完成后录制完成事件；推理结束再调用 `join_after_forward` 确保所有在途旁路流汇合回原点流，防止触发 `cudaErrorStreamCaptureUnjoined`[^vllm-prefetch]。
 
-[^event-doc]: 参阅 `cann/runtime` API 手册 `docs/zh/api_ref/07_event_management.md`，涵盖 `aclrtCreateEvent` 与单卡 65536 上限约束。
+对于通信与静态查表重叠，`DeepEP` 异步 Combine 在返回钩子中通过 `cudaStreamWaitEvent` 直接在设备侧等待通信流完成，全程无主机同步，可直接嵌入 CUDA Graph 捕获区[^vllm-deepep]。Engram 模块则在启动异步查表时对 `hash_ids` 调用 `record_stream`，并用 `@eager_break_during_capture` 装饰器切分分段图边界[^vllm-engram]。
 
-[^notify-doc]: 参阅 `cann/runtime` API 手册 `docs/zh/api_ref/08_notify_management.md`，定义 `ACL_NOTIFY_DEVICE_USE_ONLY` 标志及单卡 8192（A2/A3）/ 65535（950）上限。
+```python
+# vllm/vllm/v1/worker/gpu/async_utils.py:140-150, 188-193 (阻塞事件与异步 D2H 复制)
+self.copy_event = torch.Event(blocking=True)
+with stream(copy_stream, main_stream):
+    copy_stream.wait_stream(main_stream)
+    self.sampled_token_ids = async_copy_to_np(sampler_output.sampled_token_ids)
+    # ... 其余张量在 copy_stream 异步拷贝，末尾录制完成事件并在 get_output() 等待
+    self.copy_event.record(copy_stream)
 
-[^torch-streams]: 参阅 `Ascend/pytorch` 源码 `torch_npu/npu/streams.py` 第 179–361 行对 `Event(external=True)` 及 `ExternalEvent.reset()` 复用的说明。
+# vllm/vllm/model_executor/offloader/prefetch.py:547-567 (Fork-Join 预加载与 CUDA Graph 兼容)
+fork_event = torch.cuda.Event()
+torch.cuda.current_stream().record_event(fork_event)
+self.copy_stream.wait_event(fork_event)
+with torch.cuda.stream(self.copy_stream):
+    for name, offloader in self._param_offloaders.items():
+        gpu_buffer.copy_(offloader._cpu_storage, non_blocking=True)
+self._copy_done_event.record(self.copy_stream)
+```
 
-[^v41-stream]: 关于 DeepSeek-V4.1-Flash 在第 1、14 层用后台 Prefetch 流注入 Engram 静态记忆的架构时序，见[10 全链路整合：V4.1 单步执行与双硬件协同](../../deepseek/10-architecture-synthesis/)；其 GPU 与 NPU 运行时流调度、DBO 与外部事件实现见[11 DeepSeek-V4.1 整网与 DBO 调度](../../implementations/11-deepseek-v41-pipeline-and-dbo/)。
+### vLLM-Ascend 四类生产辅助流与同步契约
 
-[^horace-brrr]: Horace He, [Making Deep Learning Go Brrrr From First Principles](https://horace.io/brrr_intro.html)，提出 Compute、Bandwidth 与 Overhead 三类耗时受限框架。
+在昇腾 NPU 侧，`vllm-ascend` 的 `ModelRunner` 与模型层拆出了四条明确分工的生产辅助流，共同配合 `ACL Graph` 与并发流水线（图 10）[^ascend-mr2][^ascend-upd][^ascend-engram-model][^ascend-shared-exp]。
 
-[^pytorch-cg-blog]: Vinh Nguyen et al., [Accelerating PyTorch with CUDA Graphs](https://pytorch.org/blog/accelerating-pytorch-with-cuda-graphs/)（PyTorch 官方博客，2021-10），剖析小算子 CPU 调度开销与异步流空闲气泡的成因。
+![vLLM-Ascend 四条生产辅助流 update_stream、copy_stream、prefetch 或 prepare 流以及 shared_experts_calculation_stream 分别通过 ExternalEvent、普通 Event 与 wait_stream 接入主计算流和 ACL Graph](./diagrams/01-vllm-ascend-multistream-map.drawio '图 10：vLLM-Ascend 四类生产辅助流与主计算流同步契约总图')
+
+#### 更新流与拷贝流：图参数覆写与异步回拷
+
+当全图静态图模式启用时，`ModelRunner` 会分配独立的 `update_stream`[^ascend-mr2]。`UpdatableGraph` 在捕获期往可更新算子前埋入 `ExternalEvent` 等待与重置节点。重放时由更新流改写 `TaskGrp` 参数槽位再发射事件，放行主图读取最新序列长度切片[^ascend-upd]。
+
+针对设备向主机异步拷贝，`ModelRunner` 用 `num_computed_tokens_stream` 异步回拷投机解码修正后的已算 token 计数，并在需要核对时等待对应事件[^ascend-mr2]。`HostMirrorConnector` 则令 `output_copy_stream` 等待 DMA 写入事件 `host_write_event`，保证 Host KV 持久化前不提前回报完成[^ascend-mirror]。
+
+#### 预加载流与共享专家流：算子掩盖与汇合边界
+
+`AscendPrefetchOffloader` 直接复用上游 `copy_stream` 为 `FRACTAL_NZ` 权重静态缓冲做异步 H2D 预加载。由于当前栈 ND 转 NZ 走 `aclop` 算子且不支持图捕获，该模块会在初始化期显式拦截这一组合[^ascend-prefetch]。`DeepseekV41Model` 则用独立异步准备流并行执行 Engram 查表，图外按分桶容量绑定 `ExternalEvent`，单卡无通信时改走图内 Fork-Join[^ascend-engram-model]。
+
+在 MoE 层，`AscendSharedExperts` 通过 `npu_stream_switch` 把共享专家投影切入 `shared_experts_calculation_stream`。该流先等待路由器事件 `router_output_ready` 以覆盖路由 TopK 与 Dispatch 通信，末尾在主计算流调用 `wait_stream` 汇合，从而兼容无法穿透 ACL Graph 假张量追踪的自定义算子[^ascend-utils][^ascend-shared-exp]。
+
+```python
+# vllm_ascend/compilation/updatable_graph.py:72-76, 126-132 (update_stream 与 ExternalEvent 护栏)
+def apply(self, update_stream) -> None:
+    torch.npu.graph_task_update_begin(update_stream, self.handle)
+    self.operation(**self.kwargs)
+    torch.npu.graph_task_update_end(update_stream)
+    self.event.record(update_stream)
+
+# vllm_ascend/ops/fused_moe/shared_experts.py:1011-1013, 1255-1260 (shared_experts 流切换与汇合)
+with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
+    self._wait_for_milestone(router_output_ready, "router_output_ready")
+    # ... 提交共享专家 Cube 矩阵乘，主计算流收尾处调 wait_stream 汇合
+torch.npu.current_stream().wait_stream(shared_experts_calculation_stream())
+```
+
+到这里，一条算子从主机异步队列进入硬件 SQ/CQ、跨流防覆写与避开同步陷阱，再到双端生产多流接管的完整路径已经打通。下文附录整理了全链路四阶段总览、5 维对照、源码导航、真实提交溯源以及开闭源核验边界。
+
+## 附录：双端对照、源码导航与验证边界
+
+把前文四节连成完整调度视图，图 11 汇总了异构流从队列初始化、跨流同步、陷阱规避到生产多流与静态图演进的四阶段分叉：
+
+```mermaid caption="图 11：异构执行流四阶段调度与双端静态图演进总览"
+flowchart TB
+    INIT["1. 启动绑定通道<br/>CUDA Hyper-Q vs CANN 1024 SQ/CQ"] --> SYNC["2. 跨流 Fork-Join<br/>Event / Notify + record_stream 防覆写"]
+    SYNC --> TRAP["3. 规避同步陷阱<br/>禁 .item()/nonzero() 与连接折叠"]
+    TRAP --> GPU_L["4A. vLLM GPU 落地<br/>copy_stream / _prefetch_stream + CUDA Graph"]
+    TRAP --> NPU_L["4B. vLLM-Ascend 落地<br/>update/copy/prepare/shared_experts 四流"]
+```
+
+下表按 5 个核心维度对照 NVIDIA CUDA（`vllm`）与华为昇腾 CANN（`vllm-ascend` / `torch_npu`）的实现差异：
+
+| 对照维度           | CUDA / `vLLM`（GPU）                                         | CANN / `vLLM-Ascend`（NPU）                                            |
+| :----------------- | :----------------------------------------------------------- | :--------------------------------------------------------------------- |
+| 硬件队列与连接复用 | Pushbuffer + Hyper-Q 队列，受 `CUDA_DEVICE_MAX_CONNECTIONS`  | `TaskQueue` + 物理 SQ/CQ 池（上限 `1024U`），Doorbell 唤醒 `TS` 调度   |
+| 同步原语与延迟分配 | `cudaEvent_t`（`blocking=True` 降轮询）；无独立 Notify       | `aclrtEvent`（首次 `record` 分配，65536 上限）+ 轻量设备端 `Notify`    |
+| 图边界外部事件机制 | 图内 `fork_event` 吸收旁路流；`DeepEP` `cudaStreamWaitEvent` | 旧版 32 B 值写 `ExternalEvent` 需 `reset`；9.3+ `Event(external=True)` |
+| 生产辅助流分工     | `output_copy_stream`、`copy_stream`、`_prefetch_stream`      | `update_stream`、`copy_stream`、`_engram_prepare_stream`、共享专家流   |
+| 运行开关与常见限制 | `CUDA_LAUNCH_BLOCKING=1` 退化；`record_stream` 护持跨流引用  | `TASK_QUEUE_ENABLE=2` 禁用于图捕获；NZ 权重预加载禁配 ACL Graph        |
+
+### 源码目录树与改码影响面
+
+下列核心目录树与改码影响面表供定位跨端流与事件源码时速查：
+
+```text
+cann-runtime/
+├── src/acl/aclrt_impl/stream.cpp               # aclrtCreateStreamWithConfig / aclrtStreamWaitEventWithFlag
+├── src/acl/aclrt_impl/event.cpp                # aclrtRecordEventWithFlag / 废弃 ACL_EVENT_EXTERNAL 提示
+├── src/acl/aclrt_impl/notify.cpp               # aclrtCreateNotify / aclrtWaitAndResetNotify
+└── src/runtime/core/src/device/device_sq_cq_pool.hpp  # RT_DEVICE_SQCQ_RES_MAX_NUM = 1024U 与释放策略
+
+torch_npu/
+├── torch_npu/npu/streams.py                    # Stream / ExternalStream / Event / ExternalEvent / SyncLaunchStream
+├── torch_npu/csrc/core/npu/NPUStream.cpp       # 默认/次级/普通/高优流池与 kStreamsPerPool 映射
+├── torch_npu/csrc/core/npu/NPUEvent.cpp        # Event(external=True) 标志锁定与旧版值写检查
+└── torch_npu/csrc/core/npu/register/OptionsManager.cpp # TASK_QUEUE_ENABLE / PER_STREAM_QUEUE / LAUNCH_BLOCKING
+
+vllm/
+├── vllm/v1/worker/gpu/async_utils.py           # AsyncOutput / blocking Event / new_d2h_stream
+├── vllm/model_executor/offloader/prefetch.py   # PrefetchOffloader.copy_stream 与 fork_event
+├── vllm/model_executor/layers/fused_moe/prepare_finalize/deepep_v2.py # cudaStreamWaitEvent 无主机同步汇合
+└── vllm/models/deepseek_v41/common/engram.py   # _prefetch_stream 与 hash_ids.record_stream
+
+vllm-ascend/
+├── vllm_ascend/utils.py                        # current_stream 缓存、npu_stream_switch 与共享专家流
+├── vllm_ascend/worker/v2/model_runner.py       # update_stream 与 num_computed_tokens_stream
+├── vllm_ascend/compilation/updatable_graph.py  # ExternalEvent.wait/reset 护持 TaskGrp 更新
+├── vllm_ascend/hisparse/host_mirror.py         # output_copy_stream 等待 host_write_event
+├── vllm_ascend/ops/fused_moe/shared_experts.py # shared_experts_calculation_stream 与 router_output_ready
+└── vllm_ascend/models/deepseek_v41/model.py    # _engram_prepare_stream 与 ExternalEvent 分桶管理
+```
+
+| 修改目标                 | `vllm` 核心文件                                  | `vllm-ascend` / `torch_npu` 核心文件                      | 重点联动校验或关注符号                     |
+| :----------------------- | :----------------------------------------------- | :-------------------------------------------------------- | :----------------------------------------- |
+| 调整异步 D2H 输出回收    | `v1/worker/gpu/async_utils.py`                   | `worker/v2/model_runner.py`、`hisparse/host_mirror.py`    | `blocking=True` 与跨流张量引用保留         |
+| 修改权重预加载或并发流   | `model_executor/offloader/prefetch.py`           | `model_executor/offloader/prefetch.py`、`utils.py`        | `join_after_forward` 与 NZ 格式图捕获禁令  |
+| 变更外部事件与图更新契约 | `models/deepseek_v41/common/engram.py`           | `compilation/updatable_graph.py`、`NPUEvent.cpp`          | `ExternalEvent` 复用重置与 `external=True` |
+| 排查共享专家或通信重叠   | `layers/fused_moe/prepare_finalize/deepep_v2.py` | `ops/fused_moe/shared_experts.py`、`aclrt_impl/event.cpp` | `router_output_ready` 与流尾部汇合         |
+
+### 关键实现点的提交记录与验证状态
+
+下表基于本地仓库 `git log` 核验了流与事件相关的真实提交记录（`cann-runtime@1954820` 与 `torch_npu@d09e29e` 为深度为 1 的浅克隆快照，早于基线的历史提交标注为浅克隆基线；本地无加速卡，硬件执行均**未实测**）：
+
+| 关键实现点                          | 仓库与真实提交（`git log` 核验）                           | 单测或源码锚点                                    | 验证状态与硬件依赖             |
+| :---------------------------------- | :--------------------------------------------------------- | :------------------------------------------------ | :----------------------------- |
+| 跨平台通用 `Stream` 与 `Event` D2H  | `vllm` `cb55df89`（PR 67724）                              | `tests/v1/worker/test_async_output_fault_flag.py` | 源码核验，需 CUDA（未实测）    |
+| Engram 异步流与多显卡 Prefetch 分流 | `vllm` `352dbd1d`（PR 66497）、`e2881cef`（PR 67539）      | `tests/model_executor/offloader/test_prefetch.py` | 源码核验，需 GPU（未实测）     |
+| `UpdatableGraph` 与 `update_stream` | `vllm-ascend` `3f78e12`（PR 21329）、`2310e41`（PR 21019） | `tests/ut/compilation/test_acl_graph.py`          | 源码核验，需昇腾 NPU（未实测） |
+| `shared_experts` 流融合与延迟 D2H   | `vllm-ascend` `985d07c`（PR 22207）、`1cef4e7`（PR 20289） | `tests/ut/models/test_engram_multistream.py`      | 源码核验，需昇腾 NPU（未实测） |
+| `SQ/CQ` 池与 `Event(external=True)` | `cann-runtime@1954820`、`torch_npu@d09e29e` 浅克隆基线     | `device_sq_cq_pool.hpp`、`NPUEvent.cpp`           | 源码核验，需昇腾环境（未实测） |
+
+### 开闭源边界与上游单测
+
+> [!NOTE] 开闭源边界与运行时约束
+>
+> 1. **开源与闭源边界**：`cann-runtime` 的 `src/acl/` 接口封装、`src/runtime/` 的 `DeviceSqCqPool` 与逻辑队列管理、`torch_npu` 的 `NPUStream.cpp`、`NPUEvent.cpp`、`streams.py` 以及 `vllm` 和 `vllm-ascend` 均已在本仓开源并经实读核验。而二进制发行的 `libascendcl.so`、NPU OS 内核驱动（含 `Doorbell` MMIO 硬件映射、`TS` 固件微码调度与 `remap_pfn_range` 页表管理）以及 NVIDIA 闭源 `libcuda.so`、`GPU Command Processor` 与 Hyper-Q 硬件连接仲裁逻辑均属闭源组件，本文核验止步于调用接口与入参契约。
+> 2. **静态离散模型边界**：正文第 2 节 Python 代码仅作为给定算子耗时与主机发射间隔下的静态离散事件算术模型，用于核对 `40.00%` 与 `94.12%` 占空比推演，不替代真机端到端 Profile 测量。
+
+在配备对应加速卡的仓库根目录下，可运行下列上游单测核对跨流显存保护、预加载槽位与 `ExternalEvent` 契约（受本地无加速卡环境限制，以下命令均**未实测**）：
+
+```bash
+# vLLM GPU 端跨流显存复用保护与 Prefetch 槽位单测（未实测）
+pytest tests/v1/worker/test_async_output_fault_flag.py tests/model_executor/offloader/test_prefetch.py
+
+# vLLM-Ascend 端 ACL Graph 更新流与 Engram 多流 ExternalEvent 单测（未实测）
+pytest tests/ut/compilation/test_acl_graph.py tests/ut/models/test_engram_multistream.py
+```
+
+异步队列消除了 CPU 原地等待，但当算子拆得过碎时，主流仍会卡在主机发射开销。下一章[第 2 章：PyTorch 编译栈：分段融合与发射上限](../02-torch-compile-fundamentals/)将继续拆解 `torch.compile` 如何把碎片算子融合成更大粒度，并交代动态注意力切段留给静态执行图的边界。
+
+[^cann-model]: `cann-runtime/docs/zh/quick_start/Runtime_programming_model.md:1-80`（CANN Open Software License Agreement Version 2.0），描述主机与设备异步并行模型、Stream FIFO 保序及同步/异步 API 区分规则。
+
+[^v41-stream]: 关于 40 层 DeepSeek-V4.1-Flash 单步约 1120 次算子发射与第 1、14 层 Engram 异步 Prefetch 流时序，参见本系列导览[推理执行图：CUDA Graph 与 ACL Graph](../)与[09 Engram 主机卸载、哈希与异步 Prefetch](../../implementations/09-engram-offload-and-prefetch/)。
+
+[^sqcq-cap]: `cann-runtime/src/runtime/core/src/device/device_sq_cq_pool.hpp:23-80`（CANN Open Software License Agreement Version 2.0），定义 `RT_DEVICE_SQCQ_RES_MAX_NUM = 1024U`、`FreePolicy` 及 `DeviceSqCqPool` 分配与延迟释放接口。
+
+[^stream-doc]: `cann-runtime/docs/zh/api_ref/06_stream_management.md:70-107`（CANN Open Software License Agreement Version 2.0），说明默认流多线程竞态风险及各代昇腾产品单卡 Stream 最大数限制（A2/A3/950 为 1984、310P 为 1024、200I/500 A2 为 512）。
+
+[^npu-opts]: `torch_npu/csrc/core/npu/register/OptionsManager.cpp:185-200, 653-689`（BSD-3-Clause），解析 `ASCEND_LAUNCH_BLOCKING`、`TASK_QUEUE_ENABLE`（0/1/2）与 `PER_STREAM_QUEUE` 环境变量。
+
+[^vllm-ascend-tune]: `vllm-ascend/docs/source/developer_guide/performance_and_debug/optimization_and_tuning.md:110-133`（Apache-2.0），说明 `TASK_QUEUE_ENABLE=2` 与 ACL Graph 图捕获互斥约束及 `HCCL_OP_EXPANSION_MODE="AIV"` 通信优化。
+
+[^ascend-utils]: `vllm-ascend/vllm_ascend/utils.py:694-748, 1283-1291`（Apache-2.0），实现 `current_stream()` 缓存、`shared_experts_calculation_stream()` 与 `npu_stream_switch` 上下文管理器。
+
+[^torch-streams]: `torch_npu/torch_npu/npu/streams.py:9-420`（BSD-3-Clause），定义 `Stream`、`ExternalStream`、`Event`（含 CANN 9.3.0+ `external=True`）、`ExternalEvent` 与 `SyncLaunchStream`。
+
+[^npu-stream]: `torch_npu/csrc/core/npu/NPUStream.cpp:59-270`（BSD-3-Clause），定义 `StreamIdType`、`kStreamsPerPool = 32` 流池及 `ACL_STREAM_FAST_LAUNCH | ACL_STREAM_FAST_SYNC` 创建标志。
+
+[^event-doc]: `cann-runtime/docs/zh/api_ref/07_event_management.md:78-310`（CANN Open Software License Agreement Version 2.0），说明 `aclrtCreateEvent` 在 `aclrtRecordEvent` 时延迟申请资源、65536 硬件上限及 `ACL_EVENT_EXTERNAL` 废弃迁移动作。
+
+[^cann-acl-event]: `cann-runtime/src/acl/aclrt_impl/event.cpp:46-139, 469-478`（CANN Open Software License Agreement Version 2.0），实现 `aclrtCreateEventWithFlag` 废弃告警及 `aclrtRecordEventWithFlagImpl` 外部标志分流。
+
+[^torch-npu-ev]: `torch_npu/csrc/core/npu/NPUEvent.cpp:33-59, 169-365`（BSD-3-Clause），对比原生 `Event(external=True)` 按捕获态绑定 `ACL_EVENT_RECORD_EXTERNAL` / `ACL_EVENT_WAIT_EXTERNAL` 与旧版 32 B 值写约束。
+
+[^pytorch-cg-blog]: Vinh Nguyen et al., [Accelerating PyTorch with CUDA Graphs](https://pytorch.org/blog/accelerating-pytorch-with-cuda-graphs/)（PyTorch 官方博客，2021-10），剖析小算子 CPU 发射开销与异步流气泡成因。
+
+[^notify-doc]: `cann-runtime/docs/zh/api_ref/08_notify_management.md:56-86`（CANN Open Software License Agreement Version 2.0），定义 `ACL_NOTIFY_DEVICE_USE_ONLY` 与单卡 8192（A2/A3）/ 65535（950）硬件上限。
+
+[^vllm-async-test]: `vllm/tests/v1/worker/test_async_output_fault_flag.py:3-92`（Apache-2.0），测试验证 `AsyncOutput` 若不保留跨流读取张量引用，Caching Allocator 提前复用块将触发脏读报错。
+
+[^vllm-dp-utils]: `vllm/vllm/v1/worker/gpu/dp_utils.py:110-145`（Apache-2.0），多卡协调热路径 `.item()` 隐式主机同步点示例。
+
+[^ascend-mr2]: `vllm-ascend/vllm_ascend/worker/v2/model_runner.py:247-299, 1540-1565`（Apache-2.0），初始化 `update_stream`、`num_computed_tokens_stream` 并在 `_update_seq_lens_cpu` 标注 `synchronize()` 阻塞风险。
+
+[^cann-acl-stream]: `cann-runtime/src/acl/aclrt_impl/stream.cpp:54-94, 260-286`（CANN Open Software License Agreement Version 2.0），实现 `aclrtCreateStreamWithConfigImpl` 与校验 `timeout == 0` 的 `aclrtStreamWaitEventWithFlagImpl`。
+
+[^vllm-async]: `vllm/vllm/v1/worker/gpu/async_utils.py:117-200, 301-323`（Apache-2.0），`AsyncOutput`、`torch.Event(blocking=True)` 与 `new_d2h_stream`。
+
+[^vllm-prefetch]: `vllm/vllm/model_executor/offloader/prefetch.py:157-178, 269-330, 529-570`（Apache-2.0），`PrefetchOffloader.copy_stream`、`fork_event` 捕获汇合与 `join_after_forward`。
+
+[^vllm-deepep]: `vllm/vllm/model_executor/layers/fused_moe/prepare_finalize/deepep_v2.py:386-410`（Apache-2.0），DeepEP 异步 Combine 通过设备侧 `cudaStreamWaitEvent` 汇合主计算流。
+
+[^vllm-engram]: `vllm/vllm/models/deepseek_v41/common/engram.py:1799-1835`（Apache-2.0），`_prefetch_stream`、`hash_ids.record_stream(stream)` 与 `@eager_break_during_capture`。
+
+[^ascend-upd]: `vllm-ascend/vllm_ascend/compilation/updatable_graph.py:60-176`（Apache-2.0），`GraphUpdateTask` 与 `UpdatableGraph` 使用 `ExternalEvent.wait/reset` 护持 `TaskGrp` 原地覆写。
+
+[^ascend-mirror]: `vllm-ascend/vllm_ascend/hisparse/host_mirror.py:185-207, 274-280`（Apache-2.0），`HostMirrorConnector` 令 `output_copy_stream` 等待 DMA 写入事件 `host_write_event`。
+
+[^ascend-prefetch]: `vllm-ascend/vllm_ascend/model_executor/offloader/prefetch.py:107-211`（Apache-2.0），`AscendPrefetchOffloader` 复用 `copy_stream` 做 NZ 静态缓冲预加载并阻断 NZ 权重进入 ACL Graph 捕获。
+
+[^ascend-engram-model]: `vllm-ascend/vllm_ascend/models/deepseek_v41/model.py:1616-1910`（Apache-2.0），`_engram_capture_stream`、`_engram_prepare_stream` 与按 `padded_tokens` 分桶的 `ExternalEvent` 缓存及 `retire_engram_lookups` 复位。
+
+[^ascend-shared-exp]: `vllm-ascend/vllm_ascend/ops/fused_moe/shared_experts.py:997-1035, 1255-1295`（Apache-2.0），`AscendSharedExperts` 在 `shared_experts_calculation_stream` 上等待 `router_output_ready` 并通过 `wait_stream` 兼容 ACL Graph 汇合。

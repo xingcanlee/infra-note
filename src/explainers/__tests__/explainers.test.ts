@@ -101,6 +101,9 @@ import PrefixCacheLruExplainer, {
 import AsyncStepOverlapExplainer, {
   buildAsyncStepOverlapSteps,
 } from '@/content/posts/vllm/06-async-execution-and-launch-wall/explainers/async-step-overlap';
+import AclTaskUpdateExplainer, {
+  buildAclTaskUpdateSteps,
+} from '@/content/posts/execgraph/06-acl-graph-task-update-and-conditional-subgraph/explainers/acl-task-update';
 
 interface ExplainerEntry {
   name: string;
@@ -286,12 +289,19 @@ const ALL_EXPLAINERS: ExplainerEntry[] = [
     Component: AsyncStepOverlapExplainer,
     buildSteps: buildAsyncStepOverlapSteps,
   },
+  {
+    name: 'AclTaskUpdate',
+    kind: 'step',
+    tier: 'html',
+    Component: AclTaskUpdateExplainer,
+    buildSteps: buildAclTaskUpdateSteps,
+  },
 ];
 
-describe('all 25 two-tier interactive explainers', () => {
-  it('covers 25 explainers across 2 tiers (22 html + 3 math)', () => {
-    expect(ALL_EXPLAINERS).toHaveLength(25);
-    expect(ALL_EXPLAINERS.filter((e) => e.tier === 'html')).toHaveLength(22);
+describe('all 26 two-tier interactive explainers', () => {
+  it('covers 26 explainers across 2 tiers (23 html + 3 math)', () => {
+    expect(ALL_EXPLAINERS).toHaveLength(26);
+    expect(ALL_EXPLAINERS.filter((e) => e.tier === 'html')).toHaveLength(23);
     expect(ALL_EXPLAINERS.filter((e) => e.tier === 'math')).toHaveLength(3);
   });
 

@@ -1,247 +1,457 @@
 ---
 title: '07 vLLM-Ascend 执行图：NPU 适配与排障'
-description: '分桶过密易突破 1024 物理队列上限触发 207008，张量提前释放则引发 507011 异步异常。本文贯通 vllm-ascend 四层栈，解析 NPU 模式限制、注意力分级、MTP 对齐与队列配额模型。'
+description: '高并发静态图易受制于芯片后端能力、1024 物理队列上限与异步生命周期竞态。本文沿启动期门禁到运行期重放全链路，拆解 vLLM-Ascend 的编译适配、分桶配额、Static Buffer 边界与异步错误码根因。'
 series: { id: execgraph, order: 8 }
 pubDate: 2026-10-04
 draft: false
-tags: [vLLM-Ascend, ACL Graph, Profiling]
+tags: [vLLM, vLLM-Ascend, ACL Graph, CANN, Ascend]
+toc: true
 ---
 
-把 ACL Graph 推向高并发生产服务后，模式选型、分桶配额与显存生命周期直接决定服务稳定性。模式选型过激会受限于 NPU 后端能力，分桶过密会在捕获阶段触发 **207008** 退出，工作区或输出张量提前释放则会在运行时触发异步异常 **507011**。
+> 源码基准：`vllm-ascend@b776261` ｜ `vllm@99b0b0b0` ｜ `torch_npu@d09e29e` ｜ `cann-runtime@1954820`
 
-定位这类异常不能只靠试探环境变量，而要先理清 `vllm-ascend` 如何承接[第 4 章](../04-vllm-cudagraph-modes/)的 `CUDAGraphMode` 体系，再把四层调用栈、队列配额模型与生命周期边界算实。
+把[第 5 章](../05-acl-graph-architecture-and-capture/)与[第 6 章](../06-acl-graph-task-update-and-conditional-subgraph/)的 ACL Graph 机制推向生产服务后，工程团队最常在三处撞线。配置选型过激会被硬件能力门禁降级，分桶过密会在捕获后绑定队列时触发 **207008** 退出，工作区释放或跨流更新竞态则会在重放阶段抛出异步异常 **507011**。
 
-## 四层生产调用栈与源码映射
+解决这类问题不能靠试探环境变量。我们需要顺着请求与算子的生命周期，看清 vLLM-Ascend 如何承接[第 4 章](../04-vllm-cudagraph-modes/)的 `CUDAGraphMode` 体系，如何跨越四代昇腾芯片差异，又如何在 `Static Buffer` 与 `update_stream` 之上隔离异步故障。图 1 先从全局视角串联启动期构图与运行期三泳道协同链路。
 
-从 `vllm` 与 `vllm-ascend` 顶层调度到底层硬件固件，静态图生产栈由职责分明的四层协同（图 1 与图 2）[^vllm-ascend-acl][^vllm-ascend-npug]：
+![启动期由 NPUPlatform 与 AscendConfig 完成门禁校验和芯片降级后，经 AscendCompiler 编译并由 ModelAclGraphManager 分桶捕获入池；运行期 MRV2 与 DP 共识、Static Buffer 补齐与 PAD_SLOT_ID 填充、ACLGraphWrapper 分派与 update_stream 协同执行](./diagrams/07-aclgraph-e2e-overview.drawio '图 1：vLLM-Ascend 启动期编译构图与运行期三泳道协同执行总览')
 
-![vLLM-Ascend 官方软硬件协同架构总览](./images/vllm-ascend-stack-overview.png '图 1：vllm-ascend 上下游对接 PyTorch/TorchNPU、Triton Ascend、CANN Ops/Toolkit 与底层 Ascend HDK 全栈定位（来源 vllm-ascend 官方文档，Apache-2.0）')
+## 启动期：配置门禁、降级与硬件边界
 
-```mermaid caption="图 2：ACL Graph 贯穿 vllm-ascend、torch_npu、cann/runtime 与 Ascend HDK 四层调用栈映射"
-flowchart TD
-    subgraph L1["L1 · vllm-ascend 调度与包装层"]
-        L1A["NPUPlatform 模式适配<br/>CUDAGraphMode + MTP 对齐"] --> L1B["ACLGraphWrapper & UpdatableGraph<br/>npugraph_ex + weak_ref"]
-    end
-    subgraph L2["L2 · PyTorch + torch_npu 桥接层"]
-        L2A["NPUGraph 与 Pool 管理<br/>capture_begin / replay"] --> L2B["GraphDispatch & CondDispatch<br/>自动包裹 TaskGrp 与条件流"]
-    end
-    subgraph L3["L3 · CANN Runtime 模型运行时"]
-        L3A["CaptureSession + CaptureModel<br/>拓扑校验与 CopyTaskArgs"] --> L3B["DeviceSqCqPool & Notify<br/>物理 SQ/CQ 上限 1024"]
-    end
-    subgraph L4["L4 · Ascend HDK 与 NPU 硬件层"]
-        L4A["物理 SQ/CQ 队列<br/>超限报 207008"] --> L4B["TS 固件与 AICore<br/>异常报 507011 / UAF"]
-    end
-    L1B -->|"封装捕获与重放"| L2A
-    L2B -->|"下沉逻辑队列"| L3A
-    L3B -->|"分配物理队列并提交"| L4A
-```
+### 配置校验与模式自动降级门禁
 
-- **L1（`vllm-ascend` 调度层）**：承接 `CUDAGraphMode`，转由 `ACLGraphWrapper` 分派与弱引用回收。
-- **L2（`torch_npu` 桥接层）**：对齐 PyTorch 静态图接口，用调度代理接入 `TaskGrp` 原地更新。
-- **L3（`cann/runtime` 原生层）**：`CaptureSession` 校验拓扑，`CaptureModel` 构造影子 `LogicSQ` 并备份参数。
-- **L4（HDK 硬件驱动层）**：**HDK（Hardware Development Kit，昇腾硬件开发套件）**持有 1024 组物理 SQ/CQ。
+服务初始化时，vLLM-Ascend 在 `NPUPlatform.check_and_update_config` 内串联 `AscendCompilationConfig` 与 `XliteGraphConfig` 的平台约束[^ascend-cfg][^ascend-plat]。随后经 `CompilationConfig.resolve_cudagraph_mode_and_sizes` 完成注意力后端的最低能力裁决[^vllm-cfg]。
 
-### 包装器替换与核心调用路径
+下表汇总了决定昇腾图编译与捕获行为的核心配置项及默认校验规则[^ascend-cfg][^ascend-plat]：
 
-`vllm-ascend` 没有另起炉灶重写调度器，而是直接复用[第 4 章](../04-vllm-cudagraph-modes/)的上层编排，包括 `CUDAGraphMode` 与 `CudaGraphManager`[^vllm-ascend-acl]。
+| 配置项                                 | 所属配置与默认值                      | 作用与门禁约束                                                                |
+| :------------------------------------- | :------------------------------------ | :---------------------------------------------------------------------------- |
+| `cudagraph_mode`                       | `CompilationConfig`（默认复合双模式） | 继承五态枚举；编码器-解码器模型自动退回 `PIECEWISE` 或 `NONE`                 |
+| `cudagraph_capture_sizes`              | `CompilationConfig`（上限 512）       | 默认上限取 `min(max_num_seqs * decode_query_len, 512)`，不乘 2                |
+| `enable_npugraph_ex`                   | `AscendCompilationConfig`（`True`）   | 开启图外 FX 优化栈；硬件无 `NPUGRAPH_EX` 能力位时强制关闭                     |
+| `enable_static_kernel`                 | `AscendCompilationConfig`（`False`）  | 静态形状编译加速；依赖 `enable_npugraph_ex` 为 `True`                         |
+| `enable_super_kernel`                  | `AscendCompilationConfig`（`False`）  | 融合发射优化；强依赖 `enable_static_kernel` 开启                              |
+| `fuse_norm_quant` / `fuse_qknorm_rope` | `AscendCompilationConfig`（`True`）   | 控制 `GraphFusionPassManager` 是否启用归一化量化与 RoPE 融合                  |
+| `xlite_graph_config`                   | `AscendConfig`（`enabled=False`）     | 启用且开 `full_mode` 时将 `mixed_mode` 置 `NONE`，且禁用 `PP > 1` 与 `eagle3` |
 
-插件层只通过 `NPUPlatform` 接口替换出 `ACLGraphWrapper` 实现[^vllm-acl-src][^vllm-brk-src]。它再配合 `UpdatableGraph` 与可中断包装器协同工作，类协作见图 3。
+在编译准备阶段，平台把 `use_inductor` 设为 `False`，将 `oot_compiler` 指向 `AscendCompiler`[^ascend-plat]。
 
-```mermaid caption="图 3：vllm-ascend 中 ACLGraphWrapper、UpdatableGraph 与 BreakableACLGraphWrapper 类关系"
+若模式需要分段（`PIECEWISE` 或 `FULL_AND_PIECEWISE`），框架保留上游 `splitting_ops` 并追加 `vllm::mla_forward` 等五个昇腾切分算子。纯全图模式则直接清空该列表[^ascend-plat]。
+
+随后，运行器收集全网所有注意力层与缓存组的 `AttentionCGSupport` 等级，取最小值作为全模型图支持上限[^vllm-cfg][^ascend-attn]：
+
+| 昇腾注意力后端                                   | `AttentionCGSupport` 等级 | 适配边界与自动降级结果                                                   |
+| :----------------------------------------------- | :------------------------ | :----------------------------------------------------------------------- |
+| `AscendAttentionBackend` / `FlashAttentionV3`    | `ALWAYS`                  | 混批与 `Prefill` 均支持整图；可保 `FULL` 或 `FULL_AND_PIECEWISE`         |
+| `AscendC8MXFPAttentionBackend`                   | `PIECEWISE` 时 `ALWAYS`   | 请求含 `FULL` 时退报 `UNIFORM_BATCH`，避免错误保留混批整图               |
+| `AscendMLABackend` / `SFABackend` / `DSABackend` | `UNIFORM_BATCH`           | 仅均一批量走整图；请求 `FULL` 时按是否有切分算子降级为双模式或仅解码全图 |
+| `GDN` / `Indexer` / `IndexerKPool`               | `UNIFORM_BATCH`           | 保持状态缓冲原地刷新，避免拖累主干网络退回 Eager                         |
+
+从代码结构上看，`ModelAclGraphManager` 继承自 vLLM 的 `ModelCudaGraphManager`，通过 `graph_manager_wrapper` 在初始化期完成替换[^ascend-mgr][^ascend-runner]。内层分段路径则依赖 `ACLGraphWrapper` 与 `BreakableACLGraphWrapper`，并由 `UpdatableGraph` 托管原地参数更新任务，类协作见图 2。
+
+```mermaid caption="图 2：vLLM-Ascend 静态图管理器、包装器与可更新任务类关系"
 classDiagram
-    class ACLGraphWrapper {
-        +runtime_mode
-        +graph_pool
-        +concrete_aclgraph_entries
-        +__call__()
-        -_updatable_graph_replay()
-    }
-    class ACLGraphEntry {
-        +BatchDescriptor batch_descriptor
-        +NPUGraph aclgraph
-        +output
-        +input_addresses
-    }
-    class GraphParams {
-        +events
-        +workspaces
-        +handles
-        +attn_params
-    }
-    class BreakableACLGraphWrapper {
-        +use_eagle
-        +enable_enpu
-        -_capture()
-        -_replay()
-    }
-    ACLGraphWrapper *-- ACLGraphEntry : caches per batch
-    ACLGraphWrapper ..> GraphParams : weak_ref_workspaces()
-    BreakableACLGraphWrapper --|> BreakableCUDAGraphWrapper : inherits split logic
-    BreakableACLGraphWrapper ..> GraphParams : shares workspace contract
+  direction TB
+  class ModelCudaGraphManager {
+    +dispatch()
+    +capture()
+    +run_fullgraph()
+  }
+  class ModelAclGraphManager {
+    +update_stream
+    +capture_sizes
+    +run_fullgraph()
+  }
+  class ModelAclGraphManager310 {
+    +make_dummy_mtp()
+  }
+  class ACLGraphWrapper {
+    +concrete_aclgraph_entries
+    +weak_ref_workspaces()
+  }
+  class BreakableACLGraphWrapper {
+    +use_eagle
+    +enable_enpu
+  }
+  class UpdatableGraph {
+    +tasks list
+    +register_task()
+    +update()
+  }
+  class GraphUpdateTask {
+    +handle
+    +event ExternalEvent
+    +apply()
+  }
+  class AscendCompiler {
+    +compile()
+    +load()
+  }
+  ModelCudaGraphManager <|-- ModelAclGraphManager
+  ModelAclGraphManager <|-- ModelAclGraphManager310
+  ModelAclGraphManager *-- BreakableACLGraphWrapper
+  ACLGraphWrapper ..> UpdatableGraph
+  UpdatableGraph *-- GraphUpdateTask
+  ModelAclGraphManager ..> AscendCompiler
 ```
 
-下面这段代码提炼自 `acl_graph.py` 的核心生命周期：捕获完成后，`weak_ref_workspaces` 与 `weak_ref_tensors` 会释放多余的临时强引用。在非 Eagle Draft 的 `FULL` 模式下，重放前还须同步当前流，确保上一轮重放先完成再由 `update_attn_params` 刷新参数[^vllm-acl-src]：
+### 四代昇腾芯片静态图支持边界
+
+跨代部署时，不同昇腾芯片在图优化栈、算子黑名单与参数更新方式上存在硬边界。框架通过 `AscendDeviceType` 将运行期芯片编码映射为不可变 `HardwareProfile`，业务层按能力位分流而非写死芯片名（图 3）[^ascend-hw]。
+
+![四代昇腾芯片静态图路径分叉：310P 关闭 npugraph_ex 并由 ModelAclGraphManager310 跳过空更新握手，A2 与 A3 走 npugraph_ex 加 UpdatableGraph 原地更新，A5 额外拆分混批 FIA 并对 Draft 启用设备端长度](./diagrams/07-aclgraph-chip-matrix.drawio '图 3：310P、A2、A3 与 A5 四代昇腾芯片的静态图支持边界对照')
+
+**310P（Atlas 300I Duo）**不具备 `NPUGRAPH_EX` 能力位，校验器会关闭 `npugraph_ex` 与静态核优化链[^ascend-cfg][^ascend-hw]。独立 `NPUModelRunner310V2` 改用 `ModelAclGraphManager310`，在 MTP 捕获时将多步验证标为 `SpecDecoding`。因无 FIA（Fused Infer Attention）任务组，重放任务列表为空时直接跳过 `update_stream` 握手，免去小模型额外耗时[^ascend-hw]。
+
+**A2（910B）与 A3（910C 双芯）**默认启用 `npugraph_ex` 与 `UpdatableGraph`[^ascend-hw]。开启静态核时，`AscendCompiler` 对 `TopKV2`、`GenericBlockSparseAttention` 与 `QuantBatchMatmulV3` 等算子加黑名单回退[^ascend-comp]。
+
+在 A3 上，含 Engram 的模型还会在 `FULL` 模式下按档位缓存 `ExternalEvent` 与辅助流同步[^ascend-mgr]。
+
+**A5（Ascend 950）**启用 `CHUNKED_PREFILL_PHASE_SPLIT` 与 `DEVICE_LENGTH_FLASH_ATTN` 能力位[^ascend-hw]。标准注意力混批下，A5 将解码与 Prefill 拆成两次 FIA 调用以保性能。针对 DFlash2 与 DSpark Draft 模型，`AscendFlashAttentionBackend` 直接读取设备端序列长度，重放时不再重建主机元数据[^ascend-fia][^ascend-plat]。
+
+### 图编译集成与 Triton 缓存陷阱
+
+图编译入口 `AscendCompiler` 根据 `enable_npugraph_ex` 选择三条路径[^ascend-comp]。开启时优先导入 `npugraph_ex`，并设置 `inplace_pass=False` 与输入输出免克隆，防止 GELU 等算子在图外重写后回退到 CPU[^ascend-comp]。
+
+若环境缺少 `npugraph_ex` 包，编译器降级到 `torchair` 的 `reduce-overhead` 模式。若主动关闭该开关，则只执行 `fusion_pass_compile` 运行纯 FX 算子融合[^ascend-comp]。
+
+开启 `npugraph_ex` 磁盘缓存时存在一处跨进程陷阱：自定义 Triton Ascend 算子会在编译期把 Kernel 句柄登记到进程局部的 `kernel_side_table`。若把包含 `"triton_kernel_wrapper"` 的生成代码写入磁盘并由新进程加载，读取局部表会直接触发 `AssertionError`[^ascend-comp]。因此编译器通过补丁拦截保存过程并跳过缓存落盘，重启加载发现文件缺失时再原地重新编译[^ascend-comp]。
 
 ```python
-with torch.npu.graph(aclgraph, pool=self.graph_pool):
-    with super_kernel_scope("full_model", self.enable_super_kernel):
-        output = self.runnable(*args, **kwargs)
-    get_offloader().join_after_forward()  # 多流 Prefetch 必须汇合后再 CaptureEnd
+# vllm_ascend/compilation/compiler_interface.py:237-258 (跳过含 Triton 的图缓存)
+def patched_get_compiled_gm(self, graph, example_inputs):
+    compiled_gm = _original_get_compiled_gm(self, graph, example_inputs)
+    if cache_path:
+        py_code = compiled_gm.get_code()
+        if py_code:
+            # Triton kernel_side_table 索引仅在当前进程有效，禁止跨进程落盘复用
+            if "triton_kernel_wrapper" in py_code:
+                logger.info(
+                    "Skipping npugraph_ex cache for graph containing Triton kernels: %s",
+                    cache_path,
+                )
+            else:
+                os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+                with open(cache_path, "w") as f:
+                    f.write(py_code)
+    return compiled_gm
+```
 
-weak_ref_workspaces(_graph_params)
-entry.output = weak_ref_tensors(output)
-entry.aclgraph = aclgraph
+完成单段或整网 FX 编译后，Worker 端通过 `NPUModelRunner.capture_model` 进入捕获流程。由于上游 vLLM 校验 `CudaCommunicator` 类型，vLLM-Ascend 借助 `torch_cuda_wrapper` 与 `communicator_switch` 临时把 CUDA 接口和通信器切到 NPU 实现[^ascend-runner]。
 
-# 重放前若未启用 enpu 统一编排且处于 FULL 主图模式，先同步防止与上轮 update_attn_params 乱序
-if not self.enable_enpu and self.runtime_mode == CUDAGraphMode.FULL and not is_draft_eagle:
+退出捕获上下文时，包装器立即调用 `weak_ref_workspaces` 释放临时显存工作区引用[^ascend-acl]。图 4 串起启动期从配置检查到构图入池的完整代码调用时序。
+
+```mermaid caption="图 4：启动期配置门禁、编译旁路与捕获入池代码调用时序"
+sequenceDiagram
+  participant PLT as NPUPlatform
+  participant CMP as AscendCompiler
+  participant RUN as NPUModelRunner
+  participant MGR as ModelAclGraphManager
+  participant WRP as UpdatableGraph / Wrapper
+  PLT->>PLT: check_and_update_config() 更新模式与切分算子
+  PLT->>CMP: initialize_cache() 设 LOCAL_WORLD_SIZE 与黑名单
+  CMP->>CMP: compile() 走 npugraph_ex 或 fusion_pass
+  Note over CMP: 检测到 triton_kernel_wrapper 时跳过写盘缓存
+  RUN->>MGR: capture_model() 包裹 torch_cuda_wrapper 与 communicator_switch
+  MGR->>WRP: 先 PIECEWISE 后 FULL 创建 UpdatableGraph 并录制
+  WRP->>WRP: super_kernel_optimize() + weak_ref_workspaces()
+  WRP-->>MGR: 弱引用 output 与入池图句柄
+```
+
+启动期把各档静态图录进缓存池并释放临时工作区后，物理硬件队列仍处于待绑定状态；接下来我们把具体请求批放进这套分桶与配额体系中，看清为什么档位定得过密会在首次重放时直接触发退出。
+
+## 捕获与配额：分桶展开与物理队列上限
+
+### MTP 步长对齐与物理队列配额
+
+为把静态图档位与物理资源账算清，我们在 **Ascend A3（910C）** 上锁定一组贯穿全文的运行样本。模型以 `FULL_AND_PIECEWISE` 模式运行，开启一步 **MTP（Multi-Token Prediction，$K = 1$）**。每条均一解码请求每步固定处理 `decode_query_len = 2` 个 token，默认最大捕获上限由平台门禁截为 512。
+
+开启 MTP（$K = 1$）后，若上层分桶出现非步长整数倍的配置（如原始配置含 5），编译器辅助函数会按 `round_up(size, 2)` 向上对齐到 6[^ascend-comp]。
+
+随后 `ModelAclGraphManager` 经 `collect_sorted_captured_token_sizes` 从真实捕获描述符汇总去重后的档位，作为 `GraphParams` 键[^ascend-mgr]。若同时开启序列并行或共享专家 DP 且 `tp_size > 1`，平台还会把 Prefill token 网格过滤为 `tp_size` 的整数倍[^ascend-plat]。
+
+选定分桶网格后，必须按芯片物理上限核算硬件通道预算。根据 `cann/runtime` 源码，`DeviceSqCqPool` 管理的单卡物理 **SQ/CQ（Submission Queue / Completion Queue，提交/完成队列）**总池硬限为 `RT_DEVICE_SQCQ_RES_MAX_NUM = 1024U`[^cann-sqcq]。每张图在捕获时只构造纯内存态的 `LogicSQ`，直到首次重放执行 `CaptureModel.BuildSqCq` 才为图内全部逻辑流申请物理 SQ/CQ[^cann-sqcq]：
+
+$$
+N_{\text{SQ/CQ}} = \sum_{g \in \text{graphs}} N_{\text{streams}}(g) \le 1024
+$$
+
+在分段图或多流通信场景下，每张图往往同时录制主流、通信流、辅助计算流与卸载拷贝流（$N_{\text{streams}} = 4$）。如图 5 所示，若沿用 1 到 257 共 257 档密集分桶，单模型就要占用 $257 \times 4 = 1028$ 组队列，直接越过 1024 红线。换成 `[8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512]` 共 12 档 MTP 对齐的稀疏网格，消耗骤降至 48 组，留下 976 组余量供多卡通信与副本图复用[^cann-sqcq]。
+
+![上方展示 MTP K=1 原始分桶经 round_up 对齐与 SP 过滤得到 12 档稀疏网格，下方对比 257 档密集桶乘以 4 条流消耗 1028 槽越过 1024 红线触发 207008 与 12 档稀疏桶仅占 48 槽的预算差异](./diagrams/07-aclgraph-bucket-sqcq.drawio '图 5：MTP 步长对齐网格与单卡 1024 物理 SQ/CQ 队列池配额对照')
+
+若不按上述公式裁剪分桶，首次运行 `BuildSqCq` 校验 `totalSqcqNum > 1024U` 或 `BatchAllocSqCq` 校验资源池余量时就会直接失败。主机侧随之抛出 **207008（`ACL_ERROR_RT_NO_STREAM_RESOURCE`）** 退出，日志附带 `EE1023` 与 `Too many streams are captured to the ACL Graph`[^cann-sqcq][^ascend-acl]。
+
+更隐蔽的一点在于，`CaptureModel.ReleaseSqCqInternal` 采用 `FreePolicy::LAZY` 延迟释放策略。已占用的物理通道要等到 `aclmdlRIDestroy` 销毁模型实例时才会真正归还[^cann-sqcq]。
+
+### Static Buffer 与混合批边界补齐
+
+分桶档位落定后，接下来的问题是如何把每步变长请求安全放进固定形状的静态图。vLLM-Ascend 沿用 MRV2 的 `Static Buffer`（固定显存地址输入输出缓冲）契约，但针对昇腾 FIA 算子的 `TND` 布局补充了两条专属防线[^ascend-runner][^ascend-bt]。
+
+让两条具体的 $B = 4$ 样本分别进入 A3 调度器，即可看清底层张量如何对齐（图 6）[^ascend-runner][^ascend-bt]：
+
+![上方为 4 条均一解码批每条 2 token 补齐至 6 请求 12 token 桶命中 FULL 图，填充 Dummy R4 与 R5 并向 slot_mappings 尾部写入 4 个 PAD_SLOT_ID；下方为 3 解码加 1 条 5-token Prefill 混合批补齐至 16 token 桶，插入 1 条虚拟请求对齐 query_start_loc 末元素](./diagrams/07-aclgraph-static-buffer-fia.drawio '图 6：B=4 均一解码批与混合批在 Static Buffer、PAD_SLOT_ID 与 FIA 边界补齐中的张量变化')
+
+**样本一（均一解码批，$B = 4$，$q = 2$，命中 `FULL` 图）**：4 条请求各携带 2 个 token（共 8 token），假定向上匹配到 6 请求 / 12 token 捕获档位。`NPUModelRunner._pad_query_start_loc_for_fia` 检测到均一条件成立后，按步长 2 追加 2 条虚拟解码请求，把 `query_start_loc` 补成 `[0, 2, 4, 6, 8, 10, 12]`[^ascend-runner]。
+
+随后 `AscendBlockTables` 调用 Triton 算子把后 4 个槽位写成 `PAD_SLOT_ID = -1`，保证 KV 写入跳过越界行[^ascend-bt]。
+
+**样本二（混合批，$B = 4$，3 条解码 + 1 条 5-token `Chunked Prefill`）**：实际共 8 token，匹配到 16 token 档位。默认 `FULL_AND_PIECEWISE` 路由直接把它送入 `PIECEWISE` 路径执行。
+
+若全局强开 `FULL` 走 FIA，`TND` 布局硬性要求 `hidden_states.shape[0] == actual_seq_lengths_q[-1]`。此时 `AscendInputBuffers` 预先留出 `max_num_reqs + 2` 空间，补齐函数直接在末尾插入第 5 条虚拟请求[^ascend-runner]。
+
+通过这次补齐，`query_start_loc` 从 `[0, 1, 2, 3, 8]` 延展为 `[0, 1, 2, 3, 8, 16]`，同时尾部 8 个 token 的 `slot_mappings` 写入 `PAD_SLOT_ID = -1`[^ascend-bt]。
+
+下面两段核心代码分别来自 Triton 槽位映射与 MRV2 FIA 边界补齐逻辑，正是它们共同消除了混合批与越界读取故障[^ascend-runner][^ascend-bt]：
+
+```python
+# vllm_ascend/ops/triton/block_table/compute_slot_mappings.py:38-43, 59-63, 115
+if batch_idx == tl.num_programs(1) - 1:
+    actual_num_tokens = tl.load(query_start_loc + batch_idx)
+    for i in range(actual_num_tokens, max_num_tokens, TRITON_BLOCK_SIZE):
+        offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
+        tl.store(slot_mapping_ptr + offset, PAD_ID, mask=offset < max_num_tokens)
+    return
+# ... 读取 req_state_idx = tl.load(idx_mapping + batch_idx)，-1 表示虚拟或填充请求
+is_real_req = req_state_idx >= 0
+# ... 计算出物理槽位 slot_ids 后屏蔽无效请求写入
+slot_ids = tl.where(is_real_req, slot_ids, PAD_ID)
+```
+
+```python
+# vllm_ascend/worker/v2/model_runner.py:1608-1624 (_pad_query_start_loc_for_fia 核心分支)
+if has_uniform_decode_query_lens and num_tokens_padded == num_reqs_padded * query_len:
+    assert num_reqs <= num_reqs_padded
+    last_loc = query_start_loc_np[num_reqs]
+    query_start_loc_np[num_reqs + 1 : num_reqs_padded + 1] = (
+        np.arange(1, num_reqs_padded + 1 - num_reqs) * query_len + last_loc
+    )
+else:
+    assert num_reqs == num_reqs_padded
+    # 混合批不能强拆为均一解码，额外追加 1 条虚拟请求对齐 TND 尾部长度
+    query_start_loc_np[num_reqs_padded + 1] = num_tokens_padded
+    num_reqs_padded = num_reqs_padded + 1
+return query_start_loc_np, num_reqs_padded
+```
+
+当 `Static Buffer`、`slot_mappings` 与 `query_start_loc` 全部写就，下一步就要沿着真实前向调度把参数安全送入影子流并防范异步异常。
+
+## 运行期：前向更新与异步故障根因
+
+### 前向重放、多流同步与 DP 共识
+
+在多卡 **DP（数据并行）**部署下，各卡收到的请求状态可能不同。进入图分派前，`vllm_ascend/patch/worker/patch_model_runner.py` 委托上游 `dispatch_cg_and_sync_dp` 发起主机侧 `cpu_all_reduce_` 共识[^ascend-dp]。模式取所有存活卡的最小值，只要一卡退回 Eager 全组同步降为 `NONE`；token 数取最大值后再统一匹配档位，避免集合通信挂起[^ascend-dp]。
+
+选定 `BatchExecutionDescriptor` 后，执行路径分两条推进（图 7）。混合批走 `PIECEWISE` 分段执行，注意力算子留在静态图外直接读取最新长度。
+
+均一解码批走 `ModelAclGraphManager.run_fullgraph`，先让 `update_stream` 等待当前流，再执行 `super().run_fullgraph(desc)`[^ascend-mgr]。
+
+重放返回后，它在 `update_stream` 上把 `UpdatableGraph` 解析出的最新 `actual_seq_lengths_q` 与 `seq_lens_list` 原地刷入已捕获任务[^ascend-acl]。
+
+```mermaid caption="图 7：运行期从 DP 共识、FIA 边界补齐到 UpdatableGraph 重放与更新的调用时序"
+sequenceDiagram
+  participant RUN as NPUModelRunner
+  participant DP as dp_utils 共识
+  participant MGR as ModelAclGraphManager
+  participant WRP as ACLGraphWrapper / UpdatableGraph
+  participant UPD as update_stream / NPU
+  RUN->>DP: dispatch_cg_and_sync_dp() 经 cpu_all_reduce_ 统一模式与档位
+  RUN->>RUN: prepare_inputs() 写 Static Buffer 并补齐 query_start_loc
+  RUN->>RUN: compute_slot_mappings() 末尾填 PAD_SLOT_ID
+  alt 均一解码批（FULL）
+    RUN->>MGR: run_fullgraph(desc)
+    MGR->>MGR: prepare_engram() 提前发起异步查表（若启用）
+    MGR->>UPD: update_stream.wait_stream(current_stream)
+    MGR->>WRP: super().run_fullgraph() 内先 current_stream.synchronize() 再重放
+    MGR->>UPD: graph.update() 执行 TaskUpdateBegin/End + ExternalEvent.record()
+  else 混合批（PIECEWISE / Eager）
+    RUN->>WRP: run_pw_graph() 分段重放静态片，注意力留图外执行
+  end
+```
+
+### 释放后重用与流竞态故障根因
+
+由于 NPU 设备任务默认异步提交，捕获期固化的地址或跨流执行序一旦出错，异常往往延迟到后续无关同步点才暴露。下表总结了运行期五类核心缓冲与典型故障码的定位契约[^ascend-acl][^ascend-err][^ascend-moe][^cann-sqcq]：
+
+| 缓冲或错误码            | 所属模块或头文件                        | 触发根因                                                        | 源码级防御与修复动作                                               |
+| :---------------------- | :-------------------------------------- | :-------------------------------------------------------------- | :----------------------------------------------------------------- |
+| `Alloc sq cq fail`      | `acl_graph.py`                          | 旧版 HDK/CANN 捕获物理队列接口不兼容                            | 升级 Ascend HDK 至 25.5.1 及以上并对齐 CANN                        |
+| 207008 / `EE1023`       | `device_sq_cq_pool.hpp`、`acl_graph.py` | 捕获流总量突破单卡 1024 物理 SQ/CQ 上限                         | 缩减 `cudagraph_capture_sizes` 或改用 `FULL_DECODE_ONLY`           |
+| `EE1017` / 107025       | `capture_session.cc`                    | 旁路流未用原生 Event 汇合回原点流，或图内误用外部事件           | 按 `Event Record/Wait` 闭合 Fork-Join，仅图外用 `ExternalEvent`    |
+| 507011（设备 UAF）      | `sparse_flash_mla.py`、`acl_graph.py`   | 捕获期绑定局部 `sinks` 或工作区指针，归还分配器后重放读悬空地址 | 由调用方长效持有 `sinks`；工作区托管进 `UpdatableGraph` 再弱引用   |
+| 偶发输出乱码 / 互等挂起 | `acl_graph.py`、`streams.py`            | 第 $t+1$ 步 `update_stream` 提前覆写，或 `ExternalEvent` 漏复位 | `FULL` 重放前执行 `current_stream.synchronize()`，捕获埋入 `reset` |
+
+图 8 展示了压测阶段最易爆发的异步 **UAF（释放后重用）** 与流覆写竞态时空关系。在 `ACLGraphWrapper.__call__` 中，捕获后必须调用 `weak_ref_workspaces` 释放多余强引用以防显存耗尽[^ascend-acl]。
+
+但像 `SparseFlashMla` 所需的 float32 `sinks` 张量不能在算子适配器内临时创建。若由适配器局部申请，调用返回即被内存池回收，重放影子流就会踩中悬空指针并抛出 **507011（`ACL_ERROR_RT_MODEL_EXECUTE`）**[^ascend-err]。
+
+同样地，异步调度下第 $t+1$ 步的主机线程可能在上一轮静态图还没算完时就把新参数刷进 `update_stream`。因此 `ACLGraphWrapper` 与 `BreakableACLGraphWrapper` 在非 `enable_enpu` 且非 Eagle Draft 的 `FULL` 重放前，显式插入 `current_stream().synchronize()`[^ascend-acl]。对应源码切片如下：
+
+```python
+# vllm_ascend/compilation/acl_graph.py:298-314 (FULL 重放前防 update_stream 竞态)
+# 异步调度下防止第 t+1 轮 update_attn_params 抢在第 t 轮图重放完成前覆写参数
+is_draft_eagle = _EXTRA_CTX.is_draft_model and self.use_eagle
+need_sync = self.runtime_mode == CUDAGraphMode.FULL and not is_draft_eagle
+if not self.enable_enpu and need_sync:
     torch.npu.current_stream().synchronize()
+if self.runtime_mode == CUDAGraphMode.FULL and use_updatable_graph(self.attn_backend):
+    self._updatable_graph_replay(forward_context, entry.aclgraph)
+else:
+    entry.aclgraph.replay()
 ```
 
-## NPU 模式适配与 SQ/CQ 配额
+![上方时间线展示捕获固化地址后因局部张量提前回收触发 507011 UAF 或第 t+1 步 update_stream 提前覆写参数，下方对比 SparseFlashMla 参数契约错误码 EZ0037/507015 与 EP 对称缓冲错配 507057](./diagrams/07-aclgraph-uaf-and-race.drawio '图 8：异步 UAF（507011）、流覆写竞态与算子/通信边界故障根因对照')
 
-`vllm-ascend` 通过 `NPUPlatform` 承接[第 4 章](../04-vllm-cudagraph-modes/)的 `CUDAGraphMode` 体系[^vllm-ascend-acl][^vllm-ascend-graph]。它在编译期显式设置 `use_inductor=False` 并关闭图切分开关，转由自定义编译后端调用 `npugraph_ex` 优化栈[^vllm-ascend-plat]。
+### 算子越界与 EP 对称缓冲错配
 
-运行时默认走标准 `ACLGraph` 通道。追求更低延迟时也可选轻量路径 `XliteGraph`，或沿 `npugraph_ex` 叠加 `static_kernel` 与 `SuperKernel` 把多段小算子超融合为单次下发：
+除了静态图自身生命周期，另外两类高频异步错误码常在打开图模式后的特定业务路径中现形（图 8 下半区）[^ascend-err][^ascend-moe]。
 
-| 上层 `CUDAGraphMode` | 编译阶段与切图策略             | 运行时静态图路径       | `npugraph_ex` 兼容性与特征                               |
-| :------------------- | :----------------------------- | :--------------------- | :------------------------------------------------------- |
-| `NONE`               | `NONE`（关闭编译）             | Eager 逐个发射         | 禁用 `npugraph_ex`、`static_kernel` 与 `SuperKernel`     |
-| `PIECEWISE`          | `VLLM_COMPILE`（保留切分算子） | 分段 ACL Graph         | 按段走 `npugraph_ex` 编译融合并分段捕获重放              |
-| `FULL`               | `VLLM_COMPILE`（清空切分算子） | `FULL` 整图重放        | `npugraph_ex` 优化整图（`force_eager=True`）后再整图捕获 |
-| `FULL_DECODE_ONLY`   | `VLLM_COMPILE`（清空切分算子） | 仅 Decode 走整图重放   | `npugraph_ex` 优化整图，Prefill 与混合批回退 Eager       |
-| `FULL_AND_PIECEWISE` | `VLLM_COMPILE`（保留切分算子） | 纯解码整图，混合批分段 | 混合批按段走 `npugraph_ex`，均一批量 Decode 走整图       |
+**507015 与 `EZ0037`（`SparseFlashMla` 契约越界）**：该算子在 BF16 分页路径使用 `PA_BBND` 布局，若传入 `TND` 专用的 `cu_seqlens_ori_kv` 会直接触发 `EZ0037` 参数报错。
 
-`NPUPlatform` 还会执行更细致的准入与降级检查[^vllm-ascend-plat]。编解码模型请求整图模式时会自动降级为 `PIECEWISE` 或 `NONE`。启用 `XliteGraph` 且开启 `full_mode` 时，由于它已接管整图执行，混合模式会退回 `NONE` 以避免双层图冲突。
+在 Ascend A5 上运行 DSpark Draft 解码借用模式时，算子不支持执行物理 `ori_sparse_indices`，传入即触发 AICore 异常 **507015（`ACL_ERROR_RT_AICORE_EXCEPTION`）**。适配器因此在非 Prefill 路径主动剔除索引，改由窗口参数推导[^ascend-err]。
 
-此外，开启序列并行或共享专家 DP 且 TP 大于 1 时，因 token 维度按 `tp_size` 均分切分，捕获档位只保留 `tp_size` 的整数倍。
+**507057（`FusedMC2` / `MegaMoe` 对称缓冲错配）**：在专家并行（EP）静态图或休眠唤醒下，`get_symm_buffer_for_mega_moe` 要求所有 EP 卡以完全一致的 `num_max_tokens_per_rank` 握手建池。
 
-[第 6 章](../06-acl-graph-task-update-and-conditional-subgraph/)的 `update_graph_params()` 也仅向实现了原地参数更新钩子的注意力后端开放，分级如下[^vllm-ascend-graph]：
+若某卡读取动态批大小导致缓冲尺寸或分配时机错位，HCCL 即刻中止并报 **507057（`ACL_ERROR_RT_SUSPECT_REMOTE_ERROR`）**。代码必须固定从编译期 `global_bs // ep_world_size` 取上限，并在唤醒后刷新通信组句柄[^ascend-moe]。
 
-| 昇腾注意力后端                 | `AttentionCGSupport` 等级 | 参数更新与模式适配要点                       |
-| :----------------------------- | :------------------------ | :------------------------------------------- |
-| `attention_v1`                 | `ALWAYS`                  | 通用标准注意力，支持全部静态图模式与原地更新 |
-| `mla_v1` / `sfa_v1` / `dsa_v1` | `UNIFORM_BATCH`           | 仅均一批量走 `FULL`，非均一需分段执行        |
-| `mla_cp` / `sfa_cp` / `dsa_cp` | `UNIFORM_BATCH`           | 上下文并行下仅限均一批量，`FULL` 整图仍受限  |
+### 线上故障四层二分定位
 
-启用 `npugraph_ex` 优化栈时，`SuperKernel` 依赖 `static_kernel`，后者又依赖 `npugraph_ex`。Atlas 300I Duo 属于 310P 兼容档位，未开放该能力合同，初始化校验会自动关闭整条优化链[^vllm-ascend-npug][^vllm-ascend-graph]。
+面对异步报错或输出异常，最有效的策略是按图 9 的四层顺序逐级剥离（具体轨迹采集参数与 `torch_npu.profiler` 命令见[昇腾性能剖析与错误码清单](../../ops/04-ascend-profiling-and-error-codes/)）：
 
-自定义 Triton Ascend 算子会生成进程内局部索引表 `kernel_side_table`，导致编译器跳过此类子图的磁盘缓存。如果重启重新编译耗时过高，可关闭 `static_kernel` 或切回 Eager 模式旁路[^vllm-ascend-npug]。
+![从加 --enforce-eager 隔离图栈起步，依次经 cudagraph_mode=NONE 隔离 npugraph_ex、捕获期配额与流闭合校验，收尾至 DEBUG 指针断言与异步错误码排查](./diagrams/07-aclgraph-debug-bisect.drawio '图 9：ACL Graph 线上故障四层二分隔离与根因定位矩阵')
 
-选定模式之后，必须核算**物理 SQ/CQ 队列预算**。由于单卡硬件池硬限为 `RT_DEVICE_SQCQ_RES_MAX_NUM = 1024U`[^sqcq-6]，多档分桶的总通道消耗绝不能超限：
+1. 先追加 `--enforce-eager` 剥离静态图与编译。若仍失败，设 `ASCEND_LAUNCH_BLOCKING=1` 排查单算子越界（507015 / `EZ0037`）。
+2. 保留编译并把 `cudagraph_mode` 设为 `NONE`，隔离 `npugraph_ex` 黑名单算子、`inplace_pass` 回退与 Triton 缓存陷阱。
+3. 核对捕获退出签名，区分旧驱动报错（`Alloc sq cq fail`）、队列超限（207008）与旁路流未闭合（`EE1017`）。
+4. 开启 `VLLM_LOGGING_LEVEL=DEBUG` 激活 `data_ptr()` 指针断言，排查 507011、507057 与 `update_stream` 漏同步[^ascend-acl]。
 
-$$
-N_{\text{SQ/CQ}} = |\text{aligned\_buckets}| \times N_{\text{streams}} \le 1024
-$$
+到此，我们已沿着从启动配置门禁、四代芯片适配、分桶与 1024 队列核算，到 `Static Buffer` 边界和异步错误码排障的主线走完全部执行图栈。以下附录整理双端全面对照、真实仓库导航、提交溯源与未实测单测入口。
 
-一旦配置 1 到 256 的密集桶且每图挂接 4 条逻辑流（计算、通信、卸载拷贝与参数更新流），总消耗立刻突破 1024 上限，分段模式下子图数还会随模型层数倍增。因此生产配置应当“前密后疏”。
+## 附录：双端总览与源码导航
 
-开启 **MTP（Multi-Token Prediction，多 token 预测）**或 DSpark 后，每次验证会一次推进多步。此时每个请求每步占用 `num_spec_tokens + 1` 个 token。上层会把原始分桶向上取整到该步长的整数倍，注意力后端也必须按对齐后的真实 token 档位建表[^vllm-acl-utils]。
+把前述启动、编译、捕获与运行重放串成全链路，图 10 汇总了 vLLM 与 vLLM-Ascend 在四个核心阶段的分叉与协同：
 
-![SQ/CQ 1024 物理队列配额上限与 507011 异步释放重用 UAF 时间线](./diagrams/06-sqcq-budget-and-uaf-timeline.drawio '图 4：密集 vs 稀疏分桶物理 SQ/CQ 消耗对比（上）与弱引用过早释放触发 507011 UAF 崩溃时序（下）')
-
-## 队列超限与异步内存故障根因
-
-生产打开 ACL Graph 后遇到异常，重点核对三类底层根因（图 4 下半区与图 5）[^err-codes][^cap-6]：
-
-### 错误码 207008 队列资源超限
-
-冷启动捕获或首次重放各档分桶时进程退出，常见报错为 `ACL_ERROR_RT_NO_STREAM_RESOURCE`（错误码 **207008**）。日志常伴随 `EE1023` 与 `driver error:no stream resource` 提示[^err-codes][^cap-6]。
-
-根因在于 `CaptureModel::BuildSqCq` 校验或驱动分配物理通道时突破了单卡 1024 组上限，且已占用的物理通道要等到 `aclmdlRIDestroy` 才释放[^sqcq-6][^cap-6]。`ACLGraphWrapper` 遇到旧版 `alloc sq cq fail` 签名会提示升级 HDK 至 25.5.1 以上，遇到 207008 资源不足则建议按预算公式缩减分桶或切至 `FULL_DECODE_ONLY`[^vllm-acl-src]。
-
-### 错误码 507011 异步释放后重用
-
-单请求跑得通而高并发抢占时异常中断，设备流抛出 `ACL_ERROR_RT_MODEL_EXECUTE`（错误码 **507011**）[^err-codes]。根因是异步 **UAF（Use-After-Free，释放后重用）**：算子在捕获期绑定了 `sinks` 汇总缓冲、局部 `Workspace` 或输出张量地址。随后弱引用回收或作用域结束把显存归还分配器，重放时却继续读取旧地址[^vllm-acl-src][^sparse-mla]。
-
-由于设备错误默认异步上报，异常往往延迟到后续无关的流同步点才暴露。具体的同步定位开关、指针漂移日志与完整报错码对照，见[04 昇腾性能剖析与异步错误码清单](../../ops/04-ascend-profiling-and-error-codes/)。
-
-### 异步写入冲突与静态回退
-
-有时进程未崩溃，却偶发输出异常 token 或吞吐退回 Eager 水平。前者多因第 $t+1$ 步主机拷贝或 `update_attn_params` 抢在第 $t$ 步影子流读完前覆写了静态输入或元数据缓冲[^vllm-acl-src]。后者通常源于隐含动态分支触发静默回退，或 `ExternalEvent` 漏了 `reset` 造成流互等。
-
-定位时可按图 5 的二分逻辑逐层剥离模型算子、队列配额、内存生命周期与事件同步。实际排障命令、`TorchNPUProfilerWrapper` 采集步骤与 `device_print` 用法，见[04 昇腾性能剖析与异步错误码清单](../../ops/04-ascend-profiling-and-error-codes/)。
-
-```mermaid caption="图 5：ACL Graph 线上故障（207008、507011 与性能回退）二分定位决策路径"
-flowchart TD
-    S["ACL Graph 异常 / 507011 / 低吞吐"] --> B{"设 --enforce-eager 或 NONE<br/>切回 Eager 是否恢复?"}
-    B -->|"仍然报错"| M["权重、量化或单算子故障<br/>开 ASCEND_LAUNCH_BLOCKING=1"]
-    B -->|"关闭后恢复"| C{"冷启动预热直接报 207008?"}
-    C -->|"是"| R1["核算 桶数 * 流数 <= 1024<br/>精简桶位与合并冗余副流"]
-    C -->|"否"| D{"507011 或偶发乱码?"}
-    D -->|"是"| R2["查 Workspace / sinks UAF<br/>与静态输入缓冲异步覆写"]
-    D -->|"性能回退"| P["采集 Trace 查发射柱与气泡<br/>核对分桶命中与 ExternalEvent"]
+```mermaid caption="图 10：vLLM 与 vLLM-Ascend 执行图四阶段关键分叉总览"
+flowchart TB
+  CFG["启动校验与芯片档案<br/>VllmConfig + AscendCompilationConfig"] --> COMP["编译优化分叉"]
+  COMP --> GPU_C["vLLM：Inductor 编译与切图"]
+  COMP --> NPU_C["vLLM-Ascend：npugraph_ex（310P 退回纯融合）"]
+  GPU_C --> CAP["分桶捕获与 Static Buffer<br/>PAD_SLOT_ID 写尾 + 池化"]
+  NPU_C --> CAP_N["MTP 向上对齐 + 1024 SQ/CQ 预算<br/>query_start_loc FIA 补齐"]
+  CAP --> RUN_G["vLLM：CUDA Graph 直接读设备 seq_lens"]
+  CAP_N --> RUN_N["vLLM-Ascend：UpdatableGraph + update_stream<br/>ExternalEvent Wait/Reset + 防 507011"]
 ```
 
-## 配额核算与内存越界仿真
+下表从五个关键工程维度对照 vLLM（GPU）与 vLLM-Ascend（NPU）的架构差异：
 
-下面这段纯 CPU 脚本按硬件上限 `RT_DEVICE_SQCQ_RES_MAX_NUM = 1024` 核算通道余量。它同时模拟了 `sinks` 指针提前释放触发 **507011** UAF 告警的过程：
+| 对照维度           | vLLM（GPU）                                                 | vLLM-Ascend（NPU）                                                          |
+| :----------------- | :---------------------------------------------------------- | :-------------------------------------------------------------------------- |
+| 配置门禁与默认上限 | 默认上限 `max_num_seqs * q * 2`；走 Inductor 与上游切分算子 | 默认上限封顶 512；设 `use_inductor=False`，追加五个昇腾切分算子             |
+| 图编译器与缓存     | `torch.compile` + Inductor 磁盘缓存与动态守卫               | `npugraph_ex`（缺包退 `torchair`）；含 Triton 算子时跳过写盘防表索引失效    |
+| 捕获与硬件资源上限 | 流捕获受显存容量限制；无设备级 1024 硬件队列硬顶            | 延迟绑定受限于 `RT_DEVICE_SQCQ_RES_MAX_NUM = 1024U`；MTP 与 TP 过滤档位     |
+| 边界填充与变长参数 | `PAD_SLOT_ID` 写尾；算子直接读设备端 `seq_lens`             | 额外调用 FIA 边界补齐插入虚拟请求；`UpdatableGraph` 经 `update_stream` 刷新 |
+| 芯片代际与异步排障 | 按 SM 80/89/90/100/120 分派后端                             | 310P 走 `ModelAclGraphManager310`；A5 拆混批 FIA；拦截 207008 / 507011      |
 
-```python
-RT_DEVICE_SQCQ_RES_MAX_NUM = 1024
+### 源码目录树与改码影响面
 
-def check_sqcq_budget(buckets: list[int], streams_per_graph: int, mtp_tokens: int = 1) -> dict:
-    unit = mtp_tokens + 1
-    aligned = sorted({((b + unit - 1) // unit) * unit for b in buckets})
-    total_sqcq = len(aligned) * streams_per_graph
-    return {
-        "num_graphs": len(aligned),
-        "total_sqcq": total_sqcq,
-        "oom_207008": total_sqcq > RT_DEVICE_SQCQ_RES_MAX_NUM,
-        "headroom": RT_DEVICE_SQCQ_RES_MAX_NUM - total_sqcq,
-    }
-
-dense_res = check_sqcq_budget(list(range(1, 258)), streams_per_graph=4, mtp_tokens=0)
-sparse_res = check_sqcq_budget([8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512], streams_per_graph=4, mtp_tokens=1)
-print(f"[Dense Bucketing] graphs={dense_res['num_graphs']}, total_SQCQ={dense_res['total_sqcq']}/1024, trigger_207008={dense_res['oom_207008']}")
-print(f"[Sparse + MTP(k=1)] graphs={sparse_res['num_graphs']}, total_SQCQ={sparse_res['total_sqcq']}/1024, headroom={sparse_res['headroom']}")
-
-class DeviceBufferTracker:
-    def __init__(self) -> None:
-        self.freed: set[int] = set()
-    def free(self, ptr: int) -> None:
-        self.freed.add(ptr)
-    def check_replay(self, captured_ptrs: list[int]) -> str:
-        dangling = [hex(p) for p in captured_ptrs if p in self.freed]
-        return f"507011 ACL_ERROR_RT_MODEL_EXECUTE (UAF on {dangling})" if dangling else "EXEC_OK"
-
-trk = DeviceBufferTracker()
-sinks_ptr, work_ptr = 0x1200_4000, 0x1200_8000
-print(f"[Normal Lifetime] {trk.check_replay([sinks_ptr, work_ptr])}")
-trk.free(sinks_ptr)
-print(f"[UAF Bug] {trk.check_replay([sinks_ptr, work_ptr])}")
-```
-
-输出划出两条红线：257 档密集桶共耗 1028 组通道，直接触发 `trigger_207008=True`。对齐 `MTP(k=1)` 的 12 档稀疏桶仅耗 48 组；而一旦 `sinks_ptr` 提前释放，重放即报 **507011 UAF**：
+下列核心目录树与改码联动表供二次开发或排障定位时速查：
 
 ```text
-[Dense Bucketing] graphs=257, total_SQCQ=1028/1024, trigger_207008=True
-[Sparse + MTP(k=1)] graphs=12, total_SQCQ=48/1024, headroom=976
-[Normal Lifetime] EXEC_OK
-[UAF Bug] 507011 ACL_ERROR_RT_MODEL_EXECUTE (UAF on ['0x12004000'])
+vllm/
+├── config/compilation.py                     # CUDAGraphMode 与 resolve_cudagraph_mode_and_sizes
+└── v1/worker/gpu/
+    ├── cudagraph_utils.py                    # CudaGraphManager 与 ModelCudaGraphManager
+    ├── dp_utils.py                           # dispatch_cg_and_sync_dp 跨卡共识同步
+    └── model_runner.py                       # GPUModelRunner 执行分派与 prepare_attn
+
+vllm_ascend/
+├── ascend_config.py                          # AscendCompilationConfig 与 XliteGraphConfig
+├── platform.py                               # NPUPlatform 门禁、切分算子与默认上限 512
+├── device/hardware_profile.py                # 310P / A2 / A3 / A5 能力位映射
+├── compilation/
+│   ├── compiler_interface.py                 # AscendCompiler、npugraph_ex 与黑名单
+│   ├── acl_graph.py                          # ACLGraphWrapper、207008 拦截与同步防竞态
+│   ├── breakable_aclgraph.py                 # BreakableACLGraphWrapper 断点续录
+│   └── updatable_graph.py                    # UpdatableGraph、GraphUpdateTask 原地更新
+├── worker/v2/
+│   ├── aclgraph_utils.py                     # ModelAclGraphManager 与 ModelWithContext
+│   ├── block_table.py / input_batch.py       # AscendBlockTables 与 AscendInputBuffers
+│   ├── model_runner.py                       # NPUModelRunner、update_stream 与 FIA 补齐
+│   └── utils.py                              # torch_cuda_wrapper 与 communicator_switch
+├── _310p/worker/v2/aclgraph.py               # ModelAclGraphManager310 兼容 MTP 与跳过握手
+└── attention/
+    ├── attention_v1.py / mla_v1.py           # FIAParamProvider / MLAParamProvider 与 A5 拆分
+    └── sparse_flash_mla.py                   # 507011 sinks 生命周期与 507015 / EZ0037 边界
 ```
 
-至此，本系列贯通了异步队列、`torch.compile`、CUDA Graph、影子流与 `vllm-ascend` 执行图适配。想继续了解 `vLLM` 调度、插件底座与 GPU / NPU 算子落地，可读[《vLLM 引擎核心架构》](../../vllm/)、[《vLLM-Ascend 插件底座》](../../vllm-ascend/)与[《双端核心实现：注意力、MoE 与模型落地》](../../implementations/)。
+| 改动目标                        | `vllm_ascend` 核心落点                                         | 重点联动检查点                                                                |
+| :------------------------------ | :------------------------------------------------------------- | :---------------------------------------------------------------------------- |
+| 调整默认分桶网格或切分算子列表  | `platform.py`、`ascend_config.py`                              | 校验 `RT_DEVICE_SQCQ_RES_MAX_NUM` 队列预算、SP 整除与 MTP 向上对齐            |
+| 接入新注意力后端到 `FULL` 整图  | `attention/*.py`、`compilation/updatable_graph.py`、`utils.py` | 声明 `AttentionCGSupport`，实现 `*ParamProvider` 并绑定 `use_updatable_graph` |
+| 修改 `npugraph_ex` 黑名单或缓存 | `compilation/compiler_interface.py`                            | 检查 `LOCAL_WORLD_SIZE`、`incompatible_ops` 与 Triton 跳过写盘逻辑            |
+| 修复静态图重放 UAF 或异步错码   | `compilation/acl_graph.py`、`attention/sparse_flash_mla.py`    | 确保 `sinks` 由调用方持有、`weak_ref_workspaces` 作用域与重放前流同步         |
 
-具体性能观测与线上排障命令手册，见[03 GPU 性能观测与线上故障定位](../../ops/03-profiling-and-gpu-debugging/)和[04 昇腾性能剖析与异步错误码清单](../../ops/04-ascend-profiling-and-error-codes/)。
+### 关键实现提交记录与单测入口
 
-[^vllm-ascend-acl]: 参阅 `vllm-ascend` 设计文档 `docs/source/developer_guide/Design_Documents/ACL_Graph.md`。
+下表基于本地上游仓库提交历史核验了执行图全栈关键演进节点与测试文件覆盖情况（受本地无 NPU 真机环境限制，相关测试命令均**未实测**）：
 
-[^vllm-ascend-plat]: 参阅 `vllm-ascend` 源码 `vllm_ascend/platform.py` 第 1377–1594 行对模式降级、TP 档位过滤与 `splitting_ops` 的配置逻辑。
+| 关键实现点                                | 上游提交与 PR 编号                                        | 对应单测或回归用例                                              | 验证状态与硬件依赖              |
+| :---------------------------------------- | :-------------------------------------------------------- | :-------------------------------------------------------------- | :------------------------------ |
+| `UpdatableGraph` 统一接管 MLA 解码与 DCP  | `vllm-ascend` `3f78e12`（PR 21329）/`2310e41`（PR 21019） | `test_acl_graph.py`、`test_mla_v1.py`、`test_mla_cp.py`         | 源码核验，需 A2/A3/A5（未实测） |
+| `PIECEWISE` 启用静态核与 `sym_range` 对齐 | `vllm-ascend` `dffa216`（PR 21921）                       | `test_compiler_interface.py`                                    | 源码核验，需 NPU（未实测）      |
+| 310P MTP `SpecDecoding` 捕获与零握手优化  | 早于浅克隆基线历史                                        | `tests/ut/_310p/spec_decode/test_decode_graph_metadata_310p.py` | 源码核验，需 310P（未实测）     |
+| 异步 Draft 与 `FULL` 图无主机更新契约     | `vllm-ascend` `ed07ebe`（PR 22172）/`de6351f`（PR 22473） | `test_aclgraph.py`、`test_dspark_graph_contract.py`             | 源码核验，需 A5/NPU（未实测）   |
+| 上游 MRV2 分桶策略收拢进 `Platform`       | `vllm` `cf2e8d03`（PR 68552）/`1934f186`（PR 68006）      | 上游 `cudagraph_utils` 相关单测                                 | 源码核验，需 GPU/CPU（未实测）  |
 
-[^vllm-ascend-npug]: 参阅 `vllm-ascend` 设计文档 `docs/source/developer_guide/Design_Documents/npugraph_ex.md`、源码 `vllm_ascend/compilation/compiler_interface.py` 第 139–268 及 370–380 行（`force_eager` 与 `kernel_side_table` 缓存跳过逻辑）与 `vllm_ascend/ascend_config.py` 第 130–177 行。
+### 兼容边界、开源范围与验证命令
 
-[^vllm-ascend-graph]: 参阅 `vllm-ascend` 用户指南 `docs/source/user_guide/feature_guide/graph_mode.md`，说明 `cudagraph_mode`、`AttentionCGSupport` 分级与 `SuperKernel` 依赖关系。
+> [!NOTE] 开源验证边界与运行约束
+>
+> 1. **开源与闭源边界**：`vllm_ascend/csrc/` 下的 `sparse_flash_mla` 校验、`mc2` 对称分发与自定义绑核扩展已在仓库开源；而 `torch_npu._C` 扩展、`cann/runtime` 的 `CaptureModel`/`DeviceSqCqPool`（Apache-2.0 / CANN 开源许可 v2.0 已核验）之下的驱动层 `NormalSqCqAllocate`、TS 固件调度以及 `cann_ops_transformer` 内部二进制算子（如 `MegaMoe` 与闭源 `aclnn` 算子）未开源，本文核验止于 Python 与 runtime 公开接口边界。
+> 2. **动态内存扩展互斥**：`NPUPlatform` 初始化时会主动剥离环境变量 `PYTORCH_NPU_ALLOC_CONF` 中的 `expandable_segments:` 配置，避免虚拟内存动态段与静态图固定地址池冲突。
+> 3. **多卡与睡眠释放**：修改 `cudagraph_capture_sizes` 或开启 `sleep_mode` 时，须同步调用 `AclGraphSleepWakeupManager.reset_all_graph_params` 清理包装器缓存并刷新 HCCL 上下文。
 
-[^vllm-acl-src]: 参阅 `vllm-ascend` 源码 `vllm_ascend/compilation/acl_graph.py` 第 39–400 行对 `ACLGraphWrapper`、207008 捕获引导、重放同步与工作区弱引用的实现。
+在配备对应软件栈的 `vllm-ascend` 仓根目录下，可运行下列 CPU/NPU 单元测试校验静态图包装器、编译后端 `sym_range`、`UpdatableGraph` 与 310P MTP 元数据契约（以下全部命令在当前无加速卡环境下均**未实测**）：
 
-[^vllm-brk-src]: 参阅 `vllm-ascend` 源码 `vllm_ascend/compilation/breakable_aclgraph.py` 第 38–91 行 `BreakableACLGraphWrapper`。
+```bash
+# 未实测：ACLGraphWrapper、UpdatableGraph 与睡眠参数重置单元测试
+pytest tests/ut/compilation/test_acl_graph.py \
+       tests/ut/compilation/test_compiler_interface.py \
+       tests/ut/worker/v2/test_aclgraph.py
 
-[^vllm-acl-utils]: 参阅 `vllm-ascend` 源码 `vllm_ascend/worker/v2/aclgraph_utils.py` 第 54–66 行对投机解码下分桶向 `decode_query_len` 对齐的说明。
+# 未实测：310P MTP FULL_DECODE_ONLY 与 DSpark 设备端长度契约单元测试
+pytest tests/ut/_310p/spec_decode/test_decode_graph_metadata_310p.py \
+       tests/ut/spec_decode/test_dspark_graph_contract.py
+```
 
-[^sparse-mla]: 参阅 `vllm-ascend` 源码 `vllm_ascend/attention/sparse_flash_mla.py` 第 63–78 行对 507011 异步 UAF 成因的说明。
+至此，本系列贯通了异步队列、`torch.compile`、CUDA Graph、影子流、`TaskGrp` 原地更新以及 vLLM-Ascend 生产适配全栈。后续深入双端算子融合与模型源码实现，可继续阅读[《双端核心实现：注意力、MoE 与模型落地》](../../implementations/)；线上开启 `torch_npu.profiler` 与错误码实操命令见[04 昇腾性能剖析与异步错误码清单](../../ops/04-ascend-profiling-and-error-codes/)。
 
-[^err-codes]: 参阅 `cann/runtime` 头文件 `include/external/acl/error_codes/rt_error_codes.h` 第 76、102 行及 `src/runtime/core/src/common/errcode_manage.cc` 第 94–104 行错误码映射。
+[^ascend-cfg]: `vllm_ascend/ascend_config.py:120-178, 1625-1661`（Apache-2.0），定义 `AscendCompilationConfig`（`enable_npugraph_ex`/`static_kernel`/`super_kernel` 依赖链与硬件降级）及 `XliteGraphConfig`（PP、块尺寸与投机方法前置校验）。
 
-[^sqcq-6]: 参阅 `cann/runtime` 源码 `src/runtime/core/src/device/device_sq_cq_pool.hpp` 第 23 行常量 `RT_DEVICE_SQCQ_RES_MAX_NUM = 1024U`。
+[^ascend-plat]: `vllm_ascend/platform.py:222-256, 621-717, 1377-1594, 1790-1867, 2029-2075`（Apache-2.0），配置 `NPUPlatform` 钩子、`NPUPlatform._update_compilation_modes`、`NPUPlatform._setup_compile_backend`（`use_inductor=False`、五个 `splitting_ops` 与 TP 过滤）、`NPUPlatform._get_reduced_cg_cap`（512 上限）及剥离 `expandable_segments`。
 
-[^cap-6]: 参阅 `cann/runtime` 源码 `src/runtime/feature/aclgraph/capture_model.cc` 第 1556–1605 行 `BuildSqCq` 校验逻辑。
+[^vllm-cfg]: `vllm/config/compilation.py:164-222, 1592-1680`（Apache-2.0），定义 `CUDAGraphMode` 五态编码及 `CompilationConfig.resolve_cudagraph_mode_and_sizes` 基于 `AttentionCGSupport` 的自动降级策略。
+
+[^ascend-attn]: `vllm_ascend/attention/attention_v1.py:279-286`、`flash_attention_v3.py:201-202`、`attention_c8_mxfp.py:428-451`、`mla_v1.py:550-557`、`sfa_v1.py:585-592`、`dsa_v1.py:955-962`、`dsa_v41.py:958-963`、`gdn_attn_builder.py:402` 与 `indexer_kpool.py:270-278, 651-659`（Apache-2.0），各昇腾注意力与状态缓存后端的 `AttentionCGSupport` 等级声明。
+
+[^ascend-mgr]: `vllm_ascend/worker/v2/aclgraph_utils.py:54-301`、`vllm_ascend/compilation/updatable_graph.py:60-217` 与 `vllm_ascend/utils.py:2004-2016`（Apache-2.0），实现 `ModelAclGraphManager`、`collect_sorted_captured_token_sizes`、`UpdatableGraph` 原地更新任务注册与 `use_updatable_graph` 判据。
+
+[^ascend-runner]: `vllm_ascend/worker/v2/model_runner.py:247-249, 523, 723-828, 1009-1030, 1571-1624, 1711-1743`、`worker/v2/input_batch.py:45-130` 与 `worker/v2/utils.py:161-221`（Apache-2.0），实现 `update_stream` 创建、`NPUModelRunner._pad_query_start_loc_for_fia`、`AscendInputBuffers`、图管理器替换及 `torch_cuda_wrapper` / `communicator_switch`。
+
+[^ascend-hw]: `vllm_ascend/device/hardware.py:16-76`、`device/hardware_profile.py:40-210, 418-568`、`_310p/worker/v2/aclgraph.py:38-128` 与 `_310p/worker/v2/model_runner.py:848-857`（Apache-2.0），映射四代芯片能力位与 `ModelAclGraphManager310` 捕获和空握手跳过逻辑。
+
+[^ascend-fia]: `vllm_ascend/attention/attention_v1.py:476-508, 645-845, 1044-1180` 与 `mla_v1.py:1014-1047, 3050-3081`（Apache-2.0），实现 `FIAParamProvider` / `MLAParamProvider` 捕获参数解析与 A5 混批双路拆分开销优化。
+
+[^ascend-comp]: `vllm_ascend/compilation/compiler_interface.py:50-435`（Apache-2.0），实现 `AscendCompiler`、`npugraph_ex_compile`、`torchair` 回退、`incompatible_ops` 静态核黑名单与跳过含 `triton_kernel_wrapper` 图缓存落盘逻辑。
+
+[^ascend-acl]: `vllm_ascend/compilation/acl_graph.py:39-404`、`breakable_aclgraph.py:38-91` 与 `device_allocator/sleep_mem_optimized.py`（Apache-2.0），定义 `ACLGraphWrapper` / `BreakableACLGraphWrapper`、207008 与 `Alloc sq cq fail` 拦截、重放前同步防竞态、`DEBUG` 地址断言、休眠参数重置及 `weak_ref_workspaces`。
+
+[^cann-sqcq]: `cann-runtime`（CANN Open Software License Agreement Version 2.0），`device_sq_cq_pool.hpp:23`、`device_sq_cq_pool.cc:116-145`、`capture_model.cc:1544-1605, 2441-2530` 与 `capture_session.cc:795-860`，定义 1024 物理队列上限、`BuildSqCq` 校验、`FreePolicy::LAZY` 与 `EE1017` 流闭合检验。
+
+[^ascend-bt]: `vllm_ascend/worker/v2/block_table.py:76-127` 与 `ops/triton/block_table/compute_slot_mappings.py:14-117`（Apache-2.0），实现 `AscendBlockTables` 及 Triton 算子跳过 `idx_mapping == -1` 与尾部 `PAD_SLOT_ID` 填充。
+
+[^ascend-dp]: `vllm_ascend/patch/worker/patch_model_runner.py:16-22` 与 `vllm/v1/worker/gpu/dp_utils.py:49-369`（Apache-2.0），跨 DP 卡通过 `cpu_all_reduce_` 对齐最小图模式与最大 padded token 数。
+
+[^ascend-err]: `cann-runtime/include/external/acl/error_codes/rt_error_codes.h:46, 76, 102, 106, 148`、`errcode_manage.cc:94-96, 118, 184` 与 `vllm_ascend/attention/sparse_flash_mla.py:36-43, 63-78, 110-124`（Apache-2.0），207008 / 507011 / 507015 / `EZ0037` / 507057 错误定义与 `sinks` 生命周期守卫。
+
+[^ascend-moe]: `vllm_ascend/ops/fused_moe/moe_comm_method.py:384-430`（Apache-2.0），`FusedMC2CommImpl` 在 EP 对称缓冲分配中强制使用编译期不变容量上限以防止 507057 错配。

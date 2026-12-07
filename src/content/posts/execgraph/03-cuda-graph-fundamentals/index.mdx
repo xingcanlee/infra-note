@@ -1,181 +1,532 @@
 ---
 title: '03 CUDA Graph 原理：流捕获、四边界与条件节点'
-description: '编译融合后，小批量解码仍受制于主机发射开销瓶颈。本篇聚焦 CUDA 与 PyTorch 底层静态执行图，拆解流捕获录制、四道硬件边界、显存池复用与设备条件节点。'
+description: '编译融合后，小批量解码仍受限于上千次主机发射开销。本文沿流捕获建图与多档分桶重放主线，拆解 CUDA 与 PyTorch 静态图机制、四道捕获边界、私有显存池复用及条件节点，并对照 vLLM 落地实现。'
 series: { id: execgraph, order: 4 }
 pubDate: 2026-09-30
 draft: false
-tags: [CUDA Graph, Architecture, PyTorch]
+tags: [CUDA Graph, Architecture, PyTorch, vLLM]
+toc: true
 ---
 
+> 源码基准：`vllm@99b0b0b0`
+
 import Figure from 'astro-wisp/components/Figure.astro';
-import ptCgLaunch from './images/pytorch-cudagraph-launch.png';
 import ptCgDlrm from './images/pytorch-cudagraph-dlrm-speedup.png';
 
-[第 2 章](../02-torch-compile-fundamentals/)的计算表明，`torch.compile` 即使充分融合算子，40 层模型单步解码依然需要 CPU 跑完数百次发射循环。要消除主机发射开销瓶颈，就需要引入 **CUDA Graph（设备静态执行图）**[^nv-cg-start][^pytorch-cg-blog]。
+[第 2 章](../02-torch-compile-fundamentals/)表明，`torch.compile` 即使把零散算子融合成每层 10 个复合算子，40 层模型单步仍需 CPU 连续发射 400 次指令。按单次发射 $10\,\mu\text{s}$ 估算，主机侧开销达 $4000\,\mu\text{s}$，已超过 $3400\,\mu\text{s}$ 的设备算力耗时。若退回未融合的 1120 次原始发射，主机延迟更会达到 $11200\,\mu\text{s}$[^v41-cg]。
 
-CUDA Graph 在预热捕获阶段把整串算子的函数指针、网格维度与显存地址录成静态 **DAG（Directed Acyclic Graph，有向无环图）** `cudaGraph_t`。如图 1 所示，驱动随后编译出可执行体 `cudaGraphExec_t`。正式推理时，CPU 只需发一条 `cudaGraphLaunch` 命令，GPU Command Processor 就会把整串算子连续跑完。
+要消除 **Host-bound Launch Overhead（主机发射开销瓶颈）**，GPU 需要引入 **CUDA Graph（设备静态执行图）**[^nv-cg-start][^pytorch-cg-blog]。它将整串算子与显存拷贝依赖固化成静态 **DAG（Directed Acyclic Graph，有向无环图）** `cudaGraph_t`，经 `cudaGraphInstantiate` 编译成可执行体 `cudaGraphExec_t`。推理时 CPU 只需调用一次 `cudaGraphLaunch`，`GPU Command Processor` 即可连续排空整张图，并在 CUDA 12.6 等新工具链中对线性直通图实现 $O(1)$ 常数发射耗时[^nv-cg-const]。图 1 展示捕获期建图与重放期单次发射的双阶段总览。
 
-在 CUDA 12.6 等新工具链中，NVIDIA 还为线性直通图实现了常数时间 $O(1)$ 主机发射优化，避免启动开销随图内节点数线性增长[^nv-cg-const]。
+![上方 Capture 捕获期经 NONE 预热、cudaStreamBeginCapture 录制 DAG、共享 global_graph_pool 并调 cudaGraphInstantiate 实例化；下方 Replay 重放期对比 Eager 逐算子气泡与单次 cudaGraphLaunch 紧凑执行](./diagrams/03-cuda-graph-e2e-overview.drawio '图 1：CUDA Graph 捕获期建图与重放期单次发射双阶段总览')
 
-<Figure
-  src={ptCgLaunch}
-  alt="PyTorch 官方博客对比图：常规模式下 CPU 依次发射 A 至 E 造成 GPU 空转，使用 CUDA Graphs 后 Build Graph 一次、CPU 单次 Launch Graph 紧凑跑完 A 至 E"
-  caption="图 1：逐算子发射的 CPU 等待空档（上）与 CUDA Graph 单次发射省下的总耗时（下）（来源 PyTorch 官方博客）"
-/>
+线上服务通常只为 **Decode（自回归解码）** 与小批量切片启用全图，长序列 **Prefill（预填充）** 仍保留 Eager 或分段执行[^pytorch-cg-blog][^vllm-cg-doc]：
 
-## 为什么静态图只用在 Decode 阶段
+| 对比维度     | Prefill（Eager 或分段）      | Decode（自回归解码，启用静态图） |
+| :----------- | :--------------------------- | :------------------------------- |
+| 输入形状特征 | 随提示词长度剧烈波动         | 每步固定增 1 token，易离散分桶   |
+| 单算子耗时   | 百微秒至毫秒级，矩阵计算饱和 | 常只有几微秒，受限于显存与发射   |
+| 主导系统瓶颈 | 计算主导（Compute-bound）    | 主机发射主导（Host-bound）       |
+| 静态图收益   | 分桶填充浪费反超微弱发射收益 | 消除上千次发射气泡，大幅提速     |
 
-既然静态图能省去发射开销，线上服务为何不连 **Prefill（预填充）** 一起录成静态图？对比两个阶段的负载特征如下：
-
-| 对比维度     | Prefill（预填充，Eager 或分段） | Decode（自回归解码，启用静态图） |
-| :----------- | :------------------------------ | :------------------------------- |
-| 输入形状稳定 | 随提示词长度剧烈波动            | 每步固定增 1 token，易离散分桶   |
-| 单算子耗时   | 百微秒至毫秒级，矩阵计算饱和    | 常只有几微秒，受限于显存与发射   |
-| 主导系统瓶颈 | Compute-bound（算力主导）       | Host-bound（主机发射主导）       |
-| 静态图收益   | 分桶 Padding 浪费反超微弱收益   | 消除上千次发射气泡，提升解码吞吐 |
-
-PyTorch 官方 CUDA Graphs 实测数据体现了这种批大小规律[^pytorch-cg-blog]。如图 2 所示，在 8×A100 上训练 DLRM 时，小批量下的加速比达到 2.5 倍以上；随着全局批量增大至计算饱和，收益自然回落至约 1.0 倍。在同文测试的 Mask R-CNN 中，图捕获将 ResNet 主干片段从 31 毫秒降至 6 毫秒（5 倍提速），在 4000 余卡规模的 BERT 上也带来 1.12 倍端到端增益。
+PyTorch 官方 CUDA Graphs 评测也印证了这一批大小规律[^pytorch-cg-blog]。如图 2 所示，在 8×A100 上运行 DLRM 时，全局批大小为 512 时加速比超过 2.5 倍。随着批大小增至 131072 使设备计算趋于饱和，加速比逐步收敛至 1.0 倍附近。
 
 <Figure
   src={ptCgDlrm}
-  alt="PyTorch 官方博客实测图：8xA100 上 DLRM 随 Global batch size 从 512 增至 131072，CUDA Graphs 加速比从约 2.6 倍逐步收敛到 1.0 倍附近"
-  caption="图 2：8×A100 DLRM 随全局批量增大时 CUDA Graphs 加速比由小批量显著提速向 1.0× 收敛（来源 PyTorch 官方博客）"
+  alt="PyTorch 官方博客实测曲线：8×A100 上 DLRM 随 Global batch size 从 512 增至 131072，CUDA Graphs 加速比从约 2.6 倍逐步收敛到 1.0 倍附近"
+  caption="图 2：8×A100 上 DLRM 随全局批大小增大时 CUDA Graphs 加速比收敛曲线（来源 PyTorch 官方博客）"
 />
 
-以 40 层 **DeepSeek-V4.1-Flash** 单步解码为例[^v41-cg]。主干单步只激活 16B 参数且 KV 压至轻量 NVFP4，每层仍含约 28 个算子；加上 3 层 DSpark Draft Head，整网单步需发射超过 1120 次算子。按 40 层主干单次发射 $10\,\mu\text{s}$ 估算，Eager 主机发射耗时达 $11200\,\mu\text{s}$，远超 $4704\,\mu\text{s}$ 的设备算力耗时。改用单次 `cudaGraphLaunch`（约 $25\,\mu\text{s}$）后，主机发射气泡基本消除。
+## 捕获期：流捕获、显存池与图实例化
 
-## 驱动怎么把算子录成静态图
+### 捕获模式、配置项与核心类体系
 
-CUDA 提供两条建图路径。第一条是 C++ **Explicit API**，需要程序员手工逐个节点拼接图结构。这种写法调用 `cudaGraphCreate` 和 `cudaGraphAddKernelNode` 等底层函数，很难接进动态的 PyTorch 框架。
+CUDA 原生提供两条建图路径。第一条是 C++ **Explicit API（显式建图接口）**，由开发者调用 `cudaGraphCreate`、`cudaGraphAddKernelNode` 与 `cudaGraphAddDependencies` 逐节点手拼 DAG。这种方式虽适合底层定制，却无法直接接入动态展开的 PyTorch 模型。
 
-因此包括 `torch.cuda.CUDAGraph` 在内的主流上层框架普遍采用无侵入的 **Stream Capture（异步流录制）**[^pytorch-cg-blog]。开启捕获后，代码照常调用算子接口，只是设备暂不执行计算，驱动会在后台把经过的算子登记为图节点。
+主流推理框架普遍采用第二条无侵入路径 **Stream Capture（异步流录制）**[^nv-cg-start][^pytorch-cg-blog]。在 PyTorch 中，调用 `torch.cuda.CUDAGraph` 与 `torch.cuda.graph()` 后，底层会触发 `cudaStreamBeginCapture`。捕获期间算子照常入队但设备暂不计算，驱动把算子指针、网格维度与地址登记为图节点。收尾时由 `cudaStreamEndCapture` 返回 `cudaGraph_t`，随后通过 `cudaGraphInstantiate` 编译出可执行体[^nv-cg-start]。
 
-### 录制不执行与三种 Capture 模式
+由于流捕获期间其他线程或第三方库可能向设备提交未隔离的操作，CUDA 与 PyTorch 暴露了如下核心捕获参数与 vLLM 编排开关[^pytorch-cg-blog][^vllm-cg-src][^vllm-cg-utils][^vllm-cfg]：
 
-调用 `cudaStreamBeginCapture(stream, mode)` 后，目标流切入录制态。如果此时其他线程或库在后台发起非安全异步调用或显存分配，就会污染正在录制的图拓扑。因此 CUDA 定义了三种捕获安全模式：
+| 参数或配置项                   | 所属层级与默认值                 | 作用说明                                           |
+| :----------------------------- | :------------------------------- | :------------------------------------------------- |
+| `capture_error_mode`           | `CUDAGraph`（`"global"`）        | 映射 `cudaStreamCaptureMode`；可选线程局部或宽松   |
+| `keep_graph`                   | `CUDAGraph`（`False`）           | 是否保留原始 `cudaGraph_t` 供检查或原地更新        |
+| `pool` / `graph_pool_handle`   | `torch.cuda.graph`（`None`）     | 绑定私有显存池句柄，令多张图互斥复用中间激活页     |
+| `cudagraph_capture_sizes`      | `CompilationConfig`（自动格点）  | 配置离散捕获批大小格点，或拆分解码与混合批桶       |
+| `use_cumem_cudagraph_pool`     | `VllmConfig`（休眠模式开关）     | 捕获切入可卸载的 `cuMem` 池，支持服务休眠释放显存  |
+| `VLLM_USE_BREAKABLE_CUDAGRAPH` | 环境变量（按模型或确定性启用）   | 用运行时捕获断点替代编译期切段，分离不可捕获注意力 |
+| `weak_ref_output`              | `CUDAGraphOptions`（`True`）     | 捕获末段后把输出转为弱引用，防多桶锁死图池显存     |
+| `gc_disable`                   | `CUDAGraphOptions`（`False`）    | 分段捕获跳过逐层 `gc.collect()`，压缩启动耗时      |
+| `VLLM_GPU_SYNC_CHECK`          | 环境变量（`"warn"` / `"error"`） | 预热后拦截热路径隐式主机同步与可分页暂存拷贝       |
 
-| 捕获安全模式枚举                   | 同线程跨流约束     | 跨线程容忍度                 | 典型适用场景                 |
-| :--------------------------------- | :----------------- | :--------------------------- | :--------------------------- |
-| `cudaStreamCaptureModeGlobal`      | 严禁隐式不安全并发 | 禁止同进程其他线程不安全分配 | 单主控推理、`CUDAGraph` 默认 |
-| `cudaStreamCaptureModeThreadLocal` | 仅拦截发起捕获线程 | 允许后台工作线程独立运行     | 多线程并发调度与指标并行     |
-| `cudaStreamCaptureModeRelaxed`     | 放开隐式依赖截断   | 调用方自行保证多线程隔离     | 底层沙箱或特殊内存池集成     |
+围绕这些开关，vLLM 把底层原语与上层分桶调度解耦为图 3 所示的核心类体系[^vllm-cg-src][^vllm-cg-utils][^vllm-brk]。`CudaGraphManager` 集中管理整网 `FULL` 静态图与 $O(1)$ 分桶查找表。`CUDAGraphWrapper` 负责封装单段或整图捕获，而 `BreakableCUDAGraphWrapper` 在运行时遇到 `@eager_break_during_capture` 断点时切出 Eager 段落[^vllm-brk]。
 
-### 多流自动并入与图闭合校验
-
-实际模型常用多条流重叠计算与通信。如果在录制中的主流 `S0` 记录 `E_fork`，再让旁路流 `S1` 等待它，驱动就会把 `S1` 自动拉进同一张图的捕获域，如图 3 所示[^nv-cg-start]。
-
-调用 `cudaStreamEndCapture(S0, &graph)` 收尾时，驱动会检查所有被吸收进来的旁路流是否都已通过反向事件汇回原点流 `S0`。只要有一条支路未汇合，驱动立即拒绝生成静态图并报错 **`cudaErrorStreamCaptureUnjoined`**。
-
-```mermaid caption="图 3：Stream Capture 多流吸收与 EndCapture 闭合校验路径"
-flowchart TD
-    B["BeginCapture(S0, mode)"] --> R["拦截 Kernel 与 Memcpy（GPU 零执行）"]
-    R --> F{"S0 Record(E_fork)<br/>-> S1 Wait(E_fork)?"}
-    F -->|"是"| J["自动吸收 S1 进入同图捕获域"]
-    F -->|"否"| E["EndCapture(S0)"]
-    J --> H{"EndCapture 前<br/>S1 是否经 Event 汇回 S0?"}
-    H -->|"已汇合"| OK["生成 cudaGraph_t 并实例化执行体"]
-    H -->|"未汇合或含 Host Sync"| ERR["拒绝闭合并抛 StreamCaptureUnjoined"]
+```mermaid caption="图 3：PyTorch CUDAGraph 原语与 vLLM 执行图管理核心类关系"
+classDiagram
+  direction TB
+  class CUDAGraph {
+    +capture_begin(pool, capture_error_mode)
+    +capture_end()
+    +instantiate()
+    +replay()
+  }
+  class CudaGraphManager {
+    +graphs
+    +pool
+    +capture(create_forward_fn)
+    +dispatch(num_reqs, num_tokens)
+    +run_fullgraph(desc)
+  }
+  class ModelCudaGraphManager {
+    +hidden_states
+    +aux_hidden_states
+    +capture(model, input_buffers)
+  }
+  class CUDAGraphWrapper {
+    +runtime_mode
+    +graph_pool
+    +concrete_cudagraph_entries
+    +__call__()
+  }
+  class CUDAGraphEntry {
+    +batch_descriptor
+    +cudagraph
+    +input_addresses
+  }
+  class BreakableCUDAGraphWrapper {
+    +entries
+    +add_eager()
+  }
+  class InputBuffers {
+    +input_ids
+    +positions
+    +query_start_loc
+    +is_padding
+  }
+  CudaGraphManager <|-- ModelCudaGraphManager
+  ModelCudaGraphManager *-- CUDAGraph : owns FULL graphs
+  ModelCudaGraphManager ..> InputBuffers : pins static ptrs
+  CUDAGraphWrapper *-- CUDAGraphEntry : caches per shape
+  CUDAGraphEntry o-- CUDAGraph : holds exec graph
+  CudaGraphManager o-- BreakableCUDAGraphWrapper : optional PW runner
 ```
 
-## 静态执行图的四道硬边界
+三种 `cudaStreamCaptureMode` 对并发隔离的约束强度逐级递减[^nv-cg-start][^pytorch-cg-blog]：
 
-静态图冻结运行期动态性来换取极低的 CPU 调度开销，接入 CUDA Graph 必须遵守四项硬件约束（如图 4 所示）。违反不同约束的后果不同，有的在捕获时报错中止，有的会在重放时静默输出错误结果。
+- `"global"`（`cudaStreamCaptureModeGlobal`）：默认最严模式，拦截同进程任意线程在非捕获流触发的不安全分配与依赖。
+- `"thread_local"`（`cudaStreamCaptureModeThreadLocal`）：仅拦截发起捕获的当前线程，放行后台监控或异步指标线程。
+- `"relaxed"`（`cudaStreamCaptureModeRelaxed`）：放开部分跨流隐式依赖检查，由调用方自行保障设备资源与状态隔离。
 
-![静态图四项硬件约束与违规征兆](./diagrams/03-cuda-graph-four-boundaries.excalidraw '图 4：CUDA Graph 四项硬件约束与违规征兆对照')
+图 4 串起 `GPUModelRunner.capture_model()` 到 `cudaGraphInstantiate` 的完整捕获与实例化调用时序[^vllm-cg-utils][^vllm-runner]：
 
-### 固定显存地址与输入原地更新
+```mermaid caption="图 4：vLLM 捕获期预热、降序录制、池绑定与实例化代码时序"
+sequenceDiagram
+  participant MR as GPUModelRunner
+  participant MGR as ModelCudaGraphManager
+  participant POOL as capture_pool / cuMem
+  participant PT as torch.cuda.CUDAGraph
+  participant DRV as CUDA Driver
+  MR->>MR: freeze_gc + empty_cache()
+  MR->>MGR: capture(model, input_buffers, block_tables)
+  MGR->>MGR: 先排 PIECEWISE 再排 FULL，按 num_tokens 降序
+  loop 遍历每个 BatchExecutionDescriptor
+    MGR->>MGR: warmup=True 执行 NONE 模式预热（触发延迟初始化）
+    MGR->>MGR: warmup=False 构造真实输入缓冲切片
+    MGR->>POOL: capture_pool() 绑定全局图池并同步 set_graph_pool_id
+    MGR->>PT: torch.cuda.graph(graph, pool, capture_stream)
+    PT->>DRV: cudaStreamBeginCapture(S0, global)
+    MGR->>DRV: 执行模型前向并 join_after_forward()
+    PT->>DRV: cudaStreamEndCapture() + cudaGraphInstantiate()
+    PT-->>MGR: 返回可执行体并调用 weak_ref_tensors 释放强引用
+  end
+  MR->>MR: lock_workspace() 锁定工作区容量
+```
 
-捕获瞬间，图节点会把输入和输出张量的设备虚拟内存地址 `data_ptr` 固化在参数表里。假设我们按容量桶 $B_{\text{cap}} = 8$ 捕获了一张图，输入缓冲 `static_x` 固定在 `0x7f00_1000`，后续重放时来了一个真实批量 $B_{\text{real}} = 6$ 的请求。
+### 多流自动吸收与图闭合校验
 
-如果直接写 `x = new_tensor`（假设新张量落在 `0x7f00_9999`），重放并不会报错。但图节点只会按固化地址读取 `0x7f00_1000` 中的陈旧数据，导致整批输出错位（图 5 右栏）。因此需要预分配固定缓冲，每步用 `static_x[:6].copy_(real_x)` 把新数据原位写进 `0x7f00_1000`。
+CUDA 明确禁止在全局默认流（stream 0）上启动流捕获[^vllm-utils]。因此 vLLM 在 `parallel_state.graph_capture` 与 `current_stream()` 中，都会在首次进入时显式创建独立非默认流，并令其等待原流完成历史任务[^vllm-utils][^vllm-ps]。
 
-图 5 上半区还展示了 PyTorch 1.10 引入的图专属分配池策略[^pytorch-cg-blog]。所有图中间激活从跨桶共享的 `global_graph_pool` 分配以复用显存页，避免与图外张量分配竞争显存。图结尾再调用 `weak_ref_outputs()` 释放输出强引用，避免长期占用缓冲显存。
+实际模型前向经常借助旁路流重叠通信或权重预加载。当主捕获流 `S0` 录制分叉事件 `E_fork` 后，只要旁路流 `S1` 等待该事件，驱动就会自动把 `S1` 吸收进同图捕获域，如图 5 上半区所示[^nv-cg-start]。
 
-![CUDA Graph 捕获期地址固化、全局图显存池复用与重放期原地覆写对照](./diagrams/03-cuda-graph-memory-pool-and-replay.drawio '图 5：Capture 期地址固化与 global_graph_pool 复用（上）及 Replay 原地覆写对照（下）')
+当收尾调用 `cudaStreamEndCapture` 时，驱动会检查所有分叉出去的旁路流是否都已通过 `E_join` 汇回原点流。只要任一条支流悬空未汇合，驱动立即拒绝建图并抛出 `cudaErrorStreamCaptureUnjoined`。
 
-### 批大小分桶、无主机同步与条件节点
+![上方展示原点流 S0 经 E_fork 自动吸收旁路流 S1 进入同图捕获域并在 EndCapture 前经 E_join 汇回，未汇合即报错 Unjoined；下方对照 Global、ThreadLocal 与 Relaxed 三种并发模式的作用域](./diagrams/03-cuda-graph-stream-capture.drawio '图 5：Stream Capture 多流 Fork-Join 自动吸收、闭合校验与三种安全模式')
 
-静态图无法在执行时临时扩容，必须按离散批量桶（如 `1, 2, 4, 8, 16, 32`）提前捕获多张图，用 **`Padding`（批量尾部填充补齐）** 把变长输入凑满整桶。由于重放会跑完固定形状，vLLM 必须在重放前清理尾部无效索引，避免覆写其他请求的 KV Cache。
+vLLM 的权重异步卸载器 `PrefetchOffloader` 正是该校验的典型用例。每一层在后台 `copy_stream` 提前预加载后续层权重，前向末尾的预加载一直要到下一步才会等待。为此，`CudaGraphManager` 与 `CUDAGraphWrapper` 在进入捕获前先调用 `sync_prev_onload()` 清空在途预加载[^vllm-cg-src]。前向结束时再强制调用 `join_after_forward()` 将旁路流汇回主捕获流，防止触发未汇合报错[^vllm-cg-utils][^vllm-offload]。
 
-同时，捕获期间设备并未真正算出结果，代码里不能出现 `.item()`、`.cpu()` 或 `torch.nonzero()` 等主机同步语句。一旦触发主机同步，驱动立即抛 `cudaErrorStreamCaptureUnsupported` 中止录制。
+### 私有显存池与降序捕获复用
 
-如果控制流分支确实依赖中间激活值，则需用 **CUDA 12.4–12.8 原生 Conditional Nodes** 把判断下沉到设备侧[^nv-cond-blog]。它通过 `cudaGraphConditionalHandleCreate` 与 `cudaGraphSetConditional` 在图内完成 `IF`/`WHILE`/`SWITCH` 跳转。[第 6 章](../06-acl-graph-task-update-and-conditional-subgraph/)会看到昇腾 ACL Graph 也提供了同类 `CondHandle` 原语。
+若每张静态图都向常规 PyTorch Caching Allocator 申请中间激活，不同批大小的数十张图会长期各自占用独立显存段。更麻烦的是，图外张量一旦与图内共用常规内存池，静态图销毁前整段显存都无法释放[^pytorch-cg-blog]。
 
-### 多流汇合约束与跨卡通信隔离
+为此，PyTorch 引入了 `graph_pool_handle()`，返回一对全局唯一的池标识元组 `(id0, id1)`。传给 `torch.cuda.graph` 后，分配器会在内部开辟隔离的私有图池。只要多张静态图绑定同一个池句柄且互不并发执行，后续捕获的图就能直接复用前序图释放出的虚拟显存块[^pytorch-cg-blog]。
 
-凡是在捕获期内分叉出去的通信或 Prefetch 流，收尾前必须经过事件汇回主流。涉及多卡对称通信指针的算子，捕获时必须切入 `nccl_symm_mem_context` 暂停外部图内存池并改用专用 NCCL 内存池，保证跨卡映射指针在重放期间恒定不变。例如 DeepSeek-V4.1 的 **DBO（Dual-Batch Overlap，双批次重叠）** 路径把输入拆为两个微批交错执行，会将 `compute_stream` 与 `comm_stream` 的线程交接一并录进 `FULL` 静态图[^v41-dbo]。
+在 vLLM 中，主干解码与分段子图共享同一个全局图池单例 `get_global_graph_pool()`，而多模态编码器 `EncoderCudaGraphManager` 持有独立的池句柄[^vllm-plat][^vllm-enc]。更关键的是捕获顺序：`CudaGraphManager` 先捕获分段图再捕获全图，并对所有描述符按 `num_tokens` 从大到小降序排列[^vllm-cg-utils]。这样最大批量先在全局图池中向显存申请峰值段，随后较小的分桶直接命中池内已有空闲块，不会重复推高总显存占用。
 
-## 静动态边界与地址复用仿真
+当服务开启休眠模式（`use_cumem_cudagraph_pool=True`）时，vLLM 还会通过 `capture_pool()` 把图分配切入 `CuMemAllocator.cudagraph_pool()` 管理的 `torch.cuda.memory.MemPool`[^vllm-cg-pool][^vllm-cumem]。同时它同步更新 NCCL 分配器的 `set_graph_pool_id()`，使整个静态图池能在休眠期被安全卸载与重映射[^vllm-pynccl]。
 
-下面的纯 CPU Python 脚本验证未汇合流报错与原位 `copy_()` 地址复用约束。它同时按单次发射 $10\,\mu\text{s}$、单算子执行 $4.2\,\mu\text{s}$ 估算，对比 40 层 DeepSeek-V4.1-Flash 的发射耗时：
+#### 实现细节：内存评估期为什么要切换临时图池
+
+在启动初期分配 KV Cache 前，vLLM 会运行 `profile_cudagraph_memory` 采样估算静态图所需显存余量，随后把评估期捕获的图全部销毁[^vllm-cg-utils]。如果评估期直接捕获进持久化全局图池并在结束时销毁这批临时图，会导致持久化图池的引用计数降为 0。等到真正启动捕获并再次复用该句柄时，PyTorch C++ `c10` 分配器的 `create_or_incref_pool` 会因引用计数归零而触发内部断言失败[^vllm-cg-utils]。
+
+为此，vLLM 在评估函数入口先把平台单例暂存，换成一个临时句柄 `throwaway_pool` 并覆写所有已实例化包装器的 `graph_pool`。同时它在 `capture_outside_cumem_pool()` 上下文中执行采样，退出后立刻恢复原全局图池指针[^vllm-cg-utils][^vllm-cg-pool]。进程关闭时，`free_before_shutdown()` 则会统一调用 `reset_global_graph_pool()` 重置该单例[^vllm-shut]。
+
+## 四道捕获边界与随机状态隔离
+
+### 虚地址固化、动态分配与同步拦截
+
+流捕获以冻结运行期动态性换取微秒级发射，在进入静态图前必须守住四道边界（图 6）[^pytorch-cg-blog][^vllm-cg-src][^vllm-pynccl][^vllm-sync]：
+
+![静态图四道捕获边界与底部 Philox4_32_10 随机状态由标量 HostState 切换为图持 GPU 指针 DevState 的偏移推进机制](./diagrams/03-cuda-graph-four-boundaries-and-rng.drawio '图 6：CUDA Graph 四道捕获边界与 Philox RNG 设备指针隔离机制')
+
+| 捕获边界         | 违规触发征兆                             | 底层成因                                     | vLLM 工程防线                               |
+| :--------------- | :--------------------------------------- | :------------------------------------------- | :------------------------------------------ |
+| 虚地址与输出引用 | 重放静默读旧数据，或数十桶锁死整卡显存   | 节点参数表固化 `data_ptr()` 且输出持有强引用 | `InputBuffers` 原位写 + `weak_ref_tensors`  |
+| 零动态显存分配   | 捕获崩溃或跨卡集合通信地址失效           | 图内禁动态 `cudaMalloc`；对称地址需专用池    | 捕获后 `lock_workspace()` + NCCL 专属池     |
+| 零主机同步控制流 | 报 `StreamCaptureUnsupported` 或隐式卡顿 | 捕获态设备未算完；可分页拷贝触发同步暂存     | `seq_lens` 驻留 GPU + `VLLM_GPU_SYNC_CHECK` |
+| 随机状态与多流   | 每次重放生成完全相同掩码或 `Unjoined`    | 捕获标量偏移恒定不变；旁路流未汇回原点流     | Philox GPU 张量偏置 + `join_after_forward`  |
+
+第一道边界是**虚地址固化与输出强引用释放**。捕获时算子读取的所有张量虚拟地址都被硬编码进 `cudaGraphExec_t` 参数表。如果重放前外部直接把输入变量重新指向新张量，静默重放并不会报错，但算子仍会从旧地址读入过期激活。同时，图捕获内部产生的中间激活只要被返回值引用，就会一直钉住图池页块。`CUDAGraphWrapper` 因此在捕获结束前调用 `weak_ref_tensors` 生成弱引用视图，防止多档分桶将图池页锁死[^vllm-cg-src][^vllm-tu]。
+
+第二道边界是**零动态显存分配与多卡对称池切换**。流捕获期间禁止依赖运行期动态分支发起不可预测的显存扩展。捕获完成后，`GPUModelRunner` 会立即调用 `lock_workspace()` 锁死共享工作区尺寸，防止后续扩容释放旧缓冲引发悬空指针[^vllm-runner]。涉及多卡对称通信时，PyNccl 必须切入 `nccl_symm_mem_context`，内部通过 `torch.cuda.use_mem_pool` 将分配路由至 `ncclMemAlloc`，确保多卡对端映射基址在重放期稳定有效[^vllm-pynccl]。
+
+第三道边界是**零主机设备同步**。热路径上任何 `.item()`、`.cpu()` 或 `torch.nonzero()` 都会迫使 CPU 等待设备算完，捕获态直接抛出 `cudaErrorStreamCaptureUnsupported`。
+
+更隐蔽的是未配置 **Pinned Memory（锁页内存）** 的 CPU 张量即使传入 `non_blocking=True`，驱动也会悄悄转为同步暂存拷贝。为此，vLLM 在预热后调用 `enable_gpu_sync_check()` 启用 `VLLM_GPU_SYNC_CHECK`[^vllm-worker][^vllm-sync]。该机制将调试模式设为告警并劫持拷贝方法，在未包裹 `gpu_sync_allowed()` 的同步点直接抛错拦截[^vllm-sync]。
+
+### 设备侧随机状态：Philox 双模式隔离
+
+第四道边界常被忽略却最容易导致静默精度事故，即图内 **RNG（Random Number Generator，随机数生成器）** 状态管理。CUDA 底层与 Triton 普遍采用基于计数器的 **Philox（`Philox4_32_10`）** 伪随机算法，每次采样或 Dropout 都会根据 `(seed, offset)` 生成独立随机序列。
+
+在常规 Eager 执行中，PyTorch `CUDAGeneratorImpl` 向算子传入 `HostState` 模式：直接把主机侧记录的整型标量 `(seed, offset)` 按值填进 Kernel 参数列表。如果这套机制原封不动进入 CUDA Graph，初始 `offset` 会作为常量被永久写死在节点参数表里，导致后续成千上万次 `cudaGraphLaunch` 重放每次都算出完全相同的 Dropout 掩码或噪声。
+
+因此，在流捕获开启时，PyTorch 会把默认生成器与注册的生成器切换为设备指针 `DevState` 模式[^pytorch-cg-blog]。图本身持有一个单元素 `int64` 设备张量 `seed` 与基址偏移张量，算子内部改存指针并叠加各自的图内静态增量。每次重放前，PyTorch 自动在图外递增基址偏移张量，使每次重放都能衔接出连续且不重复的随机流。
+
+在 vLLM 推理热路径中，采样与状态更新同样严格避开主机同步 RNG 读取。`SamplingStates` 通过 `UvaBackedTensor` 在静态显存与 Pinned Memory 间维持每请求的固定地址 `seeds` 缓冲[^vllm-sample-state]。投机采样与水印模块调用 Triton `tl.rand(seed, offset)` 或 Murmur3 哈希，在片上根据请求步数与位置直接推导噪声[^vllm-gumbel]。Mamba `ReplaySSM` 的随机舍入则为各层分配固定地址的共享 Philox 种子槽位，每步前仅需单次发射刷新整块种子缓冲即可进入静态图重放[^vllm-replayssm]。
+
+## 重放贯穿样本：多档分桶与原地覆写
+
+### 三档分桶调度与静态缓冲覆写
+
+下面用一条具体的三档分桶解码样本把上述机制串起来。设解码离散捕获桶为 $B_{\text{cap}}$ 取值 1、4 与 8，预分配静态输入缓冲 `InputBuffers.input_ids` 起始虚拟地址固化为 `0x7f00_1000`。
+
+启动捕获时，`CudaGraphManager` 按降序先捕获 8 槽桶（假设激活峰值需 `96 MB`），在全局图池分配足够显存段。接着捕获 4 槽桶（需 `48 MB`）与 1 槽桶（需 `12 MB`），两桶全部复用池内已有空闲页。总池峰值因此停留在 `96 MB`，若三桶彼此隔离则需要 `156 MB`，如图 7 上半区所示。
+
+![上方展示 B=8 到 4 再到 1 降序捕获在 global_graph_pool 内复用显存页及内存评估期切换 throwaway_pool；下方展示真实批量 B_real=3 路由至 B_cap=4 桶，第 3 槽写入 PAD_SLOT_ID=-1 与 is_padding=True 保护 KV Cache](./diagrams/03-cuda-graph-pool-and-buckets.drawio '图 7：全局图池降序复用与贯穿样本 B_real=3 路由至 B_cap=4 原地覆写对照')
+
+进入线上重放期，假设当前步到来一个真实批量 $B_{\text{real}} = 3$ 的均一解码请求（每条请求 1 token）。`CudaGraphManager.dispatch()` 在启动期预展平的查找表中按请求数 $O(1)$ 查表，命中最小可容纳桶 $B_{\text{cap}} = 4$，仅需补齐 1 个填充槽位（如图 7 下半区）[^vllm-cg-utils]。
+
+随后 `GPUModelRunner` 在图外执行三步原位准备：
+
+1. 将 3 条请求数据原位写入 `0x7f00_1000` 起始缓冲前 3 槽，尾槽置 `is_padding[3:4] = True` 并将 `query_start_loc[4:]` 设为 3[^vllm-runner][^vllm-ib]。
+2. 调用 `compute_slot_mappings()` 将尾槽 3 填为 `PAD_SLOT_ID = -1`，使图内 KV 写入算子跳过无效槽位，防止写坏并发请求的 KV Cache[^vllm-bt]。
+3. 原位刷新设备侧静态随机种子槽并同步前序 `PrefetchOffloader`，随后发起单次 `cudaGraphLaunch` 并切片返回前 3 行 `hidden_states`[^vllm-cg-utils]。
+
+下表列出本贯穿样本中涉及的常驻缓冲、调度查找表与图节点核心对象[^vllm-cg-src][^vllm-cg-utils][^vllm-ib][^vllm-sample-state]：
+
+| 核心对象或缓冲区            | 形状、类型或数据结构                        | 分配时机与生命周期                   | 在捕获与重放中的作用                   |
+| :-------------------------- | :------------------------------------------ | :----------------------------------- | :------------------------------------- |
+| `InputBuffers` 各字段       | `[max_num_tokens]` 等设备张量               | Runner 初始化一次分配，全程复用      | 固化输入 `data_ptr`，每步原位覆写      |
+| `BlockTables.slot_mappings` | `[num_groups, max_tokens]`，`int32`         | 初始化分配，每步计算并填 `-1` 尾槽   | 标记有效 KV 槽位并屏蔽尾部填充写入     |
+| `SamplingStates.seeds`      | `[max_num_reqs]`，`UvaBackedTensor`         | 请求加入时更新并同步 UVA 设备缓冲    | 为设备侧 Philox 采样提供无主机同步种子 |
+| `decode_descs` 与候选表     | 预展平定长列表与字典                        | `CudaGraphManager` 构造时一次性展开  | $O(1)$ 路由 `B_real=3` 至 `B_cap=4` 桶 |
+| `CUDAGraphEntry`            | 持 `cudagraph`、`output`、`input_addresses` | 首次捕获写入，直到显存释放或弹性缩容 | 缓存实例化图并在调试态核对输入地址一致 |
+
+图 8 沿着 `GPUModelRunner` 到硬件执行队列的真实调用链，展示 $B_{\text{real}} = 3$ 命中 $B_{\text{cap}} = 4$ 桶时的单步重放时序：
+
+```mermaid caption="图 8：贯穿样本 B_real=3 命中 B_cap=4 桶时的运行期重放调用时序"
+sequenceDiagram
+  participant MR as GPUModelRunner
+  participant MGR as ModelCudaGraphManager
+  participant BUF as InputBuffers 和 SlotMap
+  participant OFL as PrefetchOffloader
+  participant CG as cudaGraphExec_t B=4
+  MR->>MGR: dispatch 3 req 3 token uniform=1
+  MGR-->>MR: 命中 decode_descs 路由到 B=4
+  MR->>BUF: 原位拷贝 3 条 token 至 0x7f00_1000
+  MR->>BUF: 尾槽 3 填 is_padding=True 和 -1
+  MR->>MGR: run_fullgraph
+  MGR->>OFL: sync_prev_onload 等待拷贝流
+  MGR->>CG: graph.replay 单次 cudaGraphLaunch
+  CG-->>MGR: 写回固定输出缓冲 hidden_states
+  MGR-->>MR: 切片前 4 行交下游截断取前 3 行
+```
+
+### 重放代码切片与发射开销验证
+
+下面切出 `vllm/compilation/cuda_graph.py` 中图捕获入池、弱引用输出释放以及重放期输入地址校验的核心源码（省略日志格式化与属性代理方法），清晰展现了 `capture_pool`、`torch.cuda.graph` 与 `weak_ref_tensors` 如何协同工作[^vllm-cg-src]：
 
 ```python
-class StreamCaptureUnjoinedError(RuntimeError):
-    pass
-
-class CudaGraphValidator:
-    def __init__(self, buckets: tuple[int, ...]) -> None:
-        self.buckets = sorted(buckets)
-        self.static_ptr_map: dict[int, int] = {}
-
-    def select_bucket(self, num_tokens: int) -> int:
-        for b in self.buckets:
-            if num_tokens <= b:
-                return b
-        raise ValueError(f"num_tokens={num_tokens} exceeds max bucket {self.buckets[-1]}")
-
-    def capture(self, bucket: int, ptr: int, forked: set[str], joined: set[str], host_sync: bool) -> None:
-        if host_sync:
-            raise RuntimeError("cudaErrorStreamCaptureUnsupported: host sync during capture")
-        unjoined = forked - joined
-        if unjoined:
-            raise StreamCaptureUnjoinedError(f"cudaErrorStreamCaptureUnjoined: {sorted(unjoined)} never joined")
-        self.static_ptr_map[bucket] = ptr
-
-    def replay(self, num_tokens: int, caller_ptr: int, in_place_copy: bool) -> str:
-        bucket = self.select_bucket(num_tokens)
-        expected = self.static_ptr_map[bucket]
-        effective = expected if in_place_copy else caller_ptr
-        if effective != expected:
-            return f"STALE_PTR_BUG(reads {hex(expected)}, caller wrote {hex(caller_ptr)})"
-        return f"REPLAY_OK(bucket={bucket}, pad={bucket - num_tokens}, slot_pad=-1)"
-
-v = CudaGraphValidator((1, 2, 4, 8, 16, 32))
-try:
-    v.capture(8, 0x7F00_1000, forked={"comm_s1"}, joined=set(), host_sync=False)
-except StreamCaptureUnjoinedError as exc:
-    print(f"[Unjoined Check] {exc}")
-
-v.capture(8, 0x7F00_1000, forked={"comm_s1"}, joined={"comm_s1"}, host_sync=False)
-print(f"[Reassign Bug] {v.replay(6, caller_ptr=0x7F00_9999, in_place_copy=False)}")
-print(f"[InPlace Copy] {v.replay(6, caller_ptr=0x7F00_9999, in_place_copy=True)}")
-
-layers, ops = 40, 28
-eager_host_us = layers * ops * 10.0
-dev_ideal_us = layers * ops * 4.2
-full_us = dev_ideal_us + 25.0
-print(f"[40L Decode] Eager={eager_host_us:.0f}us, FULL_Graph={full_us:.0f}us ({eager_host_us/full_us:.2f}x), PiecewiseLaunches={layers * 2 + 1} vs Full=1")
+# vllm/compilation/cuda_graph.py:301-341, 343-358 (图池路由、弱引用输出与重放地址校验)
+graph_pool = stack.enter_context(
+    capture_pool(self.graph_pool, self.vllm_config)
+)
+get_offloader().sync_prev_onload()
+with torch.cuda.graph(cudagraph, pool=graph_pool, stream=current_stream()):
+    output = self.runnable(*args, **kwargs)
+    get_offloader().join_after_forward()
+    if self.cudagraph_options.weak_ref_output:
+        output = weak_ref_tensors(output)
+entry.output = weak_ref_tensors(output)
+entry.cudagraph = cudagraph
+return output
+# ... 重放分支：调试模式校验输入虚地址未漂移，同步预加载后直接 replay()
+if self.is_debugging_mode:
+    new_input_addresses = [x.data_ptr() for x in args if isinstance(x, torch.Tensor)]
+    assert new_input_addresses == entry.input_addresses
+get_offloader().sync_prev_onload()
+entry.cudagraph.replay()
+return entry.output
 ```
 
-脚本输出如下：未汇合流在录制收尾时被拦截，跳过原位拷贝会导致静态图继续读取旧指针 `0x7f001000`。切换到全图重放后，40 层主干的估算单步耗时从 $11200\,\mu\text{s}$ 降至 $4729\,\mu\text{s}$（2.37 倍提速）：
+为在无 GPU 机器上直观核对多档降序池复用、`InputBuffers` 地址一致性以及理论发射开销压缩幅度，下面给出自包含的纯 CPU Python 校验脚本。其中 40 层模型的延迟估算基于理论算术模型（假设原始算子 28 个、融合后 10 个、单次主机发射 $10\,\mu\text{s}$、单融合算子执行 $8.5\,\mu\text{s}$、单次图发射 $25\,\mu\text{s}$），不作为真机测量值：
+
+```python
+from dataclasses import dataclass
+
+@dataclass
+class PoolBlock:
+    bucket: int
+    bytes_mb: int
+    reused: bool
+
+def simulate_pool_capture(buckets: tuple[int, ...], share_pool: bool) -> tuple[int, list[PoolBlock]]:
+    ordered = sorted(buckets, reverse=True)
+    pool_cap_mb = 0
+    log: list[PoolBlock] = []
+    for b in ordered:
+        need_mb = b * 12
+        if share_pool and need_mb <= pool_cap_mb:
+            log.append(PoolBlock(b, 0, True))
+        else:
+            delta = need_mb - pool_cap_mb if share_pool else need_mb
+            pool_cap_mb += delta
+            log.append(PoolBlock(b, delta, False))
+    return pool_cap_mb, log
+
+shared_mb, shared_log = simulate_pool_capture((1, 4, 8), share_pool=True)
+iso_mb, _ = simulate_pool_capture((1, 4, 8), share_pool=False)
+
+class GraphBucketRuntime:
+    def __init__(self, buckets: tuple[int, ...], static_ptr: int) -> None:
+        self.buckets = sorted(buckets)
+        self.static_ptr = static_ptr
+        self.philox_base_offset = 0
+
+    def dispatch(self, real_b: int) -> int:
+        for b in self.buckets:
+            if real_b <= b:
+                return b
+        raise ValueError(f"batch {real_b} exceeds max bucket {self.buckets[-1]}")
+
+    def step(self, real_b: int, caller_ptr: int, in_place: bool, intra_ops: int = 4) -> str:
+        cap_b = self.dispatch(real_b)
+        read_ptr = self.static_ptr if in_place else caller_ptr
+        if read_ptr != self.static_ptr:
+            return f"STALE_READ(graph_reads={hex(self.static_ptr)}, caller_at={hex(caller_ptr)})"
+        slots = list(range(real_b)) + [-1] * (cap_b - real_b)
+        off_before = self.philox_base_offset
+        self.philox_base_offset += intra_ops
+        return f"OK(B_real={real_b}->B_cap={cap_b}, slots={slots}, philox_offset={off_before}->{self.philox_base_offset})"
+
+rt = GraphBucketRuntime((1, 4, 8), static_ptr=0x7F00_1000)
+print(f"[PoolReuse] shared={shared_mb}MB (events={[(x.bucket, x.bytes_mb, x.reused) for x in shared_log]}) vs isolated={iso_mb}MB")
+print("[BadAssign]", rt.step(3, caller_ptr=0x7F00_9000, in_place=False))
+print("[Replay B3]", rt.step(3, caller_ptr=0x7F00_9000, in_place=True))
+print("[Replay B6]", rt.step(6, caller_ptr=0x7F00_A000, in_place=True))
+
+layers, ops_raw, ops_fused = 40, 28, 10
+eager_host_us = layers * ops_raw * 10.0
+compiled_host_us = layers * ops_fused * 10.0
+dev_us = layers * ops_fused * 8.5
+full_cg_us = dev_us + 25.0
+print(f"[40L Launch] EagerHost={eager_host_us:.0f}us, CompiledHost={compiled_host_us:.0f}us, Dev={dev_us:.0f}us, FullGraph={full_cg_us:.0f}us ({eager_host_us/full_cg_us:.2f}x)")
+```
+
+运行输出显示，降序共用全局池把三档峰值激活从 `156 MB` 压到 `96 MB`，非原位写入会被固化指针静默忽略。原位覆写后第 3 槽安全填 `-1` 且 Philox 偏移随重放步进推进，全图发射把 40 层单步估算耗时由 $11200\,\mu\text{s}$ 拉回至 $3425\,\mu\text{s}$：
 
 ```text
-[Unjoined Check] cudaErrorStreamCaptureUnjoined: ['comm_s1'] never joined
-[Reassign Bug] STALE_PTR_BUG(reads 0x7f001000, caller wrote 0x7f009999)
-[InPlace Copy] REPLAY_OK(bucket=8, pad=2, slot_pad=-1)
-[40L Decode] Eager=11200us, FULL_Graph=4729us (2.37x), PiecewiseLaunches=81 vs Full=1
+[PoolReuse] shared=96MB (events=[(8, 96, False), (4, 0, True), (1, 0, True)]) vs isolated=156MB
+[BadAssign] STALE_READ(graph_reads=0x7f001000, caller_at=0x7f009000)
+[Replay B3] OK(B_real=3->B_cap=4, slots=[0, 1, 2, -1], philox_offset=0->4)
+[Replay B6] OK(B_real=6->B_cap=8, slots=[0, 1, 2, 3, 4, 5, -1, -1], philox_offset=4->8)
+[40L Launch] EagerHost=11200us, CompiledHost=4000us, Dev=3400us, FullGraph=3425us (3.27x)
 ```
 
-真实推理服务还会把 Decode 与 Chunked Prefill 混排进同一批次，且部分注意力算子不支持全图捕获。[第 4 章：vLLM GPU 执行图与 CUDAGraphMode](../04-vllm-cudagraph-modes/)将拆解 vLLM 如何编排全图、分段图与自动降级逻辑。
+## 原地更新与设备侧条件节点
 
-[^nv-cg-start]: NVIDIA Technical Blog, [Getting Started with CUDA Graphs](https://developer.nvidia.com/blog/cuda-graphs/)，系统说明 CUDA Graphs 任务图捕获、实例化与重放原理。
+### 拓扑不变原地更新与部分图封装
 
-[^nv-cg-const]: Houston Hoffman & Fred Oh, [Constant-Time Launch for Straight-Line CUDA Graphs and Other Performance Enhancements](https://developer.nvidia.com/blog/constant-time-launch-for-straight-line-cuda-graphs-and-other-performance-enhancements/)（NVIDIA Technical Blog，CUDA 12.6），说明线性直通图的常数级 CPU 发射开销优化。
+静态图一旦捕获，节点数量、依赖边与算子参数就已锁定。如果仅在运行期变更算子的网格维度、标量参数或缓冲区指针，而不增删图节点、不改变边拓扑，重新执行一次高耗时的 `cudaGraphInstantiate` 显得多余。
 
-[^pytorch-cg-blog]: Vinh Nguyen et al., [Accelerating PyTorch with CUDA Graphs](https://pytorch.org/blog/accelerating-pytorch-with-cuda-graphs/)（PyTorch 官方博客，2021-10），给出 PyTorch 图专属内存池、8×A100 DLRM 曲线、Mask R-CNN 5 倍提速与 BERT 1.12 倍评测结果。
+为此 CUDA 提供了 `cudaGraphExecUpdate(graphExec, updateGraph, ...)` 原地更新接口（图 9 左侧）[^nv-cg-start]。驱动比对新旧图模板的拓扑结构：若拓扑完全兼容则返回 `cudaGraphExecUpdateSuccess`，直接将新参数写进现成的 `cudaGraphExec_t`；若检测出节点增删或边变更，则返回 `cudaGraphExecUpdateErrorTopologyChanged`，此时必须销毁旧执行体并重新实例化。
 
-[^nv-cond-blog]: NVIDIA Technical Blog, [Dynamic Control Flow in CUDA Graphs with Conditional Nodes](https://developer.nvidia.com/blog/dynamic-control-flow-in-cuda-graphs-with-conditional-nodes/)，介绍 CUDA 12.4 至 12.8 图内 `IF`/`WHILE`/`SWITCH` 设备侧控制流。
+在 PyTorch 原生工具箱中，当整个网络存在无法消除的动态分支时，还可采用 `torch.cuda.make_graphed_callables` 仅将可静态化的子模块或可调用对象包成静态图[^pytorch-cg-blog]。与单向推理使用的 `torch.cuda.CUDAGraph` 不同，`make_graphed_callables` 内置了预热、私有池绑定与静态反向传播图对接，适合训练和局部模块加速。而在大规模推理引擎 vLLM 中，由于弹性 EP 扩容会重置 MoE 工作区指针，vLLM 选择直接调用 `release_graphs()` 清空缓存表并重新按桶捕获，比逐图比对更新更稳妥[^vllm-cg-utils]。
 
-[^v41-cg]: DeepSeek-V4.1-Flash 40 层架构与 CSA2 890 B/token KV 规格，见本站[10 全链路整合：V4.1 单步执行与双硬件协同](../../deepseek/10-architecture-synthesis/)。
+![左侧展示 cudaGraphExecUpdate 校验拓扑一致后原地更新参数、不一致则返回 ErrorTopologyChanged 并回退重实例化；右侧展示 CUDA 12.4 至 12.8 经 cudaGraphConditionalHandleCreate 与核内 cudaGraphSetConditional 驱动 IF/WHILE/SWITCH 设备侧跳转](./diagrams/03-cuda-graph-conditional-and-update.drawio '图 9：cudaGraphExecUpdate 原地参数更新与 CUDA 设备侧条件节点对照')
 
-[^v41-dbo]: DeepSeek-V4.1 的 DBO 多流重叠与 `FULL` 图捕获约束，见本站[11 DeepSeek-V4.1 整网与 DBO 调度](../../implementations/11-deepseek-v41-pipeline-and-dbo/)。
+### CUDA 条件节点下沉分支
+
+在 CUDA 12.4 至 12.8 中，NVIDIA 为静态图补齐了原生 **Conditional Nodes（条件节点）**。该特性使图内部支持 `IF`、`WHILE` 与 `SWITCH` 控制流，无须退回 CPU 判决（图 9 右侧）[^nv-cond-blog]。
+
+建图期先通过 `cudaGraphConditionalHandleCreate` 为图注册设备可见的 `cudaGraphConditionalHandle` 句柄。随后在前置算子中，设备端可直接调用 `cudaGraphSetConditional(handle, value)` 修改句柄数值。最后驱动与 `GPU Command Processor` 依据句柄值跳过、执行或循环执行挂载的子图。
+
+下表对比了 CUDA 与 PyTorch 生态中五类主要静态图机制的适用位置与工程取舍：
+
+| 静态图机制               | 核心接口与原语                         | 典型适用场景                        | 主要局限与替代方案                 |
+| :----------------------- | :------------------------------------- | :---------------------------------- | :--------------------------------- |
+| `Explicit API`           | `cudaGraphAddKernelNode` 手拼 DAG      | C++ 底层固定算子管道与微基准测试    | 难接入动态 Python 框架，开发成本高 |
+| `Stream Capture`         | `cudaStreamBeginCapture` / `End`       | PyTorch 与 vLLM 模型前向整图捕获    | 禁默认流、禁主机同步、需固定虚地址 |
+| `make_graphed_callables` | PyTorch 自动分模块前向加反向静态图     | 训练或局部纯张量模块，支持 Autograd | 不适配离散分桶与外部 KV Cache 语义 |
+| `cudaGraphExecUpdate`    | 原地覆写节点参数与缓冲区指针           | 图结构恒定仅参数或指针轻度调整      | 拓扑改动报 `TopologyChanged` 失效  |
+| `Conditional Nodes`      | `cudaGraphSetConditional` + `IF/WHILE` | 需在图内做迭代收敛或条件跳过的分支  | 对动态变长混批仍需结合分段或分桶   |
+
+在 vLLM 现行架构中，离散批量分桶已能通过预捕获多张直通图绕开批大小分支，且对包含不可捕获注意力算子的混排批次采用了编译切段或运行时断点包装器 `BreakableCUDAGraphWrapper`[^vllm-brk]。而我们在[第 6 章：ACL Graph 动态更新：参数槽位与条件子图](../06-acl-graph-task-update-and-conditional-subgraph/)中将会看到，华为昇腾针对无法静态固化参数与迭代循环的场景，也给出了对称的 `TaskGrp` 原地更新与 `CondHandle` 设备条件原语。
+
+## 附录：静态图生命周期与源码导航
+
+图 10 将 CUDA Graph 从流捕获录制、显存池复用、四道边界防线到离散分桶重放及原生扩展的全链路压缩为四阶段视图：
+
+```mermaid caption="图 10：CUDA Graph 四阶段执行机制与 vLLM 调度生命周期总览"
+flowchart TB
+  S1["1. 流捕获与多流吸收<br/>BeginCapture + Fork-Join 汇合"] --> S2["2. 私有显存池与实例化<br/>global_graph_pool 降序复用 + Instantiate"]
+  S2 --> S3["3. 四道捕获边界防线<br/>虚地址 / 零分配 / 禁同步 / Philox 设备偏置"]
+  S3 --> S4["4. 分桶重放与扩展路径<br/>O(1) 分发 + 原地写 + ExecUpdate / 条件节点"]
+```
+
+下表按 5 个核心维度对照 CUDA 原生底层、PyTorch 封装层与 vLLM GPU 执行图引擎的设计落点：
+
+| 对照维度       | CUDA 原生底层                                   | PyTorch `torch.cuda.CUDAGraph`                                | `vLLM` GPU 执行图引擎                                    |
+| :------------- | :---------------------------------------------- | :------------------------------------------------------------ | :------------------------------------------------------- |
+| 图构建入口     | `Explicit API` 与 `Stream Capture`              | `CUDAGraph`、`torch.cuda.graph`、`make_graphed_callables`     | `CudaGraphManager`、`CUDAGraphWrapper` 与断点包装器      |
+| 显存池复用     | 图内内建池隔离图外分配                          | `graph_pool_handle()` 私有显存池                              | `get_global_graph_pool()` 降序共用；评估切换临时池       |
+| 多流与边界检查 | `E_fork/E_join` 吸收旁路流；未汇合报 `Unjoined` | `capture_error_mode`（`global` / `thread_local` / `relaxed`） | `sync_prev_onload` / `join_after_forward` 与同步检查     |
+| 随机状态隔离   | 无原生生成器抽象，需指针传参                    | `PhiloxCudaState` 切 `DevState` GPU 指针                      | `SamplingStates` UVA 静态种子与 `ReplaySSM` 共享种子槽   |
+| 动态更新与分支 | `cudaGraphExecUpdate` 与 `Conditional Nodes`    | `keep_graph=True` 保留原始图供更新                            | 离散批量桶 `O(1)` 查找；扩容直接 `release_graphs()` 重录 |
+
+### 源码目录树与改码影响面
+
+下列核心目录树与改码影响面表供定位 PyTorch 与 `vllm@99b0b0b0` 静态图源码时速查：
+
+```text
+vllm/
+├── compilation/
+│   ├── cuda_graph.py                             # CUDAGraphWrapper、CUDAGraphEntry 与输入地址校验
+│   ├── cudagraph_pool.py                         # capture_pool 与 capture_outside_cumem_pool 路由
+│   └── breakable_cudagraph.py                    # BreakableCUDAGraphWrapper 与 @eager_break_during_capture
+├── v1/worker/
+│   ├── encoder_cudagraph.py                      # 多模态编码器独立 graph_pool_handle() 降序捕获
+│   ├── replayssm_utils.py                        # Mamba ReplaySSM 共享 Philox 种子缓冲槽位
+│   └── gpu/
+│       ├── cudagraph_utils.py                    # CudaGraphManager、ModelCudaGraphManager 与内存评估
+│       ├── input_batch.py                        # InputBuffers 静态常驻输入缓冲区与 dummy 批构造
+│       ├── block_table.py                        # compute_slot_mappings 填 PAD_SLOT_ID=-1 防脏写
+│       ├── model_runner.py                       # capture_model、lock_workspace() 与 run_fullgraph
+│       ├── gpu_worker.py / shutdown.py           # 内存评估调起、enable_gpu_sync_check 与重置全局图池
+│       └── sample/states.py & gumbel.py          # SamplingStates UVA 种子与 Triton Philox 采样
+├── distributed/
+│   ├── parallel_state.py                         # graph_capture 上下文与跨通信组流管理
+│   └── device_communicators/pynccl_allocator.py  # nccl_symm_mem_context 专用 NCCL 图内存池
+├── device_allocator/cumem.py                     # CuMemAllocator.cudagraph_pool() 休眠卸载池
+└── utils/
+    ├── torch_utils.py                            # current_stream() 非默认流创建与 weak_ref_tensors
+    └── gpu_sync_debug.py                         # VLLM_GPU_SYNC_CHECK 同步与可分页拷贝捕获拦截
+```
+
+| 修改目标                 | 核心源码文件                                            | 重点联动校验或关注符号                           |
+| :----------------------- | :------------------------------------------------------ | :----------------------------------------------- |
+| 调整捕获顺序或图池复用   | `v1/worker/gpu/cudagraph_utils.py`、`cudagraph_pool.py` | `get_global_graph_pool` 与 `throwaway_pool` 隔离 |
+| 新增常驻静态缓冲字段     | `v1/worker/gpu/input_batch.py`、`block_table.py`        | 保持 `data_ptr` 恒定与尾槽 `PAD_SLOT_ID`         |
+| 修改输出弱引用或断点切图 | `compilation/cuda_graph.py`、`breakable_cudagraph.py`   | `weak_ref_tensors` 释放时机与输入地址断言        |
+| 排查热路径隐式同步与通信 | `utils/gpu_sync_debug.py`、`pynccl_allocator.py`        | `gpu_sync_allowed()` 与 `set_graph_pool_id`      |
+
+### 关键实现点的提交记录与验证状态
+
+下表基于本地 `vllm@99b0b0b0` 仓库 `git log` 核验了静态图演进的关键提交与对应单测入口（当前无 GPU 环境，全部硬件执行均**未实测**）：
+
+| 关键实现点                          | 仓库与真实提交（`git log` 核验）        | 单测文件覆盖                                                      | 验证状态与硬件依赖           |
+| :---------------------------------- | :-------------------------------------- | :---------------------------------------------------------------- | :--------------------------- |
+| MR V2 全图捕获改传 `FULL` 模式      | `vllm` `1934f186`（PR 68006）           | `tests/v1/cudagraph/test_cudagraph_manager.py`                    | 源码核验，需 GPU（未实测）   |
+| 静态图捕获格点策略下沉至 Platform   | `vllm` `cf2e8d03`（PR 68552）           | `tests/compile/test_config.py`                                    | 源码核验（未实测）           |
+| 捕获格点上限裁切至 `max_seqs * len` | `vllm` `e22287df`（PR 67469）           | `tests/v1/cudagraph/test_cudagraph_manager.py`                    | 源码核验（未实测）           |
+| DBO 双微批重叠静态图与多流整合      | `vllm` `5e51c0ca`（PR 63483）           | `tests/v1/cudagraph/test_cudagraph_dispatch.py`                   | 源码核验，需多卡（未实测）   |
+| 内存评估期临时图池隔离与外推        | 早于浅克隆近端窗口（见 `issue #49224`） | `tests/v1/worker/test_gpu_model_runner_v2_cudagraph_profiling.py` | 源码核验，CPU 桩测（未实测） |
+| 热路径同步与可分页拷贝调试拦截      | `vllm` `57936fd5`（PR 68376 修复联动）  | `tests/utils_/test_gpu_sync_debug.py`                             | 源码核验，需 CUDA（未实测）  |
+
+### 互斥条件、闭源边界与上游单测
+
+> [!NOTE] 运行互斥、池隔离与开闭源边界
+>
+> 1. **特性互斥与模式约束**：启用 `HiSparse` 稀疏注意力的模型禁止配置 `cudagraph_mode=FULL`（仅可用 `PIECEWISE` 等混合模式）[^vllm-cfg]；开启 DBO（`use_ubatching=True`）时只允许在 `FULL` 整图下捕获，遇到 `PIECEWISE` 直接触发断言拒绝[^vllm-cg-utils]。评估显存时必须切换临时图池并进入 `capture_outside_cumem_pool()`，防止破坏持久化全局图池或休眠 `cuMem` 池的引用计数[^vllm-cg-utils][^vllm-cg-pool]。
+> 2. **默认流禁令与同步捕获边界**：`Stream Capture` 严禁在全局默认流启动，且捕获结束前所有分叉旁路流必须经事件汇回原点流，否则驱动抛出 `cudaErrorStreamCaptureUnjoined`[^vllm-utils]。预热完成后激活 `VLLM_GPU_SYNC_CHECK=error`，任何未包裹 `gpu_sync_allowed()` 的同步读取或可分页暂存拷贝均会直接抛错[^vllm-sync][^vllm-worker]。
+> 3. **开源包装与驱动闭源边界**：PyTorch C++/Python 绑定以及 `vllm@99b0b0b0` 的 `CudaGraphManager`、`CUDAGraphWrapper`、`capture_pool` 与 `gpu_sync_debug` 均属开源代码并经实读核验。而 NVIDIA CUDA Driver/Runtime 内部的 `cudaStreamBeginCapture` 状态机、`cudaGraphInstantiate` 编译排程、`cudaGraphLaunch` 常数发射固件、cuBLAS 内部 workspace 选择以及 `GPU Command Processor` 均属闭源二进制组件，本文核验止步于 CUDA C++ API 契约与官方技术文档。
+
+在配备 NVIDIA GPU 的 `vllm` 仓库根目录下，可运行下列上游单测核验图池绑定、分桶调度、断点捕获与同步拦截契约（受本地无 GPU 环境限制，以下命令均**未实测**）：
+
+```bash
+# 静态图管理器、分桶分发、断点捕获与评估期临时池单测（未实测）
+pytest tests/v1/cudagraph/test_cudagraph_manager.py \
+       tests/v1/cudagraph/test_cudagraph_dispatch.py \
+       tests/v1/cudagraph/test_breakable_cudagraph.py \
+       tests/v1/worker/test_gpu_model_runner_v2_cudagraph_profiling.py
+
+# 全图集成校验与热路径隐式同步拦截单测（未实测）
+pytest tests/compile/fullgraph/test_full_cudagraph.py \
+       tests/utils_/test_gpu_sync_debug.py
+```
+
+掌握 CUDA Graph 的流捕获原理、四道边界与私有显存池机制后，下一步要解决真实推理服务中 Decode 与 Chunked Prefill 混批导致的整网不可全图化矛盾。[第 4 章：vLLM GPU 执行图与 CUDAGraphMode](../04-vllm-cudagraph-modes/)将拆解 vLLM 如何用五种模式与三层同心包装器完成混合批自适应分发。
+
+[^nv-cg-start]: NVIDIA Technical Blog, [Getting Started with CUDA Graphs](https://developer.nvidia.com/blog/cuda-graphs/)，系统阐述显式建图与 Stream Capture、多流 Fork-Join 吸收、`cudaGraphInstantiate`、`cudaGraphLaunch` 及 `cudaGraphExecUpdate`。
+
+[^nv-cg-const]: Houston Hoffman & Fred Oh, [Constant-Time Launch for Straight-Line CUDA Graphs and Other Performance Enhancements](https://developer.nvidia.com/blog/constant-time-launch-for-straight-line-cuda-graphs-and-other-performance-enhancements/)（NVIDIA Technical Blog，CUDA 12.6），阐明线性直通图的常数时间 $O(1)$ 主机发射优化。
+
+[^pytorch-cg-blog]: Vinh Nguyen et al., [Accelerating PyTorch with CUDA Graphs](https://pytorch.org/blog/accelerating-pytorch-with-cuda-graphs/)（PyTorch 官方博客，2021-10），给出 `graph_pool_handle` 私有显存池、三种 `capture_error_mode`、Philox RNG 设备状态隔离、`make_graphed_callables` 与 8×A100 DLRM 曲线。
+
+[^nv-cond-blog]: NVIDIA Technical Blog, [Dynamic Control Flow in CUDA Graphs with Conditional Nodes](https://developer.nvidia.com/blog/dynamic-control-flow-in-cuda-graphs-with-conditional-nodes/)，阐述 CUDA 12.4 至 12.8 `cudaGraphConditionalHandleCreate`、`cudaGraphSetConditional` 与图内 `IF`/`WHILE`/`SWITCH` 条件节点。
+
+[^v41-cg]: DeepSeek-V4.1-Flash 40 层单步 28 个原始算子与 `torch.compile` 融合后 10 个算子的耗时对比基准，见本系列导览与[第 2 章：PyTorch 编译栈：分段融合与发射上限](../02-torch-compile-fundamentals/)。
+
+[^vllm-cg-doc]: `vllm/docs/design/cuda_graphs.md:1-216`（Apache-2.0），定义 `CUDAGraphMode` 五种模式、`AttentionCGSupport` 四级探测与均一解码批调度契约。
+
+[^vllm-cfg]: `vllm/config/vllm.py:856-868, 2014-2018`（Apache-2.0），定义 `use_cumem_cudagraph_pool` 休眠图池条件及 `HiSparse` 与 `cudagraph_mode=FULL` 互斥检查。
+
+[^vllm-cg-src]: `vllm/compilation/cuda_graph.py:126-358`（Apache-2.0），实现 `CUDAGraphEntry`、`CUDAGraphOptions`、`CUDAGraphWrapper`、`capture_pool` 接入、`weak_ref_tensors` 释放与重放输入地址校验。
+
+[^vllm-cg-utils]: `vllm/v1/worker/gpu/cudagraph_utils.py:154-640, 641-875, 1000-1171`（Apache-2.0），实现 `CudaGraphManager` 降序捕获、$O(1)$ 查找表、`ModelCudaGraphManager`、`release_graphs()` 与 `profile_cudagraph_memory` 临时图池切换。
+
+[^vllm-brk]: `vllm/compilation/breakable_cudagraph.py:75-190`（Apache-2.0），实现 `@eager_break_during_capture` 与 `BreakableCUDAGraphCapture` 运行时捕获断点分割。
+
+[^vllm-runner]: `vllm/v1/worker/gpu/model_runner.py:1172-1253, 1495-1722, 2171-2220`（Apache-2.0），实现 `capture_model`、`lock_workspace()`、输入缓冲原位填充及 `run_fullgraph` 调度。
+
+[^vllm-utils]: `vllm/utils/torch_utils.py:811-839`（Apache-2.0），说明默认流禁用于 CUDA Graph 捕获并按线程延迟初始化独立非默认流。
+
+[^vllm-ps]: `vllm/distributed/parallel_state.py:69-72, 1744-1779`（Apache-2.0），实现 `GraphCaptureContext` 与 `graph_capture` 跨 TP/PP/DP 捕获流上下文。
+
+[^vllm-offload]: `vllm/model_executor/offloader/prefetch.py:301-330`（Apache-2.0），实现 `sync_prev_onload()` 与 `join_after_forward()` 保证旁路 `copy_stream` 闭合汇合。
+
+[^vllm-plat]: `vllm/platforms/interface.py:1481-1496`（Apache-2.0），定义 `get_global_graph_pool()` 延迟单例与 `reset_global_graph_pool()` 重置接口。
+
+[^vllm-enc]: `vllm/v1/worker/encoder_cudagraph.py:329-489` 与 `vllm/v1/worker/gpu/mm/encoder_runner.py:76`（Apache-2.0），多模态编码器通过独立 `graph_pool_handle()` 按预算降序捕获静态图。
+
+[^vllm-cg-pool]: `vllm/compilation/cudagraph_pool.py:21-45`（Apache-2.0），定义 `capture_outside_cumem_pool()` 与 `capture_pool()` 路由全局图池或 `cuMem` 休眠池并设置 NCCL 池 ID。
+
+[^vllm-cumem]: `vllm/device_allocator/cumem.py:464-478`（Apache-2.0），实现 `CuMemAllocator.cudagraph_pool()` 标签化物理页管理。
+
+[^vllm-pynccl]: `vllm/distributed/device_communicators/pynccl_allocator.py:64-67, 134-159`（Apache-2.0），实现 `set_graph_pool_id` 与 `nccl_symm_mem_context` 切换专用 NCCL 图内存池。
+
+[^vllm-shut]: `vllm/v1/worker/gpu/shutdown.py:9-22`（Apache-2.0），在工作进程清理阶段调用 `reset_global_graph_pool()`。
+
+[^vllm-tu]: `vllm/utils/torch_utils.py:862-901`（Apache-2.0），实现 `weak_ref_tensor` 与 `weak_ref_tensors` 释放强引用以防止静态图输出长期锁死图池。
+
+[^vllm-sync]: `vllm/utils/gpu_sync_debug.py:30-100, 369-390`（Apache-2.0），实现 `VLLM_GPU_SYNC_CHECK` 警告钩子、拷贝拦截检查器与 `gpu_sync_allowed()` 豁免域。
+
+[^vllm-worker]: `vllm/v1/worker/gpu_worker.py:809-815, 1285-1287`（Apache-2.0），在内存评估阶段调起图显存采样，并在预热完成后调用 `enable_gpu_sync_check()`。
+
+[^vllm-ib]: `vllm/v1/worker/gpu/input_batch.py:23-40, 135-228`（Apache-2.0），定义 `InputBuffers` 常驻静态缓冲区与 `InputBatch.make_dummy` 捕获期填充构造。
+
+[^vllm-bt]: `vllm/v1/worker/gpu/block_table.py:247-290`（Apache-2.0），实现 `compute_slot_mappings` 填充 `PAD_SLOT_ID = -1` 与 `get_dummy_slot_mappings` 地址复用。
+
+[^vllm-sample-state]: `vllm/v1/worker/gpu/sample/states.py:17-80`（Apache-2.0），通过 `UvaBackedTensor` 维护固定地址 `seeds` 缓冲消除主机侧采样随机状态同步。
+
+[^vllm-gumbel]: `vllm/v1/worker/gpu/sample/gumbel.py:66-120`（Apache-2.0），实现基于 Triton `tl.rand(seed, offset)` 与 Murmur3 哈希的设备侧 Philox 采样。
+
+[^vllm-replayssm]: `vllm/v1/worker/replayssm_utils.py:73-93, 538-564`（Apache-2.0），为 Mamba `ReplaySSM` 各层分配固定共享 Philox 种子槽位。
