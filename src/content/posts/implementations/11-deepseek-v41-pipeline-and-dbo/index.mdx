@@ -1,6 +1,6 @@
 ---
 title: '11 DeepSeek-V4.1 整网与 DBO 调度'
-description: '多路注意力、跨层残差与主机表查表串行会拉长单步延迟。本文沿三条核心路径同台对照 vLLM GPU 与 vLLM-Ascend，拆解 DeepSeek-V4.1 的整网装配、互斥门禁与静态图契约。'
+description: '多路注意力、跨层残差与主机表查表串行会拉长单步延迟。本文沿双端源码对照 vLLM GPU DBO 与 vLLM-Ascend 单批异步路线，拆解 DeepSeek-V4.1 的整网装配、互斥门禁与静态图契约。'
 series: { id: implementations, order: 12 }
 pubDate: 2026-09-26
 draft: false
@@ -8,19 +8,60 @@ tags: [vLLM, vLLM-Ascend, DeepSeek, DBO, CUDA Graph, ACL Graph]
 toc: true
 ---
 
+import { DboMicrobatchExplainer } from './explainers/dbo-microbatch';
+
 > 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261`
 
 前十章拆开了模型注册、注意力、专家并行、多流残差、主机表卸载与投机校验[^v41-arch]。上线推理时，单步请求会在同一张执行图里串联全部子系统，跨卡通信或主机查表只要有一环退回串行等待，单步延迟就会立刻拉长。
 
-本文汇总到整网入口 `DeepseekV41ForCausalLM`，按启动装配、单步张量流水、并发掩盖分叉与静态图防线的生命线顺序展开。下文同台对照 `vLLM` GPU 的 **DBO**（Dual-Batch Overlap，双批次重叠）路线与 `vLLM-Ascend` 的单批异步路线：GPU DBO 把输入批拆成两个 microbatch 交错执行以掩盖通信。
+本文汇总到整网入口 `DeepseekV41ForCausalLM`，按启动装配、单步张量流水、并发掩盖分叉与静态图防线的生命线顺序展开。下文同台对照 `vLLM` GPU 的 **DBO**（Dual-Batch Overlap，双批次重叠）路线与 `vLLM-Ascend` 的单批异步路线，图 1 先给出启动门禁与单步前向的双路线泳道总览。
 
-## 整网装配与两条互斥运行路线
+![启动期配置门禁决定走 GPU DBO 微批路线或单批异步 Prefetch 路线，下方双路线四泳道并排展示计算与通信、主干与主机查表的并行重叠](./diagrams/11-v41-e2e-overview.drawio '图 1：DeepSeek-V4.1 启动配置门禁与单步前向双路线泳道总览')
 
-双端均用三层封装把视觉塔、语言外层、语言主干、跨层状态缓冲与投机采样挂在一起[^vllm-repo][^ascend-repo]。GPU 侧由 `DeepseekV41ForCausalLM` 委托给 `DeepseekV41LLMForCausalLM`，内层为 `DeepseekV4Model` 并通过 `get_model_state_cls` 挂载 `DeepseekV41ModelState`。
+## 启动期：整网装配、配置门禁与编译路径
 
-昇腾侧由 `AscendDeepseekV41ForCausalLM` 委托给 `AscendDeepseekV41LLMForCausalLM`，内层为 `DeepseekV41Model` 并挂载 `EngramModelState` 与 `DeepseekV41SharedAttentionState`。核心类组合关系如图 1 所示。
+### 配置项与双端类体系
 
-```mermaid caption="图 1：DeepSeek-V4.1 双端整网核心类关系与运行分支"
+上线部署时，服务启动期会先在 `ParallelConfig`、`CompilationConfig` 与 `AscendConfig` 中敲定切片、通信配额与尾部裁剪参数[^vllm-dbo][^vllm-ms]。下表列出影响整网调度路径的关键开关：
+
+| 配置项                          | 所属配置与默认值              | 作用说明                                           |
+| :------------------------------ | :---------------------------- | :------------------------------------------------- |
+| `enable_dbo` / `ubatch_size`    | `ParallelConfig`（`False`/0） | 任一开启将 `use_ubatching` 置为 `True`，启用双微批 |
+| `dbo_decode_token_threshold`    | `ParallelConfig`（32）        | 纯 Decode 批触发双微批切分的最小 token 数          |
+| `dbo_prefill_token_threshold`   | `ParallelConfig`（512）       | 含 Prefill 批触发双微批切分的最小 token 数         |
+| `dbo_schedule`                  | `ParallelConfig`（自动推导）  | 纯 TP 选 `all-reduce-overlap`，否则走 EP 重叠      |
+| `VLLM_DBO_COMM_SMS`             | 环境变量（20）                | 为 `all2all_manager` 通信核硬切预留的 SM 数量      |
+| `swa_bounded_replay`            | `CacheConfig`（`False`）      | 是否在最后 KV 源层后启用尾部有界重放               |
+| `decoder_replay_trim_threshold` | `CompilationConfig`（768）    | 分段图触发尾部重放裁剪的填充 token 门槛            |
+| `multistream_engram_overlap`    | `AscendConfig`（仅 A5 默认）  | 昇腾端是否在辅助流异步准备 Engram 查表             |
+
+在进入显存与图捕获分配前，配置门禁先把执行路径收拢为两条互不重叠的路线，绝不允许一边做微批切分一边挂载主机表异步查表：
+
+```python
+# vllm/config/vllm.py:1543-1552 (_resolve_and_verify_engram_config 互斥拦截)
+        if (
+            model_config is not None
+            and model_config.architecture == "DeepseekV41ForCausalLM"
+            and getattr(model_config.hf_text_config, "engram_layer_ids", None)
+            and self.parallel_config.use_ubatching
+        ):
+            raise ValueError(
+                "DeepSeek V4.1 Engram does not support DBO or microbatching. "
+                "Disable --enable-dbo and set --ubatch-size to 0."
+            )
+```
+
+在 `ParallelConfig` 中，纯 **TP**（Tensor Parallelism，张量并行）且无 **EP**（Expert Parallelism，专家并行）和 DP 副本时默认走 `all-reduce-overlap`，其余多 DP 或 EP 场景切到 `dispatch-combine-overlap`[^vllm-dbo]。
+
+由此整网分成两条有效形态：路线 A（不含 `Engram` 层）走 GPU DBO 掩盖跨卡通信；路线 B（含 `Engram` 层）强制关闭 DBO，改走单批主线配异步 `Prefetch` 流掩盖主机查表[^vllm-engram-dbo]。
+
+在昇腾侧，平台校验 `check_and_update_config` 初始化阶段就会把 `enable_dbo` 复位为 `False`、将 `ubatch_size` 置为 0[^ascend-plat]。无论模型是否含 `Engram`，昇腾端都固定跑单批路径。
+
+类装配结构上，双端均用三层封装把视觉塔、语言外层、语言主干、跨层状态缓冲与投机采样挂在一起[^vllm-repo][^ascend-repo]。GPU 侧由 `DeepseekV41ForCausalLM` 委托给 `DeepseekV41LLMForCausalLM`，内层为 `DeepseekV4Model` 并通过 `get_model_state_cls` 挂载 `DeepseekV41ModelState`[^vllm-repo]。
+
+昇腾侧由 `AscendDeepseekV41ForCausalLM` 委托给 `AscendDeepseekV41LLMForCausalLM`，内层为 `DeepseekV41Model` 并挂载 `EngramModelState` 与 `DeepseekV41SharedAttentionState`[^ascend-repo]。核心类组合关系如图 2 所示。
+
+```mermaid caption="图 2：DeepSeek-V4.1 双端整网核心类关系与运行分支"
 classDiagram
   direction TB
   class DeepseekV41ForCausalLM {
@@ -46,7 +87,7 @@ classDiagram
   }
   class EngramModelState {
     +ExternalEvent buckets
-    +valid_token_count
+    +engram_valid_token_count
   }
   class AscendDecoderReplayLayers {
     +dsv41_decoder_replay_forward
@@ -59,49 +100,62 @@ classDiagram
   EngramModelState ..> AscendDecoderReplayLayers
 ```
 
-进入调度前，配置门禁先把执行路径收拢为两条互不重叠的路线，绝不允许一边做 microbatch 切分一边挂载主机表异步查表：
+### 启动期校验、缓冲分配与图预热时序
 
-```python
-# vllm/config/vllm.py:1543-1552 (_resolve_and_verify_engram_config 互斥拦截)
-        if (
-            model_config is not None
-            and model_config.architecture == "DeepseekV41ForCausalLM"
-            and getattr(model_config.hf_text_config, "engram_layer_ids", None)
-            and self.parallel_config.use_ubatching
-        ):
-            raise ValueError(
-                "DeepSeek V4.1 Engram does not support DBO or microbatching. "
-                "Disable --enable-dbo and set --ubatch-size to 0."
-            )
+图 3 把启动期的互斥门禁、模型常驻缓冲初始化、运行器构建以及静态图预热绑定的真实调用时序串成一条完整链路[^vllm-repo][^vllm-cg][^ascend-repo]。
+
+```mermaid caption="图 3：启动期配置校验、缓冲分配与静态图预热调用时序"
+sequenceDiagram
+  participant CFG as VllmConfig / NPUPlatform
+  participant MDL as DeepseekV4Model
+  participant MS as ModelState (MRV2)
+  participant RUN as UBatchRunner / Replay
+  participant GR as CudaGraph / ACL Graph
+  CFG->>CFG: _resolve_and_verify_engram_config()
+  Note over CFG: 含 Engram 时禁 DBO；昇腾复位 enable_dbo=False
+  CFG->>MDL: 实例化整网并分配 topk_indices_buffer
+  MDL->>MS: get_model_state_cls() 分配 lookback_token_ids
+  MDL->>RUN: maybe_build_ubatch_runner() 或 make_decoder_replay()
+  alt 路线 A：GPU DBO
+    RUN->>GR: _maybe_ubatch_twin() 生成微批 FULL 候选
+    GR->>RUN: begin_capturable_run(for_capture=True) 驻留双线程
+  else 路线 B：含 Engram 或昇腾单批
+    MS->>GR: prime_engram_v2_graph_inputs(padded_tokens)
+    Note over MS,GR: 绑定固定输出地址并提前 record ExternalEvent
+  end
 ```
-
-在并行配置 `ParallelConfig` 中，启用 `--enable-dbo` 或设 `--ubatch-size` 大于 1 都会让 `use_ubatching` 为 `True`，从而将批拆成两个 microbatch[^vllm-dbo]。触发门槛默认分别为 Decode 32 token 与 Prefill 512 token。
-
-纯 **TP**（Tensor Parallelism，张量并行）下调度策略默认按 `AllReduce` 重叠，开启 **EP**（Expert Parallelism，专家并行）或多 DP 后切到分发合并重叠。
-
-因此整网实际分成两条有效运行形态：路线 A（不含 `Engram` 层）专走 GPU DBO 掩盖跨卡 MoE 通信；路线 B（含 `Engram` 层）强制关闭 DBO，改走单批主线配异步 `Prefetch` 流掩盖主机查表。
-
-在昇腾侧，平台校验 `check_and_update_config` 初始化阶段就会强制将 `enable_dbo` 复位为 `False`、将 `ubatch_size` 置为 0。无论是否含 `Engram`，昇腾端都只跑单批路径[^ascend-plat]。
 
 ## 单步前向串联：从四流扩展到尾部重放
 
-配置门禁定下路线之后，接下来用一条具体输入追踪单步前向如何串联全网七个子系统（见图 2）。假设模型隐层维 `hidden_size` 为 5120，mHC 四流扩展倍数为 4，L1 与 L14 挂接 `Engram`（走路线 B 单批异步路径），当前批包含 4 个 Decode 请求（$T = 4$），各新生成 1 个 token[^v41-tests]。
+配置门禁定下路线之后，接下来用一条具体输入追踪单步前向如何串联全网七个子系统（见图 4）。假设模型隐层维 `hidden_size` 为 5120，四流残差扩展倍数为 4，L1 与 L14 挂接 `Engram`（走路线 B 单批异步路径），当前批包含 4 个 Decode 请求（$T = 4$），各新生成 1 个 token[^v41-tests]。
 
-![单步 T=4 解码串联七个子系统的张量流转与边界切换](./diagrams/11-v41-seven-subsystems-flow.drawio '图 2：T = 4、d = 5120 单步前向串联七个子系统的张量流转')
+![单步 T=4 解码串联七个子系统的张量流转与边界切换](./diagrams/11-v41-seven-subsystems-flow.drawio '图 4：T = 4、d = 5120 单步前向串联七个子系统的张量流转')
 
-第一步在模型主干前写入历史窗口。运行器把每个请求前序 2 个历史 token 填入持久化张量 `lookback_token_ids`（形状 `[4, 2]`），同时把视觉塔输出合并进 `inputs_embeds`（形状 `[4, 5120]`），保留原始 `input_ids` 供 `Engram` 查表与图像偏置读取[^vllm-repo][^ascend-repo]。
+第一步在模型主干前写入历史窗口。运行器把每个请求前序 2 个历史 token 填入持久化张量 `lookback_token_ids`（有效行 `[4, 2]`），同时把视觉塔输出合并进 `inputs_embeds`（形状 `[4, 5120]`），保留原始 `input_ids` 供 `Engram` 查表与图像偏置读取[^vllm-repo][^ascend-repo]。
 
 第二步进入第 0 层 `hc_expand`，把隐状态扩展为 `[4, 4, 5120]` 四流残差，并计算归一化输入与初始 `pre_mix`（形状 `[4, 4]`）[^vllm-repo]。
 
-从这一步起双端残差更新方式开始分叉：GPU 常规层把残差归约推迟到下一边界的 `mhc_shifted_post_pre` 一次读写 $10d$ 字节完成；昇腾在每层内部成对调用 `npu_hc_pre_v3` 与 `npu_hc_post` 写回，不做跨层延迟融合[^vllm-repo][^ascend-repo]。
+从这一步起双端残差更新方式分叉：GPU 常规层把残差归约推迟到下一边界的 `mhc_shifted_post_pre` 一次读写 $10d$ 字节完成；昇腾在每层内部成对调用 `npu_hc_pre_v3` 与 `npu_hc_post` 写回，不做跨层延迟融合[^vllm-repo][^ascend-repo]。
 
-第三步串联压缩 KV 缓存与稀疏索引共享。第 0 层、第 20 层等 KV 源层写入压缩 KV 与滑窗状态，索引源层把筛选出的 Top-K 块编号写进共享 `topk_indices_buffer`（昇腾存放在地址固定的 `DeepseekV41SharedAttentionState` 内）[^vllm-repo][^ascend-repo]。紧邻其后的消费者层直接复用同一块缓冲，省去重复计算。
+第三步串联压缩 KV 缓存与稀疏索引共享。第 0 层、第 20 层等 KV 源层写入压缩 KV 与滑窗状态，索引源层把筛选出的 Top-K 块编号写进共享 `topk_indices_buffer`（昇腾统一经 `DeepseekV41SharedAttentionState` 传递固定地址引用）[^vllm-repo][^ascend-repo]。紧邻其后的消费者层直接复用同一块缓冲，省去重复索引计算。
 
-第四步在 L1 与 L14 注入主机记忆 `Engram`。GPU 侧在主干开头由 `NgramHashState` 一次性算出全局哈希并启动 `EngramBatch` 异步拉取。到达 L1 时层内先收尾上一层的 MoE 输出并显式执行 `mhc_post_tilelang`，将查表结果投回 `[4, 5120]` 注入四流残差，再重算 `mhc_pre`[^vllm-repo]。
+第四步在 L1 与 L14 注入主机记忆 `Engram`。GPU 侧在主干开头由 `NgramHashState` 一次性算出全局哈希并启动 `EngramBatch` 异步拉取。
+
+到达 L1 时，层内先收尾上一层的 MoE 输出并显式执行 `mhc_post_tilelang`，将查表结果（24 头共 6144 维）经 `wkv` 投回 `[4, 5120]` 注入四流残差，再重算 `mhc_pre`[^vllm-repo]。
 
 第五步在末层收尾之前经过尾部有界重放边界（CED）。长上下文 `Prefill` 时，`decoder_replay_trim_threshold` 默认设为 768，源码强制该值大于重放窗 128[^vllm-ms]。只要输入超过阈值且处于最后 KV 源层之后，前向只把每个请求的末尾 128 个 token 送入尾部层。
 
-当前样本处于 Decode 阶段，静态图下直接全批直通 `hc_collapse`，把四流残差折叠为 `[4, 5120]`。随后模型把 `aux_hidden_states` 交给 `DSpark` 或 `MTP` 做投机校验[^vllm-repo][^ascend-repo]。
+当前样本处于 Decode 阶段，静态图下全批直通 `hc_collapse`，把四流残差折叠为 `[4, 5120]`。随后模型把 `aux_hidden_states` 交给 `DSpark` 或 `MTP` 做投机校验[^vllm-repo][^ascend-repo]。整条单步流水中跨子系统共享的核心张量如下表所示：
+
+| 核心张量                   | 张量形状与精度                                  | 谁来分配与什么时候更新                            | 在整网流水中的作用                    |
+| :------------------------- | :---------------------------------------------- | :------------------------------------------------ | :------------------------------------ |
+| `inputs_embeds`            | `[4, 5120]`，`bfloat16`                         | 外层入口合并视觉塔；每步前向更新                  | 主干入口的图文融合隐状态              |
+| `lookback_token_ids`       | `[max_local_reqs, depth]`，`int32`              | `ModelState` 分配；每步前向开始前原地刷新         | 补齐跨分块历史供 `Engram` 算 N-gram   |
+| `residual`                 | `[4, 4, 5120]`，`bfloat16`                      | 第 0 层 `hc_expand` 产出，末层 `hc_collapse` 收敛 | 在解码层间传递的四流混合残差          |
+| `pre_mix`                  | `[4, 4]`，`float32`                             | 第 0 层初始化并逐层更新                           | 驱动下一边界或末层的四流加权折叠      |
+| `topk_indices_buffer`      | `[max_num_batched_tokens, index_topk]`，`int32` | `DeepseekV4Model` 预分配固定地址                  | 在索引源层与消费者层之间零拷贝共享    |
+| `engram_valid_token_count` | `[1]`，`int32`                                  | 昇腾 `EngramModelState` 分配；每步填充            | 屏蔽静态图桶末尾的无效填充槽位        |
+| `aux_hidden_states`        | `[4, 5120]`，`bfloat16`                         | 指定解码层旁路收集或写入 `_mtp_hidden_buffer`     | 输出给 `DSpark` 或 `MTP` 做投机 Draft |
 
 ## 并发掩盖分叉：GPU DBO 与昇腾异步流
 
@@ -109,11 +163,13 @@ classDiagram
 
 ### 路线 A：GPU DBO 两线程让渡与 SM 切分
 
-如果部署的是不含 `Engram` 层的变体且总 token 数越过阈值，GPU 侧会切入 `UBatchRunner` 驱动路线 A[^vllm-ubatch]。运行器把输入批对半拆成两个切片，各建独立的 `attn_metadata` 与上下文，模型内部按 `dbo_current_ubatch_id` 索引当前切片元数据。
+如果部署的是不含 `Engram` 层的变体且总 token 数越过阈值，GPU 侧会切入 `UBatchRunner` 驱动路线 A[^vllm-ubatch]。运行器把输入批对半拆成两个切片，各建独立的 `attn_metadata` 与 `ForwardContext`，模型内部按 `dbo_current_ubatch_id` 索引当前切片元数据。
 
-`UBatchRunner` 启动两条主机线程在 `ready_barrier` 会合对齐，并发起两线程交互让渡。两线程依靠 `dbo_yield` 与切换原语交替接力，将计算流上的 Attention / MoE GEMM 与 `comm_stream` 上的 EP 通信错峰交叠，如图 3 与图 4 上半部分所示。
+`UBatchRunner` 启动两条主机线程在 `ready_barrier` 会合对齐，并发起两线程交互让渡[^vllm-ubatch]。
 
-```mermaid caption="图 3：路线 A 下 GPU DBO 两线程交替让渡与双流重叠时序"
+两线程依靠 `dbo_yield` 与切换原语交替接力，把 `compute_stream` 的算子与 `comm_stream` 上的 EP 通信错峰交叠（纯 TP 场景切往 `comm_stream` 掩盖 `AllReduce`），如图 5 所示[^vllm-ubatch]。
+
+```mermaid caption="图 5：路线 A 下 GPU DBO 两线程交替让渡与双流重叠时序"
 sequenceDiagram
   participant T0 as 线程0 (uB0)
   participant T1 as 线程1 (uB1)
@@ -129,50 +185,49 @@ sequenceDiagram
   T0->>COMM: uB0 启动 Combine
 ```
 
-为避免通信核占满算力，硬件层面会按配额硬切 **SM**（Streaming Multiprocessor，流式多处理器）。`SMControlContextManager` 从总 SM 中拨出 `VLLM_DBO_COMM_SMS`（默认 20 个）给 `all2all_manager`，其余 SM 专供 `DeepGEMM` 执行专家 GEMM[^vllm-dbo]。
+图 6 按五个推进阶段并排对照路线 A（GPU DBO 双微批交替让渡）与路线 B（禁用 DBO 后的单批主线配异步 `Prefetch` 流）在流占用、掩盖对象、mHC 副流权限与静态图约束上的演化差异。
 
-只要启用切片模式，两个微批就会禁止并发进入 mHC 副流重叠[^vllm-mhc]。此时 `supports_mhc_overlap` 与 `supports_ampere_mhc_overlap` 直接返回 `False`：因为全局只有一条 `mhc_stream` 与一套原子票据缓冲（见图 5），两切片交替运行会互相覆写缓冲数据。
+<DboMicrobatchExplainer
+  client:visible
+  title="图 6：路线 A（GPU DBO 双微批让渡）与路线 B（单批异步 Prefetch）调度对比推演"
+/>
 
-![两条互斥时间线对照：路线 A 用 DBO 掩盖 EP 通信，路线 B 用单批异步 Prefetch 掩盖主机查表](./diagrams/11-cluster-dbo-engram.drawio '图 4：路线 A（GPU DBO）与路线 B（单批异步 Prefetch）互斥时间线')
+硬件层面，为避免通信核占满计算单元，GPU 侧通过 `SMControlContextManager` 按配额硬切 **SM**（Streaming Multiprocessor，流式多处理器）[^vllm-dbo]。它从总 SM 中拨出 `VLLM_DBO_COMM_SMS`（默认 20 个）给 `all2all_manager`，其余 SM 专供 `DeepGEMM` 执行专家 GEMM，退出上下文时再恢复全卡 SM。
 
-![SMControlContextManager 将物理 SM 拆给通信与 DeepGEMM，而双 microbatch 竞争共享 mhc_stream 工作区迫使源码禁开重叠](./diagrams/11-dbo-sm-split-mhc-clash.drawio '图 5：GPU DBO 的 SM 资源切分与禁用 mhc_stream 重叠原因')
+只要启用切片模式，两个微批就会禁止并发进入 mHC 副流重叠[^vllm-mhc]。此时 `supports_mhc_overlap` 与 `supports_ampere_mhc_overlap` 直接返回 `False`：因为全局只有一条 `mhc_stream` 与一套原子票据缓冲（见图 7 与图 8），两切片交替运行会互相覆写缓冲数据。
+
+![两条互斥时间线对照：路线 A 用 DBO 掩盖 EP 通信，路线 B 用单批异步 Prefetch 掩盖主机查表](./diagrams/11-cluster-dbo-engram.drawio '图 7：路线 A（GPU DBO）与路线 B（单批异步 Prefetch）互斥时间线')
+
+![SMControlContextManager 将物理 SM 拆给通信与 DeepGEMM，而双 microbatch 竞争共享 mhc_stream 工作区迫使源码禁开重叠](./diagrams/11-dbo-sm-split-mhc-clash.drawio '图 8：GPU DBO 的 SM 资源切分与禁用 mhc_stream 重叠原因')
 
 ### 路线 B：昇腾单批流与 ExternalEvent 分桶
 
-切回含 `Engram` 的路线 B 以及全面关闭 DBO 的昇腾端，跨卡 MoE 通信掩盖交给底层融合算子在算子内部完成[^ascend-moe]。
+切回含 `Engram` 的路线 B 以及全面关闭 DBO 的昇腾端，跨卡 MoE 通信掩盖交给底层融合算子在算子内部完成[^ascend-moe]。昇腾在整网层真正主动编排的双流重叠点，是主机大表的异步拉取[^ascend-repo]。
 
-需要标明分析边界：`npu_hc_pre_v3` 与融合 MC2 算子 `dispatch_ffn_combine` 已开源在 `vllm-ascend` 的 `csrc` 目录，仅分立 MC2 调用的 CANN 算子与外部 `cann_ops_transformer` 包不在仓内。本文在整网层面仅核对到 Python 路由与入参层，未展开底层算子实现。
-
-昇腾在整网层真正主动编排的双流重叠点，是主机大表的异步拉取[^ascend-repo]。当重叠开关启用且处于 `FULL` 图模式时，ModelRunner V2 在图上下文之外准备输入，因此改按静态桶容量 `padded_tokens` 为键值管理一对 `ExternalEvent`：
+当重叠开关启用且处于 `FULL` 图模式时，ModelRunner V2 在图上下文之外准备输入，因此改按静态桶容量 `padded_tokens` 为键值管理一对 `ExternalEvent`：
 
 ```python
 # vllm_ascend/models/deepseek_v41/model.py:1717-1736 (_get_engram_external_events 分桶与预热)
-    def _get_engram_external_events(
-        self, key: Any, *, prime: bool = False
-    ) -> tuple[torch.npu.ExternalEvent, dict[int, torch.npu.ExternalEvent]]:
+    def _get_engram_external_events(self, key, *, prime):
         events = self._engram_graph_events.get(key)
         if events is None:
-            start_event = torch.npu.ExternalEvent()
-            done_events = {
-                layer_idx: torch.npu.ExternalEvent()
-                for layer_idx in self._engram_layer_ids
-            }
-            events = (start_event, done_events)
+            events = (
+                torch.npu.ExternalEvent(),
+                {layer: torch.npu.ExternalEvent() for layer in self.local_engram_layer_ids},
+            )
             self._engram_graph_events[key] = events
-            if prime:
-                # 图捕获预热时无真实异步生产者，在主流提前 record 防止 wait 死锁
-                stream = torch.npu.current_stream()
-                start_event.record(stream)
-                for event in done_events.values():
-                    event.record(stream)
+        if prime:
+            # 图捕获预热时无真实异步生产者，在主流提前 record 防止 wait 死锁
+            for event in (events[0], *events[1].values()):
+                event.record(torch.npu.current_stream())
         return events
 ```
 
-如图 6 上半部分所示，图捕获预热期间辅助流并未真实运行，代码传 `prime=True` 在主流提前记录初始状态。进入图重放后，辅助流写入 `engram_lookups` 并触发完成事件，主图抵达 L1 与 L14 消费层再通过 `wait_lookup` 等待并复位事件。
+如图 9 上半部分所示，图捕获预热期间辅助流并未真实运行，代码传 `prime=True` 在主流提前记录初始状态。进入图重放后，辅助流写入 `engram_lookups` 并触发完成事件，主图抵达 L1 与 L14 消费层再通过 `wait_lookup` 等待并复位事件。
 
 若运行时掉出 `FULL` 图模式，模型会在每次前向开头清空 `engram_pending`。这样就退回普通同步或标准流事件，防止未完成事件对象污染动态图追踪。
 
-![昇腾 FULL 图按 padded_tokens 分桶缓存 ExternalEvent 并配 prime 预热，同时用两重守卫隔离空闲 DP 与桶内填充位](./diagrams/11-ascend-external-event-buckets.drawio '图 6：昇腾 ExternalEvent 按 padded_tokens 分桶与 Dummy Batch 防护机制')
+![昇腾 FULL 图按 padded_tokens 分桶缓存 ExternalEvent 并配 prime 预热，同时用两重守卫隔离空闲 DP 与桶内填充位](./diagrams/11-ascend-external-event-buckets.drawio '图 9：昇腾 ExternalEvent 按 padded_tokens 分桶与 Dummy Batch 防护机制')
 
 ## 静态图边界与四道跨子系统防线
 
@@ -182,21 +237,21 @@ sequenceDiagram
 
 `DeepseekV41ForCausalLM` 含 `engram_layer_ids` 且 `use_ubatching` 为 `True` 时直接抛 `ValueError`[^vllm-engram-dbo]。
 
-同时在 `nvidia/model.py` 中，开启 `use_ubatching` 还会关闭 Hopper 词表投影分片与跨 **PP**（Pipeline Parallelism，流水线并行）缓存接力。此外它也会禁用 **PCP**（Prefill Context Parallelism，预填充上下文并行）与尾部重放，因为这些状态都依赖全局连续索引[^vllm-repo]。
+同时在 `nvidia/model.py` 中，开启 `use_ubatching` 会关闭跨 **PP**（Pipeline Parallelism，流水线并行）缓存接力。它也会同步禁用 **PCP**（Prefill Context Parallelism，预填充上下文并行）与尾部重放[^vllm-repo]。因为这些跨层状态都依赖全局连续索引，微批切片会打乱请求与位置映射[^vllm-repo]。
 
 ### mHC 副流与分段图协同禁用
 
-`supports_mhc_overlap` 严格要求 `use_ubatching` 为 `False`，GPU 侧 `mhc_stream` 在分段图下也会退回单流[^vllm-repo][^vllm-mhc]。在 GPU 图管理代码中，`ubatch_forward_fn` 直接断言禁止 `PIECEWISE` 分段图[^vllm-cg]（图 7 左侧）。分段图每层切回 Python 调度，会打断两线程在完整捕获区内的交替让渡。
+`supports_mhc_overlap` 严格要求 `use_ubatching` 为 `False`，GPU 侧 `mhc_stream` 在分段图下也会退回单流[^vllm-repo][^vllm-mhc]。在 GPU 图管理代码中，`ubatch_forward_fn` 直接断言禁止 `PIECEWISE` 分段图[^vllm-cg]（图 10 左侧）。分段图每层切回 Python 调度，会打断两线程在完整捕获区内的交替让渡。
 
 ### 空批两级越界隔离
 
-DP 域某张卡当前无真实请求时，运行器送入 1 个虚拟 token 且 0 行块表的 `Dummy Batch`。昇腾入口先用 `query_start_loc.numel() > 1` 拦截它[^ascend-repo]，否则查询请求数为 0，哈希 Kernel 会算出 `-1` 下标并越界读取，直接报出 `48-bit GM address` 故障。
+DP 域某张卡当前无真实请求时，运行器送入 1 个虚拟 token 且 0 行块表的 `Dummy Batch`。昇腾入口先用 `query_start_loc.numel() > 1` 拦截它[^ascend-repo]，否则查询请求数为 0，哈希算子会算出 `-1` 下标并越界读取，直接报出 `48-bit GM address` 故障。
 
-进入 `FULL` 图重放后，模型再用 `engram_valid_token_count` 屏蔽桶内填充槽位。GPU 侧对应将虚拟重放行标为 `is_padding = True`[^vllm-ms]，具体保护流程见图 6 下半部分。
+进入 `FULL` 图重放后，模型再用 `engram_valid_token_count` 屏蔽桶内填充槽位。GPU 侧对应将虚拟重放行标为 `is_padding = True`[^vllm-ms]，具体保护流程见图 9 下半部分。
 
 ### 尾部重放自定义算子防形状特化
 
-尾部有界重放只在结尾切出 128 个 token，容易让编译器把切片尺寸写死成捕获时的临时长度。昇腾将尾段重放包成 `dsv41_decoder_replay_forward` 自定义算子，并用 `fake_impl` 固定返回张量形状（仅允许 `NONE` 与 `FULL_DECODE_ONLY` 模式）[^ascend-replay]，如图 7 右侧与下面切片所示：
+尾部有界重放只在结尾切出 128 个 token，容易让编译器把切片尺寸写死成捕获时的临时长度。昇腾将尾段重放包成 `dsv41_decoder_replay_forward` 自定义算子，并用 `fake_impl` 固定返回张量形状（仅允许 `NONE` 与 `FULL_DECODE_ONLY` 模式）[^ascend-replay]，如图 10 右侧与下面切片所示：
 
 ```python
 # vllm_ascend/models/deepseek_v41/decoder_replay_layers.py:128-150 (自定义算子与 Fake 形状契约)
@@ -227,11 +282,13 @@ direct_register_custom_op(
 )
 ```
 
-![左侧对比 GPU PIECEWISE 图断点为何打断 DBO 线程让渡，右侧展示昇腾 dsv41_decoder_replay_forward 的 fake_impl 契约](./diagrams/11-graph-boundary-replay-op.drawio '图 7：GPU 分段图断点冲突与昇腾尾部重放自定义算子契约')
+![左侧对比 GPU PIECEWISE 图断点为何打断 DBO 线程让渡，右侧展示昇腾 dsv41_decoder_replay_forward 的 fake_impl 契约](./diagrams/11-graph-boundary-replay-op.drawio '图 10：GPU 分段图断点冲突与昇腾尾部重放自定义算子契约')
 
-双端在不同配置组合下的整网调度路线汇总如图 8 所示。
+## 附录：双端总览、源码导航与验证边界
 
-```mermaid caption="图 8：DeepSeek-V4.1 整网配置门禁与双端执行路径总览"
+把前四节连起来看，图 11 汇总了 DeepSeek-V4.1 在 vLLM 与 vLLM-Ascend 中从启动门禁、单步串联、并发分叉到静态图防线的四阶段决策与执行路径。
+
+```mermaid caption="图 11：DeepSeek-V4.1 整网配置门禁与双端执行路径总览"
 flowchart TB
   CFG["VllmConfig + DeepseekV41ForCausalLM"] --> GATE{"Engram 与 DBO 同开?"}
   GATE -- "True" --> ERR["抛 ValueError 拒绝启动"]
@@ -242,24 +299,24 @@ flowchart TB
   SINGLE --> NPU_S["昇腾: 禁 DBO · ExternalEvent 分桶"]
 ```
 
-## 双端速查、代际分支与源码定位导航
+下表按 6 个维度对照 `vLLM` 与 `vLLM-Ascend` 全链路的实现差异：
 
 | 对比维度       | `vLLM` GPU                                                   | `vLLM-Ascend` NPU                                                   |
 | :------------- | :----------------------------------------------------------- | :------------------------------------------------------------------ |
 | 整网与状态入口 | `DeepseekV41ForCausalLM` + `DeepseekV41ModelState`           | `AscendDeepseekV41ForCausalLM` + `EngramModelState`                 |
 | 并发掩盖机制   | 非 Engram 走 `UBatchRunner`（DBO）；含 Engram 走单批异步拉表 | 初始化强制关 `enable_dbo`，固定走单批配 `ExternalEvent` 异步拉表    |
-| MoE 通信重叠   | 两线程交替 `compute_stream` / `comm_stream` + `SM` 切分      | MC2 / MegaMoE 融合算子内部流水掩盖（见第 06 篇）                    |
+| MoE 通信重叠   | 两线程交替 `compute_stream` / `comm_stream` + SM 切分        | MC2 / MegaMoE 融合算子内部流水掩盖（见第 06 篇）                    |
 | 跨层残差协同   | `mhc_shifted_post_pre` 延迟归约，L1/L14 与 DBO 边界拆开      | 每层成对调 `npu_hc_pre_v3` / `npu_hc_post`                          |
 | 静态图约束     | DBO 仅限 `FULL` 模式，禁止 `PIECEWISE` 分段图                | 仅支持 `FULL_DECODE_ONLY` / `NONE`，`Event` 按 `padded_tokens` 缓存 |
-| 空批与尾段重放 | `is_padding` 隔离重放行，`>768` 触发 `DecoderReplayLayers`   | `query_start_loc.numel() > 1` 拦截，`dsv41_decoder_replay_forward`  |
+| 空批与尾段重放 | `is_padding` 隔离重放行，超阈值触发 `DecoderReplayLayers`    | `query_start_loc.numel() > 1` 拦截，`dsv41_decoder_replay_forward`  |
 
 在芯片代际维度上，同一套 `DeepseekV41ForCausalLM` 会沿双端各自硬件能力切分具体执行核[^vllm-repo][^vllm-mhc][^ascend-hw]：
 
 | 芯片代际         | 注意力后端与缓存格式                             | MoE / mHC 与整网特征分支                                |
 | :--------------- | :----------------------------------------------- | :------------------------------------------------------ |
-| SM80 (A100)      | `DeepseekV41AmpereAttention`                     | SM80 核 + 两段 Lamport 归约；DBO 时关 `mhc_stream`      |
+| SM80 (A100)      | `DeepseekV41AmpereAttention`                     | SM80 算子 + 两段 Lamport 归约；DBO 时关 `mhc_stream`    |
 | SM89 (L40S)      | `DeepseekV4FlashMLAAttention`                    | 通用 TileLang mHC；无 SM100 多播融合，支持标准 DBO      |
-| SM90 (H100)      | 默认 `DeepseekV41HopperAttention`                | `<=48` token 走 SM80 核；DBO 时关 `mhc_stream`          |
+| SM90 (H100)      | 默认 `DeepseekV41HopperAttention`                | `<=48` token 走 SM80 算子；DBO 时关 `mhc_stream`        |
 | SM100 (B200)     | 默认 `DeepseekV4MegaAttnAttention`（无 LoRA 时） | `<=16` token 融合多播与 MoE 收尾；单批才开副流重叠      |
 | SM120 (RTX 5090) | `DeepseekV4FlashInferSM120Attention`             | 通用 TileLang mHC，支持标准 DBO                         |
 | 昇腾 310P        | 强制 `FORCE_NZ`                                  | `ALLGATHER` 兼容栈与 `NPUWorker310`，禁 `MC2`/`MegaMoE` |
@@ -267,44 +324,35 @@ flowchart TB
 | 昇腾 A3 (910C)   | `BF16` / `INT8` / `W4A8`                         | `MC2_FULLMESH_V2_COMM` + 共享专家融合 + VMM 局部共享    |
 | 昇腾 A5 (950)    | 原生 `FP8` / `MXFP8` / `MXFP4` + Packed Cache    | `CANN_MEGAMOE_MXFP` + `ENGRAM_MXFP8` 非旋转门控         |
 
-### 上游单测与运行时观测信号
+### 源码目录树、十章落点与改码影响面
 
-在有 GPU 或昇腾 NPU 的环境下，可运行以下上游单测核对 DBO 切分、mHC 互斥、有界重放与 Engram 状态机（本环境无卡，`未实测`）：
-
-```bash
-# vLLM 仓库（未实测）
-pytest tests/v1/worker/test_gpu_ubatch_slicing.py tests/v1/distributed/test_dbo.py \
-       tests/models/deepseek_v41/nvidia/test_mhc_dispatch.py tests/models/test_deepseek_v41_decoder_replay_layers.py
-
-# vllm-ascend 仓库（未实测）
-pytest tests/ut/models/test_deepseek_v41_compile.py tests/ut/models/test_deepseek_v41_decoder_replay_op.py \
-       tests/ut/worker/v2/test_deepseek_v41_engram_state.py
-```
-
-运行时可结合源码中的日志信号确认命中的整网路径：开启有界尾部重放时，GPU 端会在初始化或运行路径输出 `"Decoder SWA bounded replay: in eager prefill steps, ..."`，昇腾 MRV2 会记录 `"Ascend MRV2 decoder bounded replay: layers %d-%d keep each prefill's last %d tokens."`；如果因环境约束降级关闭，双端分别打印 `"Decoder SWA bounded replay is off: %s."` 与 `"Ascend decoder bounded replay is disabled: %s."`。
-
-### 源码目录树与十章落点导航
+下列目录树与两张对照表供定位整网源码文件、映射前十章子系统与排查改码影响面时速查：
 
 ```text
 vllm/
-├── config/parallel.py                   # use_ubatching、num_ubatches 与 DBO 阈值校验
-├── v1/worker/ubatching.py               # UBatchContext 线程让渡与双流同步原语
-├── v1/worker/gpu/
-│   ├── ubatch_utils.py                  # UBatchRunner、microbatch 切片与 SM 切分
-│   ├── cudagraph_utils.py               # FULL 图捕获与禁用 PIECEWISE 断言
-│   └── model_runner.py                  # 真实批与 Dummy Batch 主调度循环
+├── config/
+│   ├── parallel.py                      # use_ubatching、num_ubatches 与 DBO 阈值校验
+│   └── vllm.py                          # _resolve_and_verify_engram_config 互斥拦截
+├── distributed/parallel_state.py        # _all_reduce_out_place 触发 all-reduce-overlap
+├── v1/worker/
+│   ├── ubatching.py                     # UBatchContext 线程让渡与双流同步原语
+│   ├── ubatch_utils.py                  # SMControlContextManager 与 maybe_create_ubatch_slices
+│   └── gpu/
+│       ├── ubatch_utils.py              # UBatchRunner、microbatch 切片与输出拼接
+│       ├── cudagraph_utils.py           # _maybe_ubatch_twin 与禁用 PIECEWISE 断言
+│       └── model_runner.py              # 真实批与 Dummy Batch 主调度循环
 └── models/deepseek_v41/nvidia/
     ├── vl_model.py                      # DeepseekV41ForCausalLM 多模态与语言总入口
-    ├── model.py                         # DeepseekV41LLMForCausalLM / DecoderLayer
-    ├── model_state.py                   # DeepseekV41ModelState（lookback 与重放）
+    ├── model.py                         # DeepseekV41LLMForCausalLM / DeepseekV4Model
+    ├── model_state.py                   # DeepseekV41ModelState（lookback 与尾部重放）
     └── ops/mhc.py                       # supports_mhc_overlap 与 DBO 互斥门禁
 
 vllm_ascend/
-├── platform.py                          # NPUPlatform 初始化关闭 enable_dbo 与 ubatch_size
+├── platform.py                          # check_and_update_config 复位 enable_dbo 与 ubatch_size
 ├── models/__init__.py                   # 注册 AscendDeepseekV41ForCausalLM
 └── models/deepseek_v41/
     ├── vl_model.py                      # AscendDeepseekV41ForCausalLM 多模态封装
-    ├── model.py                         # DeepseekV41Model / ExternalEvent 分桶
+    ├── model.py                         # DeepseekV41Model / SharedAttentionState / ExternalEvent
     ├── decoder_replay_layers.py         # AscendDecoderReplayLayers 与自定义算子
     └── engram/model_state.py            # EngramModelState 与 valid_token_count 隔离
 ```
@@ -322,7 +370,7 @@ vllm_ascend/
 | [09 Engram 卸载](../09-engram-offload-and-prefetch/)  | 主机查表与异步流   | `NgramHashState` 与 `EngramBatch`    | `EngramModelState` 与 `ExternalEvent`       |
 | [10 MTP 与 DSpark](../10-mtp-and-dspark-spec-decode/) | 投机 Draft 与校验  | 辅助输出状态与主干残差缓冲           | `AscendDSparkSpeculator` 与校验主循环       |
 
-| 如果你想改什么       | vLLM GPU 入口                                    | vllm-Ascend 入口                                           | 关注符号与关联测试                                                  |
+| 修改目标             | `vllm` 核心文件                                  | `vllm-ascend` 核心文件                                     | 重点联动校验或关注符号                                              |
 | :------------------- | :----------------------------------------------- | :--------------------------------------------------------- | :------------------------------------------------------------------ |
 | 调整 DBO 触发阈值    | `vllm/config/parallel.py`                        | `vllm_ascend/platform.py`                                  | `dbo_decode_token_threshold` / `test_dbo.py`                        |
 | 修改切片与 SM 配额   | `vllm/v1/worker/gpu/ubatch_utils.py`             | 不适用（已禁用 DBO）                                       | `UBatchRunner` / `test_gpu_ubatch_slicing.py`                       |
@@ -330,32 +378,67 @@ vllm_ascend/
 | 调整 Engram 异步事件 | `vllm/models/deepseek_v41/nvidia/model.py`       | `vllm_ascend/models/deepseek_v41/engram/model_state.py`    | `ExternalEvent` / `test_deepseek_v41_engram_state.py`               |
 | 调整尾部重放裁剪规则 | `vllm/models/deepseek_v41/nvidia/model_state.py` | `vllm_ascend/models/deepseek_v41/decoder_replay_layers.py` | `AscendDecoderReplayLayers` / `test_deepseek_v41_decoder_replay.py` |
 
+### 关键实现点的文档、提交记录与验证状态
+
+下表基于本地上游仓库历史核验了关键调度与边界防线的引入记录（当前无加速卡环境，全部硬件执行均**未实测**）：
+
+| 关键实现点                    | 相关上游文档或前文                                   | 引入提交与 PR 编号                                         | 单测文件覆盖                                | 验证状态与硬件依赖             |
+| :---------------------------- | :--------------------------------------------------- | :--------------------------------------------------------- | :------------------------------------------ | :----------------------------- |
+| DBO 两线程让渡与调度设计      | `docs/design/dbo.md`                                 | 早于浅克隆基线历史                                         | `test_dbo.py`、`test_gpu_ubatch_slicing.py` | 源码核验，需多卡 GPU（未实测） |
+| SM80/SM90 mHC 单票据互斥      | [08 mHC 融合落地](../08-mhc-residual-fusion/)        | `vllm` `352dbd1d`（PR 66497）                              | `test_mhc_dispatch.py`                      | 源码核验，需 GPU（未实测）     |
+| Engram 配置校验与 `FULL` 捕获 | `docs/features/engram.md`                            | `vllm` `e2881cef`（PR 67539）、`1934f186`（PR 68006）      | `test_deepseek_v41_pipeline.py`             | 源码核验，需 GPU（未实测）     |
+| 昇腾 MRV2 任意 PP 分片与重放  | [03 稀疏注意力](../03-sparse-attention-dsa-csa-ced/) | `vllm-ascend` `132035e`（PR 19284）、`d5bb3ac`（PR 22420） | `test_deepseek_v41_decoder_replay_op.py`    | 源码核验，需昇腾 NPU（未实测） |
+| 昇腾 Engram 兼容、空卡与休眠  | [09 Engram 卸载](../09-engram-offload-and-prefetch/) | `vllm-ascend` `c1607d5`（PR 22521）、`11d7424`（PR 22542） | `test_deepseek_v41_engram_state.py`         | 源码核验，需昇腾 NPU（未实测） |
+| A5 打包缓存与重放 KV 可见性   | [04 SWA 混合 KV](../04-swa-hybrid-kv/)               | `vllm-ascend` `b69ebe5`（PR 20508）                        | `test_deepseek_v41_compile.py`              | 源码核验，需 A5（未实测）      |
+
+### 互斥条件、闭源边界与上游单测
+
+> [!NOTE] 运行互斥、重放约束与闭源边界
+>
+> 1. **特性互斥与状态降级**：`DeepseekV41ForCausalLM` 含 `engram_layer_ids` 时禁止启用 `--enable-dbo` 或 `ubatch_size > 1`[^vllm-engram-dbo]；开启 DBO 时同步禁用跨 PP 缓存接力、PCP、mHC 副流重叠与 `PIECEWISE` 分段图[^vllm-repo][^vllm-cg]。
+> 2. **有界尾部重放边界**：当最后 KV 源层之后还存在 Engram 层时，双端均关闭尾部重放裁剪[^vllm-repo][^ascend-replay]；昇腾侧还要求图模式为 `NONE` 或 `FULL_DECODE_ONLY`。
+> 3. **闭源组件核验边界**：`npu_hc_pre_v3`、`npu_hc_post` 与融合 MC2 算子 `dispatch_ffn_combine` 的绑定代码已在 `vllm-ascend` 开源核对，而分立 MC2 调用的 CANN 算子、外部 `cann_ops_transformer` 包、`libascendcl.so` 及 GPU DeepEP RDMA 底层均属闭源或底层 C++ 组件，本文核验止步于 Python 调度与入参契约[^ascend-moe]。
+
+在配备 GPU 或昇腾 NPU 的仓库根目录下，可运行以下上游单测核对 DBO 切分、mHC 互斥、有界重放与 Engram 状态机（本环境无加速卡，以下命令均**未实测**）：
+
+```bash
+# vLLM 仓库（未实测）
+pytest tests/v1/worker/test_gpu_ubatch_slicing.py tests/v1/distributed/test_dbo.py \
+       tests/models/deepseek_v41/nvidia/test_mhc_dispatch.py tests/models/test_deepseek_v41_decoder_replay_layers.py
+
+# vllm-ascend 仓库（未实测）
+pytest tests/ut/models/test_deepseek_v41_compile.py tests/ut/models/test_deepseek_v41_decoder_replay_op.py \
+       tests/ut/worker/v2/test_deepseek_v41_engram_state.py
+```
+
+运行时可结合源码中的日志信号确认命中的整网路径：开启有界尾部重放时，GPU 端会在初始化输出 `"Decoder SWA bounded replay: in eager prefill steps, ..."`，昇腾 MRV2 会记录 `"Ascend MRV2 decoder bounded replay: layers %d-%d keep each prefill's last %d tokens."`；如果因环境约束降级关闭，双端分别打印 `"Decoder SWA bounded replay is off: %s."` 与 `"Ascend decoder bounded replay is disabled: %s."`[^vllm-repo][^ascend-replay]。
+
 到这里，全系列已经从单算子走通到 `DeepseekV41ForCausalLM` 的整网装调与双端静态图边界。下一步进入生产多机部署调参与现场报错排查时，可以转入[部署配置与故障排查手册](../../ops/)对照线上监控与错误码清单继续定位。
 
 [^v41-arch]: [DeepSeek-V4.1 架构综合](../../deepseek/10-architecture-synthesis/)：汇总 V4.1-Flash 的内存层级、多流协同与理论公式推导。
 
-[^vllm-repo]: `vllm` 仓库：`vllm/model_executor/models/registry.py:387-390`、`vllm/models/deepseek_v41/nvidia/vl_model.py:109-343`、`vllm/models/deepseek_v41/nvidia/model.py:226-310, 615-622, 815-1613, 1865-2059`。
+[^vllm-repo]: `vllm` 仓库：`vllm/model_executor/models/registry.py:387-390`、`vllm/models/deepseek_v41/nvidia/vl_model.py:121-209`、`vllm/models/deepseek_v41/nvidia/model.py:637-715, 836-880, 940-955, 1076-1113, 1280-1413, 1579-1612, 1865-2010`（Apache-2.0）。
 
-[^ascend-repo]: `vllm-ascend` 仓库：`vllm_ascend/models/__init__.py:58-61`、`vllm_ascend/models/deepseek_v41/vl_model.py:49-363`、`vllm_ascend/models/deepseek_v41/model.py:584-597, 1464-1509, 1682-1971, 2030-2130` 与 `engram/embedding.py:565-572`。
+[^ascend-repo]: `vllm-ascend` 仓库：`vllm_ascend/models/__init__.py:58-61`、`vllm_ascend/models/deepseek_v41/vl_model.py:49-120`、`vllm_ascend/models/deepseek_v41/model.py:584-597, 1059-1082, 1161-1255, 1464-1510, 1717-1910, 2030-2135` 与 `engram/embedding.py:565-572`（Apache-2.0）。
 
-[^vllm-dbo]: `vllm` 仓库：`vllm/config/parallel.py:396-407, 841-846, 1383-1405`、`vllm/envs.py:318`（`VLLM_DBO_COMM_SMS` 默认 20）与 `vllm/v1/worker/ubatch_utils.py:38-148`。
+[^vllm-dbo]: `vllm` 仓库：`vllm/config/parallel.py:391-413, 1383-1406`、`vllm/envs.py:318`（`VLLM_DBO_COMM_SMS` 默认 20）与 `vllm/v1/worker/ubatch_utils.py:38-125`（Apache-2.0）。
 
-[^v41-tests]: V4.1 `hidden_size = 5120` 对齐上游测试 `vllm/tests/models/deepseek_v41/nvidia/test_mhc_dispatch.py:101, 144` 与 `vllm_ascend/tests/ut/models/test_deepseek_v41_hyper_connection.py:142-146`。
+[^v41-tests]: V4.1 `hidden_size = 5120`、`hc_mult = 4` 对齐上游测试 `vllm/tests/models/deepseek_v41/nvidia/test_mhc_dispatch.py:101, 144` 与 `vllm_ascend/tests/ut/models/test_deepseek_v41_hyper_connection.py:142-146`（Apache-2.0）。
 
-[^vllm-ubatch]: `vllm` 仓库：`vllm/v1/worker/ubatching.py:21-263`（`UBatchContext`、`dbo_yield`）、`vllm/v1/worker/gpu/ubatch_utils.py:308-635`（`UBatchRunner`）与 `vllm/model_executor/layers/fused_moe/prepare_finalize/deepep_ht.py:144, 379-429`。
+[^vllm-ubatch]: `vllm` 仓库：`vllm/v1/worker/ubatching.py:21-263`（`UBatchContext`、`dbo_yield`）、`vllm/v1/worker/gpu/ubatch_utils.py:262-635`（`UBatchRunner`）、`vllm/distributed/parallel_state.py:753-771` 与 `vllm/model_executor/layers/fused_moe/prepare_finalize/deepep_ht.py:144, 379-429`（Apache-2.0）。
 
-[^vllm-cg]: `vllm` 仓库：`vllm/v1/worker/gpu/cudagraph_utils.py:262-287, 773-805`（`_maybe_ubatch_twin` 与 `assert cg_mode != CUDAGraphMode.PIECEWISE`）。
+[^vllm-cg]: `vllm` 仓库：`vllm/v1/worker/gpu/cudagraph_utils.py:262-287, 773-805`（`_maybe_ubatch_twin` 与 `assert cg_mode != CUDAGraphMode.PIECEWISE`）（Apache-2.0）。
 
-[^ascend-plat]: `vllm-ascend` 仓库：`vllm_ascend/platform.py:1117-1129`（`check_and_update_config` 复位 `enable_dbo` 与 `ubatch_size`）。
+[^ascend-plat]: `vllm-ascend` 仓库：`vllm_ascend/platform.py:1117-1129`（`check_and_update_config` 复位 `enable_dbo` 与 `ubatch_size`）（Apache-2.0）。
 
-[^ascend-moe]: `vllm-ascend` 仓库：`vllm_ascend/ops/fused_moe/moe_comm_method.py:72-73, 231-380, 530-670`（`MC2CommImpl` 与 `FusedMC2CommImpl` 的 Python 传参路由）。
+[^ascend-moe]: `vllm-ascend` 仓库：`vllm_ascend/ops/fused_moe/moe_comm_method.py:68-76`、`MC2CommImpl` 与 `FusedMC2CommImpl` 的 Python 传参路由（Apache-2.0）。
 
-[^ascend-hw]: `vllm-ascend` 仓库：`vllm_ascend/device/hardware_profile.py:380-540`（310P、A2、A3、A5 的 `HardwareProfile` 与能力集合）。
+[^ascend-hw]: `vllm-ascend` 仓库：`vllm_ascend/device/hardware_profile.py:380-540`（310P、A2、A3、A5 的 `HardwareProfile` 与能力集合）（Apache-2.0）。
 
-[^vllm-mhc]: `vllm` 仓库：`vllm/models/deepseek_v41/nvidia/ops/mhc.py:51-63, 101-110, 369-528` 与 `specialized_decode/ampere/mhc.py:73-74`（单流共享原子票据）。
+[^vllm-mhc]: `vllm` 仓库：`vllm/models/deepseek_v41/nvidia/ops/mhc.py:51-111` 与 `specialized_decode/ampere/mhc.py:73-74`（单流共享原子票据）（Apache-2.0）。
 
-[^vllm-ms]: `vllm` 仓库：`vllm/config/compilation.py:696-700` 与 `vllm/models/deepseek_v41/nvidia/model_state.py:211-375, 528-694`（`decoder_replay_trim_threshold` 与 `is_padding`）。
+[^vllm-ms]: `vllm` 仓库：`vllm/config/compilation.py:696-700` 与 `vllm/models/deepseek_v41/nvidia/model_state.py:211-375, 528-694`（`decoder_replay_trim_threshold` 与 `is_padding`）（Apache-2.0）。
 
-[^vllm-engram-dbo]: `vllm` 仓库：`vllm/config/vllm.py:1543-1552`（`DeepseekV41ForCausalLM` 含 `engram_layer_ids` 且 `use_ubatching=True` 时抛 `ValueError`）。
+[^vllm-engram-dbo]: `vllm` 仓库：`vllm/config/vllm.py:1543-1552`（`DeepseekV41ForCausalLM` 含 `engram_layer_ids` 且 `use_ubatching=True` 时抛 `ValueError`）（Apache-2.0）。
 
-[^ascend-replay]: `vllm-ascend` 仓库：`vllm_ascend/models/deepseek_v41/decoder_replay_layers.py:19, 103-239`（`AscendDecoderReplayLayers`、`dsv41_decoder_replay_forward` 与 `fake_impl`）。
+[^ascend-replay]: `vllm-ascend` 仓库：`vllm_ascend/models/deepseek_v41/decoder_replay_layers.py:19, 103-240`（`AscendDecoderReplayLayers`、`dsv41_decoder_replay_forward` 与 `fake_impl`）（Apache-2.0）。

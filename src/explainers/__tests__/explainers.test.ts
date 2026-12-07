@@ -86,6 +86,12 @@ import StreamEventPipelineExplainer, {
 import HybridSwaPoolExplainer, {
   buildHybridSwaPoolSteps,
 } from '@/content/posts/implementations/04-swa-hybrid-kv/explainers/HybridSwaPoolExplainer';
+import EplbMigrationExplainer, {
+  buildEplbMigrationSteps,
+} from '@/content/posts/implementations/07-dynamic-eplb/explainers/eplb-migration';
+import DboMicrobatchExplainer, {
+  buildDboMicrobatchSteps,
+} from '@/content/posts/implementations/11-deepseek-v41-pipeline-and-dbo/explainers/dbo-microbatch';
 
 interface ExplainerEntry {
   name: string;
@@ -236,12 +242,26 @@ const ALL_EXPLAINERS: ExplainerEntry[] = [
     Component: HybridSwaPoolExplainer,
     buildSteps: buildHybridSwaPoolSteps,
   },
+  {
+    name: 'EplbMigration',
+    kind: 'step',
+    tier: 'html',
+    Component: EplbMigrationExplainer,
+    buildSteps: buildEplbMigrationSteps,
+  },
+  {
+    name: 'DboMicrobatch',
+    kind: 'step',
+    tier: 'html',
+    Component: DboMicrobatchExplainer,
+    buildSteps: buildDboMicrobatchSteps,
+  },
 ];
 
-describe('all 20 two-tier interactive explainers', () => {
-  it('covers 20 explainers across 2 tiers (17 html + 3 math)', () => {
-    expect(ALL_EXPLAINERS).toHaveLength(20);
-    expect(ALL_EXPLAINERS.filter((e) => e.tier === 'html')).toHaveLength(17);
+describe('all 22 two-tier interactive explainers', () => {
+  it('covers 22 explainers across 2 tiers (19 html + 3 math)', () => {
+    expect(ALL_EXPLAINERS).toHaveLength(22);
+    expect(ALL_EXPLAINERS.filter((e) => e.tier === 'html')).toHaveLength(19);
     expect(ALL_EXPLAINERS.filter((e) => e.tier === 'math')).toHaveLength(3);
   });
 

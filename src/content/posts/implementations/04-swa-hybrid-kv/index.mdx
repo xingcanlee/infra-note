@@ -12,7 +12,9 @@ import HybridSwaPoolExplainer from './explainers/HybridSwaPoolExplainer';
 
 > 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261`
 
-前置阅读建议结合[分页 KV 缓存池](../../vllm/03-paged-attention-and-block-kv-cache/)与[昇腾分形缓存](../../vllm-ascend/03-npu-worker-runner-and-kv-layout/)。本文锁定 **Gemma 4（全注意力 + SWA 混排）** 与一条 16 块共享池示例（`block_size=4`，`sliding_window=4`），顺着一条请求从内存池初始化到算子前向输出的完整生命线，同阶段对照 `vLLM` 与 `vLLM-Ascend` 的设计分叉。
+前置阅读建议结合[分页 KV 缓存池](../../vllm/03-paged-attention-and-block-kv-cache/)与[昇腾分形缓存](../../vllm-ascend/03-npu-worker-runner-and-kv-layout/)。本文锁定 **Gemma 4（全注意力 + SWA 混排）** 与一条 16 块共享池示例（`block_size=4`，`sliding_window=4`），顺着一条请求从内存池初始化到算子前向输出的完整生命线，同阶段对照 `vLLM` 与 `vLLM-Ascend` 的设计分叉。图 1 先总览启动期显存布局与单步三泳道执行路径。
+
+![顶部启动期将混排 KVCacheSpec 按页对齐分组并在 GPU 统一底池或昇腾按页比缩减与 gemma4_text 对半切分间分流，下方三泳道串联调度器双向前缀命中、扣在途释放与跨组复用，再分别进入 GPU BlockTables 置零防 NaN 与昇腾 FIA sparse_mode=4 带状掩码及 UpdatableGraph 按层更新](./diagrams/04-swa-e2e-overview.drawio '图 1：混合 KV 启动期显存布局与单步调度双端前向三泳道总览')
 
 ## 初始化阶段：统一显存池与双端底层布局
 
@@ -20,9 +22,9 @@ import HybridSwaPoolExplainer from './explainers/HybridSwaPoolExplainer';
 
 如果直接沿用单一生命周期分配整网物理块，SWA 滑出窗口的旧块要等请求彻底结束才能释放，长上下文下省显存的目标随之落空。反过来，若按层类型拆成两套物理内存池各自管理，偏长生成的负载会先把 Full 池占满并触发抢占，而 SWA 池里却积压大量借不出去的空闲块。
 
-vLLM V1 在引擎初始化阶段用“物理单池 + 逻辑分组”化解了这一矛盾：所有可复用注意力层共享同一个 `BlockPool`，再按规格拆成不同的 `KVCacheGroup` 与管理器，并由规划器把各组物理页大小对齐[^vllm-kv-spec]。双端围绕混合块管理与前向执行的核心类关系如图 1 所示，三种内存池方案的流转差异如图 2 所示。
+vLLM V1 在引擎初始化阶段用“物理单池 + 逻辑分组”化解了这一矛盾：所有可复用注意力层共享同一个 `BlockPool`，再按规格拆成不同的 `KVCacheGroup` 与管理器，并由规划器把各组物理页大小对齐[^vllm-kv-spec]。双端围绕混合块管理与前向执行的核心类关系如图 2 所示，三种内存池方案的流转差异如图 3 所示。
 
-```mermaid caption="图 1：vLLM 与 vLLM-Ascend 混合 KV 与 SWA 核心类关系"
+```mermaid caption="图 2：vLLM 与 vLLM-Ascend 混合 KV 与 SWA 核心类关系"
 classDiagram
   direction TB
   class KVCacheManager {
@@ -59,15 +61,15 @@ classDiagram
   AscendBlockTables ..> FIAParamProvider
 ```
 
-![vLLM V1 单一 BlockPool 配合逻辑分组消除旧块积压与跨池碎片](./diagrams/04-swa-pool-compare.drawio '图 2：统一生命周期、双独立物理池与 vLLM V1 单池多逻辑组对比')
+![vLLM V1 单一 BlockPool 配合逻辑分组消除旧块积压与跨池碎片](./diagrams/04-swa-pool-compare.drawio '图 3：统一生命周期、双独立物理池与 vLLM V1 单池多逻辑组对比')
 
 逻辑分组把物理块编号的分配权统一交给了调度器，但底层设备内存怎样分配物理张量，在 GPU 与昇腾 `vllm-ascend` 上走出了两条截然不同的路线。
 
 vLLM GPU 侧默认按统一缓冲页直接映射物理块编号，全注意力组与 SWA 组随时按页索引读取。而昇腾侧沿用 Per-layer 独立分配传统，每层各自持有互不重叠的 `[K | V]` 张量缓冲。虽然调度器给 Full 组和 SWA 组复用同一套逻辑 `block_id`，底层总显存占用其实是所有组页字节之和。因此，面对绝大多数混排模型，`NPUWorker` 必须在初始化阶段按页字节比（`bytes_per_block / sum_pages`）等比缩减可用块数预算，否则在分配阶段就会直接 OOM[^ascend-share]。
 
-唯有在满足全部物理对齐条件时，昇腾才会放行共享底池。V2 Runner 下专门针对 `gemma4_text` 开放了共享路径：`vLLM-Ascend` 申请整块连续内存 `backing`，再把每一层的偏移区按半数对半切成 K 视图与 V 视图。正因为切分规则只按 `layer_size // 2` 机械对半，只要模型开启量化、包含对齐 Padding 或 K/V 宽度不等，视图边界就会错位，如图 3 所示。
+唯有在满足全部物理对齐条件时，昇腾才会放行共享底池。V2 Runner 下专门针对 `gemma4_text` 开放了共享路径：`vLLM-Ascend` 申请整块连续内存 `backing`，再把每一层的偏移区按半数对半切成 K 视图与 V 视图。正因为切分规则只按 `layer_size // 2` 机械对半，只要模型开启量化、包含对齐 Padding 或 K/V 宽度不等，视图边界就会错位，如图 4 所示。
 
-![昇腾默认 Per-layer 独立缓冲被迫缩减预算，对比 gemma4_text 单底池对半切分 K/V 视图](./diagrams/04-swa-ascend-backing-pool.drawio '图 3：昇腾 Per-layer 预算缩放与 gemma4_text 共享 backing 池对半切分边界')
+![昇腾默认 Per-layer 独立缓冲被迫缩减预算，对比 gemma4_text 单底池对半切分 K/V 视图](./diagrams/04-swa-ascend-backing-pool.drawio '图 4：昇腾 Per-layer 预算缩放与 gemma4_text 共享 backing 池对半切分边界')
 
 对应源码中的 `can_share_full_and_sliding_kv_cache` 与 `allocate_shared_attention_kv_cache`，清晰写出了放行共享底池的 7 项物理不变量[^ascend-share]：
 
@@ -94,16 +96,32 @@ vLLM GPU 侧默认按统一缓冲页直接映射物理块编号，全注意力�
     }
 ```
 
+整个启动期从规格收集、页对齐规划到双端物理底池落地的调用时序如图 5 所示。
+
+```mermaid caption="图 5：启动期混合 KV 分组规划、预算缩放与双端底池分配时序"
+sequenceDiagram
+  participant L as Attention 层
+  participant P as KVCachePlanner
+  participant W as GPU / NPUWorker
+  participant B as BlockPool / Backing
+  L->>P: 上报 Full 与 SWA 的 KVCacheSpec
+  P->>P: 按页大小对齐并合并 KVCacheGroup
+  P->>W: 返回分组配置与页字节预算
+  W->>B: GPU 按页映射共享同一 BlockPool
+  W->>B: 昇腾默认按页比缩减块数分配
+  W->>B: gemma4_text 对半切分单一 backing
+```
+
 ## 请求调度：双组分配、滑窗回收与在途保护
 
-显存池初始化完成后，我们把贯穿样本送进调度器。样本采用 16 块池，物理块 0 为只读 `null_block`、1 至 15 号可复用（`block_size=4`、`sliding_window=4`），图 4 展示了从 Prefill 到 Decode 的物理块分配与回收周期。
+显存池初始化完成后，我们把贯穿样本送进调度器。样本采用 16 块池，物理块 0 为只读 `null_block`、1 至 15 号可复用（`block_size=4`、`sliding_window=4`），图 6 展示了从 Prefill 到 Decode 的物理块分配与回收周期。
 
 <HybridSwaPoolExplainer
   client:visible
-  title="图 4：16 块共享 BlockPool 中 Full 与 SWA 双组的分配、回收与在途保护"
+  title="图 6：16 块共享 BlockPool 中 Full 与 SWA 双组的分配、回收与在途保护"
 />
 
-按照代码定义，常规解码的向回保留距离 `reach = sliding_window - 1 = 3`[^vllm-swa-mgr]。在同步调度模式（图 4 默认模式）下，调度器每步分配新块之前，先释放早于 `processed - reach` 的整块：
+按照代码定义，常规解码的向回保留距离 `reach = sliding_window - 1 = 3`[^vllm-swa-mgr]。在同步调度模式（图 6 默认模式）下，调度器每步分配新块之前，先释放早于 `processed - reach` 的整块：
 
 - Step 0（Prefill 9 token）：两组各领 3 块，Full 持有 `[1, 2, 3]`，SWA 持有 `[4, 5, 6]`；
 - Step 1（已处理 9 token）：跳过长度 $9 - 3 = 6$ 折合 1 块，SWA 释放块 4 回空闲队头并原位填 0，页表变为 `[0, 5, 6]`；
@@ -124,19 +142,19 @@ vLLM GPU 侧默认按统一缓冲页直接映射物理块编号，全注意力�
             self.block_pool.free_blocks(freed)
 ```
 
-把图 4 顶部的模式切换为“异步在途（`in_flight=3`）”，就会看到下一步保护机制。在异步调度或投机解码下，前一步的 Kernel 可能还在队列里执行，或者随后会因校验失败回滚。若仍按乐观的已算位置立即回收，正在读取窗口边缘的算子就会读到已被别组覆盖的新数据。因此 `KVCacheManager.allocate_slots` 传给 `remove_skipped_blocks` 的安全边界，会先扣除 `request.num_in_flight_tokens`，把块 4 暂缓留到安全提交后再释放[^vllm-alloc-free]。
+把图 6 顶部的模式切换为“异步在途（`in_flight=3`）”，就会看到下一步保护机制。在异步调度或投机解码下，前一步的 Kernel 可能还在队列里执行，或者随后会因校验失败回滚。若仍按乐观的已算位置立即回收，正在读取窗口边缘的算子就会读到已被别组覆盖的新数据。因此 `KVCacheManager.allocate_slots` 传给 `remove_skipped_blocks` 的安全边界，会先扣除 `request.num_in_flight_tokens`，把块 4 暂缓留到安全提交后再释放[^vllm-alloc-free]。
 
 ## 前缀缓存：空洞块表的双向命中与兄弟组对齐
 
 上一节展示的“边计算、边置空”策略，直接给接下来的前缀缓存（Prefix Caching）命中带来了新挑战。全注意力组的前缀命中从左到右连续不断；而 SWA 组通过 `reachable_block_mask` 写入前缀缓存时，只保留对齐段尾和共享边界的块，前面滑出窗口的位置全部填着 `NULL`[^vllm-swa-mgr]。
 
-如果对 SWA 依然沿用传统“左向右连续扫描”，只要第 0 块是 `NULL` 就会直接判为未命中。因此，混合协调器 `HybridKVCacheCoordinator` 必须拆出两条相反的扫描方向协同收敛，如图 5 所示。
+如果对 SWA 依然沿用传统“左向右连续扫描”，只要第 0 块是 `NULL` 就会直接判为未命中。因此，混合协调器 `HybridKVCacheCoordinator` 必须拆出两条相反的扫描方向协同收敛，如图 7 所示。
 
-![Full 左向右连续扫描对比 SWA 右向左凑足窗口块数并截断孤立尾块](./diagrams/04-swa-prefix-hit-gap.drawio '图 5：Full 注意力左向右扫描与 SWA 右向左稀疏前缀命中协同')
+![Full 左向右连续扫描对比 SWA 右向左凑足窗口块数并截断孤立尾块](./diagrams/04-swa-prefix-hit-gap.drawio '图 7：Full 注意力左向右扫描与 SWA 右向左稀疏前缀命中协同')
 
 在这套不动点迭代流程里，调度器刻意把 `FullAttentionManager` 排在最前。全注意力满足“向下封闭性”（只要命中长度达到 $L$，任意更短前缀也必然命中），因此只需从左到右查表一次收紧全局上界 `hit_length`；随后即使后续迭代继续收紧上界，Full 组也无需重新查表，只需原地截断列表即可。
 
-轮到 `SlidingWindowManager.find_longest_cache_hit` 时，它从上界末尾倒序向左扫描：若仍沿用图 4 的 $W = 4,\; B_s = 4$，连续命中门槛 $\lceil (4 - 1) / 4 \rceil$ 仅为 1 块，单个尾块就会直接命中早停。因此图 5 改用 $W = 8,\; B_s = 4$，使连续块门槛达到 $\lceil (8 - 1) / 4 \rceil = 2$。此时算法遇到孤立尾块 b5 后因相邻 b4 为 `NULL` 而清零计数，继续向左在 b3 与 b2 凑足 2 个连续块才早停收敛，并删去右端残留零碎命中[^vllm-coord][^vllm-swa-mgr]：
+轮到 `SlidingWindowManager.find_longest_cache_hit` 时，它从上界末尾倒序向左扫描：若仍沿用图 6 的 $W = 4,\; B_s = 4$，连续命中门槛 $\lceil (4 - 1) / 4 \rceil$ 仅为 1 块，单个尾块就会直接命中早停。因此图 7 改用 $W = 8,\; B_s = 4$，使连续块门槛达到 $\lceil (8 - 1) / 4 \rceil = 2$。此时算法遇到孤立尾块 b5 后因相邻 b4 为 `NULL` 而清零计数，继续向左在 b3 与 b2 凑足 2 个连续块才早停收敛，并删去右端残留零碎命中[^vllm-coord][^vllm-swa-mgr]：
 
 ```python
 # vllm/v1/core/kv_cache_coordinator.py:746-785 (不动点循环核心)
@@ -172,15 +190,15 @@ vLLM GPU 侧默认按统一缓冲页直接映射物理块编号，全注意力�
 
 当模型同时配了多组同规格的 SWA 层且开启投机解码（如 MTP / EAGLE）时，还要守住一条写入边界一致性。上游只给包含投机层的组标上 `use_eagle = True`，使其尾部多保留 1 块用于校验预看的边界块，其余同规格 SWA 兄弟组仍为 `False`，尾部少留 1 块。
 
-但前缀读路径 `get_cached_block` 要求同规格所有兄弟组同时命中，尾巴差 1 块就会把整条混合命中拉回 0。`vllm-ascend` 的补丁类 `AscendHybridKVCacheCoordinator` 在分组后把 `use_eagle` 广播给同规格全部兄弟组，对齐各组写入边界[^ascend-hooks]，如图 6 所示。
+但前缀读路径 `get_cached_block` 要求同规格所有兄弟组同时命中，尾巴差 1 块就会把整条混合命中拉回 0。`vllm-ascend` 的补丁类 `AscendHybridKVCacheCoordinator` 在分组后把 `use_eagle` 广播给同规格全部兄弟组，对齐各组写入边界[^ascend-hooks]，如图 8 所示。
 
-![use_eagle 未向同规格 SWA 兄弟组广播导致未标记组少留 1 块 peek 尾块、跨组求交命中归零](./diagrams/04-swa-eagle-misalign.excalidraw '图 6：AscendHybridKVCacheCoordinator 修复 use_eagle 广播前后的尾块对齐')
+![use_eagle 未向同规格 SWA 兄弟组广播导致未标记组少留 1 块 peek 尾块、跨组求交命中归零](./diagrams/04-swa-eagle-misalign.excalidraw '图 8：AscendHybridKVCacheCoordinator 修复 use_eagle 广播前后的尾块对齐')
 
 ## 前向执行：块表置零、掩码拦截与静态图重放
 
-调度与前缀命中阶段输出最终的逻辑块表后，执行流交给 Worker 发起真正的设备前向计算。单步调度到双端前向的完整调用时序如图 7 所示。正是从这一步开始，第 2 节“块被释放并跨组复用”的副作用，迫使 GPU 与昇腾分别采取截然不同的前向防护措施。
+调度与前缀命中阶段输出最终的逻辑块表后，执行流交给 Worker 发起真正的设备前向计算。单步调度到双端前向的完整调用时序如图 9 所示。正是从这一步开始，第 2 节“块被释放并跨组复用”的副作用，迫使 GPU 与昇腾分别采取截然不同的前向防护措施。
 
-```mermaid caption="图 7：单步混合 KV 调度与双端 SWA 前向调用时序"
+```mermaid caption="图 9：单步混合 KV 调度与双端 SWA 前向调用时序"
 sequenceDiagram
   participant S as 调度器 / Coord
   participant P as BlockPool
@@ -198,9 +216,9 @@ sequenceDiagram
 
 在第 2 节里，调度器已经把 SWA 过期的逻辑槽位置成了物理块 0（空块）。但 `GPUModelRunner` 在发起前向之前，还是专门把各组的滑窗保留距离传给 `BlockTables`，让 Triton 核函数再按 `first_pos - reach` 计算 `num_null` 并原地置零。
 
-原因在于 **GPU Attention 计算分块（Tile）会跨出滑动窗口左边界**。即便计算权重里对窗外位置乘了 0，只要旧槽位残留过时物理号（例如多步前缀或局部尚未覆盖的槽位）且该块已被别请求写成 `NaN`，$0 \times \mathrm{NaN}$ 依然等于 $\mathrm{NaN}$，整行输出当场污染，如图 8 所示。
+原因在于 **GPU Attention 计算分块（Tile）会跨出滑动窗口左边界**。即便计算权重里对窗外位置乘了 0，只要旧槽位残留过时物理号（例如多步前缀或局部尚未覆盖的槽位）且该块已被别请求写成 `NaN`，$0 \times \mathrm{NaN}$ 依然等于 $\mathrm{NaN}$，整行输出当场污染，如图 10 所示。
 
-![Attention 计算 Tile 横跨窗口左边界读到被复用块的 NaN 数据，与 Triton 前向置零重定向至物理块 0](./diagrams/04-swa-nan-tile-leak.drawio '图 8：跨窗口左边界 Tile 误读过期块导致的 NaN 污染与 GPU 前向置零阻断')
+![Attention 计算 Tile 横跨窗口左边界读到被复用块的 NaN 数据，与 Triton 前向置零重定向至物理块 0](./diagrams/04-swa-nan-tile-leak.drawio '图 10：跨窗口左边界 Tile 误读过期块导致的 NaN 污染与 GPU 前向置零阻断')
 
 于是前向核用 13 行代码把 `[0, num_null)` 全部重定向到内容恒为 0 的物理块 0，彻底切断 `NaN` 传播路径[^vllm-gpu-bt]：
 
@@ -235,9 +253,9 @@ sequenceDiagram
 
 这是因为 `NPUPlatform.get_attn_backend_cls` 放弃了与 CUDA 绑死的上游 22 维配置校验。它改为按三元组 `(use_mla, use_sparse, use_compress)` 查表直选 `AscendAttentionBackend`，只追加 `supported_kv_cache_dtypes` 检查[^ascend-platform]。
 
-接着看块表与掩码协同：昇腾补丁类 `AscendBlockTables` 只把槽位映射改为 `int32` 适配写缓存算子，未像 GPU 那样做前向置零[^ascend-bt]。这就直接决定了单步解码与图重放的两条规则。全注意力在单 token 解码时因为因果隐式成立，可放心关掉掩码走 **PA（PagedAttention，分页注意力）**。而 SWA 窗口左侧仍存留失效历史 k0..k2，必须绕开 PA 改走 **FIA（Fused Infer Attention，融合推理注意力）**。重放时还需保留带状掩码，图 9 用紧凑的 $6 \times 6$、$W = 3$ 矩阵示意这一局部屏蔽范围。
+接着看块表与掩码协同：昇腾补丁类 `AscendBlockTables` 只把槽位映射改为 `int32` 适配写缓存算子，未像 GPU 那样做前向置零[^ascend-bt]。这就直接决定了单步解码与图重放的两条规则。全注意力在单 token 解码时因为因果隐式成立，可放心关掉掩码走 **PA（PagedAttention，分页注意力）**。而 SWA 窗口左侧仍存留失效历史 k0..k2，必须绕开 PA 改走 **FIA（Fused Infer Attention，融合推理注意力）**。重放时还需保留带状掩码，图 11 用紧凑的 $6 \times 6$、$W = 3$ 矩阵示意这一局部屏蔽范围。
 
-![单 token 解码下 Full Attention 最后一行全可见（可关掩码），SWA 最后一行仍需屏蔽左侧历史 k0..k2](./diagrams/04-swa-fia-mask-grid.drawio '图 9：单 token 解码（max_query_len = 1）下全注意力与 SWA 掩码矩阵对比')
+![单 token 解码下 Full Attention 最后一行全可见（可关掩码），SWA 最后一行仍需屏蔽左侧历史 k0..k2](./diagrams/04-swa-fia-mask-grid.drawio '图 11：单 token 解码（max_query_len = 1）下全注意力与 SWA 掩码矩阵对比')
 
 对照 `FIAParamProvider.resolve` 与前向分发逻辑的源码，能直接看到这两层约束。SWA 在 `forward_impl` 就被提前拦截到 FIA。
 
@@ -269,27 +287,25 @@ sequenceDiagram
                 )
 ```
 
-图捕获重放阶段还有最后一环兼容要求：`aclgraph_utils.py` 中的旧版 `_graph_relay` 仅读取第一组注意力后端调用参数更新。只有按 `layer_name` 独立解析任务的 `UpdatableGraph` 才能承载 Full 与 SWA 混合模型的全图更新（A2/A3/A5 回报 `ALWAYS`）[^ascend-acl]。至此，一条请求贯穿双端前向与图重放的完整分发路径汇总如图 10 所示。
+图捕获重放阶段还有最后一环兼容要求：`aclgraph_utils.py` 中的旧版 `_graph_relay` 仅读取第一组注意力后端调用参数更新。只有按 `layer_name` 独立解析任务的 `UpdatableGraph` 才能承载 Full 与 SWA 混合模型的全图更新（A2/A3/A5 回报 `ALWAYS`）[^ascend-acl]。
 
-```mermaid caption="图 10：双端混合 KV 与 SWA 算子及静态图分发总览"
+到这里，一条推理请求在 `vLLM` 与 `vLLM-Ascend` 中穿过混合 KV 初始化、调度回收、前缀命中到前向重放的完整链路已经跑通。下文整理了四阶段执行分叉总览、源码目录树与改码影响面、上游提交溯源以及单测入口，方便源码定位与改码自检。
+
+## 附录：vLLM 与 vLLM-Ascend 总览与源码导航
+
+把前四节连起来看，图 12 汇总了混合 KV 与 SWA 在 `vLLM` 与 `vLLM-Ascend` 中从启动分组、滑窗回收、双向命中到双端前向的完整执行分叉。
+
+```mermaid caption="图 12：vLLM 与 vLLM-Ascend 混合 KV 与 SWA 四阶段执行分叉总览"
 flowchart TB
-  IN["KVCacheSpec 混合层"] --> GPU["vLLM GPU: 统一池"]
-  IN --> NPU["vLLM-Ascend: 查表直选"]
-  GPU --> G_BT["BlockTables 按 reach 置零"]
-  G_BT --> G_OP["SM100 FlashInfer · 其余 FA"]
-  G_OP --> G_CG["CUDA Graph 取最小等级"]
-  NPU --> N_MEM{"gemma4_text 无填充?"}
-  N_MEM -- "是" --> N_SH["backing 对半切"]
-  N_MEM -- "否" --> N_SC["按页比缩减预算"]
-  N_SH --> N_OP{"sliding_window?"}
-  N_SC --> N_OP
-  N_OP -- "是" --> N_FIA["FIA sparse_mode=4"]
-  N_OP -- "否" --> N_PA["PA 或无掩码 FIA"]
+  INIT["阶段一：KVCacheSpec 分组页对齐<br/>GPU 统一底池 · 昇腾缩减或对半切"] --> SCHED["阶段二：allocate_slots 滑窗回收<br/>扣 in_flight 后逆序释放并置 0"]
+  SCHED --> PRE["阶段三：双向前缀命中收敛<br/>Full 左向右 · SWA 右向左 + 兄弟组对齐"]
+  PRE --> GPU_FWD["阶段四 GPU：BlockTables 置零防 NaN<br/>SM100 FlashInfer · 其余 FA + CG 降级"]
+  PRE --> NPU_FWD["阶段四 NPU：int32 映射跳过 PA<br/>FIA sparse_mode=4 + UpdatableGraph"]
 ```
 
-## 双端速查、兼容边界与上游测试
+下表按 5 个维度对照 `vLLM`（GPU）与 `vLLM-Ascend`（NPU）全链路的实现差异：
 
-| 对比维度         | `vLLM` GPU                                                | `vLLM-Ascend` NPU                                     |
+| 对照维度         | `vLLM`（GPU）                                             | `vLLM-Ascend`（NPU）                                  |
 | :--------------- | :-------------------------------------------------------- | :---------------------------------------------------- |
 | 后端准入与分发   | `validate_configuration` 校验 `supports_sliding_window`   | `NPUPlatform` 查三元组表直选 `AscendAttentionBackend` |
 | 共享内存池与预算 | 默认统一共享，按物理页大小对齐分组                        | 仅 `gemma4_text` V2 无填充共享，其余按页比缩减预算    |
@@ -297,37 +313,86 @@ flowchart TB
 | 静态图边界       | `resolve_cudagraph_mode_and_sizes` 取全网最小等级         | `FIAParamProvider` 留掩码 + `UpdatableGraph` 按层更新 |
 | 芯片代际边界     | SM100 优先 `FLASHINFER`；SM80/89/90/120 优先 `FLASH_ATTN` | A2/A3/A5 走 FIA；310P 未接滑窗；`C8_MXFP` 禁 SWA      |
 
-### 边缘代际兼容与闭源黑盒边界
+### 源码目录树与改码影响面
 
-> [!NOTE] 非主流芯片与量化兼容清单
->
-> 1. **芯片与量化限制**：昇腾 `_310p` 兼容栈未向底层传入滑窗参数，不处理 SWA 截断；`C8_MXFP` 量化遇到滑窗直接抛 `NotImplementedError`，静态 INT8 固定 `sparse_mode` 且 KVPP（KV 层并行）仅支持非混合 MLA 模型[^ascend-limits]。
-> 2. **闭源算子边界**：底层调用的 `npu_fused_infer_attention_score` 与 `npu_scatter_pa_kv_cache` 仅在开源 `torch_npu` 仓暴露上层绑定，设备端 Kernel 属 CANN 闭源实现，本文源码核验止步于 Python 调度与入参层。
+下列核心目录树与改码影响面表供定位具体源码文件时速查：
 
-### 上游单测与运行时观测信号
+```text
+vllm/
+├── config/compilation.py                         # resolve_cudagraph_mode_and_sizes 图等级聚合
+├── docs/design/hybrid_kv_cache_manager.md        # 混合 KV 页大小对齐与物理单池设计文档
+└── v1/
+    ├── kv_cache_interface.py                     # KVCacheSpecKind、KVCacheGroup 与 reach 属性
+    ├── core/
+    │   ├── kv_cache_planning.py                  # 分组页对齐与预算规划
+    │   ├── kv_cache_manager.py                   # 扣除 num_in_flight_tokens 后释放滑出块
+    │   ├── kv_cache_coordinator.py               # HybridKVCacheCoordinator 不动点扫描协调
+    │   └── single_type_kv_cache_manager.py       # SlidingWindowManager 逆序释放与右向左命中
+    ├── worker/gpu/
+    │   ├── model_runner.py                       # 传入 sliding_window_reach
+    │   └── block_table.py                        # gather_block_tables 与 Triton num_null 置零
+    └── attention/backends/
+        ├── flash_attn.py                         # FA2/FA3/FA4 窗口转换与静态图支持级别
+        └── flashinfer.py                         # SM100 优先后端与一致 window_left 约束
 
-以下上游测试覆盖了调度在途延迟释放、共享池预算缩放与 FIA 掩码保持，本地无卡环境均**未实测**：
-
-```bash
-# vLLM 仓：CPU 调度器在途块释放与 GPU SWA 端到端正确性（未实测）
-pytest tests/v1/core/test_swa_inflight_window_free.py
-pytest tests/v1/e2e/general/test_correctness_sliding_window.py
-
-# vLLM-Ascend 仓：混合共享池预算缩放与 FIA 参数提供者单测（未实测）
-pytest tests/ut/worker/test_full_sliding_kv_cache.py
-pytest tests/ut/attention/test_attention_v1.py
+vllm_ascend/
+├── platform.py                                   # support_hybrid_kv_cache 与三元组后端路由
+├── ascend_config.py                              # KVPP 禁用混合模型校验
+├── patch/
+│   ├── platform/patch_kv_cache_coordinator.py    # AscendHybridKVCacheCoordinator 广播 use_eagle
+│   └── worker/patch_block_table.py               # 替换 BlockTables 为 AscendBlockTables
+├── worker/
+│   ├── worker.py                                 # Per-layer 预算缩减与缩放日志
+│   └── v2/
+│       ├── attn_utils.py                         # gemma4_text 共享底池门控与对半切片
+│       ├── block_table.py                        # int32 slot_mappings 构建（不置零）
+│       └── aclgraph_utils.py                     # UpdatableGraph 按层参数更新与旧版回退
+├── attention/
+│   ├── attention_v1.py                           # FIAParamProvider、PA 旁路与 A5 分相顺序
+│   └── attention_c8_mxfp.py                      # C8_MXFP 量化拒绝 SWA 拦截
+└── _310p/attention/attention_v1.py               # 310P 兼容栈（未接滑窗参数）
 ```
 
-启动服务后可通过两条日志确认命中路径：触发多组预算缩减时，`NPUWorker` 会打印 `"Ascend per-layer KV layout scales ..."`（共享门控通过的 `gemma4_text` 不打印该日志）；走 `UpdatableGraph` 全图更新时，不再打印旧路径提示 `"ACL graph replay is active for the V2 target model (logged once)."`。
-
-### 二次开发改点与联动影响面
-
-| 修改需求                    | `vllm` 入口                                    | `vllm-ascend` 入口                                         | 联动影响面（缓存 / 图 / 并行）                              |
+| 修改目标                    | `vllm` 核心文件                                | `vllm-ascend` 核心文件                                     | 重点联动校验或关注符号                                      |
 | :-------------------------- | :--------------------------------------------- | :--------------------------------------------------------- | :---------------------------------------------------------- |
-| 调整 SWA 窗口保留或投机边界 | `vllm/v1/core/single_type_kv_cache_manager.py` | `vllm_ascend/patch/platform/patch_kv_cache_coordinator.py` | 同步检查 GPU `BlockTables` `reach` 置零与 EAGLE 同规格广播  |
+| 调整 SWA 窗口保留或投机边界 | `vllm/v1/core/single_type_kv_cache_manager.py` | `vllm_ascend/patch/platform/patch_kv_cache_coordinator.py` | 同步核对 GPU `BlockTables` `reach` 置零与 EAGLE 同规格广播  |
 | 扩展昇腾共享底池支持模型    | `vllm/v1/core/kv_cache_planning.py`            | `vllm_ascend/worker/v2/attn_utils.py`                      | 核验 `page_size_bytes == real_page_size_bytes` 及对称 K/V   |
 | 调整 FIA 掩码或量化支持     | `vllm/v1/attention/backends/flash_attn.py`     | `vllm_ascend/attention/attention_v1.py`                    | 核验 `FIAParamProvider.resolve` 静态图重放参数与 `C8_MXFP`  |
 | 改动混合模型图重放更新      | `vllm/v1/worker/gpu/block_table.py`            | `vllm_ascend/worker/v2/aclgraph_utils.py`                  | 必须保留 `UpdatableGraph` 按层更新，禁退回旧 `_graph_relay` |
+
+### 关键实现点的文档、提交记录与验证状态
+
+下表基于本地上游仓库历史核验了关键实现点的文档、提交记录与测试覆盖（当前无加速卡环境，全部硬件执行均**未实测**）：
+
+| 关键实现点                       | 相关上游文档或前文                                                                      | 引入提交与 PR 编号                                         | 单测文件覆盖                                                                 | 验证状态与硬件依赖             |
+| :------------------------------- | :-------------------------------------------------------------------------------------- | :--------------------------------------------------------- | :--------------------------------------------------------------------------- | :----------------------------- |
+| 混合物理单池与滑窗回收           | `docs/design/hybrid_kv_cache_manager.md`                                                | 核心早于浅克隆基线；`4092096f`（PR 68533）                 | `test_swa_inflight_window_free.py`、`test_kv_cache_planning.py`              | 源码核验，CPU/GPU（未实测）    |
+| 投机解码 SWA 尾块与协调对齐      | [10 投机解码](../10-mtp-and-dspark-spec-decode/)                                        | `vllm` `8c9e6f91`（PR 64109）、`7fb48d15`（PR 66234）      | `test_single_type_kv_cache_manager.py`、`test_patch_kv_cache_coordinator.py` | 源码核验，需 NPU（未实测）     |
+| GPU 块表置零防 `NaN` 污染        | [03 分页 KV 缓存池](../../vllm/03-paged-attention-and-block-kv-cache/)                  | 核心早于浅克隆基线；`01fb22ee`（PR 67966）                 | `test_gpu_block_table.py`、`test_correctness_sliding_window.py`              | 源码核验，需 GPU（未实测）     |
+| 昇腾 `gemma4_text` 共享底池      | [03 昇腾分形缓存](../../vllm-ascend/03-npu-worker-runner-and-kv-layout/)                | 核心早于浅克隆基线；`79ee8d9`（PR 20479）                  | `test_full_sliding_kv_cache.py`、`test_attn_utils_v2.py`                     | 源码核验，需 NPU（未实测）     |
+| 昇腾 FIA 掩码与 `UpdatableGraph` | [06 ACL Graph 更新](../../execgraph/06-acl-graph-task-update-and-conditional-subgraph/) | `vllm-ascend` `ed9cb57`（PR 17682）、`0c207cc`（PR 20758） | `test_attention_v1.py`、`test_swa_replay_downgrade.py`                       | 源码核验，需昇腾 NPU（未实测） |
+
+### 互斥条件、闭源边界与上游单测
+
+> [!NOTE] 运行互斥、芯片兼容与闭源核验边界
+>
+> 1. **芯片、量化与后端互斥**：昇腾 `_310p` 兼容栈未向底层传入滑窗参数，不处理 SWA 截断；`C8_MXFP` 量化遇到滑窗直接抛 `NotImplementedError`；静态 INT8 固定 `sparse_mode`，KVPP 仅支持非混合 MLA 模型[^ascend-limits]。GPU 侧 `FlashInfer` 要求全网所有层共享相同的 `window_left` 与 `sm_scale`，开启 DCP 时不接非零左窗需绕开 `trtllm-gen`[^vllm-gpu-backend]。
+> 2. **开源边界与闭源黑盒**：`vllm` 仓包含 Python 调度规划、Triton 块表置零（`block_table.py`）与算子包装，实际 FA3 与 FlashInfer 的 CUDA/CUTLASS Kernel 来自外部编译包 `vllm-flash-attn`、`flashinfer` 与 `vllm._C`。`vllm-ascend` 仓包含 Python 调度与 `AscendBlockTables` / `FIAParamProvider` 参数绑定，底层调用的 `npu_fused_infer_attention_score` 与 `npu_scatter_pa_kv_cache` 仅在开源 `torch_npu` 仓暴露上层绑定，设备端算子实现属 CANN 闭源库，本文源码核验止步于框架调度与入参层。
+
+在配备对应加速卡的仓库根目录下，可运行下列上游单测覆盖调度在途延迟释放、共享池预算缩放、兄弟组 `use_eagle` 对齐与 FIA 掩码保持（本地无卡环境均**未实测**）：
+
+```bash
+# vLLM 仓：CPU 调度器在途块释放与 GPU SWA 端到端正确性（未实测）
+pytest tests/v1/core/test_swa_inflight_window_free.py \
+       tests/v1/e2e/general/test_correctness_sliding_window.py
+
+# vLLM-Ascend 仓：混合共享池预算缩放、兄弟组协调器补丁与 FIA 单测（未实测）
+pytest tests/ut/worker/test_full_sliding_kv_cache.py \
+       tests/ut/patch/platform/test_patch_kv_cache_coordinator.py \
+       tests/ut/attention/test_attention_v1.py
+```
+
+启动服务后可通过两条日志确认命中路径：触发多组预算缩减时，`NPUWorker` 会打印 `"Ascend per-layer KV layout scales ..."`（共享门控通过的 `gemma4_text` 不打印该日志）；走 `UpdatableGraph` 全图更新时，不再打印旧路径提示 `"ACL graph replay is active for the V2 target model (logged once)."`。
 
 理清混合注意力层的 KV 显存共享后，下一道核心难题是跨卡专家并行下的路由门控与通信掩盖。下一章[DeepSeekMoE 路由与 DeepEP 通信](../05-moe-routing-and-deepep/)将继续沿执行链路拆解 MoE 的双端调度。
 

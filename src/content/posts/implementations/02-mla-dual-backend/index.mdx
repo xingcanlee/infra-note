@@ -1,100 +1,189 @@
 ---
 title: '02 MLA 双端实现全追踪'
-description: '单卡吞吐受限于低秩 KV 缓存访存与图捕获边界。本文沿初始化建池、混合批拆分、前向调度与静态图热更新生命线，同台对照 vLLM GPU 与 vLLM-Ascend 的 MLA 实现。'
+description: '低秩注意力必须在展开态 Prefill 与吸收态 Decode 间切换，同时守住显存布局与静态图边界。本文沿启动建池、混合批拆分、前向算子到硬件代际分支，对照 vLLM 与 vLLM-Ascend 的完整实现。'
 series: { id: implementations, order: 3 }
 pubDate: 2026-09-17
 draft: false
-tags: [vLLM, vLLM-Ascend, DeepSeek, MLA, KV Cache, NVIDIA]
+tags: [vLLM, vLLM-Ascend, DeepSeek, MLA, KV Cache, NVIDIA, Ascend]
 toc: true
 ---
 
-> 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261`
+> 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261` ｜ `FlashMLA@395cb3a`
 
-前置阅读建议结合[01 MLA 多头潜在注意力：低秩压缩与矩阵吸收](../../deepseek/01-mla/)（公式推导略去，专注代码结构与硬件分流）。MLA（Multi-Head Latent Attention，多头潜在注意力）把单 token 缓存压缩到 512 维潜向量 `kv_c` 与 64 维旋转编码 `k_pe` 共 576 维。`vLLM` 与 `vLLM-Ascend` 必须在展开态的 Prefill 与吸收态的 Decode 之间切换，同时管好显存布局与静态图边界[^vllm-mla][^ascend-mla]。
+**MLA（Multi-Head Latent Attention，多头潜在注意力）**将单 token 键值压缩为 576 维潜缓存。它由 512 维潜向量与 64 维解耦旋转位置编码组成（推导见[01 MLA 多头潜在注意力](../../deepseek/01-mla/)）。若直接按多头展开历史缓存，单 token 访存会膨胀 32 倍；若解码时不吸收投影权重，又无法免除解压开销。
 
-下文沿启动初始化、混合批调度、前向算子分叉与静态图热更新四个阶段，同台对照 `vLLM` GPU 与 `vLLM-Ascend` 的完整实现。
+`vLLM` 与 `vLLM-Ascend` 必须在**展开态的 Prefill（预填充）**与**吸收态的 Decode（解码）**之间切换，同时管好启动期显存布局与运行期静态图地址。图 1 从全局视角对照两条栈在建池拆权重与单步混合批上的并行分叉。
 
-## 启动期：插件挂载与 KV 缓存布局分化
+![顶部启动期分别完成 GPU 576 维统一建池与昇腾 PA_BSND/PA_NZ 布局及吸收权重拆解，下方单步前向按元数据分流、Prefill 展开与 Decode 吸收三泳道协同执行](./diagrams/02-mla-e2e-overview.drawio '图 1：MLA 启动期建池拆权重与单步混合批双端泳道总览')
 
-DeepSeek-V2、V3 与 V3.2 通过 `DeepseekV2MLAAttention` 接入 `MultiHeadLatentAttentionWrapper`（注册为 `PluggableLayer`）[^vllm-wrapper]。DeepSeek-V4.1 则独立出抽象基类 `DeepseekV4Attention` 按层混排滑窗与压缩比。
+## 启动期：配置、类体系与 KV 布局分化
 
-在昇腾端，`NPUPlatform` 通过 OOT 注册表把外层封装替换为 `AscendMultiHeadLatentAttention`。随后它经由自定义算子把计算整体下沉至 `AscendMLAImpl`[^ascend-ops]（核心类关系如图 1 所示）。
+### 配置开关与双端约束校验
 
-```mermaid caption="图 1：MLA 在 vLLM GPU 与 vLLM-Ascend 的核心类继承与组合关系"
+模型层的潜向量维度与头数由权重目录内的 `config.json` 决定，推理框架则负责控制调度开关、批重排阈值与缓存排布。`vLLM` 通过 `ModelConfig`、环境变量与注意力后端类属性控制 MLA 行为，`vLLM-Ascend` 在 `AscendConfig` 下补充了分形布局与预处理融合开关[^vllm-cfg][^ascend-cfg]：
+
+| 配置或字段名                 | 所属配置与默认值               | 作用与约束说明                                                 |
+| :--------------------------- | :----------------------------- | :------------------------------------------------------------- |
+| `use_mla`                    | `ModelConfig` 属性（自动推导） | 受 `VLLM_MLA_DISABLE` 与 `is_causal=True` 门控                 |
+| `VLLM_MLA_DISABLE`           | `vllm.envs`（`False`）         | 全局强制关闭 MLA 优化，回退常规注意力路径                      |
+| `reorder_batch_threshold`    | GPU 后端 128 / 512；昇腾 1     | 划定 Decode 与 Prefill 分界；昇腾开投机解码后上限为 16         |
+| `enable_kv_nz`               | `AscendConfig`（`False`）      | 开启 5D `PA_NZ` 分形缓存；仅限 PD 分离解码消费节点             |
+| `enable_mlapo`               | `AscendConfig`（`True`）       | 启用 `mla_prolog` 融合预处理；A5 放开角色限制，其余仅限 D 节点 |
+| `mlapo_keep_prefill_weights` | `AscendConfig`（`False`）      | 开启 `enable_mlapo` 时保留 Prefill 原始权重防抢占回退空指针    |
+
+进入内存分配前，双端会拦截非法配置组合。`vLLM` 的 `ModelConfig.use_mla` 在 `VLLM_MLA_DISABLE` 为 `True` 或模型为非因果结构时直接返回 `False`，避免不支持非因果模式的算子报错[^vllm-cfg]。
+
+`vLLM-Ascend` 在 `AscendConfig._check_config` 中校验两项硬前置条件[^ascend-cfg]。开启 `mlapo_keep_prefill_weights=True` 时，必须同时开启 `enable_mlapo` 且模型属于 MLA 家族。
+
+开启 `enable_kv_nz` 时，模型必须是稠密 MLA，不能是稀疏 **SFA（Sparse Flash Attention，稀疏闪电注意力）**。同时该节点必须位于 **PD 分离**（Prefill-Decode Disaggregation，PD 分离部署）解码消费侧[^ascend-cfg]。
+
+### 插件挂载与核心类体系
+
+在模型封装层，DeepSeek-V2、V3 与 V3.2 通过 `DeepseekV2MLAAttention` 实例化注册为 `PluggableLayer` 的 `MultiHeadLatentAttentionWrapper`，再委托给 `MLAAttention`[^vllm-wrapper]。DeepSeek-V4.1 则独立出抽象基类 `DeepseekV4Attention` 按层混排压缩比。
+
+昇腾端通过 **OOT（Out-of-Tree，外挂硬件插件）** 注册表在 `utils.py` 中将外层封装替换为 `AscendMultiHeadLatentAttention`[^ascend-ops]。新封装跳过上游投影与 **RoPE（Rotary Position Embedding，旋转位置编码）**，经自定义算子 `mla_forward` 把隐状态整体交给 `AscendMLAImpl`（类关系如图 2 所示）[^ascend-ops][^ascend-mla]。
+
+```mermaid caption="图 2：MLA 在 vLLM GPU 与 vLLM-Ascend 的核心类继承与组合关系"
 classDiagram
   direction TB
   class MultiHeadLatentAttentionWrapper {
     +MLAAttention mla_attn
-    +qkv_a / q_b_proj
+    +fused_qkv_a_proj / q_b_proj
   }
   class MLAAttention {
     +W_UK_T / W_UV
-    +FlashMLA / FlashInfer / Triton
+    +split_kv_b_proj()
+  }
+  class FlashMLABackend {
+    +reorder_batch_threshold = 128
+  }
+  class FlashMLAImpl {
+    +forward_mqa()
   }
   class AscendMultiHeadLatentAttention {
     +mla_forward 自定义算子
   }
+  class AscendMLAAttention {
+    +supports_pcp_dcp = True
+  }
   class AscendMLAImpl {
     +PROLOG_V3 / MLAPO
-    +FIA v2 / MLA_FLASH / DCP
+    +FIA v2 / MLA_FLASH
+  }
+  class AscendMlaDCPImpl {
+    +UpdatableGraph 强制迁移
   }
   MultiHeadLatentAttentionWrapper *-- MLAAttention
+  MLAAttention --> FlashMLABackend : 选择后端
+  FlashMLABackend ..> FlashMLAImpl : 实例化
   MultiHeadLatentAttentionWrapper <|-- AscendMultiHeadLatentAttention
-  AscendMultiHeadLatentAttention *-- AscendMLAImpl
+  MLAAttention <|-- AscendMLAAttention
+  AscendMultiHeadLatentAttention *-- AscendMLAAttention
+  AscendMLAAttention *-- AscendMLAImpl
+  AscendMLAImpl <|-- AscendMlaDCPImpl
 ```
 
-上一篇拆出的吸收权重 $W_{UK}^T$ `[N, P, L]` 与 $W_{UV}$ `[N, L, V]` 在此步接管计算[^vllm-mla]。昇腾在拆解前先调 `mark_fused_preprocess_weights` 阻止通用量化器提前重排，再按需将投影权重转为 `FRACTAL_NZ` 分形格式[^ascend-ops][^ascend-mla]。
+### 物理 KV 缓存布局分化与吸收权重拆解
 
-建池阶段，双端在物理 KV Cache 形状上走出三条路径（图 2）。GPU 侧统一把潜变量与位置键拼成连续缓冲 `[num_blocks, block_size, 1, 576]`；绑定阶段会先挤掉单例头维成 3D，进入 `FlashMLA` 前再零拷贝 `.unsqueeze(-2)` 还原 4D[^vllm-mla][^vllm-flashmla]。
+图 3 展示了双端建池阶段分化出的三种 KV Cache 物理排布。vLLM GPU 侧将 512 维 `kv_c` 与 64 维 `k_pe` 拼成连续缓冲 `[NB, BS, 1, 576]`[^vllm-mla]。
 
-![GPU 统一 576 维缓冲对比昇腾 PA_BSND 分离布局与 PD 解码 5D PA_NZ 分形布局，同时标明 enable_kv_nz 互斥门禁](./diagrams/02-mla-kv-layout-compare.drawio '图 2：GPU 统一 KV 缓冲与昇腾 PA_BSND / 5D PA_NZ 布局对照')
+绑定缓存时，`bind_kv_cache` 先用 `squeeze(1)` 将缓冲压成 3D，进入 `FlashMLA` 前再用 `.unsqueeze(-2)` 零拷贝还原 4D[^vllm-mla][^vllm-flashmla]。
 
-昇腾默认走分离式 **PA_BSND**（Block、Seq/BlockSize、Head、Dim 四维排布）缓存，分别存放 `kv_c` 与 `k_pe`。只有开启 `enable_kv_nz` 且节点属于 **PD 分离**（Prefill-Decode Disaggregation，PD 分离部署）的解码消费节点时，才切到 5D 分形 **PA_NZ** 匹配 Cube 核读取[^ascend-cfg][^ascend-mla]。
+![GPU 统一 576 维连续缓冲对比昇腾默认 PA_BSND 分离布局与 PD 解码 5D PA_NZ 分形布局，下方标明 enable_kv_nz 对 PROLOG_V3 与 MLA_FLASH 的互斥门禁](./diagrams/02-mla-kv-layout-compare.drawio '图 3：GPU 统一 KV 缓冲与昇腾 PA_BSND / 5D PA_NZ 布局对照')
 
-这里 5D 分形排布形状为 `[NB, 1, dim // C0, BS, C0]`，其中 BF16 下 `C0` 为 16、INT8 下为 32。
+`vLLM-Ascend` 默认采用分离式 **PA_BSND（Block、Seq/BlockSize、Head、Dim 四维排布）** 缓存，分别存放潜向量与位置键。当 Runner 分配单张融合张量时，`AscendMLAImpl.forward` 在入口切片零拷贝拆成两个逻辑视图[^ascend-mla]。
 
-需要盯紧一条硬互斥：`mla_v1.py:2010` 明确写了 `and not self.enable_kv_nz`。只要开启 `enable_kv_nz`，`vLLM-Ascend` 就会禁用 `PROLOG_V3` 与 A5 的 `MLA_FLASH`，因为两者分别依赖连续或融合 576 维布局而非分离 5D 分形格式[^ascend-mla]。
+满足 PD 解码消费节点并开启 `enable_kv_nz` 时，昇腾会将缓存转为匹配 Cube 核访存特征的 5D **PA_NZ** 分形排布 `[NB, 1, dim // C0, BS, C0]`[^ascend-mla]。BF16 精度下 `C0` 取 16；A2 与 A3 开启 INT8 `fa_quant_layer` 时，潜向量取 `C0` 为 32，位置键仍维持 16[^ascend-mla]。
 
-## 混合批拆分与单步请求流转
+这里存在一条硬互斥门禁：`mla_v1.py:2010` 明确写有 `and not self.enable_kv_nz`[^ascend-mla]。因为 `PROLOG_V3` 与 A5 的 `MLA_FLASH` 分别依赖跨步视图或融合 576 维布局，开启 `enable_kv_nz` 会同步禁用两者并退回通用路径[^ascend-mla]。
 
-显存布局定型后，接下来看真实请求如何通过前向流水。我们锁定 DeepSeek-V3 生产维度作为贯穿样本：隐层维 7168，`TP = 8` 下每卡分摊 16 个查询头。Q 压缩秩为 1536，KV 压缩秩为 512，非旋转维度 128、旋转维度 64、物理块大小 `BS = 64`[^vllm-v2]。
+权重加载完成后，双端还会在 `process_weights_after_loading` 把 `kv_b_proj` 拆解为吸收权重 `W_UK_T` `[N, P, L]` 与 `W_UV` `[N, L, V]`[^vllm-mla][^ascend-mla]。图 4 串起了配置校验、建池与权重重排的完整启动调用时序。
 
-假设推理服务同时收到两个请求组成的混合批：一条 Decode 请求（当前生成 1 个 token，已有 512 个历史 token）和一条 Chunked Prefill 请求。其中分块请求本次新输入 128 个 token，前面已命中 256 个前缀 token。
-
-混合批先经过元数据构造器 `split_decodes_and_prefills`。GPU 侧以重排阈值划线归类：`FlashMLA` 默认阈值为 128，`FlashAttnMLA` 为 512；昇腾 `AscendMLAMetadataBuilder` 默认为 1，开启投机解码后扩展为 `1 + num_speculative_tokens`，硬上限锁定 16（受限于融合推理注意力 TND 布局）[^vllm-mla][^ascend-mla]。
-
-| 核心对象或缓冲 | `vLLM` GPU                                | `vLLM-Ascend` NPU                                    |
-| :------------- | :---------------------------------------- | :--------------------------------------------------- |
-| 物理 KV Cache  | `[NB, 64, 1, 576]` 单张连续缓冲           | `PA_BSND` 分离 `kv_c/k_pe`；PD 解码可切 5D `PA_NZ`   |
-| 重排阈值上限   | `FlashMLA` 128；`FlashAttnMLA` 512        | `1 + num_speculative_tokens`，硬上限 16              |
-| 上下文工作区   | `chunked_prefill_workspace [T_ws, 576]`   | `chunked_prefill_workspace` 按 chunk 切片            |
-| 静态图热更方式 | `cg_buf_tile_scheduler_metadata` 固定缓冲 | `UpdatableGraph` + `update_stream` + `ExternalEvent` |
-
-对这个包含 1 + 128 个输入 token 的混合批，双端调用链条已在 `MultiHeadLatentAttentionWrapper` 分叉（图 3）。GPU 在 Wrapper 层先算投影与 **RoPE**（Rotary Position Embedding，旋转位置编码），再由 `MLAAttention` 分调写缓存与计算核。昇腾 Wrapper 则直接调用 `mla_forward`，把整块 `[129, 7168]` 隐状态交给 `AscendMLAImpl` 执行[^vllm-wrapper][^ascend-ops]。
-
-```mermaid caption="图 3：混合批（1 Decode + 128 Prefill）在双端的端到端调用时序"
+```mermaid caption="图 4：启动期配置校验、KV 建池与吸收权重拆解代码调用时序"
 sequenceDiagram
-  participant M as Metadata
-  participant W as Wrapper
-  participant P as KV / Prefill
-  participant D as FlashMLA / FIA
-  M->>W: split_decodes_and_prefills
-  W->>P: GPU 写 KV (dummy_dep)
-  P->>D: GPU mqa_q + FlashMLA
-  Note over W,P: 昇腾调 mla_forward 整体下沉
-  W->>D: 昇腾 PROLOG_V3 + FIA v2
+  participant CFG as VllmConfig / AscendConfig
+  participant WRP as Wrapper (GPU / OOT)
+  participant KV as KVCacheManager
+  participant WT as process_weights_after_loading
+  CFG->>CFG: 校验 use_mla / enable_kv_nz / enable_mlapo
+  CFG->>WRP: 构造 MultiHeadLatentAttentionWrapper
+  Note over WRP: 昇腾 OOT 调 mark_fused_preprocess_weights()
+  WRP->>KV: GPU 申请 [NB, BS, 1, 576] / NPU 申请 PA_BSND 或 PA_NZ
+  KV-->>WRP: bind_kv_cache()（GPU 挤出 3D；NPU 保留元组视图）
+  WT->>WT: split_kv_b_proj() 拆 W_UK_T [N,P,L] 与 W_UV [N,L,V]
+  alt vLLM-Ascend 开启 PROLOG_V3 或 MLAPO
+    WT->>WT: weight_dq / weight_dkv_kr / weight_uq_qr 转 FRACTAL_NZ
+  else GPU 主干
+    WT->>WT: 保留标准步幅供 torch.bmm 原地吸收
+  end
 ```
 
-## 前向算子与缓存读写协同
+## 进入前向：混合批样本与状态准备
 
-进入 `MLAAttention.forward` 与 `AscendMLAImpl.forward` 后，双方分别要解决三个工程问题：防止编译器把写缓存排到读后面、合并计算投影避免额外拷贝，以及合并历史前缀分块。
+启动期把缓存池与吸收权重摆放到位后，服务开始接收推理请求。下文锁定 DeepSeek-V3 生产维度作为贯穿样本：隐藏层维 $d = 7168$，`TP = 8` 切分下每卡分摊 $N = 16$ 个查询头[^vllm-v2]。Query 压缩秩为 1536，KV 压缩秩 $L = 512$，非旋转维 $P = 128$、旋转位置维 $R = 64$、值维 $V = 128$，GPU 侧块大小 `BS = 64`（昇腾算子块大小为 128）[^vllm-v2][^vllm-flashmla][^ascend-mla]。
 
-### GPU 分段图防乱序与零拷贝 Query 吸收
+假设推理引擎本步收到一个由两条请求组成的混合批，总输入形状为 `[129, 7168]`：
 
-在 `torch.compile` 分段图模式下，`unified_mla_kv_cache_update` 只返回零元素占位张量 `kv_cache_dummy_dep`，并立刻把它传进下一个算子 `unified_mla_attention_with_output`[^vllm-mla]（图 4 上半部分）。这个假依赖张量专门用于锁死静态图算子顺序，避免编译器把写缓存重排到读缓存之后：
+- **Decode 请求**：当前生成 1 个新 token，此前已积累 512 个历史上下文 token。
+- **Chunked Prefill 请求**：本分块新输入 128 个 token，前面已通过前缀缓存命中 256 个历史 token。
+
+混合批进入注意力前，元数据构造器先调 `split_decodes_and_prefills` 按阈值归类请求[^vllm-mla]。GPU 侧 `FlashMLABackend` 默认阈值为 128（`FlashAttnMLABackend` 为 512）；昇腾 `AscendMLAMetadataBuilder` 默认为 1，开投机解码后扩为 `1 + num_speculative_tokens` 且硬上限为 16[^vllm-flashmla][^ascend-mla]。因此样本中 1-token 请求进解码分支，128-token 请求进 `Prefill` 分支。
+
+进入算子前，双端构造器已备好以下核心工作区与参数更新对象：
+
+| 核心张量或对象                   | 形状与精度（或数据结构）                  | 谁来分配与什么时候更新                          | 在流水线中的核心作用                         |
+| :------------------------------- | :---------------------------------------- | :---------------------------------------------- | :------------------------------------------- |
+| `chunked_prefill_workspace`      | `[T_ws, 576]`，最大 `64K` 行              | `MLACommonMetadataBuilder` 启动分配，按轮覆写   | 暂存从分页 KV 池拉出的连续潜向量前缀         |
+| `cg_buf_tile_scheduler_metadata` | `[num_sms, 8]`，`int32`                   | `FlashMLAMetadataBuilder` 预分配，每步 `copy_`  | 锁定 CUDA Graph 内调度分块元数据的设备指针   |
+| `prolog_cache` / 私有缓冲        | `(kv_c [B_ws, BS, 1, 512], k_pe[...,64])` | `AscendMLAImpl` 私有工作区或直指全局 `kv_cache` | 在跨步或 DCP 模式下承接 `PROLOG_V3` 写入缓冲 |
+| `MLAParamProvider`               | 冻结 dataclass 参数解析器                 | ACL Graph 捕获期绑定到 `GraphTaskGroup`         | 重放前解析每层 `actual_seq_kvlen` 等动态参数 |
+
+图 5 追踪了这个 129-token 混合批在双端的调用时序。`vLLM` GPU 在外层 Wrapper 先算投影与 RoPE，再交由 `MLAAttention` 分调写缓存与计算算子[^vllm-wrapper]。`vLLM-Ascend` 则在 `mla_forward` 整体下沉，由 `AscendMLAImpl` 统一调度预处理与核函数[^ascend-ops]。
+
+```mermaid caption="图 5：混合批样本（1 Decode + 128 Prefill）在双端的前向调用时序"
+sequenceDiagram
+  participant MB as MetadataBuilder
+  participant WRP as Wrapper (GPU / Ascend)
+  participant PF as Prefill 展开分支
+  participant DC as Decode 吸收分支
+  MB->>MB: split_decodes_and_prefills() -> 1 Decode + 128 Prefill
+  MB->>WRP: 下发混合批元数据与槽位映射
+  alt vLLM (GPU)
+    WRP->>WRP: Wrapper 计算 fused_qkv_a_proj / q_b_proj / RoPE
+    WRP->>PF: unified_mla_kv_cache_update（产出 kv_cache_dummy_dep）
+    PF->>PF: 展开 256 前缀 + 算 128 当前块 + merge_attn_states
+    WRP->>DC: _prepare_mqa_query 原地写入 (1, 16, 576)
+    DC->>DC: FlashMLAImpl.forward_mqa + _v_up_proj (W_UV)
+  else vLLM-Ascend (NPU)
+    WRP->>DC: torch.ops.vllm.mla_forward 整体下沉至 AscendMLAImpl
+    DC->>DC: PROLOG_V3 / mla_prolog（Decode 吸收 + 写 KV）
+    DC->>PF: 128 Prefill 走 TND FIA + npu_attention_update 归并
+    DC->>DC: _forward_decode (FIA v2 / MLA_FLASH) + _v_up_proj
+  end
+```
+
+### 前缀命中展开与 LSE 在线归并
+
+对于样本中携带 256 个命中前缀的 128-token `Prefill` 分块，双端不能直接用吸收态扫描历史缓存，否则会丧失多头展开的矩阵乘效率。双方因此采取一致的展开计算加在线归并策略（图 6）[^vllm-mla][^ascend-mla]。
+
+![256 token 历史前缀经 chunked_prefill_workspace 拉取并由 kv_b_proj 展开得 O_pfx 与 LSE_pfx，128 token 当前块算出 O_cur 与 LSE_cur 后，经 GPU merge_attn_states 或昇腾 npu_attention_update 在线归并](./diagrams/02-mla-prefill-chunk-merge.drawio '图 6：Prefill 历史前缀展开与双端 LSE 在线归并路径')
+
+在 vLLM 侧，`_compute_prefill_context` 从分页缓存拉取 `[256, 576]` 前缀写入 `chunked_prefill_workspace`，再经 `kv_b_proj` 解压出 16 头键值[^vllm-mla]。
+
+算完前缀输出与 **LSE（Log-Sum-Exp，用于多段在线归并的对数求和指数基准）**后，再通过 `merge_attn_states` 合并当前块结果（PR 69433 修复了该处的原地归并竞态）[^vllm-lse-fix]。
+
+在 `vLLM-Ascend` 侧，当前块先以 **TND（TotalTokens、NumHeads、HeadDim 紧凑变长排布）** 转为 BF16 送入 `npu_fused_infer_attention_score`。随后 `_compute_prefill_context` 逐轮拉取并展开前缀分块，受 `ATTENTION_UPDATE_MAX_INPUTS = 16` 限制，`npu_attention_update` 每攒满 16 路就执行一轮归并[^ascend-mla]。
+
+## 前向算子与缓存协同
+
+### GPU 分段图定序与零拷贝查询吸收
+
+进入 `MLAAttention.forward` 时，`vLLM` 在 `torch.compile` 分段图与 Decode 查询吸收处各解决了一个隐蔽问题[^vllm-mla]。
+
+第一是分段图读写乱序隐患。更新算子 `unified_mla_kv_cache_update` 原地写入全局 KV 池，若无显式数据流依赖，编译器可能把它重排到读取算子之后。`vLLM` 让更新算子返回零元素占位张量 `kv_cache_dummy_dep` 并传入注意力算子，在不占显存的前提下锁死写后读顺序（图 7 上半部分）[^vllm-mla]。
 
 ```python
-# vllm/model_executor/layers/attention/mla_attention.py:1045-1065 (分段图读写定序依赖)
+# vllm/model_executor/layers/attention/mla_attention.py:1045-1064 (分段图写后读依赖边)
             kv_cache_dummy_dep = None
             if self.kv_sharing_target_layer_name is None and mqa_q_prepared is None:
                 kv_cache_dummy_dep = torch.ops.vllm.unified_mla_kv_cache_update(
@@ -109,110 +198,190 @@ sequenceDiagram
             )
 ```
 
-到了 Decode 吸收阶段，传统做法会先把吸收后的 512 维与旋转的 64 维拼接再做 FP8 量化。32k 上下文下光是这一步拼接就要耗去约 1 ms/层[^vllm-mla]。因此 GPU 在 `_prepare_mqa_query` 中预分配整块 `(B, N, L + R)` 缓冲，用 `torch.bmm` 直接原地写入前 512 列，再把 `q_pe` 拷入后 64 列并返回空切片 `mqa_q_pe[..., :0]`（图 4 下半部分）。
+第二是 Decode 查询吸收的内存拼接拷贝。传统写法先把吸收后的 512 维与 64 维位置段拼接再量化，在 32k 上下文下仅拼接就白耗约 1 ms/层[^vllm-mla]。为此 `_prepare_mqa_query` 预分配 `(1, 16, 576)` 连续缓冲 `mqa_q_cat`，用 `torch.bmm` 的 `out` 参数直接写入前 512 列，再把 `q_pe` 拷入后 64 列并传出空切片（图 7 下半部分）[^vllm-mla]。
 
-![左侧上方用 kv_cache_dummy_dep 锁死写后读，下方通过预分配 (B, N, 576) 缓冲消除拼接拷贝](./diagrams/02-mla-dummy-dep-and-zero-copy-q.drawio '图 4：GPU torch.compile 写后读依赖边与零拷贝 Query 吸收缓冲')
-
-### 昇腾三级预处理与 Prefill 分块归并
-
-回到昇腾同一前向阶段，`AscendMLAImpl.forward` 按三级优先级挑选预处理算子[^ascend-mla]。满足 BF16、跨步写入及支持宽度的层走 `PROLOG_V3`，涵盖 1024 到 8192 共 9 种输入宽度。开启 `enable_mlapo` 且全批纯 Decode 时走 `mla_prolog`，其余退回通用写缓存。下面是 `PROLOG_V3` 在 Decode 侧写入历史缓存的核心切片：
+![上方 torch.compile 通过零元素 kv_cache_dummy_dep 锁死写缓存与读缓存执行序，下方 _prepare_mqa_query 预分配 (B, N, 576) 缓冲并以 torch.bmm out 参数原地写入消除拼接拷贝](./diagrams/02-mla-dummy-dep-and-zero-copy-q.drawio '图 7：GPU 分段图写后读依赖边与零拷贝 Query 吸收缓冲')
 
 ```python
-# vllm_ascend/attention/mla_v1.py:2593-2616 (PROLOG_V3 解码预处理与历史写缓存)
+# vllm/model_executor/layers/attention/mla_attention.py:1523-1527 (零拷贝 (B, N, 576) 原地吸收)
+                R = mqa_q_pe.shape[-1]
+                mqa_q_cat = mqa_q_nope.new_empty((B, N, L + R))
+                torch.bmm(mqa_q_nope, W_UK_T, out=mqa_q_cat[..., :L].transpose(0, 1))
+                mqa_q_cat[..., L:].copy_(mqa_q_pe)
+                mqa_ql_nope, mqa_q_pe = mqa_q_cat, mqa_q_pe[..., :0]
+```
+
+### 昇腾三级预处理与参数切分
+
+同一阶段在 `vLLM-Ascend` 侧，`AscendMLAImpl.forward` 按三级分支挑选预处理算子[^ascend-mla]。使用跨步步幅布局时，旧算子 `aclnnKvRmsNormRopeCache` 会因 `AutoContiguous` 标记触发整表拷贝。`PROLOG_V3` 改为标记 `IgnoreContiguous` 避开拷贝，支持 1024 到 8192 共 9 种输入宽度，成为跨步布局首选[^ascend-mla]。
+
+若为纯 Decode 批（`num_prefills == 0`）且 token 数不超过 `MLAPO_MAX_SUPPORTED_TOKENS`（1024），则按开关进入快路径。开启 `enable_mlapo` 或 `fa_quant_layer` 时，会调用 `mla_prolog` 融合算子[^ascend-mla]。
+
+其余开启 `enable_kv_nz`、PCP 分片或超长批次的情况，全部退回通用 `_mla_preprocess` 逐算子写入缓存[^ascend-mla]。
+
+贯穿样本里的混合批必须走 `PROLOG_V3` 路径。由于 `npu_mla_prolog_v3` 输出已吸收的 512 维查询，而 Prefill 的 TND 算子需要未吸收的 128 维 `q_nope`，所以 `mla_preprocess_prolog_v3` 将两者拆开处理[^ascend-mla]。
+
+Decode 端直接消费 `prolog_outputs[:3]` 产出。Prefill 端则重算原 `q_proj` 投影，并在写入缓存后由 `_gather_current_kv_from_cache` 读回展开[^ascend-mla]。
+
+```python
+# vllm_ascend/attention/mla_v1.py:2593-2608 & 2639-2650 (PROLOG_V3 混合批拆解 Decode 与 Prefill)
             prolog_outputs = self._run_prolog_v3(
-                hidden_states[:num_decode_tokens],
-                attn_metadata.decode.cos,
-                attn_metadata.decode.sin,
-                prolog_cache,
-                prolog_slots,
-                quantize_query=True,
+                hidden_states[:num_decode_tokens], attn_metadata.decode.cos,
+                attn_metadata.decode.sin, prolog_cache, prolog_slots, quantize_query=True,
             )
             decode_q_nope, decode_q_pe, decode_dequant_scale = prolog_outputs[:3]
-# ... 按目标头数裁剪并通过 reshape_and_cache 写入当前块槽位
+            # ... 裁掉头填充并重排后直接送入 Decode 算子
+        if num_actual_tokens > num_decode_tokens:
+            qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
+            q_c, _ = qkv_lora.split([self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim], dim=-1)
+            prefill_q_c = self.q_a_layernorm(q_c)[num_decode_tokens:num_actual_tokens]
+            prefill_q = self.q_proj(prefill_q_c)[0].view(-1, self.num_heads, self.qk_head_dim)
 ```
 
-对于样本中携带 256 个命中前缀的 128-token Prefill 分块，双端走上同一思路（图 5）。GPU 侧从预分配工作区取出 `[256, 576]` 前缀，经 `kv_b_proj` 展开后分别算出前缀与当前分块输出，再由 `merge_attn_states` 合并 **LSE**（Log-Sum-Exp，用于多段在线归并的缩放指数基准）。
+### 解码算子：Hopper Seesaw 与昇腾 FIA
 
-昇腾则以 **TND**（TotalTokens、NumHeads、HeadDim 紧凑变长排布）在 BF16 下跑完注意力，再调用 `npu_attention_update` 迭代归并，每次最多合并 16 路状态[^vllm-mla][^ascend-mla]。
+来到样本里 512 个历史 token 的 1-token Decode 计算，双端面向各自的硬件约束走出了不同设计。
 
-![带有 256 token 前缀的 128 token Prefill 分块分别展开或重放，经 LSE 归并出最终输出](./diagrams/02-mla-prefill-chunk-merge.drawio '图 5：Prefill 历史前缀展开与双端 LSE 在线归并路径')
+在 NVIDIA Hopper（SM90）架构上，每颗 **SM（Streaming Multiprocessor，流式多处理器）** 共有 65,536 个 32 位寄存器。`FlashMLA` 推进累加时，**WGMMA（Warpgroup Matrix Multiply-Accumulate，异步矩阵乘指令）** 要求输出矩阵常驻寄存器。单块 $64 \times 512$ 的 FP32 结果就占掉 32,768 个寄存器，导致传统双缓冲流水失效[^flashmla-doc]。
 
-### Decode：Hopper Seesaw 与昇腾 FIA
+为此 `FlashMLA` 在每步同时读取两块 KV，把输出矩阵纵向拆成 $O_L$ 与 $O_R$（各 $64 \times 256$、分别占 16,384 个寄存器），交由两个 Warpgroup 交错推进 Seesaw 调度[^flashmla-doc]。`WG0` 算完 $\vec{p}_0$ 与缩放后立刻累加 $\vec{o}_L$，`WG1` 接力算 $\vec{p}_1$ 与 $\vec{o}_R$ 并交替算交叉项，让 Tensor Core 与 CUDA Core 持续重叠（图 8）[^flashmla-doc]。
 
-到了贯穿样本里 512 个历史 token 的 1-token Decode 部分，底层算子的硬件瓶颈彻底暴露。在 Hopper GPU 上，每个 SM 共有 65536 个 32 位寄存器。但单块 `64 × 512` 的 **WGMMA**（Warpgroup Matrix Multiply-Accumulate，异步矩阵乘指令）输出就会吃掉 32768 个寄存器[^flashmla-doc]。一个 SM 最多只放得下一块输出矩阵，传统双缓冲 ping-pong 流水随之失效。
+![Hopper SM 65,536 寄存器受单输出块占用 32,768 个所限，FlashMLA 将输出纵向拆为 O_L 与 O_R 交由 WG0/WG1 Seesaw 交错，配合 9 次 64x64 TMA 搬运掩盖访存](./diagrams/02-mla-hopper-seesaw.drawio '图 8：Hopper FlashMLA 寄存器预算、O_L/O_R Seesaw 调度与 9 块 TMA 流水')
 
-为此 `FlashMLA` 采用 Seesaw 交错调度（图 6）[^flashmla-doc]。它把输出矩阵 `O` 纵向拆成左右两半（各 `64 × 256`，分别占 16384 个寄存器），交由两个 Warpgroup 交替在 576 维 KV 块上推进。
+加载 576 维 $K$ 块时，算子发出 9 次 $64 \times 64$ 细粒度 **TMA（Tensor Memory Accelerator，Hopper 张量内存加速器）** 拷贝，并带 `EVICT_FIRST` 提示减少缓存污染[^flashmla-doc]。每块一到立即计算局部 GEMM，在 H800 SXM5 上测得 660 TFLOPS 计算峰值与 3 TB/s 显存带宽[^flashmla-doc]。
 
-读取 576 维 K 块时，算子发出 9 次细粒度 **TMA**（Tensor Memory Accelerator，Hopper 张量内存加速器）拷贝，每次搬入 `64 × 64` 块并带 `EVICT_FIRST` 提示减少缓存污染。搬运一完成便立刻算对应部分 GEMM，最终在 H800 SXM5 上跑出 660 TFLOPS 计算峰值与 3 TB/s 显存带宽利用率[^flashmla-doc]。
+在同一阶段，vLLM-Ascend 分为两条解码路线[^ascend-mla]。如果芯片具备 `HardwareCapability.MLA_FLASH`（仅 A5）、开启 **MRv2（ModelRunner V2）** 且未启用 `enable_kv_nz` 与 PCP，流程切入 `_forward_external_flashmla`。它直接将 576 维查询与融合缓存交给 `cann_ops_transformer` 计算[^ascend-mla]。
 
-![Hopper FlashMLA 将 64x512 输出按半拆分给 WG0/WG1 Seesaw 交错，配合 9 次 64x64 TMA 搬运掩盖访存](./diagrams/02-mla-hopper-seesaw.drawio '图 6：Hopper FlashMLA 寄存器预算、O_L/O_R Seesaw 调度与 9 块 TMA 流水')
+其余全系机型进入 `_forward_decode`，按 `PA_BSND` 或 5D `PA_NZ` 视图调用 `npu_fused_infer_attention_score_v2`（FIA v2），再经 `_v_up_proj` 乘 `W_UV` 还原 128 维输出[^ascend-mla]。
 
-昇腾同一阶段分流成两条：具备 `MLA_FLASH` 能力的 A5 在开启 ModelRunner V2 时切入 `_forward_external_flashmla`，其余全系机型进入 `_forward_decode`。
+## 静态图热更新与硬件代际分支
 
-该路径把 5D `PA_NZ` 或 4D `PA_BSND` 缓存视图交给 **FIA v2** 算子，输出后再乘回 `W_UV`[^ascend-mla]。
+### CUDA Graph 固定指针与任务组参数更新
 
-需要声明分析边界：GPU `FlashMLA` 算子源码已全部开源，`vllm-ascend/csrc/mla_preprocess/` 也提供了开源 Ascend C 实现。但昇腾实际调用的 `npu_fused_infer_attention_score_v2`、`npu_mla_prolog_v3` 与 `cann_ops_transformer` 设备端 Kernel 属 CANN 闭源二进制，本文昇腾算子层核验止步于 Python 入参与约束层。
+变长历史长度无法直接改写静态图内张量地址，双端都在“指针固定”约束下实现了参数刷新（图 9）[^vllm-flashmla][^ascend-mla]。
 
-## 静态图热更新与硬件代际分流
+![左侧 GPU 通过每步 copy_ 原地覆写固定地址 cg_buf_tile_scheduler_metadata，右侧昇腾借 UpdatableGraph 在 update_stream 改写 TaskGrp 参数并由 ExternalEvent 同步放行](./diagrams/02-mla-static-graph-update.drawio '图 9：GPU 固定指针静态缓冲与昇腾 UpdatableGraph 热更新对比')
 
-要把变长的混合历史长度塞进 CUDA Graph 与 ACL Graph 静态图，双端不能在图重放期间重建张量地址（图 7）。
+`vLLM` GPU 在 `FlashMLAMetadataBuilder` 初始化时预先申请固定缓冲 `cg_buf_tile_scheduler_metadata` 与 `cg_buf_num_splits`[^vllm-flashmla]。重放前 Host 在 `_build_decode` 算完新调度分块后直接 `copy_` 原地覆写，随后发射 CUDA Graph[^vllm-flashmla]。
 
-GPU 侧 `FlashMLAMetadataBuilder` 提前预分配固定显存指针 `cg_buf_tile_scheduler_metadata`[^vllm-flashmla]。每一步执行图重放之前，Host 侧算出新调度参数并原地 `copy_` 覆写这块缓冲，随后直接发射 CUDA Graph。
+vLLM-Ascend 在 ACL Graph 下采用 `UpdatableGraph` 任务组（机制见[06 ACL Graph 更新与事件](../../execgraph/06-acl-graph-task-update-and-conditional-subgraph/)）[^ascend-graph]。捕获期 `_forward_decode` 把 FIA v2 注册进 `GraphTaskGroup` 并绑定 `MLAParamProvider`[^ascend-mla]。
 
-昇腾 ACL Graph 则靠 `UpdatableGraph` 任务组实现参数原地热更新[^ascend-mla][^ascend-graph]。图捕获期间，`AscendMLAImpl._forward_decode` 把 FIA v2 挂进 `GraphTaskGroup` 并绑定 `MLAParamProvider`。
-
-重放前 Host 在独立更新流上刷新变长 KV 长度等标量，再通过 `ExternalEvent.record()` 放行主计算流。上下文并行类 `AscendMlaDCPImpl` 的旧接口已直接抛错，强迫统一走 `UpdatableGraph`；受限于 CANN 算子的 2 的幂次头数约束，若单卡头数非 2 的整数次幂，`vLLM-Ascend` 会先填充到 `num_heads_padded` 算完再截断。
+重放前，`update_stream` 调用 `graph_task_update_begin` 与 `graph_task_update_end` 改写 `actual_seq_kvlen` 等参数，再经 `ExternalEvent.record()` 放行主计算流。旧接口 `AscendMlaDCPImpl.update_graph_params` 已直接抛错强制迁移[^ascend-graph]。
 
 ```python
-# vllm_ascend/attention/mla_v1.py:3065-3080 (ACLGraph 捕获期 FIA v2 任务组注册)
+# vllm_ascend/attention/mla_v1.py:3073-3080 & compilation/updatable_graph.py:72-76 (FIA v2 任务组注册与更新流刷新)
             provider = MLAParamProvider(
-                layer_name=self.layer_name,
-                num_tokens=num_tokens,
-                is_draft_model=is_draft_model,
-                eagle_spec_multiple=eagle_spec_multiple,
-                disable_padded_batch=(
-                    is_draft_model and _uses_unpadded_drafter_batch(self.speculative_config)
-                ),
+                layer_name=self.layer_name, num_tokens=num_tokens,
+                is_draft_model=is_draft_model, eagle_spec_multiple=eagle_spec_multiple,
+                disable_padded_batch=(is_draft_model and _uses_unpadded_drafter_batch(self.speculative_config)),
             )
-            register_task(
-                torch_npu.npu_fused_infer_attention_score_v2.out,
-                operation_kwargs,
-                provider,
-            )
+            register_task(torch_npu.npu_fused_infer_attention_score_v2.out, operation_kwargs, provider)
+# ... 重放前在 update_stream 原地更新任务节点并记录跨流事件：
+        torch.npu.graph_task_update_begin(update_stream, self.handle)
+        self.operation(**self.kwargs)
+        torch.npu.graph_task_update_end(update_stream)
+        self.event.record(update_stream)
 ```
 
-![左侧 GPU 固定缓冲 copy_ 原位刷新对比右侧昇腾 update_stream 热改 TaskGrp 并由 ExternalEvent 放行](./diagrams/02-mla-static-graph-update.drawio '图 7：GPU 固定指针静态缓冲与昇腾 UpdatableGraph 热更新对比')
+### 双端代际后端优先级与头数填充约束
 
-双端全系硬件代际的后端路由与能力分支汇总如图 8 与下表所示[^vllm-cuda][^ascend-hw]：
+不同代际加速卡的指令集与张量约束会进一步切分后端路由（图 10）[^vllm-cuda][^ascend-hw]。GPU 侧 `cuda.py` 的 `_get_backend_priorities` 按 SM 算力号排列探测队列。
 
-```mermaid caption="图 8：NVIDIA SM80–120 与昇腾 310P/A2/A3/A5 MLA 路由总览"
+在 SM100 上，队列依次探测 `FLASHINFER_MLA`、`TOKENSPEED_MLA`、`CUTLASS_MLA`、`FLASH_ATTN_MLA`、`FLASHMLA` 与 `TRITON_MLA` 六级稠密后端[^vllm-cuda]。
+
+在 SM90 上以 `FLASH_ATTN_MLA` 与 `FLASHMLA` 领跑；SM80 与 SM89 回退 `TRITON_MLA`，SM120 则锁定 `TRITON_MLA` 与 `FLASHINFER_MLA_SPARSE_SM120`[^vllm-cuda]。
+
+![上方展示 vLLM GPU 在 SM90、SM100 与 SM80/89/120 下的多层稠密 MLA 后端优先级队列，下方展示昇腾面对非 2 次幂头数时先 Zero Padding 至 32 头再截断进 W_UV 的约束流程](./diagrams/02-mla-backend-priority-and-padding.drawio '图 10：GPU 代际后端优先级队列与昇腾非 2 次幂头数填充截断约束')
+
+昇腾 CANN 注意力算子要求查询头数必须为 2 的整数次幂[^ascend-mla]。遇到非 2 次幂头数模型（如 GLM-4.7-Flash 单卡 20 头）时，`AscendMLAImpl` 会向上对齐计算 `num_heads_padded` 为 32。预处理与权重补零后送入 FIA v2，算完再切片 `[:self.num_heads]` 截断进 `_v_up_proj`[^ascend-mla]。下表按“瓶颈根因—绕过机制—代际排他性”汇总全系代际分支：
+
+| 硬件代际         | 默认路线与核心能力               | 触发的硬件或算子瓶颈                                       | 专属分支绕过方式与为何其他代际不走                        |
+| :--------------- | :------------------------------- | :--------------------------------------------------------- | :-------------------------------------------------------- |
+| SM80 / SM86      | `TritonMLABackend`               | 缺乏 Hopper WGMMA/TMA 与原生 FP8，无法编译 `FlashMLA`      | 通用 Triton 算子软解适配；SM90 以上因带宽峰值更高而不选   |
+| SM89             | `TritonMLABackend`               | 有 FP8 但无 WGMMA 与 4 代 Tensor Core                      | 同走 `TritonMLA`；支持 FP8 权重与 KV Cache 降显存         |
+| SM90 (Hopper)    | `FLASH_ATTN_MLA` / `FlashMLA`    | 65,536 寄存器容纳不下两块 `64×512` 输出                    | `O_L/O_R` Seesaw + 9 次 TMA；`is_flashmla_dense` 限 SM90  |
+| SM100 (B200)     | `FLASHINFER_MLA` / `CUTLASS_MLA` | 需适配 128 块长及 Blackwell 新指令；稠密 FlashMLA 受限     | `TOKENSPEED` 补位高并发；SM120 共享内存较小不走此队列     |
+| SM120 (RTX 5090) | `TRITON_MLA` / `SPARSE_SM120`    | 共享内存与集群规格低于 SM100，切入消费级稀疏通道           | 绕开 SM100 专属 Kernel，直走 `TRITON_MLA` 与 SM120 子类   |
+| 昇腾 310P        | `AscendAttentionBackend310`      | 兼容栈无 MLA 条目，无原生 BF16，强制 `FORCE_NZ`            | 退入 `_310p/` 兼容栈；其余昇腾卡走标准 `AscendMLABackend` |
+| 昇腾 A2 / A3     | `PROLOG_V3` + FIA v2             | 无原生 FP8 注意力；`PA_NZ` 仅在 PD 解码开启，头数需 2 的幂 | A3 增开 `NATIVE_INT8_SPARSE`；不支持 `MLA_FLASH`          |
+| 昇腾 A5 (950)    | `FP8_ATTENTION` + `MLA_FLASH`    | 原生 FP8 算力就绪，但在开 `enable_kv_nz` 时布局不兼容      | MRv2 走 `_forward_external_flashmla`；A2/A3 缺此能力位    |
+
+## 附录：vLLM 与 vLLM-Ascend 总览与源码导航
+
+把前四节连起来看，图 11 汇总了 MLA 在 `vLLM` 与 `vLLM-Ascend` 从启动建池、混合批分类、前向读写协同到静态图热更新的四阶段执行分叉。
+
+```mermaid caption="图 11：MLA 在 vLLM 与 vLLM-Ascend 的四阶段执行分叉总览"
 flowchart TB
-  MLA["MLA 双端分流入口"] --> GPU["NVIDIA GPU (cuda.py)"]
-  MLA --> NPU["昇腾 NPU (HardwareProfile)"]
-  subgraph G["vLLM GPU 路线"]
-    G1["SM80/89/120: TritonMLA · SM90: FlashMLA"] --> G2["SM100: FlashInfer / Cutlass"]
-  end
-  subgraph N["vLLM-Ascend 路线"]
-    N1["310P: Backend310 · A2/A3: PROLOG_V3+FIA"] --> N2["A5: FP8_ATTENTION + MLA_FLASH"]
-  end
-  GPU --> G1
-  NPU --> N1
+  ST["启动建池与权重拆解<br/>split_kv_b_proj 拆 W_UK_T / W_UV"] --> MB["混合批分流：1 Decode + 128 Prefill<br/>split_decodes_and_prefills"]
+  MB --> GPU_F["vLLM GPU：dummy_dep 定序<br/>原地 (B,N,576) 吸收 + LSE 归并"]
+  MB --> NPU_F["vLLM-Ascend NPU：mla_forward 下沉<br/>PROLOG_V3 / TND FIA + 16 路归并"]
+  GPU_F --> GPU_D["SM90 Seesaw 9×TMA / SM100 FlashInfer<br/>cg_buf 原地 copy_ 刷新 CUDA Graph"]
+  NPU_F --> NPU_D["A2/A3 FIA v2 / A5 MLA_FLASH<br/>UpdatableGraph + ExternalEvent 热更新"]
 ```
 
-| 硬件代际         | 稠密 / 标准 MLA 默认路线                                  | 稀疏 MLA 与 V4.1 专属约束                                 |
-| :--------------- | :-------------------------------------------------------- | :-------------------------------------------------------- |
-| SM80 (A100)      | 回退 `TritonMLABackend`                                   | V4.1 走 `DeepseekV41AmpereAttention`                      |
-| SM89 (L40S)      | 回退 `TritonMLABackend`                                   | 支持通用 V4.1 稀疏路线                                    |
-| SM90 (H100)      | 优先 `FLASH_ATTN_MLA` 与 `FlashMLA`（64×256 Seesaw）      | `FLASHINFER_MLA_SPARSE_SM90`；V4.1 Hopper 子类            |
-| SM100 (B200)     | 依次排 `FLASHINFER_MLA`、`CUTLASS_MLA`（块 128）等        | `is_flashmla_dense_supported` 仅限 SM90；V4.1 MegaAttn    |
-| SM120 (RTX 5090) | 回退 `TritonMLABackend`                                   | `FLASHINFER_MLA_SPARSE_SM120`；V4.1 SM120 子类            |
-| 昇腾 310P        | 兼容表无 MLA 条目，回退 `AscendAttentionBackend310`       | 强制 `FORCE_NZ` 布局                                      |
-| 昇腾 A2 / A3     | `AscendMLAImpl`：`PROLOG_V3` + FIA v2 + `PA_BSND`/`PA_NZ` | A3 新增 `NATIVE_INT8_SPARSE`                              |
-| 昇腾 A5 (950)    | 原生 `FP8_ATTENTION` 与 MRv2 外部 `MLA_FLASH`             | 若开 `enable_kv_nz` 则退回禁用 `PROLOG_V3` 与 `MLA_FLASH` |
+下表按 5 个核心维度对照双端工程实现的差异：
 
-### 上游单测、运行时信号与源码导航
+| 对照维度     | `vLLM`（GPU）                                                       | `vLLM-Ascend`（NPU）                                            |
+| :----------- | :------------------------------------------------------------------ | :-------------------------------------------------------------- |
+| 配置与门禁   | `use_mla` 受 `VLLM_MLA_DISABLE` 与 `is_causal` 门控                 | `enable_kv_nz` 限 PD D 节点；头数按 2 的幂向上填充截断          |
+| 布局与权重   | 统一 `[NB, BS, 1, 576]`；绑定挤 3D，算子恢复 4D                     | 默认 `PA_BSND` 分离；PD 解码开 `PA_NZ` 且禁用 `PROLOG_V3`       |
+| 混合批与前缀 | 重排阈值 128/512；`chunked_prefill_workspace` + `merge_attn_states` | 阈值 `1 + spec_tokens` 上限 16；`npu_attention_update` 限 16 路 |
+| 前向与预处理 | `kv_cache_dummy_dep` 定序；`_prepare_mqa_query` 原地写入 576 维     | `PROLOG_V3`（9 种宽度 `IgnoreContiguous`）/ `mla_prolog` 分流   |
+| 静态图与代际 | `cg_buf_tile_scheduler_metadata` 原地 `copy_`；SM80–120 6 级队列    | `UpdatableGraph` + `MLAParamProvider`；A5 开放 `MLA_FLASH`      |
 
-在 GPU 或昇腾环境里，可以跑以下真实单测核验后端优先级、`PROLOG_V3` 与 5D `PA_NZ` 视图契约（当前无卡环境**未实测**）：
+### 源码目录树与改码影响面
+
+下列核心目录树与改码影响面表供定位具体源码文件时速查：
+
+```text
+vllm/
+├── envs.py & config/model.py                    # VLLM_MLA_DISABLE 与 use_mla 门控
+├── model_executor/
+│   ├── layers/mla.py                            # MultiHeadLatentAttentionWrapper (PluggableLayer)
+│   └── layers/attention/mla_attention.py        # MLAAttention、dummy_dep、_prepare_mqa_query
+├── platforms/cuda.py                            # _get_backend_priorities (SM80-120 多级路由)
+└── v1/attention/backends/mla/                   # flashmla / flashinfer_mla / cutlass_mla / triton_mla
+
+vllm-ascend/
+├── csrc/mla_preprocess/                         # 开源 Ascend C MLA 预处理主机与算子实现
+├── vllm_ascend/
+│   ├── utils.py & ascend_config.py              # OOT 算子注册表与 enable_kv_nz / enable_mlapo 校验
+│   ├── ops/mla.py                               # AscendMultiHeadLatentAttention 与 mla_forward
+│   ├── attention/mla_v1.py                      # AscendMLAImpl、PROLOG_V3、5D PA_NZ 与 FIA v2
+│   ├── attention/context_parallel/mla_cp.py     # AscendMlaDCPImpl 强制迁移 UpdatableGraph
+│   ├── device/hardware_profile.py & platform.py # 310P/A2/A3/A5 能力位与兼容后端路由
+│   └── compilation/updatable_graph.py           # UpdatableGraph、GraphTaskGroup 与 ExternalEvent
+```
+
+| 调整需求                      | `vllm` 核心文件                                         | `vllm-ascend` 核心文件                                  | 重点联动符号与测试                                    |
+| :---------------------------- | :------------------------------------------------------ | :------------------------------------------------------ | :---------------------------------------------------- |
+| 调整 Prefill 与 Decode 阈值   | `vllm/v1/attention/backends/mla/flashmla.py`            | `vllm_ascend/attention/mla_v1.py`                       | `reorder_batch_threshold` / `test_mla_backends.py`    |
+| 修改 GPU 或昇腾代际后端优先级 | `vllm/platforms/cuda.py`                                | `vllm_ascend/platform.py`、`device/hardware_profile.py` | `_get_backend_priorities` / `HardwareCapability`      |
+| 修改权重拆解或 5D `PA_NZ`     | `vllm/model_executor/layers/attention/mla_attention.py` | `vllm_ascend/attention/mla_v1.py`、`ascend_config.py`   | `split_kv_b_proj` / `enable_kv_nz`                    |
+| 修改静态图捕获与热更新参数    | `vllm/v1/attention/backends/mla/flashmla.py`            | `vllm_ascend/compilation/updatable_graph.py`            | `cg_buf_tile_scheduler_metadata` / `MLAParamProvider` |
+
+### 关键实现点的提交记录与单测状态
+
+下表基于本地仓库历史核验了 MLA 关键修复与重构的引入记录（当前无加速卡环境，所有硬件测试均**未实测**）：
+
+| 关键实现点                        | 相关源码与前文                             | 引入提交与 PR 编号                                         | 单测文件覆盖                                            | 验证状态与硬件依赖             |
+| :-------------------------------- | :----------------------------------------- | :--------------------------------------------------------- | :------------------------------------------------------ | :----------------------------- |
+| `MLAParamProvider` 与图任务组     | `mla_v1.py`、`updatable_graph.py`          | `vllm-ascend` `3f78e12`（PR `#21329`）                     | `test_mla_v1.py`、`test_mla_fp8_decode_layout.py`       | 源码核验，需昇腾 NPU（未实测） |
+| `AscendMlaDCPImpl` 迁移任务组     | `attention/context_parallel/mla_cp.py`     | `vllm-ascend` `2310e41`（PR `#21019`）                     | `test_mla_cp.py`                                        | 源码核验，需多卡 NPU（未实测） |
+| NoPE `PROLOG_V3` 与 C8 闪存解码   | `mla_v1.py`、`flashmla.py`                 | `vllm-ascend` `1aa8e0b`（`#20332`）、`c86ef6a`（`#22115`） | `test_mla_prolog_v3_route.py`、`test_quant_flashmla.py` | 源码核验，需 A5（未实测）      |
+| Prefill 分块 LSE 原地归并竞态     | `mla_attention.py`、`merge_attn_states.py` | `vllm` `4f0ecfff`（PR `#69433`）                           | `test_mla_context_chunks.py`                            | 源码核验，需 GPU（未实测）     |
+| Hopper Seesaw / 小头与 TRITON     | `FlashMLA`、`triton_decode_attention.py`   | `vllm` `04b920ec`（`#68321`）、`5eca5e98`（`#69029`）      | `test_sparse_mla_backends.py`                           | 源码核验，需 GPU（未实测）     |
+| `dummy_dep`、零拷贝吸收与 `PA_NZ` | `mla_attention.py`、`mla_v1.py`            | 早于浅克隆基线历史                                         | `test_mla_backends.py`、`test_mla_prefill_selector.py`  | 源码核验，需加速卡（未实测）   |
+
+### 互斥条件、闭源边界与上游单测
+
+> [!NOTE] 运行互斥、头数约束与核验边界
+>
+> 1. **布局与算子互斥**：`enable_kv_nz=True` 仅允许用于非稀疏 MLA 的 PD 分离解码节点，且会强制关闭 `PROLOG_V3`（`mla_v1.py:2010`）与 A5 的 `MLA_FLASH`（`mla_v1.py:1189`）[^ascend-mla][^ascend-cfg]。
+> 2. **融合预处理与批长度阈值**：`mla_prolog` 快路径仅在纯 Decode 且 token 数不超过 `MLAPO_MAX_SUPPORTED_TOKENS`（1024）时激活；混合批或超出阈值转入 `PROLOG_V3` 或通用路径；投机解码与融合注意力的 TND 阈值硬上限为 16[^ascend-mla]。
+> 3. **开源与闭源核验边界**：`FlashMLA` 算子源码与 `vllm-ascend` 仓库根目录下的 `csrc/mla_preprocess/` Ascend C 算子均已开源并经过核验；而在设备上执行的 CANN `npu_fused_infer_attention_score_v2`、`npu_mla_prolog_v3`、`npu_attention_update` 与 `cann_ops_transformer` 底层 Kernel 属于闭源二进制，本文昇腾算子层结论止步于 Python 入参与约束校验。
+
+在具备对应 GPU 或昇腾 NPU 的仓库环境下，可运行以下上游单测核验后端优先级、`PROLOG_V3` 分流与 ACL Graph 任务组（当前无卡环境均**未实测**）：
 
 ```bash
 # vLLM GPU 仓库（未实测）
@@ -223,51 +392,34 @@ pytest tests/ut/attention/test_mla_v1.py tests/ut/attention/test_mla_prolog_v3_r
        tests/ut/compilation/test_acl_graph.py
 ```
 
-运行时可借助三条关键日志确认路线：GPU 在 `cuda.py` 选定后端时输出 DEBUG 日志 `"Using %s attention backend out of potential backends: %s."`，Prefill 阶段记录 INFO 日志 `"Using %s MLA prefill backend."`；昇腾热更新激活时打印 `"Updating host-side attention metadata with UpdatableGraph."`，遇到不支持层时提示 `"Some layers use an unsupported weight type, so MLAPO is disabled for these layers."`。
+在线调试时可检索五条运行时日志信号确认路由。GPU 侧在 `cuda.py` 输出 DEBUG 日志 `"Using %s attention backend out of potential backends: %s."`，并在选择器输出 INFO 日志 `"Using %s MLA prefill backend."`[^vllm-cuda][^vllm-prefill]。昇腾侧在初始化输出 `"MLA decode backend for group starting at %s: %s"`，重放期激活热更新时打印 `"Updating host-side attention metadata with UpdatableGraph."`，遇到不支持权重时提示 `"Some layers use an unsupported weight type, so MLAPO is disabled for these layers."`[^ascend-mla][^ascend-graph]。
 
-```text
-vllm/
-├── model_executor/
-│   ├── layers/mla.py                        # MultiHeadLatentAttentionWrapper (PluggableLayer)
-│   └── layers/attention/mla_attention.py    # MLAAttention、dummy_dep、_prepare_mqa_query
-├── platforms/cuda.py                        # _get_backend_priorities (SM100 6 级稠密排序)
-└── v1/attention/backends/mla/               # flashmla / flashinfer_mla / cutlass_mla / triton_mla
+弄清稠密 MLA 如何在双端完成布局切分、展开归并、矩阵吸收与静态图更新之后，超长上下文还面临稀疏候选筛选与压缩重放问题。下一篇[03 稀疏注意力：DSA、CSA 与 CED](../03-sparse-attention-dsa-csa-ced/)将继续沿着 `vLLM` 与 `vLLM-Ascend` 源码，拆解分层稀疏索引器与有界重放的落地机制。
 
-vllm_ascend/
-├── utils.py & ascend_config.py              # OOT 算子注册表与 enable_kv_nz 校验
-├── ops/mla.py                               # AscendMultiHeadLatentAttention 与 mla_forward
-├── attention/mla_v1.py                      # AscendMLAImpl、PROLOG_V3、5D PA_NZ 与 FIA v2
-├── attention/context_parallel/mla_cp.py     # AscendMlaDCPImpl 强制迁移 UpdatableGraph
-└── compilation/updatable_graph.py           # UpdatableGraph 与 ExternalEvent 原位热更
-```
+[^vllm-cfg]: `vllm/envs.py:185, 1597` 与 `vllm/config/model.py:2279-2294`（Apache-2.0），`VLLM_MLA_DISABLE` 与 `ModelConfig.use_mla` 门控校验。
 
-| 常见修改需求                    | `vllm` 入口                                              | `vllm-ascend` 入口                                      | 关联符号与测试                                      |
-| :------------------------------ | :------------------------------------------------------- | :------------------------------------------------------ | :-------------------------------------------------- |
-| 调整 Prefill 与 Decode 切分阈值 | `vllm/v1/attention/backends/mla/flashmla.py`             | `vllm_ascend/attention/mla_v1.py`                       | `reorder_batch_threshold` / `test_mla_backends.py`  |
-| 修改显卡或 NPU 代际后端路由     | `vllm/platforms/cuda.py`、`deepseek_v41/nvidia/model.py` | `vllm_ascend/platform.py`、`device/hardware_profile.py` | `_get_backend_priorities` / `HardwareCapability`    |
-| 调整吸收拆解或 5D `PA_NZ`       | `vllm/model_executor/layers/attention/mla_attention.py`  | `vllm_ascend/attention/mla_v1.py`、`ascend_config.py`   | `process_weights_after_loading` / `enable_kv_nz`    |
-| 修改静态图捕获与热更新参数      | `vllm/v1/attention/backends/mla/flashmla.py`             | `vllm_ascend/compilation/updatable_graph.py`            | `cg_buf_tile_scheduler_metadata` / `UpdatableGraph` |
+[^ascend-cfg]: `vllm_ascend/ascend_config.py:557, 570, 700, 741, 975-1022`（Apache-2.0），`enable_kv_nz`、`enable_mlapo`、`mlapo_keep_prefill_weights` 默认值与 PD 节点前置校验。
 
-弄清标准低秩注意力的吸收与分形布局后，超长上下文还面临索引筛选和上下文压缩的挑战。下一篇[03 稀疏注意力落地：DSA、CSA 与 CED](../03-sparse-attention-dsa-csa-ced/)将继续沿 DeepSeek-V4.1 拆解流式压缩环形缓冲、分层索引器与尾部有界重放。
+[^vllm-wrapper]: `vllm/model_executor/layers/mla.py:43-260` 与 `vllm/models/deepseek_v41/attention.py:271-330`（Apache-2.0），`MultiHeadLatentAttentionWrapper` 与 `DeepseekV4Attention`。
 
-[^vllm-mla]: `vllm` 仓库：`vllm/model_executor/layers/attention/mla_attention.py:429-444, 852-854, 1044-1065, 1440-1565, 1603-1878, 2565-2940, 3241-3603`（`split_kv_b_proj`、`kv_cache_dummy_dep`、`_prepare_mqa_query` 与 `merge_attn_states`），Apache-2.0。
+[^ascend-ops]: `vllm_ascend/utils.py:955`、`vllm_ascend/ops/mla.py:130-341`（Apache-2.0），OOT 类替换 `AscendMultiHeadLatentAttention` 与 `mla_forward` 自定义算子注册。
 
-[^ascend-mla]: `vllm-ascend` 仓库：`vllm_ascend/attention/mla_v1.py:108-169, 407-417, 1015-1359, 1503-1505, 1725-2022, 2454-3225`（`PROLOG_V3` 9 种宽度与 `enable_kv_nz` 互斥、5D `PA_NZ`、`FIA v2` 与 `MLAParamProvider`），Apache-2.0。
+[^vllm-mla]: `vllm/model_executor/layers/attention/mla_attention.py:429-445, 852-877, 1044-1065, 1440-1565, 1603-1698, 1811-1903, 2565-2953, 3520-3603`（Apache-2.0），`split_kv_b_proj`、`bind_kv_cache`、`kv_cache_dummy_dep`、`_prepare_mqa_query`、`chunked_prefill_workspace` 与 `merge_attn_states`。
 
-[^vllm-wrapper]: `vllm` 仓库：`vllm/model_executor/layers/mla.py:43-260` 与 `vllm/models/deepseek_v41/attention.py:271-420`（`MultiHeadLatentAttentionWrapper` 与 `DeepseekV4Attention`），Apache-2.0。
+[^ascend-mla]: `vllm_ascend/attention/mla_v1.py:108-169, 370-470, 1014-1362, 1485-1551, 1600-1816, 1940-2046, 2161-2712, 2864-3254, 3484-3630` 与 `vllm_ascend/attention/utils.py:46-48, 100-115, 729-740`（Apache-2.0），`PROLOG_V3` 9 种宽度与 `enable_kv_nz` 互斥、5D `PA_NZ`、非 2 次幂头数填充、`FIA v2`、`MLA_FLASH` 与 `MLAParamProvider`。
 
-[^ascend-ops]: `vllm-ascend` 仓库：`vllm_ascend/utils.py:955`、`vllm_ascend/ops/mla.py:130-341`（`AscendMultiHeadLatentAttention` 与 `mla_forward` 注册），Apache-2.0。
+[^vllm-flashmla]: `vllm/v1/attention/backends/mla/flashmla.py:46-351` 与 `vllm/v1/attention/ops/flashmla.py:55-78`（Apache-2.0），`cg_buf_tile_scheduler_metadata` 与 `is_flashmla_dense_supported`。
 
-[^vllm-flashmla]: `vllm` 仓库：`vllm/v1/attention/backends/mla/flashmla.py:46-351` 与 `vllm/v1/attention/ops/flashmla.py:55-78`（`cg_buf_tile_scheduler_metadata` 与 `is_flashmla_dense_supported`），Apache-2.0。
+[^vllm-v2]: `vllm/model_executor/models/deepseek_v2.py:465-531, 939-1186`（Apache-2.0），DeepSeek-V3 生产维度与包装器接线。
 
-[^ascend-cfg]: `vllm-ascend` 仓库：`vllm_ascend/ascend_config.py:557, 700, 1009-1021`（`enable_kv_nz` 需 `is_kv_consumer` 校验），Apache-2.0。
+[^vllm-lse-fix]: `vllm/v1/attention/ops/merge_attn_states.py:9-60` 与 `tests/v1/attention/test_mla_context_chunks.py`（Apache-2.0），`PR #69433` 修复分块 LSE 归并竞态。
 
-[^vllm-v2]: `vllm` 仓库：`vllm/model_executor/models/deepseek_v2.py:939-1186`（DeepSeek-V3 生产维配置），Apache-2.0。
+[^flashmla-doc]: `FlashMLA` 仓库：`docs/20250422-new-kernel-deep-dive.md:1-62`（MIT/BSD），Hopper `65,536` 寄存器预算、`O_L`/`O_R` `[64×256]` Seesaw 与 9 次 `64×64` TMA `EVICT_FIRST`、`660 TFLOPS / 3 TB/s`。
 
-[^flashmla-doc]: `FlashMLA` 仓库：`docs/20250422-new-kernel-deep-dive.md:3-57`（Hopper `65,536` 寄存器预算、`O_L`/`O_R` `[64×256]` Seesaw 与 9 次 `64×64` TMA `EVICT_FIRST`、`660 TFLOPS / 3 TB/s`）。
+[^ascend-graph]: `vllm_ascend/compilation/updatable_graph.py:59-187` 与 `attention/context_parallel/mla_cp.py:326-437`（Apache-2.0），`UpdatableGraph`、`GraphTaskGroup`、`ExternalEvent` 与 `AscendMlaDCPImpl`。
 
-[^ascend-graph]: `vllm-ascend` 仓库：`vllm_ascend/compilation/updatable_graph.py:59-175` 与 `attention/context_parallel/mla_cp.py:326, 427-436`（`UpdatableGraph` 与 `AscendMlaDCPImpl`），Apache-2.0。
+[^vllm-cuda]: `vllm/platforms/cuda.py:82-153, 550-558`、`vllm/v1/attention/backends/mla/cutlass_mla.py:38-67`、`flashinfer_mla.py:193-250`、`flashattn_mla.py:40-88`、`tokenspeed_mla.py:1-74` 与 `triton_mla.py:137-192`（Apache-2.0），NVIDIA SM80–120 后端优先级与算力支持矩阵。
 
-[^vllm-cuda]: `vllm` 仓库：`vllm/platforms/cuda.py:82-153, 550-558`、`vllm/v1/attention/backends/mla/cutlass_mla.py:38-75`、`flashinfer_mla.py:193-250` 与 `triton_mla.py:137-191`，Apache-2.0。
+[^vllm-prefill]: `vllm/v1/attention/backends/mla/prefill/selector.py:46-132`（Apache-2.0），Prefill 后端选择与 INFO 日志。
 
-[^ascend-hw]: `vllm-ascend` 仓库：`vllm_ascend/platform.py:330-379` 与 `vllm_ascend/device/hardware_profile.py:40-566`（310P/A2/A3/A5 `HardwareCapability`），Apache-2.0。
+[^ascend-hw]: `vllm_ascend/platform.py:330-380` 与 `vllm_ascend/device/hardware_profile.py:400-568`（Apache-2.0），310P/A2/A3/A5 `HardwareCapability` 分流矩阵。
