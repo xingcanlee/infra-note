@@ -1,26 +1,20 @@
-import { useState, type CSSProperties } from 'react';
-import { RichText } from 'astro-wisp/explainers';
-import { motion } from 'motion/react';
+import { useMemo, useState } from 'react';
 import {
-  AnimatedNumber,
-  LabExplainer,
-  SPRING,
+  FlowPath,
+  InteractiveCell,
+  InteractiveFigure,
   Segmented,
   Slider,
-  SlotStrip,
-  StageBlock,
-  StatStrip,
+  SvgLegend,
+  SvgStage,
+  SvgTex,
+  VisualBar,
   toneFillVar,
   toneStrokeVar,
+  useSvgDefs,
   type AnyTone,
-  type SlotItem,
 } from '@/explainers/kit';
-import {
-  MODE_OPTIONS,
-  buildSinkNsaRouteSteps,
-  computeSinkNsaSnapshot,
-  type SinkNsaMode,
-} from './steps';
+import { buildSinkNsaRouteSteps, softmaxMasked } from './steps';
 
 export { buildSinkNsaRouteSteps };
 
@@ -28,348 +22,577 @@ export interface SinkNsaRouteExplainerProps {
   title?: string;
 }
 
-const TOKEN_ROLES = [
-  '起始词',
-  '普通词',
-  '关键信息',
-  '普通词',
-  '普通词',
+type RouteViewMode = 'full_causal' | 'swa' | 'nsa_3branch';
+
+const VIEW_MODE_OPTIONS = [
+  { id: 'full_causal' as const, label: '全量因果' },
+  { id: 'swa' as const, label: '滑窗 SWA' },
+  { id: 'nsa_3branch' as const, label: 'NSA 三分支' },
+] as const;
+
+// 16-token logits: t0 is Sink, t4..t5 are distant key facts, t12..t15 are local tail
+const BASE_LOGITS_16: readonly number[] = [
+  5.8, // t0: Attention Sink
+  0.2,
+  0.1,
+  0.2,
+  1.4, // t4: mid-context entity
+  2.7, // t5: key distant fact
+  0.2,
+  0.1,
+  0.3,
+  0.2,
+  0.5,
+  0.8,
+  1.1,
+  1.4,
+  1.7,
+  2.1,
+];
+
+const TOKEN_ROLES_16: readonly string[] = [
+  '起始 Sink',
+  '前段词',
+  '前段词',
+  '前段词',
+  '事实上下文',
+  '关键远距事实',
+  '中段词',
+  '中段词',
+  '中段词',
+  '中段词',
+  '过渡词',
+  '过渡词',
+  '近邻词',
   '近邻词',
   '近邻词',
   '当前词',
-] as const;
-
-const NSA_BRANCHES: ReadonlyArray<{
-  id: string;
-  label: string;
-  gate: number;
-  scope: string;
-  tone: AnyTone;
-}> = [
-  {
-    id: 'cmp',
-    label: '1. 压缩 $\\text{cmp}$',
-    gate: 0.25,
-    scope: '块 0 $[0,1]$（含 $t_0$）+ 块 1..3 全局覆盖',
-    tone: 'active',
-  },
-  {
-    id: 'slc',
-    label: '2. 选择 $\\text{slc}$',
-    gate: 0.5,
-    scope: '动态召回中段块 $[t_2, t_3]$',
-    tone: 'done',
-  },
-  {
-    id: 'win',
-    label: '3. 滑窗 $\\text{win}$',
-    gate: 0.25,
-    scope: '独立局部滑窗 $W=3$ $[t_5..t_7]$',
-    tone: 'active',
-  },
 ];
 
-const TRACK_ROW: CSSProperties = {
-  display: 'grid',
-  gridTemplateColumns: '7.5rem minmax(0, 1fr) auto',
-  alignItems: 'center',
-  gap: '0.625rem',
-  fontSize: '0.75rem',
-};
+interface Route16Snapshot {
+  weights: number[];
+  cmpActive: boolean;
+  slcMask: boolean[];
+  winMask: boolean[];
+  sinkVisible: boolean;
+  readSlots: number;
+  windowMass: number;
+  windowAmp: number;
+  midFactMass: number;
+  sinkMass: number;
+}
 
-const BAR_RAIL: CSSProperties = {
-  position: 'relative',
-  height: '1.375rem',
-  border: '1px solid var(--wisp-border)',
-  borderRadius: '3px',
-  background: 'var(--wisp-bg)',
-  overflow: 'hidden',
-};
+function computeRoute16(
+  mode: RouteViewMode,
+  sinkEnabled: boolean,
+  winWidth: number,
+): Route16Snapshot {
+  const logits = [...BASE_LOGITS_16];
+  if (!sinkEnabled && mode !== 'full_causal') {
+    logits[0] = 0.2;
+  }
 
-const MONO_VAL: CSSProperties = {
-  fontFamily: 'var(--wisp-font-mono)',
-  fontSize: '0.6875rem',
-  fontWeight: 600,
-};
+  const fullMask = Array.from({ length: 16 }, () => true);
+  const pFull = softmaxMasked(logits, fullMask);
+  const winStart = 16 - winWidth;
+  const fullWinMass = pFull.slice(winStart).reduce((a, b) => a + b, 0);
+
+  if (mode === 'full_causal') {
+    return {
+      weights: pFull,
+      cmpActive: false,
+      slcMask: fullMask,
+      winMask: Array.from({ length: 16 }, (_, i) => i >= winStart),
+      sinkVisible: true,
+      readSlots: 16,
+      windowMass: fullWinMass,
+      windowAmp: 1.0,
+      midFactMass: pFull[5],
+      sinkMass: pFull[0],
+    };
+  }
+
+  if (mode === 'swa') {
+    const winMask = Array.from({ length: 16 }, (_, i) => i >= winStart);
+    const mask = winMask.map((w, i) => w || (sinkEnabled && i === 0));
+    const weights = softmaxMasked(logits, mask);
+    const windowMass = weights.slice(winStart).reduce((a, b) => a + b, 0);
+    const windowAmp = fullWinMass > 1e-6 ? windowMass / fullWinMass : 1.0;
+    return {
+      weights,
+      cmpActive: false,
+      slcMask: Array.from({ length: 16 }, () => false),
+      winMask,
+      sinkVisible: sinkEnabled,
+      readSlots: winWidth + (sinkEnabled ? 1 : 0),
+      windowMass,
+      windowAmp,
+      midFactMass: weights[5],
+      sinkMass: weights[0],
+    };
+  }
+
+  const blockMaxScores = [0, 1, 2, 3].map((b) => Math.max(...logits.slice(b * 4, b * 4 + 4)));
+  const pBlocks = softmaxMasked(blockMaxScores, [true, true, true, true]);
+  const pCmp = Array.from({ length: 16 }, (_, i) => pBlocks[Math.floor(i / 4)] / 4);
+
+  const slcMask = Array.from({ length: 16 }, (_, i) => i >= 4 && i <= 7);
+  const pSlc = softmaxMasked(logits, slcMask);
+
+  const winMask = Array.from({ length: 16 }, (_, i) => i >= winStart);
+  const pWin = softmaxMasked(logits, winMask);
+
+  const gCmp = 0.25;
+  const gSlc = 0.45;
+  const gWin = 0.3;
+  const weights = Array.from(
+    { length: 16 },
+    (_, i) => gCmp * pCmp[i] + gSlc * pSlc[i] + gWin * pWin[i],
+  );
+  const windowMass = weights.slice(winStart).reduce((a, b) => a + b, 0);
+
+  return {
+    weights,
+    cmpActive: true,
+    slcMask,
+    winMask,
+    sinkVisible: true,
+    readSlots: 4 + 4 + winWidth,
+    windowMass,
+    windowAmp: 1.0,
+    midFactMass: weights[5],
+    sinkMass: weights[0],
+  };
+}
 
 export default function SinkNsaRouteExplainer({ title }: SinkNsaRouteExplainerProps) {
-  const [mode, setMode] = useState<SinkNsaMode>('full_causal');
-  const [z0, setZ0] = useState<number>(6.0);
+  const [mode, setMode] = useState<RouteViewMode>('nsa_3branch');
+  const [sinkEnabled, setSinkEnabled] = useState<boolean>(true);
+  const [winWidth, setWinWidth] = useState<number>(4);
+  const [selectedTok, setSelectedTok] = useState<number>(5);
+  const [hoveredTok, setHoveredTok] = useState<number | null>(null);
 
-  const snap = computeSinkNsaSnapshot(mode, z0);
-  const isFull = mode === 'full_causal';
-  const isPureSwa = mode === 'pure_swa';
-  const isSinkSwa = mode === 'sink_swa';
-  const isNsa = mode === 'nsa_3branch';
+  const activeTok = hoveredTok ?? selectedTok;
+  const snap = useMemo(
+    () => computeRoute16(mode, sinkEnabled, winWidth),
+    [mode, sinkEnabled, winWidth],
+  );
 
-  const bannerTone: AnyTone = isPureSwa ? 'highlight' : isNsa ? 'done' : 'active';
-  const bannerText = isFull
-    ? '全量扫描：查询 $q_7$ 读取全部 8 个历史位置（开销随长度线性增长）'
-    : isPureSwa
-      ? `纯滑窗丢弃 $t_0$：局部 $[t_5..t_7]$ 权重放大 ${snap.windowAmp.toFixed(1)}× 至 100%`
-      : isSinkSwa
-        ? `保留 $t_0$ 稳住 Softmax（滑窗回落至 ${(snap.windowMass * 100).toFixed(1)}%），但中段 $t_2$ 仍被遮蔽`
-        : 'NSA 三分支并行：全局压缩 + 精准选回中段 $[t_2, t_3]$ + 局部滑窗';
+  const activeWeight = snap.weights[activeTok];
+  const activeInSlc = snap.slcMask[activeTok];
+  const activeInWin = snap.winMask[activeTok];
+  const activeIsVisible =
+    mode === 'full_causal' ||
+    mode === 'nsa_3branch' ||
+    activeInWin ||
+    (mode === 'swa' && sinkEnabled && activeTok === 0);
+  const activePath =
+    mode === 'full_causal'
+      ? '全量可见'
+      : mode === 'nsa_3branch'
+        ? ['cmp', activeInSlc && 'slc', activeInWin && 'win'].filter(Boolean).join('+')
+        : activeTok === 0
+          ? 'Sink'
+          : '滑窗';
 
-  const tokenItems: SlotItem[] = snap.weights.map((prob, idx) => {
-    const isMasked = !snap.mask[idx];
-    const isSink = idx === 0;
-    const isMidFact = idx === 2;
-    const isWin = idx >= 5;
-    const tone: AnyTone = isMasked
-      ? 'mask'
-      : isNsa && isMidFact
-        ? 'done'
-        : isPureSwa && isWin
-          ? 'highlight'
-          : isSink || isWin
-            ? 'active'
-            : 'neutral';
+  const focusNote = activeIsVisible
+    ? `当前聚焦 $t_{${activeTok}}$（${TOKEN_ROLES_16[activeTok]}，通路 ${activePath}，权重 ${(activeWeight * 100).toFixed(1)}%）。`
+    : `当前聚焦 $t_{${activeTok}}$（${TOKEN_ROLES_16[activeTok]}，已被遮蔽 0.0%）。`;
 
-    return {
-      id: `tok-${idx}`,
-      label: `$t_${idx}$`,
-      value: isMasked ? '0%' : `${(prob * 100).toFixed(prob >= 0.1 ? 0 : 1)}%`,
-      sublabel: isMasked ? (isPureSwa && isSink ? '已丢弃' : '已遮蔽') : TOKEN_ROLES[idx],
-      tone,
-      active: !isMasked && (isSink || (isNsa && isMidFact) || isWin),
-      dimmed: isMasked,
-      dashed: isMasked,
-    };
-  });
+  const caption =
+    mode === 'full_causal'
+      ? `全量因果扫描全部 16 项历史位置：$t_0$ 吸收 ${(snap.sinkMass * 100).toFixed(1)}% 权重，远距事实 $t_5$ 占 ${(snap.midFactMass * 100).toFixed(1)}%。${focusNote}`
+      : mode === 'swa'
+        ? sinkEnabled
+          ? `L 型掩码（Sink + SWA）保留 $t_0$（${(snap.sinkMass * 100).toFixed(1)}%）稳住滑窗 $W=${winWidth}$（${(snap.windowMass * 100).toFixed(1)}%），但中段事实 $t_5$ 仍被静态遮蔽。${focusNote}`
+          : `关闭 Attention Sink 丢弃 $t_0$ 后，Softmax 分母塌缩使滑窗 $[t_{${16 - winWidth}}..t_{15}]$ 权重放大 ${snap.windowAmp.toFixed(1)} 倍至 100%。${focusNote}`
+        : `NSA 三分支并行（$W=${winWidth}$）：粗压缩 cmp 保底 $t_0$（${(snap.sinkMass * 100).toFixed(1)}%），精选 slc 召回 $t_5$（${(snap.midFactMass * 100).toFixed(1)}%），滑窗 win 覆盖 $[t_{${16 - winWidth}}..t_{15}]$（${(snap.windowMass * 100).toFixed(1)}%）。${focusNote}`;
 
   return (
-    <LabExplainer
+    <InteractiveFigure
       title={title}
-      label="全量注意力、SWA、Attention Sink 与 NSA 三分支对比"
-      formula={snap.formulaTex}
-      caption={snap.caption}
-      onReset={() => {
-        setMode('full_causal');
-        setZ0(6.0);
-      }}
-      controls={
-        <>
-          <Segmented
-            options={MODE_OPTIONS}
-            value={mode}
-            onChange={setMode}
-            ariaLabel="选择注意力可见范围与稀疏分支模式"
-          />
-          <Slider
-            label="Sink 打分 z0"
-            min={0}
-            max={6}
-            step={0.5}
-            value={z0}
-            valueText={isPureSwa ? `${z0.toFixed(1)} (已丢弃)` : z0.toFixed(1)}
-            onChange={setZ0}
-          />
-        </>
+      label="16-token 序列：SWA、Attention Sink 与 NSA 三分支并行路由对比"
+      wide
+      headerExtra={
+        <Segmented
+          options={VIEW_MODE_OPTIONS}
+          value={mode}
+          onChange={setMode}
+          ariaLabel="选择注意力路由模式"
+        />
       }
-    >
-      <StageBlock
-        title={bannerText}
-        badge={isNsa ? '三分支门控 · 查询 $q_7$' : '当前查询 $q_7$'}
-        tone={bannerTone}
-      >
-        {isNsa ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
-            {NSA_BRANCHES.map((br) => (
-              <div key={br.id} style={TRACK_ROW}>
-                <span style={{ fontWeight: 600, color: 'var(--wisp-fg)' }}>
-                  <RichText text={br.label} />
-                </span>
-                <div style={BAR_RAIL}>
-                  <motion.div
-                    initial={false}
-                    animate={{ width: `${br.gate * 100}%` }}
-                    transition={SPRING}
-                    style={{
-                      height: '100%',
-                      background: toneFillVar(br.tone),
-                      borderRight: `2px solid ${toneStrokeVar(br.tone)}`,
-                    }}
-                  />
-                  <span
-                    style={{
-                      position: 'absolute',
-                      inset: '0 0.5rem',
-                      display: 'flex',
-                      alignItems: 'center',
-                      fontSize: '0.6875rem',
-                      color: 'var(--wisp-fg)',
-                      whiteSpace: 'nowrap',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                    }}
-                  >
-                    <RichText text={br.scope} />
-                  </span>
-                </div>
-                <span className="wisp-pill" data-tone={br.tone}>
-                  <AnimatedNumber
-                    value={br.gate}
-                    format={{ minimumFractionDigits: 2, maximumFractionDigits: 2 }}
-                  />
-                </span>
-              </div>
-            ))}
+      controls={
+        <div className="wisp-tl-bar">
+          <div className="wisp-tl-bar__left">
+            <button
+              type="button"
+              className="wisp-play-btn"
+              data-active={sinkEnabled ? 'true' : undefined}
+              aria-pressed={sinkEnabled}
+              onClick={() => setSinkEnabled((v) => !v)}
+            >
+              {`Attention Sink: ${sinkEnabled ? '开启' : '关闭'}`}
+            </button>
+            <span className="wisp-tl-bar__hint">悬停或点击序列位置查看路由连线</span>
           </div>
-        ) : (
-          <div
-            style={{
-              display: 'flex',
-              flexWrap: 'wrap',
-              alignItems: 'center',
-              gap: '0.5rem',
-              fontSize: '0.75rem',
-            }}
-          >
-            <span className="wisp-pill" data-tone={isPureSwa ? 'highlight' : 'active'}>
-              <RichText
-                text={
-                  isFull
-                    ? '可见通路：全部 8 个历史位置'
-                    : isPureSwa
-                      ? '可见通路：仅滑窗 $[t_5..t_7]$（$t_0$ 已移出 KV 缓存）'
-                      : '可见通路：L 型掩码 $t_0 + [t_5..t_7]$'
-                }
-              />
-            </span>
-            {isSinkSwa && (
-              <span className="wisp-pill" data-tone="neutral">
-                <RichText text={'中段位置被静态掩码遮蔽（读不到 $t_2$）'} />
-              </span>
-            )}
+          <div className="wisp-tl-bar__right">
+            <Slider
+              label="滑窗宽度 $W$"
+              min={2}
+              max={6}
+              step={1}
+              value={winWidth}
+              valueText={`${winWidth} tok`}
+              onChange={setWinWidth}
+            />
           </div>
-        )}
-      </StageBlock>
-
-      <SlotStrip title="历史序列可见性（8 个 token · $t_0..t_7$）" items={tokenItems} columns={8} />
-
-      <StageBlock
-        title="Softmax 注意力权重分布"
-        badge={
-          isPureSwa
-            ? `局部滑窗合计 100%（${snap.windowAmp.toFixed(1)}×）`
-            : '局部滑窗 W = 3 ($[t_5..t_7]$)'
-        }
-        tone={isPureSwa ? 'highlight' : 'neutral'}
-      >
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(8, minmax(0, 1fr))',
-            gap: '0.375rem',
-            alignItems: 'end',
-          }}
-        >
-          {snap.weights.map((prob, idx) => {
-            const isMasked = !snap.mask[idx];
-            const isWin = idx >= 5;
-            const barTone: AnyTone = isMasked
-              ? 'mask'
-              : idx === 0
-                ? 'active'
-                : idx === 2 && (isNsa || prob > 0.05)
-                  ? 'done'
-                  : isWin
-                    ? isPureSwa
-                      ? 'highlight'
-                      : 'active'
-                    : 'neutral';
-            const frac = isMasked || prob >= 0.1 ? 0 : 1;
-
-            return (
-              <div
-                key={`bar-${idx}`}
-                style={{
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'center',
-                  gap: '0.25rem',
-                  opacity: isMasked ? 0.45 : 1,
-                }}
-              >
-                <span
-                  style={{ ...MONO_VAL, color: isMasked ? 'var(--wisp-muted)' : 'var(--wisp-fg)' }}
-                >
-                  <AnimatedNumber
-                    value={isMasked ? 0 : Number((prob * 100).toFixed(frac))}
-                    suffix="%"
-                    format={{ minimumFractionDigits: frac, maximumFractionDigits: frac }}
-                  />
-                </span>
-                <div
-                  style={{
-                    width: '100%',
-                    height: '5.5rem',
-                    display: 'flex',
-                    alignItems: 'flex-end',
-                    justifyContent: 'center',
-                    padding: '2px',
-                    borderRadius: '3px',
-                    background: 'var(--wisp-bg)',
-                    border: isWin
-                      ? `1px dashed ${isPureSwa ? toneStrokeVar('highlight') : 'var(--wisp-border)'}`
-                      : '1px solid var(--wisp-border)',
-                  }}
-                >
-                  <motion.div
-                    initial={false}
-                    animate={{ height: `${isMasked ? 4 : Math.max(6, Math.round(prob * 100))}%` }}
-                    transition={SPRING}
-                    style={{
-                      width: '76%',
-                      borderRadius: '3px',
-                      background:
-                        barTone === 'neutral' ? 'var(--wisp-surface)' : toneFillVar(barTone),
-                      border: `1.5px ${isMasked ? 'dashed' : 'solid'} ${barTone === 'neutral' ? 'var(--wisp-border)' : toneStrokeVar(barTone)}`,
-                    }}
-                  />
-                </div>
-                <span style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--wisp-fg)' }}>
-                  <RichText text={`$t_${idx}$`} />
-                </span>
-              </div>
-            );
-          })}
         </div>
-      </StageBlock>
+      }
+      onReset={() => {
+        setMode('nsa_3branch');
+        setSinkEnabled(true);
+        setWinWidth(4);
+        setSelectedTok(5);
+        setHoveredTok(null);
+      }}
+      caption={caption}
+    >
+      <SinkNsaSvgStage
+        mode={mode}
+        sinkEnabled={sinkEnabled}
+        winWidth={winWidth}
+        snap={snap}
+        activeTok={activeTok}
+        onSelectTok={setSelectedTok}
+        onHoverTok={setHoveredTok}
+      />
+    </InteractiveFigure>
+  );
+}
 
-      <StatStrip
+function SinkNsaSvgStage({
+  mode,
+  sinkEnabled,
+  winWidth,
+  snap,
+  activeTok,
+  onSelectTok,
+  onHoverTok,
+}: {
+  mode: RouteViewMode;
+  sinkEnabled: boolean;
+  winWidth: number;
+  snap: Route16Snapshot;
+  activeTok: number;
+  onSelectTok: (idx: number) => void;
+  onHoverTok: (idx: number | null) => void;
+}) {
+  const { hatch } = useSvgDefs();
+  const winStart = 16 - winWidth;
+  // Left lane label column x=16..92; 16 tokens in x=96..684 (step=36.75, w=33)
+  const tokStep = 36.75;
+  const tokW = 33;
+  const tokX = (i: number) => 96 + i * tokStep;
+  const tokCenter = (i: number) => tokX(i) + tokW / 2;
+
+  const isNsa = mode === 'nsa_3branch';
+  const isSwa = mode === 'swa';
+  const isFull = mode === 'full_causal';
+
+  const qHubX = 390;
+  const qHubY = 282;
+
+  const activeInSlc = snap.slcMask[activeTok];
+  const activeInWin = snap.winMask[activeTok];
+  const activeIsVisible =
+    isFull || isNsa || activeInWin || (isSwa && sinkEnabled && activeTok === 0);
+
+  return (
+    <SvgStage width={700} height={310} ariaLabel="16-token 序列轨道与三条并行 NSA 路由连线通道舞台">
+      {/* Top Legend + Single KV Read Ratio VisualBar */}
+      <SvgLegend
+        x={16}
+        y={12}
+        itemGap={98}
         items={[
-          {
-            label: '起始位 $t_0$',
-            value: isPureSwa ? '0.00% (丢弃)' : Number((snap.sinkMass * 100).toFixed(2)),
-            suffix: isPureSwa ? undefined : '%',
-            decimals: 2,
-            tone: isPureSwa ? 'highlight' : 'active',
-          },
-          {
-            label: '中段关键位 $t_2$',
-            value: Number((snap.midMass * 100).toFixed(2)),
-            suffix: '%',
-            decimals: 2,
-            tone: isNsa ? 'done' : 'neutral',
-          },
-          {
-            label: '局部滑窗 $[t_5..t_7]$',
-            value: Number((snap.windowMass * 100).toFixed(2)),
-            suffix: '%',
-            decimals: 2,
-            tone: isPureSwa ? 'highlight' : 'active',
-          },
-          {
-            label: '滑窗放大倍数',
-            value: isNsa ? '三分支门控' : Number(snap.windowAmp.toFixed(1)),
-            suffix: isNsa ? undefined : '×',
-            decimals: 1,
-            tone: isPureSwa && snap.windowAmp > 5 ? 'highlight' : 'done',
-          },
+          { label: '压缩/滑窗', tone: 'active' },
+          { label: '精选召回', tone: 'done' },
+          { label: '遮蔽/丢弃', tone: 'error', hatched: true },
         ]}
       />
-    </LabExplainer>
+      <VisualBar
+        x={386}
+        y={10}
+        labelWidth={68}
+        maxWidth={154}
+        ratio={snap.readSlots / 16}
+        label="KV 读取"
+        valueText={`${snap.readSlots}/16 (${Math.round((snap.readSlots / 16) * 100)}%)`}
+        tone={isFull ? 'error' : isNsa ? 'done' : 'active'}
+        hatched={isFull}
+      />
+
+      {/* Left track header */}
+      <SvgTex
+        x={16}
+        y={66}
+        width={72}
+        height={24}
+        anchor="start"
+        tex="t_0 \dots t_{15}"
+        size={12.5}
+      />
+
+      {/* 16-token sequence track */}
+      {Array.from({ length: 16 }, (_, idx) => {
+        const x = tokX(idx);
+        const w = snap.weights[idx];
+        const inWin = snap.winMask[idx];
+        const inSlc = snap.slcMask[idx];
+        const isSink = idx === 0;
+        const isVisible = isFull || isNsa || inWin || (isSwa && sinkEnabled && isSink);
+        const isSel = idx === activeTok;
+
+        const tone: AnyTone = !isVisible
+          ? 'error'
+          : isNsa && inSlc
+            ? 'done'
+            : inWin || (isSink && sinkEnabled)
+              ? 'active'
+              : isFull
+                ? idx === 5
+                  ? 'done'
+                  : 'active'
+                : 'neutral';
+
+        const barH = isVisible ? Math.max(3, Math.min(22, Math.round(w * 38))) : 0;
+
+        return (
+          <InteractiveCell
+            key={`t16-${idx}`}
+            label={`token t${idx}，${TOKEN_ROLES_16[idx]}，权重 ${(w * 100).toFixed(1)}%`}
+            active={isSel}
+            onActivate={() => onSelectTok(idx)}
+            onHover={(h) => onHoverTok(h ? idx : null)}
+          >
+            <rect
+              x={x}
+              y={38}
+              width={tokW}
+              height={54}
+              rx={3}
+              fill={!isVisible ? hatch('error') : toneFillVar(tone)}
+              stroke={isSel ? 'var(--wisp-accent)' : toneStrokeVar(tone)}
+              strokeWidth={isSel ? 2.1 : 1.1}
+              strokeDasharray={!isVisible ? '3 2' : undefined}
+              opacity={!isVisible ? 0.6 : 1}
+            />
+            {isVisible && (
+              <rect
+                x={x + 4}
+                y={66 - barH}
+                width={tokW - 8}
+                height={barH}
+                rx={2}
+                fill={toneStrokeVar(tone)}
+                fillOpacity={0.26}
+              />
+            )}
+            <SvgTex
+              x={x + tokW / 2}
+              y={50}
+              width={tokW}
+              height={16}
+              tex={`t_{${idx}}`}
+              tone={tone}
+              size={11.5}
+            />
+            <SvgTex
+              x={x + tokW / 2}
+              y={80}
+              width={tokW}
+              height={16}
+              tex={!isVisible ? '0\\%' : `${(w * 100).toFixed(w >= 0.1 ? 0 : 1)}\\%`}
+              tone={!isVisible ? 'error' : undefined}
+              size={10.5}
+            />
+          </InteractiveCell>
+        );
+      })}
+
+      {/* Channel 1: cmp coarse compression */}
+      <g className="wisp-svg-fade" opacity={isNsa ? 1 : 0.22}>
+        <text x={16} y={131} className="wisp-svg-lbl">
+          cmp 粗压缩
+        </text>
+        {[0, 1, 2, 3].map((b) => {
+          const bx = tokX(b * 4);
+          const bw = 4 * tokStep - 4;
+          const isFocus = Math.floor(activeTok / 4) === b && isNsa;
+          return (
+            <g key={`cmp-b-${b}`}>
+              <rect
+                x={bx}
+                y={112}
+                width={bw}
+                height={28}
+                rx={3}
+                fill={toneFillVar('active')}
+                stroke={isFocus ? 'var(--wisp-accent)' : toneStrokeVar('active')}
+                strokeWidth={isFocus ? 2 : 1.15}
+              />
+              <SvgTex
+                x={bx + bw / 2}
+                y={126}
+                width={bw - 8}
+                height={20}
+                tex={`\\mathrm{cmp}_${b}\\;[t_{${b * 4}}..t_{${b * 4 + 3}}]`}
+                tone="active"
+                size={11.5}
+              />
+              {isNsa && (
+                <FlowPath
+                  d={`M ${bx + bw / 2} 140 C ${bx + bw / 2} 212, ${qHubX} 232, ${qHubX} ${qHubY - 14}`}
+                  tone="active"
+                  flow={isFocus}
+                  dimmed={!isFocus}
+                  strokeWidth={isFocus ? 1.9 : 1}
+                />
+              )}
+            </g>
+          );
+        })}
+      </g>
+
+      {/* Channel 2: slc Top-K block */}
+      <g className="wisp-svg-fade" opacity={isNsa ? 1 : 0.22}>
+        <text x={16} y={177} className="wisp-svg-lbl">
+          slc 精选块
+        </text>
+        <rect
+          x={tokX(4)}
+          y={158}
+          width={4 * tokStep - 4}
+          height={28}
+          rx={3}
+          fill={toneFillVar('done')}
+          stroke={activeInSlc && isNsa ? 'var(--wisp-accent)' : toneStrokeVar('done')}
+          strokeWidth={activeInSlc && isNsa ? 2 : 1.3}
+        />
+        <SvgTex
+          x={tokX(4) + (4 * tokStep - 4) / 2}
+          y={172}
+          width={140}
+          height={20}
+          tex="\text{Top-1 } [t_4..t_7]"
+          tone="done"
+          size={11.5}
+        />
+        {isNsa && (
+          <>
+            <FlowPath
+              d={`M ${tokCenter(5)} 92 L ${tokCenter(5)} 158`}
+              tone="done"
+              flow
+              strokeWidth={1.8}
+            />
+            <FlowPath
+              d={`M ${tokX(4) + (4 * tokStep - 4) / 2} 186 C ${tokX(4) + 70} 234, ${qHubX} 244, ${qHubX} ${qHubY - 14}`}
+              tone="done"
+              flow
+              strokeWidth={1.9}
+            />
+          </>
+        )}
+      </g>
+
+      {/* Channel 3: win Local Sliding Window */}
+      <g>
+        <SvgTex
+          x={16}
+          y={218}
+          width={76}
+          height={22}
+          anchor="start"
+          tex={isFull ? '\\text{全量}' : `\\text{win } W=${winWidth}`}
+          size={11.5}
+        />
+        {!isNsa && (
+          <g>
+            <rect
+              x={tokX(0)}
+              y={204}
+              width={tokW}
+              height={28}
+              rx={3}
+              fill={sinkEnabled || isFull ? toneFillVar('active') : hatch('error')}
+              stroke={toneStrokeVar(sinkEnabled || isFull ? 'active' : 'error')}
+              strokeWidth={1.2}
+              strokeDasharray={!sinkEnabled && isSwa ? '3 2' : undefined}
+            />
+            <SvgTex
+              x={tokCenter(0)}
+              y={218}
+              width={tokW}
+              height={20}
+              tex={sinkEnabled || isFull ? 't_0' : '\\times'}
+              tone={sinkEnabled || isFull ? 'active' : 'error'}
+              size={11.5}
+            />
+          </g>
+        )}
+        <rect
+          x={isFull ? tokX(0) : tokX(winStart)}
+          y={204}
+          width={(isFull ? 16 : winWidth) * tokStep - 4}
+          height={28}
+          rx={3}
+          fill={toneFillVar(isSwa && !sinkEnabled ? 'error' : 'active')}
+          stroke={toneStrokeVar(isSwa && !sinkEnabled ? 'error' : 'active')}
+          strokeWidth={1.4}
+        />
+        <SvgTex
+          x={(isFull ? tokX(0) : tokX(winStart)) + ((isFull ? 16 : winWidth) * tokStep - 4) / 2}
+          y={218}
+          width={Math.max(68, (isFull ? 16 : winWidth) * tokStep - 8)}
+          height={20}
+          tex={isFull ? '[t_0..t_{15}]' : `W=${winWidth}\\;([t_{${winStart}}..t_{15}])`}
+          tone={isSwa && !sinkEnabled ? 'error' : 'active'}
+          size={11.5}
+        />
+      </g>
+
+      {/* Active token arc -> q15 */}
+      {activeIsVisible && (
+        <FlowPath
+          d={`M ${tokCenter(activeTok)} 92 C ${tokCenter(activeTok)} 188, ${qHubX} 224, ${qHubX} ${qHubY - 14}`}
+          tone={activeInSlc && isNsa ? 'done' : isSwa && !sinkEnabled ? 'error' : 'active'}
+          flow
+          speed="fast"
+          strokeWidth={2.2}
+        />
+      )}
+
+      {/* Clean Query q15 Hub (no detail box) */}
+      <rect
+        x={qHubX - 48}
+        y={qHubY - 14}
+        width={96}
+        height={28}
+        rx={14}
+        fill={toneFillVar('active')}
+        stroke={toneStrokeVar('active')}
+        strokeWidth={1.5}
+      />
+      <SvgTex
+        x={qHubX}
+        y={qHubY}
+        width={86}
+        height={22}
+        tex="\text{查询 } q_{15}"
+        tone="active"
+        size={12}
+      />
+    </SvgStage>
   );
 }

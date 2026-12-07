@@ -138,9 +138,11 @@ MoE 层则面临 `ModelSlim` 命名差异问题，其在描述文件与权重中
 
 为此，`vllm_ascend/quantization/nz.py` 将带参数的转换收拢为 `NzCastSpec` 不可变规则[^nz-recipe]。它统一提供 `fp4_packed_nz`、`fp4_semantic_nz`、`mxfp8_nz` 与 `bf16_nz` 四种转换规格，让量化方法与动态负载均衡 **EPLB（Expert Parallelism Load Balancer，专家并行负载均衡器）** 共享一致的分块语义[^nz-recipe]。
 
-与此同时，`utils.py` 中的 `maybe_trans_nz` 会拦截归约维或输出维退化为单元素（$k = 1$ 或 $n = 1$）的矩阵，强制保留常规 ND 格式以防 `aclnnMatmulWeightNZ` 报错[^nz-guard]。
+> [!WARNING] 单元素矩阵与 RL 热重载的分形禁区
+>
+> 归约维或输出维退化为单元素时必须保留 ND 格式以防 `aclnnMatmulWeightNZ` 报错；强化学习热重载则须先还原 ND 再原地覆写缓存，守住已被静态图捕获的 `data_ptr` 地址[^nz-guard][^mxfp8-sch]。
 
-针对支持 **RL（Reinforcement Learning，强化学习）** 权重热重载的 `W8A8_MXFP8` 与 `W4A8_MXFP`，模块还会缓存原始形状与转换后的显存缓冲区[^mxfp8-sch]。重载时先调用 `restore_weights_for_rl_loading()` 恢复 ND 再原地覆写缓存，保证已被静态图捕获的 `data_ptr` 地址恒定不变[^mxfp8-sch][^w4a8mx-sch]。
+与此同时，`utils.py` 中的 `maybe_trans_nz` 会拦截归约维或输出维退化为单元素（$k = 1$ 或 $n = 1$）的矩阵，强制保留常规 ND 格式[^nz-guard]。针对支持 **RL（Reinforcement Learning，强化学习）** 权重热重载的 `W8A8_MXFP8` 与 `W4A8_MXFP`，模块还会缓存原始形状与转换后的显存缓冲区，重载时调用 `restore_weights_for_rl_loading()` 恢复 ND 后原地覆写[^mxfp8-sch][^w4a8mx-sch]。
 
 ## 贯穿样本：W8A8 与 W4A8 微缩放在加载与前向中的演化
 
@@ -172,7 +174,12 @@ MoE 层则面临 `ModelSlim` 命名差异问题，其在描述文件与权重中
 
 ### 参考计算与源码切片
 
-下面这段 21 行标准库 Python 代码复现了 `W8A8` 动静态点积的 SQNR 差距，以及 `W4A8_MXFP` 单个打包字节（`0x3A`）配 `E8M0`（126）的解码还原过程（纯数值演算，不含真实芯片核函数执行）：
+下面通过标准库数值演算复现前文 `W8A8` 动静态点积差距。同一组 $4$ 维样本下，静态量化输出 $-0.072690$（$13.49\text{ dB}$），逐 token 动态量化收敛至 $-0.060339$（$44.97\text{ dB}$）。
+
+脚本同时验证了 `W4A8_MXFP` 打包字节 `0x3A` 与 `e8m0=126` 的解码过程，还原出缩放因子 $0.5$ 与分量 $[-0.5, 0.75]$（纯数值演算，不含真实芯片核函数执行）。
+
+<details>
+<summary>展开 W8A8 SQNR 与 W4A8_MXFP 解码验证脚本（26 行）</summary>
 
 ```python
 import math
@@ -209,6 +216,8 @@ print(f"W4A8_MXFP byte=0x{packed_byte:02X} e8m0={e8m0_byte} -> scale={scale_mx} 
 W8A8 static=-0.072690 (13.49 dB) dynamic=-0.060339 (44.97 dB)
 W4A8_MXFP byte=0x3A e8m0=126 -> scale=0.5 deq=[-0.5, 0.75]
 ```
+
+</details>
 
 对照上游源码，下面两段手术刀切片分别展示了 `W4A8_MXFP` 在加载后如何执行分形重排与 `E8M0` 折叠，以及前向阶段如何根据激活类型在 `csrc` 融合算子与分步 `npu_grouped_matmul` 之间分流[^w4a8mx-sch]：
 
@@ -268,6 +277,10 @@ sequenceDiagram
 
 注册时须指定 `dispatch_key="PrivateUse1"` 并配套提供无计算副作用的 `fake_impl`，保证 `torch.compile` 正常推导输出形状[^oot-ops]。对于导入第三方库会提前探测设备的算子（如 `FusedRMSNormGated`），源码采用延迟导入避免过早初始化 NPU 上下文[^oot-ops]。
 
+> [!TIP] 路径一与路径二的工程选型边界
+>
+> CANN 已有对应 `aclnn` 原语时走路径一封装，免去底层算子维护开销；遇到尚未覆盖的融合算子且暂不需手工编排 Cube/Vector 双缓冲流水时，再切入 `Triton-Ascend` 路径二。
+
 当模型引入了 CANN 尚未覆盖的融合算子，且无需精细编排双缓冲汇编流水时，路径二通过 `Triton-Ascend` 编写融合计算并交给毕昇编译器生成片上指令[^triton-warmup]。为了消除线上首条请求的 JIT 编译抖动，`AscendTritonJitKernel` 打开了上游原本仅限 CUDA 的并行预编译开关（支持通过 `VLLM_TRITON_JIT_WARMUP_NUM_THREADS=1` 退回串行预热）[^triton-warmup]。
 
 编写 `Triton-Ascend` 算子时有两道必须守住的约束（图 8）。
@@ -284,11 +297,11 @@ sequenceDiagram
 
 ![上方展示 CMakeLists.txt 与 build_aclnn.sh 按芯片代际产出直编库、自定义 OPP 包与 PyTorch 绑定扩展的三路编译；下方展示运行时延迟注入环境变量并经 EXEC_NPU_CMD 进入开源自研算子或闭源 CANN 二进制库](./diagrams/06-csrc-build-and-binding.drawio '图 9：csrc 编译产线、延迟环境变量注入与开闭源调用边界')
 
-构建期由仓根 `CMakeLists.txt` 与 `csrc/build_aclnn.sh` 按 `SOC_VERSION` 分流编译三类产物[^csrc-build]。第一类是 `csrc/kernels/` 下的 LoRA 算子直编库 `libvllm_ascend_kernels.so`，仅面向 A2 与 A3 构建，在 310P 与 A5 上自动跳过[^csrc-build]。
+构建期由仓根 `CMakeLists.txt` 与 `csrc/build_aclnn.sh` 按 `SOC_VERSION` 分流编译三类产物[^csrc-build]：
 
-第二类自定义 ACLNN OPP 算子包覆盖 `csrc/` 下的分组矩阵乘、MoE、通算融合与 MLA 预处理等子目录[^csrc-build]。各算子自带切分与核函数源码，由构建脚本打包部署至 `vllm_ascend` 扩展目录[^csrc-build]。
-
-第三类则是编译 `torch_binding.cpp`、`torch_binding_meta.cpp` 与 `camem_allocator.cpp` 为 `vllm_ascend_C` 扩展，其中 A3 额外构建 `engram_host_vmm` 库[^csrc-build]。
+1. LoRA 直编库 `libvllm_ascend_kernels.so` 编译 `csrc/kernels/` 算子，仅面向 A2 与 A3 构建，在 310P 与 A5 自动跳过[^csrc-build]。
+2. 自定义 ACLNN OPP 算子包覆盖 `csrc/` 下分组矩阵乘、MoE、通算融合与 MLA 预处理子目录，打包部署至 `vllm_ascend` 扩展目录[^csrc-build]。
+3. `vllm_ascend_C` 扩展编入 `torch_binding.cpp`、`torch_binding_meta.cpp` 与 `camem_allocator.cpp`，A3 另构建 `engram_host_vmm` 库[^csrc-build]。
 
 运行时，`Worker` 必须在执行 `torch.npu.set_device` 之后才调用 `enable_custom_op()`[^enable-custom-op]。该函数先检查确定性环境变量与硬件能力位，再执行 `bootstrap_custom_op_env()` 注入自定义算子库路径[^enable-custom-op]。
 
@@ -361,6 +374,9 @@ flowchart TB
 
 下列核心目录树与改码影响面表供定位具体源码文件时速查：
 
+<details>
+<summary>展开仓库目录树与核心模块路径</summary>
+
 ```text
 vllm/
 └── vllm/model_executor/
@@ -388,6 +404,8 @@ vllm-ascend/
         ├── configs/{modelslim,fp8,compressed_tensors,modelopt_mxfp8}_config.py
         └── methods/{base,registry}.py 及 w8a8/ w4a8/ w4a4/ wna16/ kv_cache/
 ```
+
+</details>
 
 | 修改目标                     | `vllm` 核心文件        | `vllm-ascend` 核心文件                                      | 重点联动校验或关注符号                     |
 | :--------------------------- | :--------------------- | :---------------------------------------------------------- | :----------------------------------------- |

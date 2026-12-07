@@ -60,16 +60,18 @@ describe('mhc-sinkhorn steps model', () => {
     }
   });
 
-  it('renders clean SSR markup with LabExplainer, MatrixGrid, Slider, Segmented, and StatStrip', () => {
+  it('renders clean SSR markup with InteractiveFigure, SvgStage, Slider, Segmented, and KaTeX math', () => {
     const html = renderToStaticMarkup(
-      createElement(MhcSinkhornExplainer, { title: '图 3：2×2 Sinkhorn-Knopp 双随机投影收敛演示' }),
+      createElement(MhcSinkhornExplainer, { title: '图 4：2×2 Sinkhorn-Knopp 双随机投影收敛演示' }),
     );
-    expect(html).toContain('wisp-lab');
+    expect(html).toContain('wisp-canvas-fig');
+    expect(html).toContain('wisp-svg-stage');
+    expect(html).toContain('0 0 700 300');
+    expect(html).toContain('wisp-svg-tex');
     expect(html).toContain('wisp-slider');
     expect(html).toContain('wisp-seg');
-    expect(html).toContain('wisp-matrix');
-    expect(html).toContain('wisp-stats');
     expect(html).toMatch(/wisp-tex|katex/);
+    expect(html).not.toContain('katex-error');
     expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
     expect(html).not.toMatch(/\bNaN\b/);
     expect(html).not.toContain('undefined');

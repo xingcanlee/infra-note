@@ -34,13 +34,14 @@ DeepSeek-V4.1 在推理主干中启用 **mHC（Manifold-Constrained Hyper-Connec
 
 进入运行期前，`vLLM` 通过 `supports_mhc_overlap` 与 `supports_ampere_mhc_overlap` 检查并发约束，遇到 `use_ubatching=True` 直接关闭侧流混合重叠[^vllm-ops]。这一限制防止单套票据工作区发生并发写入冲突。同时，SM100 侧流与 `DeepGEMM` 融合还要求隐藏维被 64 整除，且混合维 $n(n+2)$ 不超过 32[^vllm-ops]。
 
-模型挂载方面，`vLLM` 在通用算子层注册了 `MHCPreOp`、`MHCPostOp` 与 `MHCFusedPostPreOp` 等五类 `CustomOp`，负责把常规模型分发到 TileLang、AITER 或 PyTorch 路径[^vllm-layers]。
+模型挂载方面，双端各自拆出通用与 V4.1 专用两套入口：
 
-在 DeepSeek-V4.1 GPU 主线上，外层 `DeepseekV41LLMForCausalLM` 持有 `DeepseekV4DecoderLayer`，解码层绕过通用封装直接调用 `nvidia/ops/mhc.py`[^vllm-model]。
+- `vLLM` 通用层注册 `MHCPreOp` 等五类 `CustomOp`，路由到 TileLang、AITER 或 PyTorch 路径[^vllm-layers]。
+- DeepSeek-V4.1 GPU 主干绕过通用封装，由 `DeepseekV4DecoderLayer` 直调 `nvidia/ops/mhc.py`[^vllm-model]。
+- `vLLM-Ascend` 通过 **OOT（Out-of-Tree，硬件插件外挂）** 将入口覆盖为 `AscendDeepseekV41ForCausalLM` 并指向昇腾骨干[^ascend-init][^ascend-model]。
+- 通用模型则由 `patch_ascend_ops.py` 覆写，补上 `mhc_pre_torch` 缺失的 RMSNorm 归一化[^ascend-patch]。
 
-`vLLM-Ascend` 通过 **OOT（Out-of-Tree，硬件插件外挂）** 注册表将顶层模型入口覆盖为 `AscendDeepseekV41ForCausalLM`[^ascend-init]。内层语言模型 `AscendDeepseekV41LLMForCausalLM` 与骨干 `DeepseekV41Model` 均直接指向昇腾实现[^ascend-model]。
-
-通用模型的 `MHCPreOp` 与 `MHCFusedPostPreOp` 则由 `patch_ascend_ops.py` 覆写，补上 `mhc_pre_torch` 缺失的 RMSNorm 归一化[^ascend-patch]。图 2 并排对比双端的类持有与算子分发关系：
+图 2 并排对比双端的类持有与算子分发关系：
 
 ```mermaid caption="图 2：vLLM 与 vLLM-Ascend 的 mHC 核心类与算子挂载对照"
 classDiagram
@@ -138,7 +139,8 @@ pairs = torch.cat([hi, lo]).view(torch.int32)
 
 因此算子在片上更新完新四流后，可以直接用时移信号折叠并归一化出下一子层输入（$1d$），同时在寄存器内算出下一边界所需的系数[^vllm-ops][^vllm-mega]。整道边界只需一次读入旧四流与子层输出（$5d$），再一次写出新四流与归一化输入（$5d$）。
 
-当运行处于 `FULL` 静态图且批行数不超过行上限时，`DeepseekV4DecoderLayer` 还会启用辅助流 `mhc_stream` 与主计算流错开[^vllm-model]。在 `mhc_pre_delayed_overlap` 中，主计算流当 `T <= 8` 时先抢算 `split_mode="input"` 完成下一子层归一化，让注意力或 MoE 立刻起步[^vllm-ops]。
+> [!TIP] FULL 图下的 mhc_stream 辅助流异步重叠
+> 当运行处于 `FULL` 静态图且批行数不超过行上限时，`DeepseekV4DecoderLayer` 还会启用辅助流 `mhc_stream` 与主计算流错开[^vllm-model]。在 `mhc_pre_delayed_overlap` 中，主计算流当 `T <= 8` 时先抢算 `split_mode="input"` 完成下一子层归一化，让注意力或 MoE 立刻起步[^vllm-ops]。
 
 `mhc_stream` 则在后台并行执行 `tf32_hc_prenorm_gemm` 与 Sinkhorn 投影，直到下一个子层边界再调 `wait_stream` 汇合[^vllm-ops][^vllm-model]。图 5 串起双端从入口扩流到末层塌缩的函数调用时序：
 
@@ -195,7 +197,8 @@ hidden_states = self.hc_post(x, residual, attn_post, attn_comb)
 
 当 `T > 256` 进入 Prefill 阶段时，旧版 TileLang CUDA Core 投影在 4096 token 分块下每道边界约耗时 0.5 ms，累计占去 346 ms 分块耗时中的 45 ms[^vllm-proj]。为此 Prefill 路径改由 `_mhc_pre_split`（`SPLITS = 16`）在张量核心分片计算，再交给标准尾部归约[^vllm-ops][^vllm-proj]。
 
-到了 Hopper（SM90，H100），小批量行上限压到 `SM90_MHC_MAX_TOKENS = 48`[^vllm-ops]。`is_ampere()` 屏蔽了张量核心路径，让小批量全走 CUDA Core 的 `Coefficients`（`SLICE = 128`，40 个 CTA）[^vllm-ampere]。源码注释给出了 H100 八卡 TP8 配合 5 步投机解码的实测数据：6 行极小批量下张量核心算子反而慢 1.7%。它在 24 行与 48 行仅快 0.5% 到 0.7%，且超过 48 行后仍不敌 `DeepGEMM` + TileLang，故以 48 行为界分流[^vllm-ops][^vllm-ampere]。
+> [!TIP] Hopper（SM90）小批量退回 CUDA Core 的实测依据
+> 到了 Hopper（SM90，H100），小批量行上限压到 `SM90_MHC_MAX_TOKENS = 48`[^vllm-ops]。`is_ampere()` 屏蔽了张量核心路径，让小批量全走 CUDA Core 的 `Coefficients`（`SLICE = 128`，40 个 CTA）[^vllm-ampere]。源码注释给出了 H100 八卡 TP8 配合 5 步投机解码的实测数据：6 行极小批量下张量核心算子反而慢 1.7%，它在 24 行与 48 行仅快 0.5% 到 0.7%，且超过 48 行后仍不敌 `DeepGEMM` + TileLang，故以 48 行为界分流[^vllm-ops][^vllm-ampere]。
 
 在 Blackwell（SM100，GB300）上，`0 < T <= 336` 走 `MhcBoundaryKernel`[^vllm-bound]。它把隐藏维切成 16 片交给 16-CTA 硬件集群，各 CTA 经 **DSMEM（Distributed Shared Memory，分布式共享内存）** 推送 28 个浮点状态[^vllm-bound]。这 28 个浮点包括 24 个混合部分和、平方和以及对齐填充（`RECV = 28`）。
 
@@ -225,7 +228,8 @@ def supports(rows: int, hidden: int, hc_mult: int) -> bool:
 
 在 `vLLM-Ascend` 侧，算子实现按芯片代际与编译器能力分流[^ascend-csrc]。`hc_pre_def.cpp` 与 `hc_post_def.cpp` 仅注册了 910B、910_93 与 950 芯片，不含 310P[^ascend-csrc]。因此 310P 上的通用模型依靠 `patch_ascend_ops.py` 走 PyTorch 与 `_mhc_rms_norm` 回退[^ascend-patch]。
 
-A2（910B）与 A3（910C）统一走 `HcPreMembaseKSplitCore` 两阶段 Cube/Vector 混合算子与 `HcPostKernelDSplit`[^ascend-csrc]。A3 的优化补丁（PR 22187）曾因缩小工作区导致睡眠唤醒用例报 `actual CCL_BUFFSIZE=0` 而被临时回退[^ascend-tiling]。直到 PR 22673 在 `hc_pre_tiling.cpp` 中强制保留 208 MiB 最小工作区，该优化才稳定合入[^ascend-tiling]。
+> [!WARNING] A3 工作区缩小曾导致休眠唤醒报 CCL_BUFFSIZE=0
+> A2（910B）与 A3（910C）统一走 `HcPreMembaseKSplitCore` 两阶段 Cube/Vector 混合算子与 `HcPostKernelDSplit`[^ascend-csrc]。A3 的优化补丁（PR 22187）曾因缩小工作区导致睡眠唤醒用例报 `actual CCL_BUFFSIZE=0` 而被临时回退，直到 PR 22673 在 `hc_pre_tiling.cpp` 中强制保留 208 MiB 最小工作区才稳定合入[^ascend-tiling]。
 
 到了 A5（950PR 与 950DT），算子由 `__DAV_C310__` 与 `SocVersion::ASCEND950` 切入寄存器基准分核模板[^ascend-csrc]。其中 `HcPreTilingRegbase` 按是否传入 `pre_mix` 与是否切分 K 维选出 4 个模板（Tiling Key 1000–1003）[^ascend-csrc]。当仅沿 M 维分核而不切分 K 维时，投影与归约留在片上直接写回，不再申请中间 Workspace[^ascend-csrc]。
 
@@ -288,7 +292,8 @@ hidden_states = self.norm(hidden_states)
 
 若处于图捕获期且对应 `TILES` 分块尚未编译，算子直接返回 `None` 退回 `DeepGEMM` `mega_mhc`，依靠捕获前的 Eager 预热保证命中[^vllm-bound]。同时 SM80 上 `Coefficients` 共用设备级 `_counters` 票据数组，因此同一时刻只能按单一流顺序发射[^vllm-ampere]。
 
-第二条是 Sinkhorn 先列后行归整顺序。双随机流形投影对浮点加法结合律敏感，因此 `MhcBoundaryKernel.sinkhorn` 固定首步先调用 `col_normalize`[^vllm-bound]。算子按 `(r0 + r1) + (r2 + r3)` 的洗牌累加序完成首轮列归整，再执行 `sinkhorn_iters - 1` 轮完整的先行后列交替迭代，确保计算比特与 `mhc_fused_hc` 对齐[^vllm-bound]。
+> [!WARNING] Sinkhorn 固定先列后行归整顺序，不可调换
+> 第二条是 Sinkhorn 先列后行归整顺序。双随机流形投影对浮点加法结合律敏感，因此 `MhcBoundaryKernel.sinkhorn` 固定首步先调用 `col_normalize`，按 `(r0 + r1) + (r2 + r3)` 的洗牌累加序完成首轮列归整，再执行 `sinkhorn_iters - 1` 轮完整的先行后列交替迭代，确保计算比特与 `mhc_fused_hc` 对齐[^vllm-bound]。
 
 第三条是图捕获模式与 Engram 拆解边界。`DeepseekV4DecoderLayer` 仅在 `FULL` 静态图下保留 `mhc_stream`，遇到分段图或超限即置 `None`[^vllm-model]。
 
@@ -321,6 +326,9 @@ flowchart TB
 
 下列核心目录树与改码影响面速查表对应本文分析的全部上游路径：
 
+<details>
+<summary>展开双端源码目录树与文件映射</summary>
+
 ```text
 vllm/
 ├── model_executor/
@@ -345,6 +353,8 @@ vllm-ascend/
     ├── models/common/ops/sequence_parallel.py         # sp_shard / sp_all_gather / sp_reduce_scatter 原语
     └── models/deepseek_v41/model.py                   # npu_hc_pre_v3 / post、SP 穿层与 MTP 坍缩顺序
 ```
+
+</details>
 
 | 修改目标                | `vllm` 核心文件                                                 | `vllm-ascend` 核心文件                      | 重点联动校验或关注符号                        |
 | :---------------------- | :-------------------------------------------------------------- | :------------------------------------------ | :-------------------------------------------- |

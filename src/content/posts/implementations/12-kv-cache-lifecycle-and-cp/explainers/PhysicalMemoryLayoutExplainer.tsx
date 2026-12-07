@@ -1,0 +1,592 @@
+import { useState } from 'react';
+import { type Step } from 'astro-wisp/explainers';
+import {
+  FlowPath,
+  InteractiveCell,
+  InteractiveFigure,
+  Segmented,
+  SvgLegend,
+  SvgStage,
+  SvgTex,
+  VisualBar,
+  assertMaxHues,
+  toneFillVar,
+  toneStrokeVar,
+  useSvgDefs,
+  type AnyTone,
+} from '@/explainers/kit';
+
+export type PhysLayoutMode = 'lbhnc' | 'blhnc' | 'vmm' | 'noncontig';
+
+export interface PhysLayoutStepState {
+  mode: PhysLayoutMode;
+  vmmPhase: 'warmup' | 'committed';
+  formulaTex: string;
+}
+
+export function buildPhysicalMemoryLayoutSteps(): Step<PhysLayoutStepState>[] {
+  assertMaxHues(['active', 'done', 'highlight']);
+  return [
+    {
+      label: 'LBHNC 层外置',
+      state: {
+        mode: 'lbhnc',
+        vmmPhase: 'warmup',
+        formulaTex: '$\\text{stride}(L_1, B_1) = 480\\text{ B}\\;(\\text{同层物理块连续})$',
+      },
+      caption: 'LBHNC 把 L 维放在最外层，同一层的全部物理块在底池中连续排放。',
+    },
+    {
+      label: 'BLHNC 块外置',
+      state: {
+        mode: 'blhnc',
+        vmmPhase: 'warmup',
+        formulaTex: '$\\text{stride}(B_1, L_1) = 384\\text{ B}\\;(\\text{同块多组交错对齐})$',
+      },
+      caption: 'BLHNC 按物理块交错打包多层，天然适配异构混合模型共享同一底池。',
+    },
+  ];
+}
+
+interface SliceSeg {
+  id: string;
+  layer: 0 | 1 | -1;
+  blk: number;
+  x: number;
+  w: number;
+  tone: AnyTone;
+}
+
+export default function PhysicalMemoryLayoutExplainer({
+  title = '图 4：5D 步幅、CUDA VMM 与昇腾非连续跨步物理底池',
+}: {
+  title?: string;
+}) {
+  assertMaxHues(['active', 'done', 'highlight']);
+
+  const [mode, setMode] = useState<PhysLayoutMode>('blhnc');
+  const [vmmPhase, setVmmPhase] = useState<'warmup' | 'committed'>('warmup');
+  const [selCell, setSelCell] = useState<{ l: 0 | 1; b: number }>({ l: 1, b: 1 });
+  const [hoverCell, setHoverCell] = useState<{ l: 0 | 1; b: number } | null>(null);
+
+  const activeCell = hoverCell ?? selCell;
+  const lbhncOffset = activeCell.l * 4 * 96 + activeCell.b * 96;
+  const blhncOffset = activeCell.b * 2 * 128 + activeCell.l * 128;
+  const noncontigOffset = activeCell.b * 128 + activeCell.l * 48;
+  const activeOffset =
+    mode === 'lbhnc'
+      ? lbhncOffset
+      : mode === 'blhnc'
+        ? blhncOffset
+        : mode === 'noncontig'
+          ? noncontigOffset
+          : activeCell.b * 128;
+
+  const caption =
+    mode === 'lbhnc'
+      ? `5D 连续 LBHNC（选中 $L_${activeCell.l}, B_${activeCell.b}$，偏移 $${lbhncOffset}\\text{ B}$）：L 维外置使同层物理块紧邻排列，$\\text{stride}(L_1,B_1)=480\\text{ B}$。`
+      : mode === 'blhnc'
+        ? `5D 交错 BLHNC（选中 $L_${activeCell.l}, B_${activeCell.b}$，偏移 $${blhncOffset}\\text{ B}$）：按物理块交错打包多层并对齐 128 B 页尾，支撑异构模型共享底池。`
+        : mode === 'vmm'
+          ? `CUDA VMM 虚拟拼接（${vmmPhase === 'warmup' ? '预热仅提交 2 块' : '图捕获后原地 commit 6 块'}）：先保留连续虚址锁定基址指针，编译峰值过后再原地补页而免于重捕获静态图。`
+          : `昇腾非连续跨步（选中 $L_${activeCell.l}, B_${activeCell.b}$，偏移 $${noncontigOffset}\\text{ B}$）：2 MiB 对齐底池用 block_stride = 64 元素（128 B）零拷贝跨越 32 B 对齐缝隙。`;
+
+  return (
+    <InteractiveFigure
+      title={title}
+      label="5D 步幅排布、CUDA VMM 动态提交与昇腾非连续跨步视图对比"
+      caption={caption}
+      onReset={() => {
+        setMode('blhnc');
+        setVmmPhase('warmup');
+        setSelCell({ l: 1, b: 1 });
+        setHoverCell(null);
+      }}
+      headerExtra={
+        <Segmented
+          ariaLabel="切换物理内存排布方式"
+          value={mode}
+          onChange={setMode}
+          options={[
+            { id: 'lbhnc', label: '5D 连续 (LBHNC)' },
+            { id: 'blhnc', label: '5D 交错 (BLHNC)' },
+            { id: 'vmm', label: 'CUDA VMM 虚拟拼接' },
+            { id: 'noncontig', label: '昇腾非连续跨步' },
+          ]}
+        />
+      }
+      controls={
+        <div className="wisp-tl-bar">
+          <div className="wisp-tl-bar__left">
+            {mode === 'vmm' ? (
+              <Segmented
+                ariaLabel="切换 VMM 提交阶段"
+                value={vmmPhase}
+                onChange={setVmmPhase}
+                options={[
+                  { id: 'warmup', label: '预热提交 2 块' },
+                  { id: 'committed', label: '捕获后 commit 6 块' },
+                ]}
+              />
+            ) : (
+              <span className="wisp-tl-bar__hint">
+                悬停或点击逻辑切片，追踪 1D 物理底池映射偏移
+              </span>
+            )}
+          </div>
+          <div className="wisp-tl-bar__right">
+            <span className="wisp-play-status">{`L${activeCell.l}·B${activeCell.b} → ${activeOffset} B`}</span>
+          </div>
+        </div>
+      }
+    >
+      <MemoryStageSvg
+        mode={mode}
+        vmmPhase={vmmPhase}
+        activeCell={activeCell}
+        activeOffset={activeOffset}
+        onSelectCell={setSelCell}
+        onHoverCell={setHoverCell}
+      />
+    </InteractiveFigure>
+  );
+}
+
+function MemoryStageSvg({
+  mode,
+  vmmPhase,
+  activeCell,
+  activeOffset,
+  onSelectCell,
+  onHoverCell,
+}: {
+  mode: PhysLayoutMode;
+  vmmPhase: 'warmup' | 'committed';
+  activeCell: { l: 0 | 1; b: number };
+  activeOffset: number;
+  onSelectCell: (cell: { l: 0 | 1; b: number }) => void;
+  onHoverCell: (cell: { l: 0 | 1; b: number } | null) => void;
+}) {
+  const { hatch } = useSvgDefs();
+
+  const lbhncSegs: SliceSeg[] = [
+    ...[0, 1, 2, 3].map((b) => ({
+      id: `l0b${b}`,
+      layer: 0 as const,
+      blk: b,
+      x: 16 + b * 81,
+      w: 77,
+      tone: 'active' as AnyTone,
+    })),
+    ...[0, 1, 2, 3].map((b) => ({
+      id: `l1b${b}`,
+      layer: 1 as const,
+      blk: b,
+      x: 360 + b * 81,
+      w: 77,
+      tone: 'done' as AnyTone,
+    })),
+  ];
+
+  const blhncSegs: SliceSeg[] = [];
+  for (let b = 0; b < 4; b++) {
+    const base = 16 + b * 169;
+    blhncSegs.push(
+      { id: `b${b}l0`, layer: 0, blk: b, x: base, w: 60, tone: 'active' },
+      { id: `b${b}l1`, layer: 1, blk: b, x: base + 62, w: 60, tone: 'done' },
+      { id: `b${b}pad`, layer: -1, blk: b, x: base + 124, w: 36, tone: 'neutral' },
+    );
+  }
+
+  const activeSegs = mode === 'lbhnc' ? lbhncSegs : blhncSegs;
+  const targetSeg = activeSegs.find((s) => s.layer === activeCell.l && s.blk === activeCell.b);
+
+  const cellRect = (l: 0 | 1, b: number) => ({
+    x: 64 + b * 156,
+    y: l === 0 ? 58 : 100,
+    w: 148,
+    h: 34,
+  });
+
+  const selRect = cellRect(activeCell.l, activeCell.b);
+  const srcX = selRect.x + selRect.w / 2;
+  const srcY = selRect.y + selRect.h;
+
+  const vmmBlockX = 16 + activeCell.b * 84 + 39;
+  const ncBlockX = 16 + Math.min(2, activeCell.b) * 228 + 76;
+
+  return (
+    <SvgStage
+      width={700}
+      height={320}
+      ariaLabel="5D 逻辑张量切片网格到 1D 物理底池、CUDA VMM 与昇腾非连续跨步视图"
+    >
+      <SvgLegend
+        x={16}
+        y={10}
+        itemGap={114}
+        items={[
+          { label: 'Layer 0', tone: 'active' },
+          { label: 'Layer 1 / 已映射', tone: 'done' },
+          { label: '32B 间隙 / 未提交', tone: 'neutral', hatched: true },
+        ]}
+      />
+      <SvgTex
+        x={684}
+        y={16}
+        width={260}
+        anchor="end"
+        size={12}
+        tone={mode === 'vmm' ? 'highlight' : activeCell.l === 0 ? 'active' : 'done'}
+        tex={
+          mode === 'lbhnc'
+            ? `\\text{offset} = L\\cdot 384 + B\\cdot 96 = ${activeOffset}\\,\\text{B}`
+            : mode === 'blhnc'
+              ? `\\text{offset} = B\\cdot 256 + L\\cdot 128 = ${activeOffset}\\,\\text{B}`
+              : mode === 'vmm'
+                ? `\\text{committed} = ${vmmPhase === 'warmup' ? 2 : 6} / 8`
+                : `\\text{offset} = B\\cdot 128 + L\\cdot 48 = ${activeOffset}\\,\\text{B}`
+        }
+      />
+
+      {/* Upper Tier: 5D Logical Tensor Grid with SvgTex axis labels */}
+      <text x={16} y={44} className="wisp-svg-title">
+        5D [L, B, H, N, C]
+      </text>
+      {[0, 1, 2, 3].map((b) => (
+        <SvgTex
+          key={`col-${b}`}
+          x={64 + b * 156 + 74}
+          y={44}
+          width={48}
+          muted
+          size={12}
+          tex={`B_${b}`}
+        />
+      ))}
+
+      {([0, 1] as const).map((l) => (
+        <SvgTex
+          key={`row-${l}`}
+          x={32}
+          y={l === 0 ? 75 : 117}
+          width={36}
+          size={12.5}
+          tone={l === 0 ? 'active' : 'done'}
+          tex={`L_${l}`}
+        />
+      ))}
+
+      {([0, 1] as const).map((l) =>
+        [0, 1, 2, 3].map((b) => {
+          const r = cellRect(l, b);
+          const isSel = activeCell.l === l && activeCell.b === b;
+          const tone: AnyTone = l === 0 ? 'active' : 'done';
+          const outOfRangeNc = mode === 'noncontig' && b === 3;
+
+          return (
+            <InteractiveCell
+              key={`grid-${l}-${b}`}
+              label={`逻辑切片 L${l} Block ${b}`}
+              active={isSel}
+              onActivate={() => onSelectCell({ l, b })}
+              onHover={(h) => onHoverCell(h ? { l, b } : null)}
+            >
+              <rect
+                x={r.x}
+                y={r.y}
+                width={r.w}
+                height={r.h}
+                rx={3}
+                fill={toneFillVar(tone)}
+                stroke={isSel ? 'var(--wisp-accent)' : toneStrokeVar(tone)}
+                strokeWidth={isSel ? 2.4 : 1.15}
+                opacity={outOfRangeNc ? 0.42 : 1}
+              />
+              {isSel && (
+                <SvgTex
+                  x={r.x + r.w / 2}
+                  y={r.y + r.h / 2}
+                  width={120}
+                  size={11.5}
+                  tone={tone}
+                  tex={`L_${l}\\cdot B_${b}\\;(96\\,\\text{B})`}
+                />
+              )}
+            </InteractiveCell>
+          );
+        }),
+      )}
+
+      {/* Middle Corridor: Strided Mapping FlowPath */}
+      {(mode === 'lbhnc' || mode === 'blhnc') && targetSeg && (
+        <FlowPath
+          d={`M ${srcX} ${srcY} C ${srcX} 166, ${targetSeg.x + targetSeg.w / 2} 166, ${targetSeg.x + targetSeg.w / 2} 202`}
+          tone={activeCell.l === 0 ? 'active' : 'done'}
+          flow
+          speed="fast"
+          strokeWidth={2}
+        />
+      )}
+      {mode === 'vmm' && (
+        <FlowPath
+          d={`M ${srcX} ${srcY} C ${srcX} 162, ${vmmBlockX} 162, ${vmmBlockX} 198`}
+          tone="highlight"
+          flow
+          speed="fast"
+          strokeWidth={2}
+        />
+      )}
+      {mode === 'noncontig' && (
+        <FlowPath
+          d={`M ${srcX} ${srcY} C ${srcX} 162, ${ncBlockX} 162, ${ncBlockX} 200`}
+          tone={activeCell.l === 0 ? 'active' : 'done'}
+          flow
+          speed="fast"
+          strokeWidth={2}
+        />
+      )}
+
+      {/* Lower Tier: 1D Physical Backing Pool */}
+      <text x={16} y={188} className="wisp-svg-title">
+        1D HBM 底池
+      </text>
+      <SvgTex
+        x={684}
+        y={186}
+        width={240}
+        anchor="end"
+        muted
+        size={11.5}
+        text={
+          mode === 'lbhnc'
+            ? '$\\text{stride}(L_1,B_1)=480\\,\\text{B}$'
+            : mode === 'blhnc'
+              ? '$\\text{stride}(B_1,L_1)=384\\,\\text{B}$'
+              : mode === 'vmm'
+                ? 'VA Base 恒定'
+                : '$\\text{block\\_stride}=64\\;(128\\,\\text{B})$'
+        }
+      />
+
+      {(mode === 'lbhnc' || mode === 'blhnc') && (
+        <>
+          {activeSegs.map((seg) => {
+            const isTarget = seg.layer === activeCell.l && seg.blk === activeCell.b;
+            if (seg.layer < 0) {
+              return (
+                <rect
+                  key={seg.id}
+                  x={seg.x}
+                  y={202}
+                  width={seg.w}
+                  height={44}
+                  rx={3}
+                  fill={hatch('neutral')}
+                  stroke="var(--wisp-border)"
+                  strokeWidth={1}
+                  strokeDasharray="3 2"
+                />
+              );
+            }
+            const layer: 0 | 1 = seg.layer === 0 ? 0 : 1;
+            return (
+              <InteractiveCell
+                key={seg.id}
+                label={`物理段 L${layer} B${seg.blk}`}
+                active={isTarget}
+                onActivate={() => onSelectCell({ l: layer, b: seg.blk })}
+                onHover={(h) => onHoverCell(h ? { l: layer, b: seg.blk } : null)}
+              >
+                <rect
+                  x={seg.x}
+                  y={202}
+                  width={seg.w}
+                  height={44}
+                  rx={3}
+                  fill={toneFillVar(seg.tone)}
+                  stroke={isTarget ? 'var(--wisp-accent)' : toneStrokeVar(seg.tone)}
+                  strokeWidth={isTarget ? 2.4 : 1.15}
+                />
+                {isTarget && (
+                  <SvgTex
+                    x={seg.x + seg.w / 2}
+                    y={224}
+                    width={seg.w}
+                    size={11.5}
+                    tone={seg.tone}
+                    tex={`L_${layer}B_${seg.blk}`}
+                  />
+                )}
+              </InteractiveCell>
+            );
+          })}
+          <line x1={16} y1={256} x2={684} y2={256} stroke="var(--wisp-border)" strokeWidth={1} />
+          <text x={16} y={270} className="wisp-svg-mono" fill="var(--wisp-muted)">
+            0 B
+          </text>
+          <text
+            x={358}
+            y={270}
+            textAnchor="middle"
+            className="wisp-svg-mono"
+            fill="var(--wisp-muted)"
+          >
+            {mode === 'lbhnc' ? '384 B' : '512 B'}
+          </text>
+          <text x={684} y={270} textAnchor="end" className="wisp-svg-mono" fill="var(--wisp-muted)">
+            {mode === 'lbhnc' ? '768 B' : '1024 B'}
+          </text>
+        </>
+      )}
+
+      {mode === 'vmm' && (
+        <>
+          <rect
+            x={16}
+            y={198}
+            width={668}
+            height={22}
+            rx={3}
+            fill={toneFillVar('highlight')}
+            stroke={toneStrokeVar('highlight')}
+            strokeWidth={1.2}
+          />
+          <text x={28} y={213} className="wisp-svg-mono" fill={toneStrokeVar('highlight')}>
+            VA Base = 0x7F00_0000
+          </text>
+          <FlowPath d="M 44 220 L 44 234" tone="highlight" flow strokeWidth={1.5} />
+
+          {Array.from({ length: 8 }, (_, b) => {
+            const committedCount = vmmPhase === 'warmup' ? 2 : 6;
+            const isCommitted = b < committedCount;
+            const bx = 16 + b * 84;
+            const isFocused = b === activeCell.b;
+            const tone: AnyTone = isCommitted ? 'done' : 'neutral';
+
+            return (
+              <g key={`vmm-${b}`} opacity={isCommitted ? 1 : 0.55}>
+                <rect
+                  x={bx}
+                  y={234}
+                  width={78}
+                  height={38}
+                  rx={3}
+                  fill={isCommitted ? toneFillVar(tone) : hatch(tone)}
+                  stroke={isFocused ? 'var(--wisp-accent)' : toneStrokeVar(tone)}
+                  strokeWidth={isFocused ? 2.2 : isCommitted ? 1.3 : 1}
+                  strokeDasharray={isCommitted ? undefined : '4 3'}
+                />
+                <SvgTex
+                  x={bx + 39}
+                  y={253}
+                  width={72}
+                  size={11.5}
+                  tone={isCommitted ? tone : undefined}
+                  muted={!isCommitted}
+                  tex={isCommitted ? `B_${b}` : `\\text{VA}_{${b}}`}
+                />
+              </g>
+            );
+          })}
+        </>
+      )}
+
+      {mode === 'noncontig' && (
+        <>
+          {[0, 1, 2].map((b) => {
+            const bx = 16 + b * 228;
+            const isSelBlk = Math.min(2, activeCell.b) === b;
+            return (
+              <g key={`nc-${b}`}>
+                <rect
+                  x={bx}
+                  y={200}
+                  width={152}
+                  height={44}
+                  rx={3}
+                  fill={toneFillVar(activeCell.l === 0 ? 'active' : 'done')}
+                  stroke={isSelBlk ? 'var(--wisp-accent)' : toneStrokeVar('done')}
+                  strokeWidth={isSelBlk ? 2.2 : 1.3}
+                />
+                <text
+                  x={bx + 76}
+                  y={226}
+                  textAnchor="middle"
+                  className="wisp-svg-mono"
+                  fill={toneStrokeVar('done')}
+                >
+                  {`Blk ${b} (96 B)`}
+                </text>
+
+                <rect
+                  x={bx + 156}
+                  y={200}
+                  width={56}
+                  height={44}
+                  rx={3}
+                  fill={hatch('neutral')}
+                  stroke="var(--wisp-border)"
+                  strokeWidth={1}
+                  strokeDasharray="3 3"
+                />
+                <SvgTex x={bx + 184} y={222} width={52} muted size={11.5} tex={'32\\,\\text{B}'} />
+              </g>
+            );
+          })}
+
+          <FlowPath
+            d="M 16 246 C 88 274, 172 274, 244 246"
+            tone="highlight"
+            flow
+            strokeWidth={1.7}
+          />
+          <FlowPath
+            d="M 244 246 C 316 274, 400 274, 472 246"
+            tone="highlight"
+            flow
+            strokeWidth={1.7}
+          />
+          <SvgTex
+            x={244}
+            y={273}
+            width={220}
+            tone="highlight"
+            size={11.5}
+            text={'跨步跳过 $32\\,\\text{B}$ 对齐间隙'}
+          />
+        </>
+      )}
+
+      {/* Single compact VisualBar + zero-copy tag */}
+      <VisualBar
+        x={16}
+        y={290}
+        labelWidth={102}
+        maxWidth={198}
+        height={15}
+        ratio={mode === 'vmm' ? (vmmPhase === 'warmup' ? 0.25 : 0.75) : mode === 'lbhnc' ? 1 : 0.75}
+        label={mode === 'vmm' ? 'HBM 已提交' : '页内载荷密度'}
+        valueText={
+          mode === 'vmm'
+            ? vmmPhase === 'warmup'
+              ? '2 / 8 块'
+              : '6 / 8 块'
+            : mode === 'lbhnc'
+              ? '100%'
+              : '96 / 128 B (75%)'
+        }
+        tone={mode === 'noncontig' ? 'done' : 'active'}
+      />
+      <SvgTex
+        x={684}
+        y={297}
+        width={210}
+        anchor="end"
+        tone="done"
+        size={12}
+        text={'视图降维拷贝量 $0\\,\\text{B}$'}
+      />
+    </SvgStage>
+  );
+}

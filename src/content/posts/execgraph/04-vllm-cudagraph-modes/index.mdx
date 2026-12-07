@@ -8,6 +8,8 @@ tags: [vLLM, CUDA Graph, torch.compile, MRV2]
 toc: true
 ---
 
+import CudaGraphModeExplainer from './explainers/CudaGraphModeExplainer';
+
 > 源码基准：`vllm@99b0b0b0`
 
 纯静态 CUDA Graph 要求输入张量形状与控制流在捕获阶段锁定（原理见[第 3 章](../03-cuda-graph-fundamentals/)）。但在连续批处理推理服务中，长提示词往往经过 **`Chunked Prefill`（分块预填充）** 与自回归解码请求同批混排，加上推测解码和变长验证步长变化，单一静态图无法直接覆盖所有批次形态[^vllm-cg-doc]。
@@ -22,9 +24,10 @@ toc: true
 
 `CUDAGraphMode` 的分派核心在于识别批次是否为 **`uniform decode`（均一解码批）**，即批内每条请求的查询长度完全一致（常规解码为 $1$，投机解码验证步为 $1 + K$）[^vllm-cg-doc][^vllm-utils]。一旦混入普通 `Chunked Prefill` 分片或各请求查询长度不等，均一条件即被打破。
 
-在源码实现中，vLLM 用二元组 `(decode_mode, mixed_mode)` 统一编码五种模式，分别指代均一解码与混合批路径[^vllm-cfg]。
+在源码实现中，vLLM 用二元组 `(decode_mode, mixed_mode)` 统一编码五种模式（配置项见下表）[^vllm-cfg][^vllm-vllm-cfg]。其中 NONE、PIECEWISE 与 FULL 既是配置值也是运行期落地原子模式。FULL_DECODE_ONLY 与 FULL_AND_PIECEWISE 则是双模式组合，`V1` 优化级别 `O2/O3` 默认启用后者。
 
-其中，NONE、PIECEWISE 与 FULL 既是配置值，也是运行期最终落地的三类原子模式。FULL_DECODE_ONLY 与 FULL_AND_PIECEWISE 则是双模式组合，`V1` 优化级别 `O2/O3` 默认启用 `FULL_AND_PIECEWISE`[^vllm-vllm-cfg]。
+<details>
+<summary>展开 CUDAGraphMode 核心配置项与门禁参考表（9 项）</summary>
 
 | 配置项                                                                             | 所属配置与默认值                         | 作用与门禁说明                                                |
 | :--------------------------------------------------------------------------------- | :--------------------------------------- | :------------------------------------------------------------ |
@@ -37,6 +40,8 @@ toc: true
 | `use_breakable_cudagraph`                                                          | `CompilationConfig`（`None`）            | 启用运行时断点续录替代 `torch.compile` 分段切图               |
 | `use_inductor_graph_partition`                                                     | `CompilationConfig`（`False`）           | 交由 Inductor 代码生成期切分 `cudagraph_unsafe` 算子          |
 | `cudagraph_copy_inputs`                                                            | `CompilationConfig`（`False`）           | 仅 `PIECEWISE` 生效；无法保证固定输入地址时由编译器拷贝       |
+
+</details>
 
 全图 `FULL` 虽能把整网算子压成单次 `cudaGraphLaunch`，但并非所有注意力算子都能在变长或混批条件下安全录制。vLLM 在基类接口中定义四级 **`AttentionCGSupport`** 能力枚举，取全模型所有注意力与状态空间层的最小值作为上限，并在初始化时调用 `CompilationConfig.resolve_cudagraph_mode_and_sizes` 自动降级[^vllm-attn][^vllm-cfg]。
 
@@ -101,13 +106,11 @@ classDiagram
 
 ### 独立分桶尺寸构建、显存池共享与显存探测
 
-在老版运行器中，Decode 与 Prefill 共用一条 `cudagraph_capture_sizes` 列表；而在 MRV2 架构下，vLLM 通过提交 `cf2e8d03` 将默认尺寸策略收拢进 `Platform.get_cudagraph_capture_defaults`，彻底拆分两条网格[^vllm-vllm-cfg][^vllm-platform]。
+在老版运行器中，Decode 与 Prefill 共用一条 `cudagraph_capture_sizes` 列表；而在 MRV2 架构下，vLLM 通过提交 `cf2e8d03` 将默认尺寸策略收拢进 `Platform.get_cudagraph_capture_defaults`，彻底拆分三条独立维度[^vllm-vllm-cfg][^vllm-platform]：
 
-混合与 Prefill 网格由 `prefill_cudagraph_capture_grid` 生成，按 token 总数递增。常规路径从 1、2、4 起步，经 8 的倍数步长增至 256、512 乃至 SM100 默认的 8192，对应 `num_reqs = None` 的通用候选表 `CudaGraphManager._candidates`[^vllm-cfg][^vllm-cg-utils]。
-
-均一解码网格则由 `decode_cudagraph_capture_grid` 按请求数生成（$1$ 至 $6$ 逐一捕获，之后按 $\lfloor 0.65 \cdot n^{2/3} \rfloor$ 步长增至 `max_num_seqs`）。系统对每种查询长度 $q$ 展开为 `(n * q, n)` 形状，在预算内铺平进定长数组 `CudaGraphManager._decode_descs`[^vllm-cfg][^vllm-cg-utils]。
-
-当 `cudagraph_specialize_lora=True` 时，上述每个分桶都会与 `lora_capture_cases`（从 0 拼上 2 的幂次直至 `max_loras + 1`）求笛卡尔积。管理器提前建立激活 LoRA 数到捕获档位的直接映射表，免去运行期二分搜索[^vllm-cg-utils][^vllm-lora]。
+- 混合与 Prefill 网格由 `prefill_cudagraph_capture_grid` 生成，按 8 倍步长增至 512 或 SM100 8192，存入 `_candidates`[^vllm-cfg][^vllm-cg-utils]。
+- 均一解码网格由 `decode_cudagraph_capture_grid` 按请求数生成（$1$ 至 $6$ 逐一捕获，之后按 $\lfloor 0.65 \cdot n^{2/3} \rfloor$ 递增），展平为 `(n * q, n)` 存入 `_decode_descs`[^vllm-cfg][^vllm-cg-utils]。
+- 开启 `cudagraph_specialize_lora` 时，各分桶再与 `lora_capture_cases` 求笛卡尔积，建立激活 LoRA 数到档位的直接映射，免去运行期二分搜索[^vllm-cg-utils][^vllm-lora]。
 
 进入正式构图前，KV Cache 尚未分配，Worker 必须先调用 `profile_cudagraph_memory` 估算静态图所需的显存冗余，再倒推出可用 KV 块数[^vllm-cg-utils]。图 4 串起从配置展开、抛弃式池探测到双模式正式捕获的完整启动期调用时序。
 
@@ -136,7 +139,10 @@ sequenceDiagram
 
 ![上半区展示正式捕获先按降序录 PIECEWISE 再录 FULL 复用 global_graph_pool 显存块，下半区展示探测阶段切换 throwaway_pool 采样 2 张 FULL 图外推并在事后彻底清理以防 c10 引用计数归零崩溃](./diagrams/04-cudagraph-pool-and-capture.drawio '图 5：global_graph_pool 降序共享捕获与显存探测隔离机制')
 
-下面的源码切片来自 `CudaGraphManager.capture()`。在 `vllm@99b0b0b0`（提交 `1934f186`）中，捕获全图前先用 NONE 模式做暖机，进入 `torch.cuda.graph(...)` 录制时则明确传入 `CUDAGraphMode.FULL`，不再使用旧版的 NONE[^vllm-cg-utils]。
+下面的源码切片来自 `CudaGraphManager.capture()`。它证明了 `vllm@99b0b0b0`（提交 `1934f186`）先录 PIECEWISE 再录 FULL，且在 `torch.cuda.graph(...)` 录制时明确传入 `CUDAGraphMode.FULL` 而非旧版 NONE[^vllm-cg-utils]：
+
+<details>
+<summary>展开 CudaGraphManager.capture() 双模式录制源码（25 行）</summary>
 
 ```python
 # vllm/v1/worker/gpu/cudagraph_utils.py:485-552 (先 PIECEWISE 后 FULL 构图与 1934f186 FULL 上下文捕获)
@@ -166,21 +172,21 @@ for mode in [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL]:
             self.graphs[desc] = graph
 ```
 
+</details>
+
 ## 运行期：混合批分派、静态缓冲与 DP 共识
 
 ### 混合批贯穿样本与双卡 DP 共识垫片
 
-静态图在启动期全部入池后，真正考验执行图健壮性的是线上多卡混批调度。下面用一个缩小配置的双卡 DP 样本追踪两步连续执行。
+静态图在启动期全部入池后，真正考验执行图健壮性的是线上多卡混批调度。下面用一个缩小配置的双卡 DP 样本追踪两步连续执行：采用 `FlashMLA`（支持度 `UNIFORM_BATCH`）并开启 `FULL_AND_PIECEWISE`，预捕获解码桶 `decode_request_sizes = [1, 2, 4, 8, 16]`（$q = 1$）与混合批桶 `prefill_token_sizes = [8, 16, 32, 64]`。
 
-该样本采用 `FlashMLA`（支持度 `UNIFORM_BATCH`），模型开启 `FULL_AND_PIECEWISE`。预捕获桶设为解码请求桶 `decode_request_sizes = [1, 2, 4, 8, 16]`（$q = 1$）与混合批桶 `prefill_token_sizes = [8, 16, 32, 64]`。
+步 A 对应均一解码。DP 0 调度 8 条解码请求（$B=8, T=8$），DP 1 调度 3 条（$B=3, T=3$），两卡 `gather_batch_req_state` 均判定 `uniform_tok_count = 1`，经 `cpu_all_reduce_` 对齐后共同重放 `(FULL, n=8, T=8)`[^vllm-dp]。
 
-步 A 对应 Pure Decode 均一解码步。DP 0 调度 8 条纯解码请求（$B = 8, q = 1, T = 8$），DP 1 调度 3 条纯解码请求（$B = 3, q = 1, T = 3$），两卡 `gather_batch_req_state` 都判定 `uniform_tok_count = 1`。两卡经主机端 `cpu_all_reduce_` 对齐模式 `min(FULL, FULL) = FULL` 与最大 token 数 8 后，共同重放 `(FULL, n=8, T=8)`[^vllm-dp]。
+步 B 对应混合批与空闲垫片。DP 0 收到 2 解码加 1 条 20-token `Chunked Prefill`（`uniform_tok_count = None`），空闲的 DP 1 调用 `execute_dummy_batch` 造出 1-token 虚拟批先得 `(FULL, n=1, T=1)`[^vllm-worker]。
 
-步 B 对应混合批与全空闲共识垫片。DP 0 迎来 2 条解码请求（各 1 token）与 1 条 `Chunked Prefill` 分片（20 token），合计 3 条请求、22 token，`uniform_tok_count` 变为 `None`。此时 DP 1 队列为空，为避免设备侧 MoE 集合通信挂起，Worker 调用 `execute_dummy_batch` 造出 1 token 的均一解码虚拟批，本地先得到 `(FULL, n=1, T=1)`[^vllm-worker]。
-
-随后 `dp_utils.sync_cudagraph_and_dp_padding` 执行单次跨卡 `cpu_all_reduce_`。`min(PIECEWISE=1, FULL=2)` 把模式统一成 PIECEWISE，`uniform` 因两卡冲突重置为 `None`，双方共同按 22 token 分派到 `(PIECEWISE, T=32, num_reqs=None)`[^vllm-dp]。
-
-如图 6 所示，如果系统配置为 `FULL_DECODE_ONLY`，步 B 中 `DP 0` 本地将得到 `NONE`（值为 0），此时 `min(NONE, FULL)` 会把空闲的 `DP 1` 一起拉回 `NONE` 走 Eager 执行，保证多卡控制流严格同步[^vllm-dp]。
+> [!NOTE] 跨卡共识对齐规则
+>
+> `dp_utils.sync_cudagraph_and_dp_padding` 随后执行单次 `cpu_all_reduce_`，`min(PIECEWISE=1, FULL=2)` 将步 B 统一降至 `PIECEWISE` 并按最大 22 token 分派 `(PIECEWISE, T=32, num_reqs=None)`[^vllm-dp]。若配置为 `FULL_DECODE_ONLY`，`min(NONE, FULL)` 会把空闲卡一并拉回 `NONE` 走 Eager（图 6）[^vllm-dp]。
 
 ![步 A 展示 DP 0 的 8 条解码请求与 DP 1 的 3 条解码请求经 cpu_all_reduce_ 对齐到 FULL n=8 T=8；步 B 展示 DP 0 的 22 token 混合批与 DP 1 的 1 token 空闲虚拟批经 min(PIECEWISE, FULL) 共识降级到 PIECEWISE T=32](./diagrams/04-cudagraph-mixed-batch-dp-sample.drawio '图 6：贯穿样本双卡 DP 在 Pure Decode 与 Chunked Prefill 混批下的共识分派')
 
@@ -253,19 +259,26 @@ synced_desc = cudagraph_manager.dispatch(
 )
 ```
 
+图 9 可在四种配置模式与两种输入批次间切换，实时观察各层段的执行载体路由及 `B_real=3` 至 `B_cap=4` 的尾槽填充状态。
+
+<CudaGraphModeExplainer
+  client:visible
+  title="图 9：CUDAGraphMode 批型路由、层级载体与 B_real=3 分桶填充"
+/>
+
 ## 分层执行：分段编译包装与 Breakable 断点续录
 
-回到模型前向内部，当步 B 命中 `PIECEWISE` 分段图或步 A 命中 `FULL` 整图时，vLLM 在同一份模型权重上同时挂载了外层管理器与内层分段包装，却不会触发嵌套流捕获冲突。其中的关键机制，在于两条分段路线的边界切分与全图模式透传不变量（图 9）[^vllm-backends][^vllm-cg-src][^vllm-brk]。
+回到模型前向内部，当步 B 命中 `PIECEWISE` 分段图或步 A 命中 `FULL` 整图时，vLLM 在同一份模型权重上同时挂载了外层管理器与内层分段包装，却不会触发嵌套流捕获冲突。其中的关键机制，在于两条分段路线的边界切分与全图模式透传不变量（图 10）[^vllm-backends][^vllm-cg-src][^vllm-brk]。
 
-在 `torch.compile` 静态分段路线中，`@support_torch_compile` 构造出 `TorchCompileWithNoGuardsWrapper`。内部的 `split_graph` 扫描 FX 计算图，凡遇到 `splitting_ops`（各类注意力算子及统一 KV 更新算子）便切开子图[^vllm-backends][^vllm-cfg]。
+第一条是 `torch.compile` 静态分段路线。`@support_torch_compile` 构造出 `TorchCompileWithNoGuardsWrapper`，由 `split_graph` 遇 `splitting_ops` 切开子图，再为纯张量段包上分段模式的 `CUDAGraphWrapper` 并在末段开启弱引用输出释放[^vllm-backends][^vllm-cfg][^vllm-cg-src]。
 
-随后，分段编译器为前后纯张量段包上 `CUDAGraphWrapper(..., runtime_mode=CUDAGraphMode.PIECEWISE)`，最后一个子图开启 `weak_ref_output=True` 释放输出强引用[^vllm-backends][^vllm-cg-src]。
+第二条是 `BreakableCUDAGraphWrapper` 断点续录路线。针对 ROCm 下 DeepSeek-V4.1 或 Qwen3.5 等难编译模型，捕获上下文遇 `@eager_break_during_capture` 自动停下当前图段、回 Python 执行后再续录，串成 `[seg0.replay, fn, seg1.replay]`[^vllm-vllm-cfg][^vllm-brk]。
 
-针对无法顺利编译或需要动态分支的新架构（如 ROCm 下的 DeepSeek-V4.1 或 CUDA/ROCm 下的 Qwen3.5），vLLM 改走 `BreakableCUDAGraphWrapper` 运行时断点续录路线[^vllm-vllm-cfg][^vllm-brk]。捕获上下文用单条流推进整网，遇到 `@eager_break_during_capture` 装饰的算子时自动结束当前图段、回 Python 原生执行该算子、再开启下一图段，最终串成线性调用列表 `[seg0.replay, fn, seg1.replay]`[^vllm-brk]。
+> [!WARNING] 断点装饰器嵌套顺序与同步检查
+>
+> `@eager_break_during_capture` 必须作为最外层装饰器套在 `@maybe_transfer_kv_layer` 等带主机副作用的装饰器之上[^vllm-brk]。若顺序写反，传输轮询等主机回调会被录进静态图段并导致重放死锁；开启 `VLLM_GPU_SYNC_CHECK=error` 可在热路径实时拦截非预期的同步与非 Pinned Memory 拷贝[^vllm-brk][^vllm-sync]。
 
-需要注意，`@eager_break_during_capture` 必须作为最外层装饰器套在 `@maybe_transfer_kv_layer` 等带主机副作用的装饰器之上[^vllm-brk]。若顺序写反，传输轮询等主机回调就会被录进静态图段里并导致重放死锁；此外，启用 `VLLM_GPU_SYNC_CHECK=error` 能在热路径实时拦截非预期的 GPU-CPU 隐式同步与非 Pinned Memory 拷贝[^vllm-brk][^vllm-sync]。
-
-![左栏展示 torch.compile 路径按 splitting_ops 静默切分 FX 子图并包上 CUDAGraphWrapper，右栏展示 Breakable 路径遇到 @eager_break_during_capture 断点切回 Python 再续录，底部横栏展示 FULL 捕获与重放时内层包装透传不变量](./diagrams/04-cudagraph-nested-and-breakable.drawio '图 9：TorchCompile 分段包装与 Breakable 运行时断点续录对照')
+![左栏展示 torch.compile 路径按 splitting_ops 静默切分 FX 子图并包上 CUDAGraphWrapper，右栏展示 Breakable 路径遇到 @eager_break_during_capture 断点切回 Python 再续录，底部横栏展示 FULL 捕获与重放时内层包装透传不变量](./diagrams/04-cudagraph-nested-and-breakable.drawio '图 10：TorchCompile 分段包装与 Breakable 运行时断点续录对照')
 
 两条分段路线与外层全图之所以和平共存，全靠下文代码中的两处精确模式判定[^vllm-cg-src][^vllm-brk]。`ModelCudaGraphManager` 在捕获和重放 `FULL` 图时都会把上下文模式设为 `CUDAGraphMode.FULL`（提交 `1934f186` 修复）。内层只认 PIECEWISE 的 `CUDAGraphWrapper` 与断点装饰器都会立刻放行，把全部算子原样交给外层整图录制或重放。
 
@@ -291,9 +304,9 @@ return capture.add_eager(lambda: fn(*weak_args, **weak_kwargs))
 
 ## 附录：四阶段总览、源码导航与验证基线
 
-图 10 将 vLLM GPU 执行图从启动能力门禁、分桶显存池构建、运行期 DP 共识派发到三路执行载体串联成四阶段总览图，方便整体回顾。
+图 11 将 vLLM GPU 执行图从启动能力门禁、分桶显存池构建、运行期 DP 共识派发到三路执行载体串联成四阶段总览图，方便整体回顾。
 
-```mermaid caption="图 10：vLLM GPU 执行图四阶段配置、捕获、分派与执行总览"
+```mermaid caption="图 11：vLLM GPU 执行图四阶段配置、捕获、分派与执行总览"
 flowchart TB
   CFG["阶段 1：能力门禁<br/>resolve_cudagraph_mode_and_sizes 降级"] --> CAP["阶段 2：分桶与入池<br/>先 PIECEWISE 后 FULL 进 global_graph_pool"]
   CAP --> DP["阶段 3：DP 共识派发<br/>min(cg_mode) 与 max(tokens) 定桶"]
@@ -316,6 +329,9 @@ flowchart TB
 
 下列核心目录树与改码影响面表供定位具体源码文件与修改联动边界时速查：
 
+<details>
+<summary>展开源码目录树与文件路径索引</summary>
+
 ```text
 vllm/
 ├── config/
@@ -336,6 +352,8 @@ vllm/
 │   └── lora_utils.py                   # cudagraph_specialize_lora 捕获档位生成
 └── utils/gpu_sync_debug.py             # VLLM_GPU_SYNC_CHECK 热路径隐式同步检测
 ```
+
+</details>
 
 | 修改目标                   | 核心文件                                                                 | 重点联动校验或关注符号                                        |
 | :------------------------- | :----------------------------------------------------------------------- | :------------------------------------------------------------ |

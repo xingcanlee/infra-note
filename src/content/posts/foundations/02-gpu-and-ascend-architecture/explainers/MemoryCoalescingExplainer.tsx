@@ -1,16 +1,19 @@
 import { useMemo, useState } from 'react';
 import { type Step } from 'astro-wisp/explainers';
-import { motion } from 'motion/react';
 import {
-  LabExplainer,
+  FlowPath,
+  InteractiveCell,
+  InteractiveFigure,
   Segmented,
-  SlotStrip,
-  StageBlock,
-  StatStrip,
-  SPRING,
+  SvgLegend,
+  SvgStage,
+  SvgTex,
+  VisualBar,
   assertMaxHues,
+  toneFillVar,
+  toneStrokeVar,
+  useSvgDefs,
   type AnyTone,
-  type SlotItem,
 } from '@/explainers/kit';
 
 export type CoalescingMode = 'stride1' | 'misaligned' | 'stride2' | 'stride4' | 'ascend_biu';
@@ -29,7 +32,7 @@ export interface MemoryCoalescingState {
 }
 
 const NUM_THREADS = 32;
-const NUM_SECTORS = 16; // 16 x 32 B = 512 B (4 x 128 B Cache Lines)
+const NUM_SECTORS = 16;
 
 function addressForThread(tid: number, mode: CoalescingMode): number {
   switch (mode) {
@@ -43,6 +46,21 @@ function addressForThread(tid: number, mode: CoalescingMode): number {
     case 'ascend_biu':
     default:
       return tid * 4;
+  }
+}
+
+function patternTexForMode(mode: CoalescingMode): string {
+  switch (mode) {
+    case 'misaligned':
+      return 'a[\\text{tid}+1]';
+    case 'stride2':
+      return 'a[\\text{tid}\\times 2]';
+    case 'stride4':
+      return 'a[\\text{tid}\\times 4]';
+    case 'stride1':
+    case 'ascend_biu':
+    default:
+      return 'a[\\text{tid}]';
   }
 }
 
@@ -123,7 +141,7 @@ function buildStateFor(mode: CoalescingMode): MemoryCoalescingState {
 }
 
 export function buildMemoryCoalescingSteps(): Step<MemoryCoalescingState>[] {
-  assertMaxHues(['active', 'highlight', 'activation']);
+  assertMaxHues(['active', 'done', 'error']);
   return [
     {
       label: '步长 1 连续',
@@ -153,31 +171,127 @@ export function buildMemoryCoalescingSteps(): Step<MemoryCoalescingState>[] {
   ];
 }
 
-const GPU_PYRAMID = [
-  { id: 'reg', label: 'Registers · 256 KB/SM · ~1 拍', activeOnGpu: false },
-  { id: 'smem', label: 'SMEM / L1 · 256 KB · 32-Bank · ~25 拍', activeOnGpu: false },
-  { id: 'l2', label: 'L2 Cache · 50 MB · ~200 拍', activeOnGpu: false },
-  { id: 'hbm', label: 'HBM3 · 80 GB · 3.35 TB/s · ~400+ 拍', activeOnGpu: true },
-] as const;
+// 16 sectors across 4 x 128 B cache lines inside viewBox="0 0 700 310" (x in [16, 684])
+function sectorBox(secIdx: number): { x: number; y: number; w: number; h: number } {
+  const lineIdx = Math.floor(secIdx / 4);
+  const inLine = secIdx % 4;
+  const lineX = 16 + lineIdx * 169;
+  return {
+    x: lineX + 4 + inLine * 39,
+    y: 168,
+    w: 36,
+    h: 34,
+  };
+}
 
-const ASCEND_PYRAMID = [
-  { id: 'l0', label: 'L0A/L0B & L0C (256 KB) · Cube 累加', activeOnAscend: false },
-  { id: 'ub', label: 'L1 & Vector UB (192 KB/AIV) · 显式调度', activeOnAscend: true },
-  { id: 'l2', label: '共享 L2 Cache · ~5 TB/s · BIU 合并', activeOnAscend: true },
-  { id: 'hbm', label: 'HBM · ND / FRACTAL_NZ · MTE2/3', activeOnAscend: false },
-] as const;
+function slotCenterX(secIdx: number, slotIdx: number): number {
+  const box = sectorBox(secIdx);
+  return box.x + 2 + slotIdx * 4 + 1.6;
+}
 
 export default function MemoryCoalescingExplainer({
-  title = '图 4：GPU 32 字节 Sector 访存合并、昇腾 BIU 双端连续约束与双硬件存储金字塔',
+  title = '图 3：GPU 32 字节 Sector 访存合并、昇腾 BIU 双端连续约束与双硬件存储金字塔',
 }: {
   title?: string;
 }) {
-  assertMaxHues(['active', 'highlight', 'activation']);
-  const [mode, setMode] = useState<CoalescingMode>('stride1');
+  assertMaxHues(['active', 'done', 'error']);
+  const [mode, setMode] = useState<CoalescingMode>('misaligned');
+  const [selectedTid, setSelectedTid] = useState<number>(31);
+  const [hoveredTid, setHoveredTid] = useState<number | null>(null);
 
   const s = useMemo(() => buildStateFor(mode), [mode]);
   const isAscend = mode === 'ascend_biu';
+  const focusTid = hoveredTid ?? selectedTid;
   const wasteBytes = Math.max(0, s.fetchedBytes - s.usefulBytes);
+
+  const caption = useMemo(() => {
+    const focusAddr = addressForThread(focusTid, mode);
+    const focusSec = Math.floor(focusAddr / 32);
+    const focusLine = Math.floor(focusSec / 4);
+    const traceNote = !isAscend
+      ? ` 当前追踪 $T_{${focusTid}} \\to \\text{addr}=${focusAddr}\\;\\text{B}$（$L_${focusLine} \\cdot S_{${focusSec}}$）。`
+      : '';
+    switch (mode) {
+      case 'misaligned':
+        return `起始偏移 $4\\;\\text{B}$ 时，$T_0\\dots T_{30}$ 落在 $L_0$（$S_0\\dots S_3$），仅 $T_{31}$ 跨入 $S_4$；硬件被迫拉回 $5\\times 32\\;\\text{B}=160\\;\\text{B}$（冗余 $32\\;\\text{B}$），有效载荷 $\\eta=80.0\\%$。${traceNote}`;
+      case 'stride2':
+        return `步长为 $2$ 时，$32$ 条请求散入 $8$ 个 Sector（$S_0\\dots S_7$，横跨 $L_0, L_1$），每 Sector 仅用半数槽位，实搬 $256\\;\\text{B}$ 中仅 $128\\;\\text{B}$ 有效（$\\eta=50.0\\%$）。${traceNote}`;
+      case 'stride4':
+        return `步长为 $4$ 时，访存跨满全部 $4$ 条 $128\\;\\text{B}$ 缓存行（$S_0\\dots S_{15}$），每 Sector 仅取走 $2$ 个 $4\\;\\text{B}$ 槽位，实搬 $512\\;\\text{B}$ 有效带宽跌至 $25.0\\%$。${traceNote}`;
+      case 'ascend_biu':
+        return '昇腾 BIU 仅在源与目的双端连续时合并突发：工程上先由 MTE2 将连续切片搬入 $192\\;\\text{KB}$ UB，经 Vector SIMD 原地完成 $\\text{ND} \\to \\text{FRACTAL\\_NZ}$ 后再由 MTE3 连续送往 L1，避免跨步直写掉档。';
+      case 'stride1':
+      default:
+        return `Warp 内 $32$ 个相邻线程连续读取 $a[\\text{tid}]$（$0\\dots 127\\;\\text{B}$），全部请求合并进首条缓存行 $L_0$ 的 $S_0\\dots S_3$，零冗余字节、有效带宽达 $100\\%$。${traceNote}`;
+    }
+  }, [focusTid, isAscend, mode]);
+
+  return (
+    <InteractiveFigure
+      title={title}
+      label="访存合并事务扇出与昇腾 BIU 双端连续突发交互"
+      onReset={() => {
+        setMode('misaligned');
+        setSelectedTid(31);
+        setHoveredTid(null);
+      }}
+      controls={
+        <div className="wisp-tl-bar">
+          <div className="wisp-tl-bar__left">
+            <Segmented
+              ariaLabel="访存地址模式"
+              value={mode}
+              onChange={setMode}
+              options={[
+                { id: 'stride1', label: '步长 1' },
+                { id: 'misaligned', label: '错位 +1' },
+                { id: 'stride2', label: '步长 2' },
+                { id: 'stride4', label: '步长 4' },
+                { id: 'ascend_biu', label: '昇腾 BIU 块搬' },
+              ]}
+            />
+          </div>
+          <div className="wisp-tl-bar__right">
+            <span className="wisp-tl-bar__hint">
+              {isAscend ? '双路径对比：跨步直写 vs UB 中转' : '悬停或点击线程格追踪映射 Sector'}
+            </span>
+          </div>
+        </div>
+      }
+      caption={caption}
+    >
+      {!isAscend ? (
+        <GpuCoalescingSvg
+          mode={mode}
+          state={s}
+          focusTid={focusTid}
+          wasteBytes={wasteBytes}
+          onSelectTid={setSelectedTid}
+          onHoverTid={setHoveredTid}
+        />
+      ) : (
+        <AscendBiuSvg />
+      )}
+    </InteractiveFigure>
+  );
+}
+
+function GpuCoalescingSvg({
+  mode,
+  state,
+  focusTid,
+  wasteBytes,
+  onSelectTid,
+  onHoverTid,
+}: {
+  mode: CoalescingMode;
+  state: MemoryCoalescingState;
+  focusTid: number;
+  wasteBytes: number;
+  onSelectTid: (tid: number) => void;
+  onHoverTid: (tid: number | null) => void;
+}) {
+  const { hatch } = useSvgDefs();
 
   const activeHits = useMemo(() => {
     const map = new Map<number, Set<number>>();
@@ -191,281 +305,491 @@ export default function MemoryCoalescingExplainer({
     return map;
   }, [mode]);
 
-  const sectorItems: SlotItem[] = useMemo(
-    () =>
-      Array.from({ length: NUM_SECTORS }, (_, si) => {
-        const hits = activeHits.get(si)?.size ?? 0;
-        const hit = hits > 0;
-        const hasOverflow = mode === 'misaligned' && si === 4;
-        const tone: AnyTone = !hit ? 'neutral' : hasOverflow ? 'highlight' : 'active';
-        return {
-          id: `sec-${si}`,
-          label: `$S_{${si}}$`,
-          value: hit ? `${hits * 4} B` : '0 B',
-          sublabel: `L${Math.floor(si / 4)} · ${hits}/8 槽`,
-          tone,
-          active: hit,
-          dimmed: !hit,
-          dashed: !hit,
-        };
-      }),
-    [activeHits, mode],
-  );
-
-  const caption = useMemo(() => {
-    switch (mode) {
-      case 'misaligned':
-        return '仅因起始指针偏移 $4\\;\\text{B}$，$\\text{T0}\\dots \\text{T30}$ 落在首条 $128\\;\\text{B}$ 缓存行，而 $\\text{T31}$ 越界落入下一条缓存行的第 $5$ 个 Sector（$S_4$）；硬件被迫拉回 $160\\;\\text{B}$，有效带宽降至 $80.0\\%$。';
-      case 'stride2':
-        return '步长扩大为 $2$ 个 FP32 元素时，$32$ 条访存连线散开落入 $8$ 个 $32\\;\\text{B}$ Sector（横跨 $2$ 条 $128\\;\\text{B}$ 缓存行），每个 Sector 只有一半槽位被使用，有效 HBM 带宽利用率降至 $50.0\\%$。';
-      case 'stride4':
-        return '步长为 $4$ 个元素（$16\\;\\text{B}$）时，$32$ 个线程跨越整整 $4$ 条 $128\\;\\text{B}$ 缓存行（$16$ 个 Sector），每个 Sector 仅取走 $2$ 个 $4\\;\\text{B}$ 槽位；HBM 实搬 $512\\;\\text{B}$ 却仅用 $128\\;\\text{B}$，有效带宽仅剩 $25.0\\%$。';
-      case 'ascend_biu':
-        return '昇腾 AI Core 的 BIU（总线接口单元）仅在源端与目的端双双连续时才触发突发合并：工程上先由 MTE2 将连续向量搬入 $192\\;\\text{KB}$ UB，由 Vector SIMD 原地完成 ND2NZ 转置后再连续送往 L1，避免跨步直写掉档。';
-      case 'stride1':
-      default:
-        return 'Warp 内 $32$ 个相邻线程读取连续 FP32 元素（字节 $0\\dots 127$），硬件将全部请求合并为第 0 条 $128\\;\\text{B}$ 缓存行内的 $4$ 个 $32\\;\\text{B}$ Sector（$S_0\\dots S_3$），有效带宽达到 $100\\%$。';
-    }
-  }, [mode]);
+  const focusAddr = addressForThread(focusTid, mode);
+  const focusSec = Math.floor(focusAddr / 32);
+  const focusLine = Math.floor(focusSec / 4);
+  const focusSlot = Math.floor((focusAddr % 32) / 4);
 
   return (
-    <LabExplainer
-      title={title}
-      label="访存合并事务扇出与双硬件存储层级交互"
-      formula={s.formulaTex}
-      caption={caption}
-      onReset={() => setMode('stride1')}
-      controls={
-        <Segmented
-          ariaLabel="访存地址模式"
-          value={mode}
-          onChange={setMode}
-          options={[
-            { id: 'stride1', label: '步长 1 连续' },
-            { id: 'misaligned', label: '错位 +1' },
-            { id: 'stride2', label: '步长 2' },
-            { id: 'stride4', label: '步长 4 离散' },
-            { id: 'ascend_biu', label: '昇腾 BIU 块搬' },
-          ]}
-        />
-      }
+    <SvgStage
+      width={700}
+      height={310}
+      ariaLabel="Warp 32 线程到 4 条 128 B 缓存行与 16 个 32 B Sector 访存映射画布"
     >
-      {!isAscend ? (
-        <StageBlock
-          title="32 线程 Warp × 16 个 32 B Sector（4 条 128 B 缓存行）"
-          badge={`${s.sectorsUsed} / 16 Sector 触发 · ${s.fetchedBytes} B`}
-          tone={wasteBytes > 0 ? 'highlight' : 'active'}
-        >
-          <SlotStrip items={sectorItems} columns={8} compact />
-          <div className="wisp-slot__sub">
-            有效载荷共 128 B（32 线程 × 4 B）；灰格为随 32 B 事务空拉回的冗余字节（{wasteBytes}{' '}
-            B）。
-          </div>
-        </StageBlock>
-      ) : (
-        <StageBlock
-          title="华为昇腾 BIU 块搬约束与片上 ND2NZ 中转通路"
-          badge="双端连续突发"
-          tone="activation"
-        >
-          <div className="wisp-step-body">
-            <SlotStrip
-              title="反例：跨步直写 L1 触发 BIU 降档"
-              columns={3}
-              compact
-              items={[
-                {
-                  id: 'bad-hbm',
-                  label: 'HBM 稀疏 Token 读取',
-                  sublabel: '源端每行 512 B 连续',
-                  tone: 'neutral',
-                },
-                {
-                  id: 'bad-mte2',
-                  label: 'MTE2 跨步直写 L1',
-                  sublabel: '目的步长 B_TOPK × 32 B 断开',
-                  tone: 'highlight',
-                  dashed: true,
-                },
-                {
-                  id: 'bad-biu',
-                  label: 'BIU 拒绝合并事务',
-                  sublabel: 'L2 实测吞吐大幅下降',
-                  tone: 'highlight',
-                  active: true,
-                },
-              ]}
-            />
-            <SlotStrip
-              title="正解：先 UB 转置再送 L1（两段均满足双端连续）"
-              columns={3}
-              compact
-              items={[
-                {
-                  id: 'ok-ub',
-                  label: 'HBM 连续突发读入',
-                  sublabel: 'MTE2 写入 192 KB UB',
-                  tone: 'activation',
-                  active: true,
-                },
-                {
-                  id: 'ok-biu',
-                  label: '源与目的双端连续',
-                  sublabel: 'BIU 触发满突发访存合并',
-                  tone: 'activation',
-                  active: true,
-                },
-                {
-                  id: 'ok-nz',
-                  label: 'Vector SIMD 转 FRACTAL_NZ',
-                  sublabel: '再经 MTE3 连续送 L1 喂 Cube',
-                  tone: 'active',
-                  active: true,
-                },
-              ]}
-            />
-          </div>
-        </StageBlock>
-      )}
+      {/* Header & SvgTex math readout */}
+      <text x={16} y={20} className="wisp-svg-title">
+        Warp 32 线程
+      </text>
+      <SvgTex
+        x={106}
+        y={16}
+        width={140}
+        height={22}
+        anchor="start"
+        tex={patternTexForMode(mode)}
+        tone="active"
+        size={12.5}
+      />
+      <SvgTex
+        x={684}
+        y={16}
+        width={250}
+        height={22}
+        anchor="end"
+        tex={`T_{${focusTid}} \\to ${focusAddr}\\,\\text{B}\\;(L_${focusLine} \\cdot S_{${focusSec}})`}
+        tone="done"
+        size={12}
+      />
 
-      <StageBlock
-        title={
-          isAscend
-            ? '昇腾 BIU 合并带宽利用率（双端连续突发 100%）'
-            : `有效带宽占比：${s.efficiencyPct}%（实搬 ${s.fetchedBytes} B = 128 B 有效 + ${wasteBytes} B 冗余）`
-        }
-        badge={`${s.fetchedBytes} B 总事务`}
-        tone={isAscend ? 'activation' : wasteBytes > 0 ? 'highlight' : 'active'}
-      >
-        <div
-          style={{
-            display: 'flex',
-            height: '1.75rem',
-            borderRadius: '3px',
-            overflow: 'hidden',
-            border: '1px solid var(--wisp-border)',
-          }}
-        >
-          <motion.div
-            initial={false}
-            animate={{ width: `${s.efficiencyPct}%` }}
-            transition={SPRING}
-            data-tone={isAscend ? 'activation' : 'active'}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              background: 'var(--wisp-t-fill)',
-              borderRight: wasteBytes > 0 ? '1px solid var(--wisp-t-stroke)' : undefined,
-              fontSize: '0.75rem',
-              fontWeight: 600,
-              color: 'var(--wisp-fg)',
-              whiteSpace: 'nowrap',
-              overflow: 'hidden',
-            }}
+      {/* 4 x 8-thread group labels */}
+      {[0, 1, 2, 3].map((grp) => {
+        const gx = 16 + grp * 169;
+        return (
+          <text
+            key={`grp-${grp}`}
+            x={gx + 79}
+            y={39}
+            textAnchor="middle"
+            className="wisp-svg-mono"
+            fill="var(--wisp-muted)"
           >
-            {isAscend ? '双端连续突发 100%' : `有效 ${s.usefulBytes} B (${s.efficiencyPct}%)`}
-          </motion.div>
-          {wasteBytes > 0 && (
-            <motion.div
-              initial={false}
-              animate={{ width: `${100 - s.efficiencyPct}%` }}
-              transition={SPRING}
-              data-tone="highlight"
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                background: 'var(--wisp-t-fill)',
-                fontSize: '0.75rem',
-                color: 'var(--wisp-muted)',
-                whiteSpace: 'nowrap',
-                overflow: 'hidden',
-              }}
+            {`T${grp * 8}–T${grp * 8 + 7}`}
+          </text>
+        );
+      })}
+
+      {/* 32 Interactive Thread cells (clean geometric boxes, no noisy inner text) */}
+      {Array.from({ length: NUM_THREADS }, (_, tid) => {
+        const grp = Math.floor(tid / 8);
+        const inGrp = tid % 8;
+        const tx = 16 + grp * 169 + inGrp * 20;
+        const isFocus = tid === focusTid;
+        const addr = addressForThread(tid, mode);
+        const sec = Math.floor(addr / 32);
+        const isOverflow = mode === 'misaligned' && sec === 4;
+        const tone: AnyTone = isFocus ? 'done' : isOverflow ? 'error' : 'active';
+
+        return (
+          <InteractiveCell
+            key={`t-${tid}`}
+            label={`线程 T${tid}，地址 ${addr} 字节，Sector S${sec}`}
+            active={isFocus}
+            onActivate={() => onSelectTid(tid)}
+            onHover={(h) => onHoverTid(h ? tid : null)}
+          >
+            <rect
+              x={tx}
+              y={46}
+              width={18}
+              height={24}
+              rx={3}
+              fill={toneFillVar(tone)}
+              stroke={isFocus ? 'var(--wisp-accent)' : toneStrokeVar(tone)}
+              strokeWidth={isFocus ? 2 : 1}
+            />
+            {isFocus && <circle cx={tx + 9} cy={58} r={2.8} fill={toneStrokeVar('done')} />}
+          </InteractiveCell>
+        );
+      })}
+
+      {/* Mapping FlowPaths */}
+      {Array.from({ length: NUM_THREADS }, (_, tid) => {
+        if (tid === focusTid) return null;
+        const grp = Math.floor(tid / 8);
+        const inGrp = tid % 8;
+        const tx = 16 + grp * 169 + inGrp * 20 + 9;
+        const addr = addressForThread(tid, mode);
+        const sec = Math.floor(addr / 32);
+        const slot = Math.floor((addr % 32) / 4);
+        const sx = slotCenterX(sec, slot);
+        const isOverflow = mode === 'misaligned' && sec === 4;
+        return (
+          <FlowPath
+            key={`fp-${tid}`}
+            d={`M ${tx} 70 C ${tx} 108, ${sx} 108, ${sx} 146`}
+            tone={isOverflow ? 'error' : 'active'}
+            active={false}
+            dimmed
+            arrowEnd={false}
+            strokeWidth={0.95}
+          />
+        );
+      })}
+
+      {/* Focused thread spotlight FlowPath */}
+      {(() => {
+        const grp = Math.floor(focusTid / 8);
+        const inGrp = focusTid % 8;
+        const tx = 16 + grp * 169 + inGrp * 20 + 9;
+        const sx = slotCenterX(focusSec, focusSlot);
+        const isOverflow = mode === 'misaligned' && focusSec === 4;
+        return (
+          <FlowPath
+            d={`M ${tx} 70 C ${tx} 108, ${sx} 108, ${sx} 146`}
+            tone={isOverflow ? 'error' : 'done'}
+            flow
+            speed="fast"
+            arrowEnd
+            strokeWidth={2.2}
+          />
+        );
+      })()}
+
+      {/* 4 x 128 B Cache Lines */}
+      {[0, 1, 2, 3].map((lineIdx) => {
+        const lx = 16 + lineIdx * 169;
+        const isHitLine = Array.from({ length: 4 }, (_, k) => activeHits.has(lineIdx * 4 + k)).some(
+          Boolean,
+        );
+        const sStart = lineIdx * 4;
+        const sEnd = sStart + 3;
+        return (
+          <g key={`line-${lineIdx}`} opacity={isHitLine ? 1 : 0.48}>
+            <rect
+              x={lx}
+              y={146}
+              width={161}
+              height={66}
+              rx={4}
+              fill="var(--wisp-bg)"
+              stroke="var(--wisp-border)"
+              strokeWidth={1}
+            />
+            <text
+              x={lx + 80.5}
+              y={160}
+              textAnchor="middle"
+              className="wisp-svg-mono"
+              fill="var(--wisp-muted)"
             >
-              冗余 {wasteBytes} B
-            </motion.div>
-          )}
-        </div>
-      </StageBlock>
+              {`L${lineIdx} (${lineIdx * 128}–${lineIdx * 128 + 127}B)`}
+            </text>
+            <SvgTex
+              x={lx + 80.5}
+              y={224}
+              width={150}
+              height={20}
+              tex={`S_{${sStart}}\\dots S_{${sEnd}}`}
+              muted={!isHitLine}
+              size={11.5}
+            />
+          </g>
+        );
+      })}
 
-      <StageBlock title="双硬件存储金字塔（片内寄存器/UB → 共享 L2 → 片外 HBM）" tone="neutral">
-        <div className="wisp-grid-2">
-          <div className="wisp-step-body" style={{ gap: '0.25rem' }}>
-            <div className="wisp-slot__label" style={{ textAlign: 'start' }}>
-              NVIDIA GPU (H100 示例)
-            </div>
-            {GPU_PYRAMID.map((tier) => {
-              const active = !isAscend && tier.activeOnGpu;
+      {/* 16 x 32 B Sectors */}
+      {Array.from({ length: NUM_SECTORS }, (_, si) => {
+        const box = sectorBox(si);
+        const hitSet = activeHits.get(si);
+        const hitCount = hitSet?.size ?? 0;
+        const isHit = hitCount > 0;
+        const isFocusSec = si === focusSec;
+        const isOverflow = mode === 'misaligned' && si === 4;
+        const secTone: AnyTone = !isHit ? 'neutral' : isOverflow ? 'error' : 'active';
+
+        return (
+          <g key={`sec-${si}`} opacity={isHit ? 1 : 0.42}>
+            <rect
+              x={box.x}
+              y={box.y}
+              width={box.w}
+              height={box.h}
+              rx={3}
+              fill={isHit ? toneFillVar(secTone) : 'var(--wisp-bg)'}
+              stroke={isFocusSec ? 'var(--wisp-accent)' : toneStrokeVar(secTone)}
+              strokeWidth={isFocusSec ? 2 : 1}
+              strokeDasharray={!isHit ? '3 2' : undefined}
+            />
+            {Array.from({ length: 8 }, (_, slot) => {
+              const slotHit = hitSet?.has(slot) ?? false;
+              const isFocusSlot = isFocusSec && slot === focusSlot;
+              const sx = box.x + 2 + slot * 4;
+              const sy = box.y + 4;
+              const slotTone: AnyTone = slotHit ? 'done' : isHit ? 'error' : 'neutral';
               return (
-                <div
-                  key={tier.id}
-                  className="wisp-slot"
-                  data-tone={active ? 'highlight' : 'neutral'}
-                  data-active={active ? 'true' : undefined}
-                  style={{
-                    alignItems: 'flex-start',
-                    textAlign: 'start',
-                    padding: '0.2rem 0.5rem',
-                  }}
-                >
-                  <span className="wisp-slot__label">{tier.label}</span>
-                </div>
+                <rect
+                  key={`sl-${si}-${slot}`}
+                  x={sx}
+                  y={sy}
+                  width={3.2}
+                  height={26}
+                  rx={1}
+                  fill={
+                    slotHit ? toneFillVar('done') : isHit ? hatch('error') : 'var(--wisp-surface)'
+                  }
+                  stroke={isFocusSlot ? 'var(--wisp-fg)' : toneStrokeVar(slotTone)}
+                  strokeWidth={isFocusSlot ? 1.3 : 0.6}
+                />
               );
             })}
-          </div>
-          <div className="wisp-step-body" style={{ gap: '0.25rem' }}>
-            <div className="wisp-slot__label" style={{ textAlign: 'start' }}>
-              华为昇腾 AI Core (1C2V 示例)
-            </div>
-            {ASCEND_PYRAMID.map((tier) => {
-              const active = isAscend && tier.activeOnAscend;
-              return (
-                <div
-                  key={tier.id}
-                  className="wisp-slot"
-                  data-tone={active ? 'activation' : 'neutral'}
-                  data-active={active ? 'true' : undefined}
-                  style={{
-                    alignItems: 'flex-start',
-                    textAlign: 'start',
-                    padding: '0.2rem 0.5rem',
-                  }}
-                >
-                  <span className="wisp-slot__label">{tier.label}</span>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      </StageBlock>
+          </g>
+        );
+      })}
 
-      <StatStrip
+      {/* Legend & single bottom VisualBar */}
+      <SvgLegend
+        x={16}
+        y={246}
+        itemGap={130}
         items={[
-          { label: '访存模式', value: s.metricPattern, tone: 'active' },
-          {
-            label: '物理事务',
-            value: isAscend ? s.metricTx : s.sectorsUsed,
-            suffix: isAscend ? undefined : ' × 32 B Sector',
-            decimals: 0,
-            tone: 'neutral',
-          },
-          {
-            label: '实搬 / 有效',
-            value: isAscend ? s.metricPayload : s.fetchedBytes,
-            suffix: isAscend ? undefined : ' B / 128 B',
-            decimals: 0,
-            tone: 'highlight',
-          },
-          {
-            label: '带宽效率',
-            value: isAscend ? s.metricEfficiency : s.efficiencyPct,
-            suffix: isAscend ? undefined : '% 有效带宽',
-            decimals: 1,
-            tone: isAscend ? 'activation' : wasteBytes > 0 ? 'highlight' : 'active',
-          },
+          { label: '有效槽 (4 B)', tone: 'done' },
+          { label: '冗余拉回', tone: 'error', hatched: true },
+          { label: '未触发 Sector', tone: 'neutral', dashed: true },
         ]}
       />
-    </LabExplainer>
+      <SvgTex
+        x={684}
+        y={251}
+        width={200}
+        height={22}
+        anchor="end"
+        tex={`${state.sectorsUsed}/16\\;\\text{Sector} \\cdot ${state.fetchedBytes}\\,\\text{B}`}
+        tone={wasteBytes > 0 ? 'error' : 'done'}
+        size={12}
+      />
+
+      <VisualBar
+        x={16}
+        y={278}
+        labelWidth={84}
+        maxWidth={430}
+        ratio={state.efficiencyPct / 100}
+        label="有效载荷"
+        valueText={`${state.usefulBytes} B / ${state.fetchedBytes} B (${state.efficiencyPct}%)`}
+        tone={wasteBytes > 0 ? 'active' : 'done'}
+      />
+    </SvgStage>
+  );
+}
+
+function AscendBiuSvg() {
+  const { hatch } = useSvgDefs();
+  return (
+    <SvgStage
+      width={700}
+      height={310}
+      ariaLabel="华为昇腾 BIU 双端连续突发约束：跨步直写 L1 反例与 UB ND2NZ 中转正解对比"
+    >
+      {/* Top Path: Anti-pattern */}
+      <text x={16} y={22} className="wisp-svg-title" fill={toneStrokeVar('error')}>
+        反例：MTE2 跨步直写 L1（目的断开）
+      </text>
+      <SvgTex
+        x={684}
+        y={18}
+        width={220}
+        height={22}
+        anchor="end"
+        text="目的步长 $B_{\text{topk}} \times 32\,\text{B}$"
+        tone="error"
+        size={12}
+      />
+
+      <rect
+        x={16}
+        y={36}
+        width={142}
+        height={58}
+        rx={4}
+        fill={toneFillVar('active')}
+        stroke={toneStrokeVar('active')}
+        strokeWidth={1.3}
+      />
+      <text
+        x={87}
+        y={61}
+        textAnchor="middle"
+        className="wisp-svg-title"
+        fill={toneStrokeVar('active')}
+      >
+        HBM 稀疏切片
+      </text>
+      <text x={87} y={79} textAnchor="middle" className="wisp-svg-mono" fill="var(--wisp-fg)">
+        源端 512 B 连续
+      </text>
+
+      <FlowPath d="M 158 53 C 206 53, 212 42, 256 42" tone="error" dashed strokeWidth={1.5} />
+      <FlowPath d="M 158 65 L 256 65" tone="error" dashed strokeWidth={1.5} />
+      <FlowPath d="M 158 77 C 206 77, 212 88, 256 88" tone="error" dashed strokeWidth={1.5} />
+
+      <rect
+        x={258}
+        y={36}
+        width={172}
+        height={58}
+        rx={4}
+        fill={hatch('error')}
+        stroke={toneStrokeVar('error')}
+        strokeWidth={1.4}
+      />
+      <text
+        x={344}
+        y={61}
+        textAnchor="middle"
+        className="wisp-svg-title"
+        fill={toneStrokeVar('error')}
+      >
+        BIU 拆散突发
+      </text>
+      <text x={344} y={79} textAnchor="middle" className="wisp-svg-mono" fill="var(--wisp-fg)">
+        降档为单条小事务
+      </text>
+
+      <FlowPath d="M 430 65 L 498 65" tone="error" dashed strokeWidth={1.6} />
+
+      <rect
+        x={500}
+        y={36}
+        width={184}
+        height={58}
+        rx={4}
+        fill="var(--wisp-bg)"
+        stroke={toneStrokeVar('error')}
+        strokeWidth={1.3}
+        strokeDasharray="4 3"
+      />
+      <text
+        x={592}
+        y={61}
+        textAnchor="middle"
+        className="wisp-svg-title"
+        fill={toneStrokeVar('error')}
+      >
+        L1 (512 KB) 零散写
+      </text>
+      <text
+        x={592}
+        y={79}
+        textAnchor="middle"
+        className="wisp-svg-mono"
+        fill={toneStrokeVar('error')}
+      >
+        L2 吞吐大幅跌档
+      </text>
+
+      {/* Bottom Path: Correct pattern */}
+      <text x={16} y={134} className="wisp-svg-title" fill={toneStrokeVar('done')}>
+        正解：UB 中转实现源与目的双端连续
+      </text>
+      <SvgTex
+        x={684}
+        y={130}
+        width={250}
+        height={22}
+        anchor="end"
+        tex="\text{HBM} \xrightarrow{\text{MTE2}} \text{UB} \xrightarrow{\text{NZ}} \text{L1}"
+        tone="done"
+        size={12}
+      />
+
+      <rect
+        x={16}
+        y={150}
+        width={118}
+        height={78}
+        rx={4}
+        fill={toneFillVar('active')}
+        stroke={toneStrokeVar('active')}
+        strokeWidth={1.4}
+      />
+      <text
+        x={75}
+        y={184}
+        textAnchor="middle"
+        className="wisp-svg-title"
+        fill={toneStrokeVar('active')}
+      >
+        HBM
+      </text>
+      <text x={75} y={204} textAnchor="middle" className="wisp-svg-mono" fill="var(--wisp-fg)">
+        ND 连续读
+      </text>
+
+      <FlowPath d="M 134 189 L 204 189" tone="active" flow strokeWidth={2.2} />
+      <text
+        x={169}
+        y={176}
+        textAnchor="middle"
+        className="wisp-svg-mono"
+        fill={toneStrokeVar('active')}
+      >
+        MTE2
+      </text>
+
+      <rect
+        x={206}
+        y={150}
+        width={214}
+        height={78}
+        rx={4}
+        fill={toneFillVar('done')}
+        stroke={toneStrokeVar('done')}
+        strokeWidth={1.6}
+      />
+      <text
+        x={313}
+        y={176}
+        textAnchor="middle"
+        className="wisp-svg-title"
+        fill={toneStrokeVar('done')}
+      >
+        192 KB UB (片上中转)
+      </text>
+      <SvgTex
+        x={313}
+        y={204}
+        width={190}
+        height={24}
+        tex="\text{ND} \xrightarrow{\text{Vector SIMD}} \text{FRACTAL\_NZ}"
+        tone="done"
+        size={11.5}
+      />
+
+      <FlowPath d="M 420 189 L 490 189" tone="done" flow strokeWidth={2.2} />
+      <text
+        x={455}
+        y={176}
+        textAnchor="middle"
+        className="wisp-svg-mono"
+        fill={toneStrokeVar('done')}
+      >
+        MTE3
+      </text>
+
+      <rect
+        x={492}
+        y={150}
+        width={192}
+        height={78}
+        rx={4}
+        fill={toneFillVar('done')}
+        stroke={toneStrokeVar('done')}
+        strokeWidth={1.6}
+      />
+      <text
+        x={588}
+        y={184}
+        textAnchor="middle"
+        className="wisp-svg-title"
+        fill={toneStrokeVar('done')}
+      >
+        512 KB L1 → Cube
+      </text>
+      <text x={588} y={204} textAnchor="middle" className="wisp-svg-mono" fill="var(--wisp-fg)">
+        解锁 ~5 TB/s 满突发
+      </text>
+
+      {/* Single bottom VisualBar */}
+      <VisualBar
+        x={16}
+        y={274}
+        labelWidth={96}
+        maxWidth={410}
+        ratio={1}
+        label="UB 中转突发"
+        valueText="100% 双端连续 (对比直写 ~25%)"
+        tone="done"
+      />
+    </SvgStage>
   );
 }

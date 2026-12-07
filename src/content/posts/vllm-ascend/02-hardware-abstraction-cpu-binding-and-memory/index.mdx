@@ -8,6 +8,8 @@ tags: [vLLM-Ascend, Ascend, Deployment, ModelLoader]
 toc: true
 ---
 
+import NumaCpuBindExplainer from './explainers/NumaCpuBindExplainer';
+
 > 源码基准：`vllm-ascend@b776261` ｜ `torch_npu@d09e29e` ｜ `cann-runtime@1954820`
 
 通过 **OOT（Out-of-Tree，独立硬件插件）** 接口接入调度与执行流后（插件架构见[01 OOT 插件机制](../01-oot-plugin-and-patch-architecture/)），把 vLLM 部署到物理昇腾节点还要跨越三道硬件隔离层。
@@ -29,7 +31,10 @@ toc: true
 | Atlas A3（910C，如 800I A3） | 双 Die 模组 **HBM** $128\text{ GB}$ / 约 $3.2\text{ TB/s}$                      | 8 模组整机 $4.48\text{ PFLOPS}$ FP16              | 双向 D2D $784\text{ GB/s}$，最大 384 卡超节点；$8 \times 400\text{GE}$ RoCE[^hiascend-800i-a3]      |
 | Atlas A5（950PR / 950DT）    | PR $128\text{ GB}$ ($1.6\text{ TB/s}$) · DT $144\text{ GB}$ ($4.0\text{ TB/s}$) | $1\text{ PFLOPS}$ FP8 · $2\text{ PFLOPS}$ MXFP4   | Scale-up $2.0\text{ TB/s}$；支持 `HiF8` / `MXFP8` / `MXFP4`；最高 $8192$ 卡[^hc2025-roadmap]        |
 
-围绕芯片识别、ARM 绑核与显存生命周期，`vllm-ascend` 通过环境变量、`AscendConfig` 与上游 `VllmConfig` 字段控制运行行为[^ascend-envs][^ascend-cfg]：
+围绕芯片识别、ARM 绑核与显存生命周期，`vllm-ascend` 通过 `SOC_VERSION`、`PYTORCH_NPU_ALLOC_CONF`、`enable_cpu_binding` 与 `sleep_mode_backend` 等 9 项参数控制运行行为[^ascend-envs][^ascend-cfg]，完整映射可按需展开查阅：
+
+<details>
+<summary>展开芯片识别、绑核与显存配置参数表（9 项）</summary>
 
 | 配置项或环境变量                     | 所属位置与默认值               | 作用说明                                               |
 | :----------------------------------- | :----------------------------- | :----------------------------------------------------- |
@@ -42,6 +47,8 @@ toc: true
 | `rl_config.sleep_mode_extra_cleanup` | `AscendConfig`（`False`）      | 休眠时额外清理 ACL Graph 工作区并重建 **HCCL** 通信组  |
 | `sleep_mode_backend`                 | `ModelConfig`（`"cumem"`）     | 平台校验期将默认 `"cumem"` 自动归一化为 `"camem"`      |
 | `gpu_memory_utilization`             | `CacheConfig`（0.9）           | 切分 HBM 总预算；可用 `kv_cache_memory_bytes` 显式覆盖 |
+
+</details>
 
 在平台配置校准阶段，`NPUPlatform.check_and_update_config()` 会拦截两类不兼容参数[^ascend-platform-cfg]。开启休眠模式时，配置校准器把默认的 `"cumem"` 归一化为 `"camem"`，同时拒绝第三方后端。
 
@@ -165,17 +172,18 @@ sequenceDiagram
 
 在多路鲲鹏 ARM 服务器上，如果任由操作系统调度器把 Worker 线程与硬件中断队列放到远端 NUMA 节点，跨节点内存访问与核心抢占会推高推理尾延迟。为此，`vllm_ascend/cpu_binding.py` 在 ARM 宿主上接管了线程绑核、页迁移与中断亲和配置，在 x86 宿主机则直接跳过[^ascend-cpu-bind]。
 
-为了把接下来两节的 CPU 绑核与 HBM 显存核算算透，我们锁定一个贯穿全篇的 **8 卡单机集群样本**。
+> [!NOTE] 贯穿样本基线：8 卡单机集群
+>
+> - **宿主机拓扑**：4 路 ARM 服务器共 $192$ 个逻辑 CPU（`[0..191]`，每 NUMA 节点 $48$ 核），配备 8 张单卡 $64\text{ GiB}$ HBM 的昇腾卡，其中 `NUMA 2` 含 `144–167`、`NUMA 3` 含 `168–191`。
+> - **显存与缓冲预算**：按 `gpu_memory_utilization = 0.90` 计，单卡可用 HBM 上限为 $64 \times 0.90 = 57.6\text{ GiB}$；MoE 权重占 $32.0\text{ GiB}$，触发 **MC2** 另申 $1.5\text{ GiB}$ 通信缓冲，激活峰值 $4.2\text{ GiB}$，图捕获池 $0.9\text{ GiB}$。
 
-该样本采用一台 4 路 ARM 服务器，共 192 个逻辑 CPU（`[0..191]`，每 NUMA 节点 48 核），配备 8 张单卡 $64\text{ GiB}$ HBM 的昇腾卡。其中 `NUMA 2` 包含核心 `144–167`，`NUMA 3` 包含核心 `168–191`。
+在 `HardwareProfile` 中，A3（910C）与 A2（910B）选择了截然不同的核池切分模式[^ascend-cpu-bind][^ascend-cpu-doc]。A3 采用高速 **HCCS** 互联，各卡到所有 NUMA 节点距离相近，`build_global_slice_cpu_pool()` 按全机逻辑卡数把可用核心连续均分，样本中 $192 / 8 = 24$ 核/卡（NPU 0 得 `0–23`）。
 
-显存水位方面，样本配置 `gpu_memory_utilization = 0.90`，单卡可用 HBM 预算为 $64 \times 0.90 = 57.6\text{ GiB}$。模型部署为 MoE 结构，单卡权重占 $32.0\text{ GiB}$，触发 **MC2** 时驱动另申 $1.5\text{ GiB}$ 通信缓冲，激活峰值为 $4.2\text{ GiB}$，图捕获池占 $0.9\text{ GiB}$。
+拿到单卡切片后，带中断保留的代际要求每卡至少 `MIN_CPUS_PER_NPU = 5` 核[^ascend-cpu-roles]，将 NPU 0 的 24 核拆为三段角色：
 
-在 `HardwareProfile` 中，A3（910C）与 A2（910B）选择了截然不同的核池切分模式[^ascend-cpu-bind][^ascend-cpu-doc]。
-
-A3 采用高速 **HCCS** 互联，各卡到所有 NUMA 节点距离相近。`build_global_slice_cpu_pool()` 按全机逻辑卡数把可用核心连续均分，样本中 $192 / 8 = 24$ 核/卡（NPU 0 得 `0–23`）。
-
-拿到单卡切片后，带中断保留的代际要求每卡至少 `MIN_CPUS_PER_NPU = 5` 核[^ascend-cpu-roles]。以 NPU 0 的 24 核为例，前两核留给 **SQ/CQ（Submission / Completion Queue，提交与完成队列）** 中断。中间 20 核跑主线程，22 与 23 核分别留给 `acl_thread` 与 `release_thread`。
+- 0–1 核：保留给 **SQ/CQ（Submission / Completion Queue，提交与完成队列）** 中断。
+- 2–21 核：分配给 Worker 主线程执行推理调度与算子下发。
+- 22 与 23 核：分别留给 `acl_thread` 与 `release_thread` 异步释放线程。
 
 A2 节点则依赖 `topo_affinity` 防重叠切分。假设 NPU 0 与 NPU 2 同挂在 NUMA 2 的 `144–167` 核上，两个独立单卡进程共享 `[144..191]`。分配器会把重叠核心池的隐藏 NPU 一并纳入候选，扩至 48 核并均分后剔除隐藏卡，使两进程分别独占 `144–167` 与 `168–191`[^ascend-cpu-topo]。
 
@@ -208,21 +216,27 @@ A5 启用了 `CLUSTER_CPU_TOPOLOGY` 且关闭了中断保留能力位。它跳�
 
 A3 的寻址模式为 `DUAL_CHIP_CARD`。写 `smp_affinity` 前，绑核器将逻辑卡号换算为板卡号 `npu // 2` 与芯片号 `npu % 2` 去查询板卡 PCIe 地址。随后代码从设备中断目录匹配触发中断与完成队列中断，并停掉干扰亲和性的 `irqbalance` 服务。
 
+> [!TIP] 代际绑核策略的关键分叉
+>
+> A3 必须先将逻辑卡号换算为双芯板卡坐标再绑定硬件中断，而 A5 关闭了中断保留并改用整簇直配，同时将 `uvb_poll_window_thread` 固定到 NUMA 0 非零核。
+
 绑核收尾时，若宿主机存在 `migratepages` 且未因 Engram 卸载禁用迁移，`bind_memory()` 会把当前进程已分配的主机页统一迁往本卡核心池所在的 NUMA 节点，消除远端访存抖动[^ascend-cpu-migrate]。
+
+在图 6 中切换未绑定与 NUMA 亲和核绑核模式并点击各张 NPU 卡，可直观追踪 Worker 核池、`2 MiB` 大页迁移及 `ACL_OP_COMPILER_CACHE` 通路的跨路惩罚变化。
+
+<NumaCpuBindExplainer client:visible title="图 6：NUMA 跨 Socket 访问惩罚与亲和核绑核拓扑追踪" />
 
 ## 显存管理：分配器协同、MC2 预留与休眠唤醒
 
 ### NPUCachingAllocator 内存池分流与冲突
 
-锁定主机侧线程与 NUMA 页后，推理进程在 NPU 设备端面临两个紧密耦合的显存难题。其一是如何在启动期留出底层驱动通信区而不溢出现存上限；其二是如何在强化学习交替训练时秒级释放和恢复数十 GiB 显存页。
-
-理解这两件事，必须先看清 `torch_npu` 分配器、**CANN（Compute Architecture for Neural Networks，异构计算架构）** 虚拟内存接口与 `vllm-ascend` 插件层之间的三层协作边界。
+锁定主机侧线程与 NUMA 页后，推理进程在 NPU 设备端面临启动期留出驱动通信区与强化学习交替训练秒级回收显存两大难题。理清这两件事，必须先看清 `torch_npu` 分配器、**CANN（Compute Architecture for Neural Networks，异构计算架构）** 虚拟内存接口与 `vllm-ascend` 插件层之间的三层协作边界。
 
 在 `torch_npu` 内部，默认缓存分配器按小块池（`2 MB` 段）与大块池（`20 MB` 段）向 CANN 申请物理块，释放张量时缓存块留在池内而不归还驱动[^torch-npu-alloc]。为支持训练态与推理态交错，PyTorch 提供了 `MemPool` 与 `use_mem_pool` 上下文，让指定代码块内的分配改走 `PrivatePool` 挂载的自定义分配器[^torch-npu-mem]。
 
-`vllm-ascend` 的 `CaMemAllocator` 正是基于 `NPUPluggableAllocator` 加载底层动态库内的 `my_malloc` 与 `my_free`[^ascend-camem][^ascend-camem-cpp]。一旦设置 `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`，两者就会在分配入口正面冲突（图 6）。
+`vllm-ascend` 的 `CaMemAllocator` 正是基于 `NPUPluggableAllocator` 加载底层动态库内的 `my_malloc` 与 `my_free`[^ascend-camem][^ascend-camem-cpp]。一旦设置 `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`，两者就会在分配入口正面冲突（图 7）。
 
-![左侧显示开启 expandable_segments 后 alloc_block 优先走 try_allocate_expandable_block 并直接返回，完全绕过 PrivatePool 的 raw_alloc 回调；右侧显示关闭时分配请求进入 my_malloc，依次调用 aclrtReserveMemAddress、aclrtMallocPhysical 与 aclrtMapMem 并按 tag 记账](./diagrams/02-torch-npu-allocator-routing.drawio '图 6：torch_npu 内存池分流路径与可拓展分段冲突机制')
+![左侧显示开启 expandable_segments 后 alloc_block 优先走 try_allocate_expandable_block 并直接返回，完全绕过 PrivatePool 的 raw_alloc 回调；右侧显示关闭时分配请求进入 my_malloc，依次调用 aclrtReserveMemAddress、aclrtMallocPhysical 与 aclrtMapMem 并按 tag 记账](./diagrams/02-torch-npu-allocator-routing.drawio '图 7：torch_npu 内存池分流路径与可拓展分段冲突机制')
 
 对照 `NPUCachingAllocator.cpp` 可以看到根因：分配主函数先判断可扩展段开关，只要为 `True` 就直接调用 `try_allocate_expandable_block()` 并返回[^torch-npu-alloc]。该段逻辑预先保留 $1.125\times$ 设备虚拟地址并按需映射。因为该分支排在 `PrivatePool` 回调之前，自定义分配器会被完全绕过，所以 `CaMemAllocator` 构造时直接断言禁止开启 `expandable_segments:True`[^ascend-camem]。
 
@@ -245,9 +259,11 @@ A3 的寻址模式为 `DUAL_CHIP_CARD`。写 `smp_affinity` 前，绑核器将�
 
 问题在于，MC2 通信窗有严格的工作阈值 `mc2_tokens_capacity`：只有当单步输入 token 数不超过该容量上限时才触发 MC2，超限时算子会自动退回 `AlltoAll` 或 `AllGather`[^ascend-mc2-cap]。而在默认冷启动探测 `profile_run()` 中，框架会按最大调度批量 `max_num_tokens` 执行峰值探测，这个数值通常远大于 `mc2_tokens_capacity`。
 
-这就引发了一个隐蔽的探测盲区（图 7 上半部分）：大批量探测路径绕开了 MC2，`non_torch_increase` 漏掉了 `1.5 GiB` 缓冲，使得 `determine_available_memory()` 误把 $57.6 - (32.0 + 4.2 + 0.9) = 20.5\text{ GiB}$ 全部分配给 KV Cache。上线服务后，只要遇到中小批量 Decode 请求触发 MC2，驱动临时申领 `1.5 GiB` 缓冲，总占用就会瞬间推高到 `59.1 GiB`，直接触发显存溢出[^ascend-mr-profile]。
+$$M_{\text{kv}}^{\text{miss}} = 57.6 - (32.0 + 4.2 + 0.9) = 20.5\text{ GiB} \;\Longrightarrow\; 57.6 + 1.5 = 59.1\text{ GiB (OOM)}$$
 
-![上半部分对比无 MC2 预热时将 20.5 GiB 划给 KV 池，运行期小批量触发 MC2 补申 1.5 GiB 后冲破 57.6 GiB 上限导致 OOM；下半部分展示先关闭图编译并按 mc2_tokens_capacity 预热锁定 1.5 GiB，再测 4.2 GiB 激活峰值，最终安全切分出 19.0 GiB KV 缓存池](./diagrams/02-mc2-hbm-budget.drawio '图 7：MC2 缓冲预留对 57.6 GiB 单卡 HBM 预算切分的影响')
+这就引发了一个隐蔽的探测盲区（图 8 上半部分）：大批量探测路径绕开了 MC2，`non_torch_increase` 漏掉了 `1.5 GiB` 缓冲，使得 `determine_available_memory()` 误把 $20.5\text{ GiB}$ 全部分配给 KV Cache。上线服务后，只要遇到中小批量 Decode 请求触发 MC2，驱动临时申领 `1.5 GiB` 缓冲，总占用就会瞬间推高到 `59.1 GiB`，直接触发显存溢出[^ascend-mr-profile]。
+
+![上半部分对比无 MC2 预热时将 20.5 GiB 划给 KV 池，运行期小批量触发 MC2 补申 1.5 GiB 后冲破 57.6 GiB 上限导致 OOM；下半部分展示先关闭图编译并按 mc2_tokens_capacity 预热锁定 1.5 GiB，再测 4.2 GiB 激活峰值，最终安全切分出 19.0 GiB KV 缓存池](./diagrams/02-mc2-hbm-budget.drawio '图 8：MC2 缓冲预留对 57.6 GiB 单卡 HBM 预算切分的影响')
 
 为此，`NPUModelRunner.profile_run()` 在正式探测前插入一次 `Dummy Run` 预热[^ascend-mr-profile]：
 
@@ -287,9 +303,9 @@ with override_mrv2_in_profile_run(True):
 2. `aclrtMallocPhysical` 按设备粒度对齐申请物理显存句柄。
 3. `aclrtMapMem` 与 `aclrtUnmapMem` 绑定或解绑映射，最后由 `aclrtFreePhysical` 归还物理页。
 
-图 8 展示了开启 `rl_config.sleep_mode_extra_cleanup=True` 时，一次二级休眠与两阶段唤醒的完整代码调用时序[^ascend-worker-sleep][^ascend-sleep-mgr]：
+图 9 展示了开启 `rl_config.sleep_mode_extra_cleanup=True` 时，一次二级休眠与两阶段唤醒的完整代码调用时序[^ascend-worker-sleep][^ascend-sleep-mgr]：
 
-```mermaid caption="图 8：二级休眠与分阶段唤醒在 Worker、SleepWakeupManager 与 CANN VMM 间的调用时序"
+```mermaid caption="图 9：二级休眠与分阶段唤醒在 Worker、SleepWakeupManager 与 CANN VMM 间的调用时序"
 sequenceDiagram
   participant RL as RL 调度器
   participant WRK as NPUWorker
@@ -313,11 +329,11 @@ sequenceDiagram
   WRK->>MGR: 恢复业务 HCCL 组 -> capture_model() -> 释放锚点组
 ```
 
-对比一级休眠与二级休眠可以看到清晰的内存权衡（图 9）。一级休眠保留模型权重：allocator 调用 `acl.rt.memcpy` 把 $32.0\text{ GiB}$ 权重拷入主机 `Pinned Memory` 备份，再解绑释放全部 $51.0\text{ GiB}$ 物理页。
+对比一级休眠与二级休眠可以看到清晰的内存权衡（图 10）。一级休眠保留模型权重：allocator 调用 `acl.rt.memcpy` 把 $32.0\text{ GiB}$ 权重拷入主机 `Pinned Memory` 备份，再解绑释放全部 $51.0\text{ GiB}$ 物理页。
 
 二级休眠则直接丢弃权重与 KV 物理页。Worker 仅在主机内存备份 `named_buffers()` 与匹配保留规则的小参数，从而为训练阶段让出最大内存空间。
 
-![三列对照展示运行态、休眠态与分阶段唤醒态下 VA_weights、VA_kv 与 HCCL 通信组的映射变化，突出虚拟地址区间全程保留而物理句柄与通信组按需解绑和分两阶段重映射重捕获的过程](./diagrams/02-camem-sleep-lifecycle.drawio '图 9：CaMemAllocator 虚拟地址保留与物理页两级解绑重映射周期')
+![三列对照展示运行态、休眠态与分阶段唤醒态下 VA_weights、VA_kv 与 HCCL 通信组的映射变化，突出虚拟地址区间全程保留而物理句柄与通信组按需解绑和分两阶段重映射重捕获的过程](./diagrams/02-camem-sleep-lifecycle.drawio '图 10：CaMemAllocator 虚拟地址保留与物理页两级解绑重映射周期')
 
 实际落地中有两处关键约束直接决定唤醒后能否正常推理[^ascend-worker-sleep][^ascend-sleep-mgr]。
 
@@ -345,9 +361,9 @@ void unmap_and_release(unsigned long long device, ssize_t size, void* d_mem, acl
 
 ## 附录：四代实现总览与源码导航
 
-把硬件发现、ARM 绑核、显存预算探测与虚拟显存休眠串联起来，图 10 汇总了 `vllm-ascend` 在硬件底座层的四阶段主干流程与芯片代际分叉：
+把硬件发现、ARM 绑核、显存预算探测与虚拟显存休眠串联起来，图 11 汇总了 `vllm-ascend` 在硬件底座层的四阶段主干流程与芯片代际分叉：
 
-```mermaid caption="图 10：vllm-ascend 硬件抽象、ARM 绑核与显存管理的四阶段执行总览"
+```mermaid caption="图 11：vllm-ascend 硬件抽象、ARM 绑核与显存管理的四阶段执行总览"
 flowchart TB
   DEV["构建期 _build_info 锁定 + 运行期 SoC 校验<br/>HardwareProfile 与 DeviceOperator 三族分流"] --> MEM["torch_npu MemPool 隔离 weights/kv_cache<br/>禁用 expandable_segments 与 weight_nz_mode"]
   MEM --> PROF["profile_run 插入 MC2 Dummy Run 预热<br/>按 mc2_tokens_capacity 锁定 HCCL 缓冲"]
@@ -368,6 +384,9 @@ flowchart TB
 ### 源码目录树与改码影响面
 
 下列真实仓库目录树覆盖了 `vllm-ascend`、`torch_npu` 与 `cann-runtime` 的核心文件落点：
+
+<details>
+<summary>展开仓库目录树与核心模块路径</summary>
 
 ```text
 vllm-ascend/
@@ -400,6 +419,8 @@ cann-runtime/
 ├── include/external/acl/acl_rt.h                  # aclrtMallocPhysical / aclrtMapMem / aclrtReserveMemAddress
 └── src/acl/aclrt_impl/memory.cpp                  # ACL 虚拟内存管理转发至 Runtime Driver
 ```
+
+</details>
 
 | 修改目标                 | 核心入口文件                                                                 | 重点联动校验或关注边界                                      |
 | :----------------------- | :--------------------------------------------------------------------------- | :---------------------------------------------------------- |

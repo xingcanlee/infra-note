@@ -132,9 +132,10 @@ $$
 
 在现代 `vLLM` V1 调度底座中，跨请求共享进一步演进为 **APC（Automatic Prefix Caching，自动前缀缓存）**，其状态流转如图 6 所示。系统只缓存写满 $B_s$ 个 `token` 的完整前缀块，并调用 `hash_block_tokens` 把上一块摘要 `parent_block_hash`、当前块序列与隔离键拼成链式哈希[^vllm-kv-utils]。匹配最长缓存前缀时，调度器将检索上限截断在 `prompt_length - 1`[^vllm-kv-mgr]，保证模型必经前向重算最后一个提示词以产出首步 `Logits`。
 
-块生命周期由 `BlockPool` 的双向链表维持。前缀命中时 `touch` 将 `ref_cnt` 加 1 并摘除空闲队列；请求结束调用 `free` 释放块时，无哈希尾块插回队头优先复用，已缓存满块则逆序挂到队尾，以留住高频共享的系统前缀首块[^vllm-block-pool]。
+> [!NOTE]
+> `BlockPool` 用双向链表维持块生命周期，前缀命中时 `touch` 将 `ref_cnt` 加 1，释放时无哈希尾块回队头而满块逆序挂到队尾以留住系统前缀[^vllm-block-pool]。越界保护依赖两类哨兵：`null_block`（`block_id = 0`）永久移出空闲队列[^vllm-block-pool]，静态图 `Padding` 槽位填入 `PAD_SLOT_ID = -1` 由写算子直接跳过[^vllm-block-table]。
 
-读写越界保护则靠两类专用哨兵实现。占位块 `null_block`（`block_id = 0`）在初始化时永久移出空闲队列[^vllm-block-pool]；静态图 `Padding` 槽位填入 `PAD_SLOT_ID = -1`[^vllm-block-table]，写缓存算子遇负下标直接跳过。完整调度与混合注意力对齐策略见[《vLLM 引擎核心架构》第 03 章](../../vllm/03-paged-attention-and-block-kv-cache/)。
+完整调度与混合注意力对齐策略见[《vLLM 引擎核心架构》第 03 章](../../vllm/03-paged-attention-and-block-kv-cache/)。
 
 ![上区展示 vLLM V1 链式前缀哈希构造，下区展示物理块引用计数共享、未满尾块写时复制分叉与 LRU 空闲队列生命周期](./diagrams/04-prefix-cache-cow.drawio '图 6：vLLM V1 链式前缀哈希、物理块引用计数与写时复制隔离')
 
@@ -150,13 +151,15 @@ $$
 
 在 NVIDIA GPU 上，`FlashAttentionImpl` 申请合并物理池 `[num_blocks, num_kv_heads, block_size, 2 * head_size]`[^vllm-fa]。前向执行时通过 `transpose(1, 2).split` 切出 `[num_blocks, block_size, num_kv_heads, head_size]` 视图，再交给 `reshape_and_cache_flash` 按 `slot_mapping` 原地 Scatter 写入。
 
-沿最后一维 `head_size` 连续排布既满足 32 字节 Sector 合并访存，也契合 **TMA（Tensor Memory Accelerator，异步张量搬运引擎）**的 16 字节以上步长对齐。读取时 Kernel 按分组比 $n_q / n_{kv}$ 索引同一份物理 KV 头并在 L2 Cache 中命中复用，无需在 HBM 内复制多份。
+> [!NOTE]
+> 沿最后一维 `head_size` 连续排布既满足 32 字节 Sector 合并访存，也契合 **TMA（Tensor Memory Accelerator，异步张量搬运引擎）**的 16 字节以上步长对齐。读取时 Kernel 按分组比 $n_q / n_{kv}$ 索引同一份物理 KV 头并在 L2 Cache 中命中复用，无需在 HBM 内复制多份。
 
 在华为昇腾 NPU 上，`AscendAttentionBackend` 默认取物理块大小 128[^vllm-ascend-attn]。标准 GQA 路径默认分配 **BSND** 五维缓存池 `(2, num_blocks, block_size, num_kv_heads, head_size)`，开启 `HND` 或 `LBHNC` 配置时切换为 **BNSD** 五维形状。
 
-在昇腾路径的写入与读取阶段，框架调用专属算子对接硬件格式。写入通过 `DeviceOperator.reshape_and_cache` 分发到 `npu_scatter_pa_kv_cache`[^vllm-ascend-dev]；读取则交由 **FIA（Fused Infer Attention，融合推理注意力）**算子在 `TND` 或 `BSND` 布局下原生完成分组广播。
+写入时，框架通过 `DeviceOperator.reshape_and_cache` 分发到 `npu_scatter_pa_kv_cache`[^vllm-ascend-dev]；读取时则交由 **FIA（Fused Infer Attention，融合推理注意力）**算子在 `TND` 或 `BSND` 布局下原生完成分组广播。
 
-针对特定量化与分形场景，昇腾后端会把最后一维 $D$ 折叠为五维 **PA_NZ（Paged Attention FRACTAL_NZ，分形页式注意力格式）**视图。适用范围涵盖昇腾 `310P` 硬件[^vllm-ascend-310p]、INT8 量化 KV[^vllm-ascend-attn]以及开启 `enable_kv_nz` 的非稀疏 MLA 解码节点[^vllm-ascend-mla]。该视图按分形尾维 $z$ 切分，形状为 `(num_blocks, num_kv_heads, D // z, block_size, z)`，其中 BF16 取 $z = 16$，INT8 取 $z = 32$。坐标转换遵循 $(b, n, s, d) \mapsto (b, n, \lfloor d / z \rfloor, s, d \bmod z)$：以 $D = 512,\; z = 16$ 为例，同一子块内相邻 `token` 的内存跨度从 $512$ 缩窄为 $16$，读取时配合 `BSND_NBSD` 输入布局直接命中 Cube 分形通道。
+> [!TIP]
+> 针对昇腾 `310P`[^vllm-ascend-310p]、INT8 量化 KV[^vllm-ascend-attn]与开启 `enable_kv_nz` 的非稀疏 MLA 解码节点[^vllm-ascend-mla]，后端将尾维 $D$ 折叠为五维 **PA_NZ（Paged Attention FRACTAL_NZ，分形页式注意力格式）** `(num_blocks, num_kv_heads, D // z, block_size, z)`（BF16 取 $z=16$，INT8 取 $z=32$）。坐标映射 $(b, n, s, d) \mapsto (b, n, \lfloor d / z \rfloor, s, d \bmod z)$ 把子块内相邻 `token` 跨度从 $512$ 缩窄为 $16$，读取时配合 `BSND_NBSD` 直接命中 Cube 分形通道。
 
 | 对比维度          | `vLLM` GPU（`99b0b0b0`）                        | `vllm-ascend` NPU（`b776261`）                   |
 | :---------------- | :---------------------------------------------- | :----------------------------------------------- |
@@ -185,7 +188,10 @@ torch_npu.npu_scatter_pa_kv_cache(
 
 ### PyTorch 数值与地址映射核验
 
-最后用一段自包含 PyTorch 脚本（共 63 行）把全篇三组核心推导放进同一套算例核验。第一部分在 `d_model=64, n_q=8, T=8` 下检验 MHA、GQA 与 MQA 增量缓存和全前缀重算的数值等价性。第二部分核算主流模型在 BF16 与 32K 上下文下的单 `token` 体积、总容量及算术强度，第三部分复现 $B_s = 4$ 的 `slot_mapping` 与昇腾 `PA_NZ` 五维坐标换算：
+下面用自包含 PyTorch 脚本（共 59 行）同时验证三组结论。脚本核验了 MHA/GQA/MQA 增量缓存与全前缀重算误差小于 $10^{-13}$、主流模型 32K 显存与算术强度，以及 $B_s = 4$ 的 `slot_mapping` 与昇腾 `PA_NZ` 五维坐标映射。
+
+<details>
+<summary>展开可运行验证代码（59 行）：验证增量 KV 等价性、32K 显存方程与 PA_NZ 地址映射</summary>
 
 ```python
 import math
@@ -249,6 +255,8 @@ b, n, s, d, z = 1, 0, 5, 35, 16
 print(f"slots={slots}, pa_nz={(b, n, d // z, s, d % z)}")
 ```
 
+</details>
+
 本环境未安装 `torch`，各项数值已通过等价 Python 算术脚本核验：
 
 ```text
@@ -265,7 +273,7 @@ DeepSeek-V3 :  68.62 KiB/tok | 32K(B=1/16):  2.14/  34.31 GiB | MLA
 slots=[28, 31, 4, 5, 7, 12], pa_nz=(1, 0, 2, 5, 3)
 ```
 
-KV Cache、GQA 与分页池分别化解了重复投影、算术强度锁死与外部碎片难题，但在超长上下文的 `Prefill` 阶段和单步多块并行读取中，显式写回 $O(S^2)$ 注意力分数矩阵仍会再次堵死总线。下一章[05 FlashAttention 与硬件对齐 Kernel](../05-flash-attention/)继续深入片上分块在线归并与 `Split-KV` 调度，看算子如何在 `SRAM` 与 `UB` 内消解这轮往返。后续的[06 模型与 KV 低比特量化](../06-quantization/)则进一步把每元素字节数 $b_{\text{dtype}}$ 从 2 字节压向 FP8 与 INT8，而连续批处理的请求级块调度则落地在[《vLLM 引擎核心架构》第 04 章](../../vllm/04-continuous-batching-and-scheduler/)中。
+KV Cache、GQA 与分页池分别化解了重复投影、算术强度锁死与外部碎片难题，但在超长上下文的 `Prefill` 阶段和单步多块并行读取中，显式写回 $O(S^2)$ 注意力分数矩阵仍会再次堵死总线。下一章[05 FlashAttention 与硬件对齐 Kernel](../05-flash-attention/)继续深入片上分块在线归并与 `Split-KV` 调度，看算子如何在 `SRAM` 与 `UB` 内消解这轮往返。后续的[06 模型与 KV 低比特量化](../06-quantization/)则把每元素字节数压向 FP8 与 INT8，而 5D 步幅、虚拟内存扩展与上下文并行落地在[12 vLLM 与昇腾 KV Cache 管理与上下文并行](../../implementations/12-kv-cache-lifecycle-and-cp/)中。
 
 [^mqa-paper]: Noam Shazeer，“Fast Transformer Decoding: One Write-Head is All You Need”，2019。[arXiv:1911.02150](https://arxiv.org/abs/1911.02150)，§2 与 Tables 1–3。
 

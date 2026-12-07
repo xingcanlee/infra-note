@@ -22,7 +22,10 @@ import { DboMicrobatchExplainer } from './explainers/dbo-microbatch';
 
 ### 配置项与双端类体系
 
-上线部署时，服务启动期会先在 `ParallelConfig`、`CompilationConfig` 与 `AscendConfig` 中敲定切片、通信配额与尾部裁剪参数[^vllm-dbo][^vllm-ms]。下表列出影响整网调度路径的关键开关：
+上线部署时，服务启动期会先在 `ParallelConfig`、`CompilationConfig` 与 `AscendConfig` 中敲定切片、通信配额与尾部裁剪参数[^vllm-dbo][^vllm-ms]：
+
+<details>
+<summary>展开 DeepSeek-V4.1 整网调度核心配置开关表（8 项）</summary>
 
 | 配置项                          | 所属配置与默认值              | 作用说明                                           |
 | :------------------------------ | :---------------------------- | :------------------------------------------------- |
@@ -34,6 +37,8 @@ import { DboMicrobatchExplainer } from './explainers/dbo-microbatch';
 | `swa_bounded_replay`            | `CacheConfig`（`False`）      | 是否在最后 KV 源层后启用尾部有界重放               |
 | `decoder_replay_trim_threshold` | `CompilationConfig`（768）    | 分段图触发尾部重放裁剪的填充 token 门槛            |
 | `multistream_engram_overlap`    | `AscendConfig`（仅 A5 默认）  | 昇腾端是否在辅助流异步准备 Engram 查表             |
+
+</details>
 
 在进入显存与图捕获分配前，配置门禁先把执行路径收拢为两条互不重叠的路线，绝不允许一边做微批切分一边挂载主机表异步查表：
 
@@ -55,7 +60,8 @@ import { DboMicrobatchExplainer } from './explainers/dbo-microbatch';
 
 由此整网分成两条有效形态：路线 A（不含 `Engram` 层）走 GPU DBO 掩盖跨卡通信；路线 B（含 `Engram` 层）强制关闭 DBO，改走单批主线配异步 `Prefetch` 流掩盖主机查表[^vllm-engram-dbo]。
 
-在昇腾侧，平台校验 `check_and_update_config` 初始化阶段就会把 `enable_dbo` 复位为 `False`、将 `ubatch_size` 置为 0[^ascend-plat]。无论模型是否含 `Engram`，昇腾端都固定跑单批路径。
+> [!NOTE] 昇腾端初始化阶段强制关闭 DBO
+> 在昇腾侧，平台校验 `check_and_update_config` 初始化阶段就会把 `enable_dbo` 复位为 `False`、将 `ubatch_size` 置为 0[^ascend-plat]。无论模型是否含 `Engram`，昇腾端都固定跑单批路径。
 
 类装配结构上，双端均用三层封装把视觉塔、语言外层、语言主干、跨层状态缓冲与投机采样挂在一起[^vllm-repo][^ascend-repo]。GPU 侧由 `DeepseekV41ForCausalLM` 委托给 `DeepseekV41LLMForCausalLM`，内层为 `DeepseekV4Model` 并通过 `get_model_state_cls` 挂载 `DeepseekV41ModelState`[^vllm-repo]。
 
@@ -135,7 +141,8 @@ sequenceDiagram
 
 第二步进入第 0 层 `hc_expand`，把隐状态扩展为 `[4, 4, 5120]` 四流残差，并计算归一化输入与初始 `pre_mix`（形状 `[4, 4]`）[^vllm-repo]。
 
-从这一步起双端残差更新方式分叉：GPU 常规层把残差归约推迟到下一边界的 `mhc_shifted_post_pre` 一次读写 $10d$ 字节完成；昇腾在每层内部成对调用 `npu_hc_pre_v3` 与 `npu_hc_post` 写回，不做跨层延迟融合[^vllm-repo][^ascend-repo]。
+> [!TIP] 双端残差写回分叉：GPU 延迟 10d 融合 vs 昇腾成对调用
+> GPU 常规层把残差归约推迟到下一边界的 `mhc_shifted_post_pre` 一次读写 $10d$ 字节完成；昇腾在每层内部成对调用 `npu_hc_pre_v3` 与 `npu_hc_post` 写回，不做跨层延迟融合[^vllm-repo][^ascend-repo]。
 
 第三步串联压缩 KV 缓存与稀疏索引共享。第 0 层、第 20 层等 KV 源层写入压缩 KV 与滑窗状态，索引源层把筛选出的 Top-K 块编号写进共享 `topk_indices_buffer`（昇腾统一经 `DeepseekV41SharedAttentionState` 传递固定地址引用）[^vllm-repo][^ascend-repo]。紧邻其后的消费者层直接复用同一块缓冲，省去重复索引计算。
 
@@ -143,7 +150,8 @@ sequenceDiagram
 
 到达 L1 时，层内先收尾上一层的 MoE 输出并显式执行 `mhc_post_tilelang`，将查表结果（24 头共 6144 维）经 `wkv` 投回 `[4, 5120]` 注入四流残差，再重算 `mhc_pre`[^vllm-repo]。
 
-第五步在末层收尾之前经过尾部有界重放边界（CED）。长上下文 `Prefill` 时，`decoder_replay_trim_threshold` 默认设为 768，源码强制该值大于重放窗 128[^vllm-ms]。只要输入超过阈值且处于最后 KV 源层之后，前向只把每个请求的末尾 128 个 token 送入尾部层。
+> [!NOTE] 尾部有界重放阈值与末层塌缩边界
+> 第五步在末层收尾之前经过尾部有界重放边界（CED）。长上下文 `Prefill` 时，`decoder_replay_trim_threshold` 默认设为 768，源码强制该值大于重放窗 128[^vllm-ms]。只要输入超过阈值且处于最后 KV 源层之后，前向只把每个请求的末尾 128 个 token 送入尾部层。
 
 当前样本处于 Decode 阶段，静态图下全批直通 `hc_collapse`，把四流残差折叠为 `[4, 5120]`。随后模型把 `aux_hidden_states` 交给 `DSpark` 或 `MTP` 做投机校验[^vllm-repo][^ascend-repo]。整条单步流水中跨子系统共享的核心张量如下表所示：
 
@@ -251,7 +259,10 @@ DP 域某张卡当前无真实请求时，运行器送入 1 个虚拟 token 且 
 
 ### 尾部重放自定义算子防形状特化
 
-尾部有界重放只在结尾切出 128 个 token，容易让编译器把切片尺寸写死成捕获时的临时长度。昇腾将尾段重放包成 `dsv41_decoder_replay_forward` 自定义算子，并用 `fake_impl` 固定返回张量形状（仅允许 `NONE` 与 `FULL_DECODE_ONLY` 模式）[^ascend-replay]，如图 10 右侧与下面切片所示：
+尾部有界重放只在结尾切出 128 个 token，容易让编译器把切片尺寸写死成捕获时的临时长度。昇腾将尾段重放包成 `dsv41_decoder_replay_forward` 自定义算子，并用 `fake_impl` 固定返回张量形状（仅允许 `NONE` 与 `FULL_DECODE_ONLY` 模式）[^ascend-replay]，如图 10 右侧所示：
+
+<details>
+<summary>展开昇腾尾部重放自定义算子与 Fake 形状契约源码切片（26 行）</summary>
 
 ```python
 # vllm_ascend/models/deepseek_v41/decoder_replay_layers.py:128-150 (自定义算子与 Fake 形状契约)
@@ -281,6 +292,8 @@ direct_register_custom_op(
     dispatch_key="PrivateUse1",
 )
 ```
+
+</details>
 
 ![左侧对比 GPU PIECEWISE 图断点为何打断 DBO 线程让渡，右侧展示昇腾 dsv41_decoder_replay_forward 的 fake_impl 契约](./diagrams/11-graph-boundary-replay-op.drawio '图 10：GPU 分段图断点冲突与昇腾尾部重放自定义算子契约')
 
@@ -312,6 +325,9 @@ flowchart TB
 
 在芯片代际维度上，同一套 `DeepseekV41ForCausalLM` 会沿双端各自硬件能力切分具体执行核[^vllm-repo][^vllm-mhc][^ascend-hw]：
 
+<details>
+<summary>展开 NVIDIA SM80–120 与昇腾全系整网特征分支对照表（9 档）</summary>
+
 | 芯片代际         | 注意力后端与缓存格式                             | MoE / mHC 与整网特征分支                                |
 | :--------------- | :----------------------------------------------- | :------------------------------------------------------ |
 | SM80 (A100)      | `DeepseekV41AmpereAttention`                     | SM80 算子 + 两段 Lamport 归约；DBO 时关 `mhc_stream`    |
@@ -324,9 +340,14 @@ flowchart TB
 | 昇腾 A3 (910C)   | `BF16` / `INT8` / `W4A8`                         | `MC2_FULLMESH_V2_COMM` + 共享专家融合 + VMM 局部共享    |
 | 昇腾 A5 (950)    | 原生 `FP8` / `MXFP8` / `MXFP4` + Packed Cache    | `CANN_MEGAMOE_MXFP` + `ENGRAM_MXFP8` 非旋转门控         |
 
+</details>
+
 ### 源码目录树、十章落点与改码影响面
 
 下列目录树与两张对照表供定位整网源码文件、映射前十章子系统与排查改码影响面时速查：
+
+<details>
+<summary>展开双端源码目录树与文件映射</summary>
 
 ```text
 vllm/
@@ -357,6 +378,11 @@ vllm_ascend/
     └── engram/model_state.py            # EngramModelState 与 valid_token_count 隔离
 ```
 
+</details>
+
+<details>
+<summary>展开前十章子系统在双端整网入口的挂接映射表（10 项）</summary>
+
 | 前置章节                                              | 对应子系统         | GPU 整网挂接点                       | 昇腾整网挂接点                              |
 | :---------------------------------------------------- | :----------------- | :----------------------------------- | :------------------------------------------ |
 | [01 模型注册](../01-model-registration-and-weights/)  | 模型注册与权重重排 | `registry.py` 与 `vl_model.py`       | `models/__init__.py` 与 `vl_model.py`       |
@@ -369,6 +395,8 @@ vllm_ascend/
 | [08 mHC 残差融合](../08-mhc-residual-fusion/)         | 四流混合与融合算子 | `mhc_shifted_post_pre` 与副流重叠    | `npu_hc_pre_v3` 与 `npu_hc_post`            |
 | [09 Engram 卸载](../09-engram-offload-and-prefetch/)  | 主机查表与异步流   | `NgramHashState` 与 `EngramBatch`    | `EngramModelState` 与 `ExternalEvent`       |
 | [10 MTP 与 DSpark](../10-mtp-and-dspark-spec-decode/) | 投机 Draft 与校验  | 辅助输出状态与主干残差缓冲           | `AscendDSparkSpeculator` 与校验主循环       |
+
+</details>
 
 | 修改目标             | `vllm` 核心文件                                  | `vllm-ascend` 核心文件                                     | 重点联动校验或关注符号                                              |
 | :------------------- | :----------------------------------------------- | :--------------------------------------------------------- | :------------------------------------------------------------------ |

@@ -27,31 +27,33 @@ describe('acl-task-update 5-step in-place TaskUpdate and conditional contract in
       expect((unescaped.match(/\$/g) ?? []).length % 2).toBe(0);
       expect(s.state.formulaTex).not.toMatch(/[\t\r\f\b]/);
       expect(s.state.graphSlots).toHaveLength(4);
-      expect(s.state.syncSlots).toHaveLength(2);
-      expect(s.state.contractSlots).toHaveLength(2);
       expect(s.state.workspaceNeedKiB).toBeLessThanOrEqual(s.state.workspaceCapKiB);
     }
 
     expect(steps[0].state.paramVersion).toContain('v0');
     expect(steps[1].state.paramVersion).toContain('v1');
+    expect(steps[1].state.patchActive).toBe(true);
     expect(steps[3].state.condValue).toBe(1);
     expect(steps[4].state.condValue).toBe(0);
   });
 
-  it('renders clean SSR markup with StepExplainer, SlotStrip, StageBlock, StatStrip, and no hex/shadows', () => {
+  it('renders clean SSR markup with InteractiveFigure, SvgStage, MiniCodePanel, 5 stage buttons, and SvgTex (no SvgScrubber)', () => {
     const html = renderToStaticMarkup(
       createElement(AclTaskUpdateExplainer, {
         title: '图 2：ACL Graph 捕获期槽位锁定、影子流同步与原地参数更新五步推演',
       }),
     );
-    expect(html).toContain('wisp-explainer');
-    expect(html).toContain('wisp-step-body');
-    expect(html).toContain('wisp-block');
-    expect(html).toContain('wisp-strip');
-    expect(html).toContain('wisp-stats');
+    expect(html).toContain('wisp-canvas-fig');
+    expect(html).toContain('wisp-svg-stage');
+    expect(html).toContain('viewBox="0 0 700 320"');
+    expect(html).toContain('wisp-svg-tex');
+    expect(html).toContain('wisp-seg');
+    expect(html).not.toContain('wisp-scrubber');
+    expect(html).toContain('LogicSQ');
+    expect(html).toContain('CondHandle');
+    expect(html).toContain('isUpdateSinkSqe');
     expect(html).toMatch(/wisp-tex|katex/);
     expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
-    expect(html).not.toMatch(/\brx=["']2["']/);
     expect(html).not.toMatch(/\bNaN\b/);
     expect(html).not.toContain('undefined');
   });

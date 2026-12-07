@@ -24,6 +24,9 @@ DSpark 权重直接存放在目标模型检查点的 `mtp.{0,1,2}.*` 前缀下�
 
 部署与调试投机解码时，双端核心控制项主要分布在 `SpeculativeConfig` 与 `AscendConfig` 下[^vllm-spec-cfg][^ascend-lmhead]：
 
+<details>
+<summary>展开投机解码双端核心配置项对照表（8 项）</summary>
+
 | 配置项                            | 所属配置与默认值               | 作用说明                                             |
 | :-------------------------------- | :----------------------------- | :--------------------------------------------------- |
 | `method`                          | `SpeculativeConfig`（`None`）  | 显式选 `mtp` 或 `dspark`，未设时按检查点推断         |
@@ -34,6 +37,8 @@ DSpark 权重直接存放在目标模型检查点的 `mtp.{0,1,2}.*` 前缀下�
 | `dspark_draft_topk`               | `SpeculativeConfig`（`None`）  | 仅 Qwen3 DSpark 支持，DeepSeek 路径保持 `None`       |
 | `use_fp64_gumbel`                 | `ModelConfig`（`False`）       | 仅 GPU 支持；NPU 拒绝采样遇 `True` 直接抛异常        |
 | `finegrained_tp_config.lmhead_tp` | `AscendConfig`（0）            | 开启后按 `max_num_reqs * K` 对齐 Draft LM 头集合通信 |
+
+</details>
 
 配置进入 `SpeculativeConfig.__post_init__()` 后，`MTPSpeculatorConfig` 检测到 DeepSeek-V4.1 目标模型便抛出 `ValueError`[^vllm-mtp-cfg]。改用 DSpark 方法时，`DSparkSpeculatorConfig` 会重写 `draft_model_config` 中的架构名[^vllm-dspark-cfg]。
 
@@ -102,7 +107,10 @@ sequenceDiagram
     SPC->>GM: set_attn() + capture() 锁定持久地址并捕获静态图
 ```
 
-下列代码摘自 V4.1 经典 MTP 拦截校验与昇腾同检查点量化继承补丁，展示启动期如何防止错配架构与丢失量化参数[^vllm-mtp-cfg][^ascend-patch]：
+V4.1 检查点在校验期拦截经典 `method="mtp"`，昇腾补丁则在同检查点加载 DSpark 时继承目标 `quant_config` 并临时屏蔽流水线分区，避免丢失量化参数[^vllm-mtp-cfg][^ascend-patch]：
+
+<details>
+<summary>展开 V4.1 拒绝经典 MTP 与昇腾量化继承补丁源码切片（25 行）</summary>
 
 ```python
 # vllm/v1/worker/gpu/spec_decode/mtp/config.py:82-88 (V4.1 拒绝经典 MTP)
@@ -132,6 +140,8 @@ finally:
         model_utils.get_draft_quant_config = _original_get_draft_quant_config
 ```
 
+</details>
+
 完成模型加载与静态图捕获后，投机解码的权重与显存地址就绪。接下来一条请求进入推演周期时，必须先清理上一轮验证遗留的拒绝后缀。
 
 ## 进入提议前：拒绝回退与位置重排
@@ -142,7 +152,8 @@ DeepSeek-V4.1 生产模型在 `mtp.{0,1,2}.*` 下挂载 3 层 Draft 模块，真
 
 上一轮目标验证共输出 5 组概率（`num_logits`），覆盖位置 200..204。目标模型接收了前 3 个位置 200..202（`num_sampled = 3`），在位置 202 重采样产出新 token 203 作为 `bonus_token`，并否定了原候选 203..204。设备算子按 `num_logits - num_sampled` 算得拒绝数 2，安全上下文终点退回到 `valid_ctx_end`，即最后有效位置为 202[^vllm-batch]。
 
-这一步藏着一个容易写错状态的问题：位置 203 虽然在下一轮成了新校验起点，但它上一轮进入 3 层 Draft 网络时携带的仍是被否定的旧 token。该位置对应的隐状态与 KV 已经失效，绝对不能写入 3 层 SWA 上下文缓存[^vllm-dflash]。
+> [!WARNING] 被否定的位置 203 旧隐状态不可写入 Draft SWA 缓存
+> 位置 203 虽然在下一轮成了新校验起点，但它上一轮进入 3 层 Draft 网络时携带的仍是被否定的旧 token。该位置对应的隐状态与 KV 已经失效，绝对不能写入 3 层 SWA 上下文缓存[^vllm-dflash]。
 
 为此，并行准备算子 `prepare_dflash_inputs`（昇腾侧由 `install_ascend_dflash_input_preparation` 替换为 `prepare_dflash_inputs_triton`）在进入 Draft 前向之前完成三项清理与重排（图 5）[^vllm-dflash][^ascend-dflash]：
 
@@ -217,7 +228,10 @@ tl.store(out_sample_idx_mapping_ptr + sample_idx, req_state_idx, mask=is_sample)
 
 在 `vLLM-Ascend` 的 V4.1 模型 `DeepseekV41DSparkModel` 中，这段投影层有两处针对权重契约的特殊处理[^ascend-dspark]。首先，`context_wkv_proj` 复用 `prefix="mtp.0.self_attn.wkv"` 挂接首层前缀，使量化框架自动命中检查点 WKV 方案，权重加载器再由 `_duplicate_context_wkv_weights` 合并填入各层参数。
 
-其次，V4.1 发行版把量化配置放在外层复合配置上，且 `main_proj` 采用 FP8 存储。当开启 A5 打包缓存且检查点 `quant_method` 为 `"fp8"` 时，代码会为 `main_proj` 显式传入 `vllm_config.quant_config`，防止构造为 BF16 后加载找不到 `main_proj.scale` 参数[^ascend-dspark]。
+其次，V4.1 发行版把量化配置放在外层复合配置上，且 `main_proj` 采用 FP8 存储。当开启 A5 打包缓存且检查点 `quant_method` 为 `"fp8"` 时，代码会为 `main_proj` 显式传入 `vllm_config.quant_config`，防止构造为 BF16 后加载找不到 `main_proj.scale` 参数[^ascend-dspark]：
+
+<details>
+<summary>展开共享 context_wkv_proj 与 FP8 main_proj 尺度继承源码切片（28 行）</summary>
 
 ```python
 # vllm_ascend/models/deepseek_v41/dspark.py:205-236 (共享 context_wkv_proj 与 FP8 main_proj 尺度保留)
@@ -250,13 +264,17 @@ self.main_proj = ColumnParallelLinear(
 )
 ```
 
+</details>
+
 ![上方 aux 经 FP8 main_proj 与 disable_tp 的 context_wkv_proj 一次性写满 3 层 SWA 上下文 KV，下方非因果矩阵让 203..206 彼此双向可见且尾槽填 -1](./diagrams/10-dspark-context-wkv-and-swa.drawio '图 7：DSpark 上下文共享投影与非因果 SWA 可见矩阵')
 
 ### 非因果索引构建与三代芯片分流
 
 写完 `200..202` 上下文 KV 后，第 0 到第 2 层 Draft 注意力处于 `causal=False` 模式。如图 7 下半部分所示，Query 块 `203..206` 中的每个位置既要读取左边的 `200..202`，也必须看见同块内的其余未来位置，不可见的对齐尾槽统一写 `-1` 屏蔽。
 
-由于 GPU SparseMLA 与昇腾 A2、A3、A5 的底层缓存格式和 Triton 编译器能力不同，KV 写入与索引构建在此分出三条硬件分支（图 8）[^vllm-sparse-swa][^ascend-dsa41][^ascend-triton-doc]。
+由于 GPU SparseMLA 与昇腾 A2、A3、A5 的底层缓存格式和 Triton 编译器能力不同，KV 写入与索引构建在此分出三条硬件分支，如图 8 所示[^vllm-sparse-swa][^ascend-dsa41][^ascend-triton-doc]：
+
+![vLLM GPU 走 64 对齐 Triton 核，Ascend A2 与 A3 走 scatter_cache_sk 与 128 对齐融合索引，Ascend A5 上下文写入走 packed_cache_ops 且 V4 物理槽退回 Eager](./diagrams/10-dspark-swa-hardware-dispatch.drawio '图 8：DSpark SWA 缓存写入与非因果索引的 GPU 与昇腾三代芯片分流')
 
 在 `vLLM` GPU 侧，`_insert_context_kv` 调用 `fused_deepseek_v4_kv_rope_insert` 完成归一化、RoPE 与缓存写入。随后的 `_COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL` 以 64 对齐宽度生成物理槽位，存入固定缓冲 `decode_swa_indices_noncausal`[^vllm-dspark][^vllm-sparse-swa]。
 
@@ -264,7 +282,8 @@ self.main_proj = ColumnParallelLinear(
 
 进入 Ascend A5（950PR 与 950DT）后，`packed_cache_ops.write_attention_cache` 改调 `torch.ops._C_ascend.kv_compress_epilog_v2` 写入 MXFP8 滑窗[^ascend-dspark][^ascend-mqa]。V4 物理槽 Triton 索引算子在 950PR/DT 上标记为 N/A，驱动自动退回到 Eager PyTorch 链。在 V4.1 中，`dsa_v41.py` 传入 `use_logical_indices=True`，改走无 A5 门禁限制的共享逻辑索引 Triton 算子并拷贝进持久缓冲[^ascend-dsa41][^ascend-cache-doc]。
 
-![vLLM GPU 走 64 对齐 Triton 核，Ascend A2 与 A3 走 scatter_cache_sk 与 128 对齐融合索引，Ascend A5 上下文写入走 packed_cache_ops 且 V4 物理槽退回 Eager](./diagrams/10-dspark-swa-hardware-dispatch.drawio '图 8：DSpark SWA 缓存写入与非因果索引的 GPU 与昇腾三代芯片分流')
+<details>
+<summary>展开 V4.1 逻辑索引生成与持久缓冲覆写源码切片（25 行）</summary>
 
 ```python
 # vllm_ascend/attention/dsa_v41.py:1279-1306 (V4.1 逻辑索引生成与持久缓冲覆写)
@@ -294,6 +313,8 @@ if noncausal and req.ori_sparse_indices is None:
     req.ori_sparse_indices, req.ori_topk_length = indices_view, lengths_view
 ```
 
+</details>
+
 3 层非因果 SWA 前向完成后，网络把 `203..206` 的隐状态送入最终归一化层与低秩马尔可夫采样阶段。接下来看双端如何绕开大词表显存尖峰、硬件指令限制以及静态图缓冲污染。
 
 ## 词表分片采样、LM 头对齐与静态图持久缓冲
@@ -302,7 +323,8 @@ if noncausal and req.ori_sparse_indices is None:
 
 得到 `203..206` 的基础 logits 后，GPU 侧在验证端与提议端各有专门的显存与带宽防线（图 9 左侧）[^vllm-rej][^vllm-markov]。
 
-验证端 `RejectionSampler` 通过 `get_max_chunk_logits` 控制显存峰值，将单次 FP32 目标 logits 缓冲上限卡在 `MAX_CHUNK_BYTES = 2**30`（1 GiB）[^vllm-rej]。超过上限时，验证器按请求边界切片循环校验，防住大词表高并发引起显存溢出。
+> [!TIP] 验证端按 1 GiB 切片防大词表显存溢出
+> 验证端 `RejectionSampler` 通过 `get_max_chunk_logits` 控制显存峰值，将单次 FP32 目标 logits 缓冲上限卡在 `MAX_CHUNK_BYTES = 2**30`（1 GiB）[^vllm-rej]。超过上限时，验证器按请求边界切片循环校验，防住大词表高并发引起显存溢出。
 
 提议端的低秩马尔可夫矩阵 `markov_head`（`[V, 256]` BF16，约 66 MB）若在每一步都全量读取，会耗费大量 TP 显存带宽。在 SM100 及以上 GPU 启用 `latency_specialized` 后端时，`ShardedMarkovSampling` 借助 CuTe DSL 协同算子，按词表行号把矩阵切到各张 TP 卡寄存器中只读一次[^vllm-markov]。
 
@@ -316,7 +338,8 @@ if noncausal and req.ori_sparse_indices is None:
 
 其次，开启 LM 头张量并行（`lmhead_tp`）后，各卡必须以一致行数进入 `compute_draft_logits` 集合通信。`AscendDSparkSpeculator` 通过 `_lmhead_tp_wrap_draft_logits` 包装该方法，把样本 `num_reqs * 4` 行的隐状态在尾部补 0 对齐至上限行数，算完后再按 `[:num_logits]` 裁回真实行数[^ascend-spec]。
 
-最后，NPU Triton 编译器不支持 64 位浮点随机数指令（`tl_rand64`）及高位乘法指令 `umulhi`。因此 `patch_triton.py` 将 DSpark 采样替换为 `categorical_sample`；`rejection_sampler_utils.py` 则显式拦截 FP64 采样、FLy 与水印模式，并将位置张量转为 32 位整型[^ascend-triton-patch][^ascend-rej]。
+> [!WARNING] NPU Triton 不支持 64 位浮点随机数指令 tl_rand64 与 umulhi
+> `patch_triton.py` 因此将 DSpark 采样替换为 `categorical_sample`；`rejection_sampler_utils.py` 则显式拦截 FP64 采样、FLy 与水印模式，并将位置张量转为 32 位整型[^ascend-triton-patch][^ascend-rej]。
 
 ![左侧 GPU 通过 1 GiB 分块与 32 通道 Warp 分片并发采样，右侧 Ascend 禁词表分片并用 max_reqs 乘 4 定长填充 LM 头、替换采样核](./diagrams/10-sharded-markov-and-reject.drawio '图 9：GPU 1 GiB 分块与 SM100 Warp 分片对照昇腾 LM 头定长填充')
 
@@ -388,6 +411,9 @@ flowchart TB
 
 下列仓库目录树与改码影响面表供二次开发快速定位具体入口：
 
+<details>
+<summary>展开双端源码目录树与文件映射</summary>
+
 ```text
 vllm/
 ├── config/speculative.py                                  # SpeculativeConfig 入口与架构映射
@@ -413,6 +439,8 @@ vllm-ascend/vllm_ascend/
     ├── {target_dependent_ar,dflash}/aclgraph.py           # AutoRegressiveAclGraph / DFlashAclGraph
     └── rejection_sampler_utils.py                         # 禁 FP64/FLy/水印与 int32 位移保护
 ```
+
+</details>
 
 | 修改目标                 | `vllm` 核心文件                             | `vllm-ascend` 核心文件                                  | 重点联动校验或关注符号                          |
 | :----------------------- | :------------------------------------------ | :------------------------------------------------------ | :---------------------------------------------- |

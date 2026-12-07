@@ -26,6 +26,9 @@ vLLM 通过 `--enable-eplb` 与 `--eplb-config` 传入 `EPLBConfig`，默认打�
 
 vLLM-Ascend 在现行 **MRv2（Model Runner V2，第二代模型运行器）**中弃用了旧版 `DYNAMIC_EPLB` 与 `EXPERT_MAP_RECORD` 环境变量，并在 `--additional-config` 下新增了阶段过滤与规划调优参数[^ascend-plat][^ascend-cfg]：
 
+<details>
+<summary>展开 EPLB 核心配置项与参数说明表（8 项）</summary>
+
 | 配置项                          | 所属配置与默认值                         | 作用说明                                             |
 | :------------------------------ | :--------------------------------------- | :--------------------------------------------------- |
 | `window_size` / `step_interval` | `EPLBConfig`（1000 / 3000）              | 负载采样滑窗步数与重排周期步数                       |
@@ -36,6 +39,8 @@ vLLM-Ascend 在现行 **MRv2（Model Runner V2，第二代模型运行器）**�
 | `enable_migration_batching`     | `EPLBConfig`（`False`）                  | 是否按无端口冲突分批发送 P2P 搬运请求                |
 | `load_collection_phase`         | 昇腾 `additional_config`（`all`）        | 限定仅在 `prefill`、`decode` 或全阶段记录负载        |
 | `stair_config`                  | 昇腾 `additional_config`（默认组）       | 控制分箱数、风险分位数、迟滞阈值与单卡迁移上限       |
+
+</details>
 
 进入权重注册前，vLLM 通过 `check_and_update_eplb_config` 检查组合互斥条件：一旦开启异步迁移且后端设为 `torch_nccl` 或 `pynccl`，校验器直接抛出异常，防止后台线程触发 NCCL 多流死锁[^vllm-plat]。未显式指定通信器时，XPU 选 `torch_xccl`，CUDA 环境优先选 `nixl`，否则按需回落 pynccl 或 `torch_gloo`[^vllm-plat]。
 
@@ -51,24 +56,19 @@ vLLM-Ascend 通过 `_validate_eplb_config` 施加更严的运行约束：开启 
 classDiagram
     direction TB
     class EPLBController {
-        +prepare_forward()
-        +step()
+        +prepare_forward() / step()
     }
     class AscendEPLBController {
-        +set_batch_phase()
-        +resolve_ascend_eplb_communicator()
+        +set_batch_phase() / resolve_communicator()
     }
     class EplbState {
-        +physical_to_logical_map
-        +logical_to_physical_map
+        +physical_to_logical / logical_to_physical
     }
     class AscendEplbState {
-        +_poll_pipelined_readiness()
         +collect_global_load_stats()
     }
     class AscendEplbLayerState {
         +expert_replica_routing_table
-        +refresh_expert_replica_routing_table()
     }
     class AbstractEplbPolicy {
         <<abstract>>
@@ -236,7 +236,8 @@ sequenceDiagram
 
 在 GPU 侧，`NixlEplbCommunicator` 在启动期预注册全模型专家权重与接收缓冲，重排时由接收端直接发起零拷贝 RDMA READ。`SymmMemEplbCommunicator` 在全 NVLink 域内通过 `symm_mem.rendezvous` 建立共享映射并由发送端直接推送；跨不过去时则退回 `TorchDistGlooStagedEplbCommunicator` 经 CPU Pinned 缓冲中转[^vllm-comm]。
 
-在 NPU 侧，启动期通过 `_group_hixl_binding_consensus` 在全组对齐 HIXL 绑定状态（官方 `hixl` 包或 `ctypes` 驱动 `libcann_hixl.so`）。任一卡缺失或版本不一致则全组降级为 `torch_gloo`，并自动把未显式设置的 STAIR 单卡及跨节点迁移上限设为 1 以防主机中转拥堵[^ascend-patch]。
+> [!WARNING] 全组 HIXL 绑定不一致会触发整体降级
+> 在 NPU 侧，启动期通过 `_group_hixl_binding_consensus` 在全组对齐 HIXL 绑定状态（官方 `hixl` 包或 `ctypes` 驱动 `libcann_hixl.so`）。任一卡缺失或版本不一致则全组降级为 `torch_gloo`，并自动把未显式设置的 STAIR 单卡及跨节点迁移上限设为 1 以防主机中转拥堵[^ascend-patch]。
 
 使用 `AscendHixlEplbCommunicator` 时，昇腾可扩展内存分配器按 2 MiB 物理页分配显存段，逐个登记每层权重切片很容易耗尽 HIXL 最多 4000 段的注册表。为此，`_register_tensor_segments` 先把张量区间向 2 MiB 边界对齐再排序合并（图 8），并全程持有底层 `untyped_storage()` 引用防释放[^ascend-comm]：
 
@@ -268,7 +269,8 @@ if len(merged) > _HIXL_MAX_REGISTERED_REGIONS:
 
 ### CUDA Graph 与 ACL Graph 原地热更新边界
 
-动态 EPLB 能在开启 CUDA Graph（GPU）与 ACL Graph（NPU）的部署中零重捕获热更新，核心在于把“变化的数据内容”与“固化的图结构及设备地址”彻底分离。
+> [!TIP] 零重捕获热更新的核心：数据内容变化与设备指针固化分离
+> 动态 EPLB 能在开启 CUDA Graph（GPU）与 ACL Graph（NPU）的部署中零重捕获热更新，核心在于把“变化的数据内容”与“固化的图结构及设备地址”彻底分离。
 
 首先，权重参数执行原址覆写。不论 `move_from_buffer` 在 GPU 侧调用 Triton 核 `_copy_rows_kernel`，还是在 NPU 侧按 `EplbExpertTensorList` 逐槽拷贝，目标永远是模型层初始化时分配好的权重存储区，从不重新分配权重对象或替换张量引用[^vllm-exec][^ascend-routed]。
 
@@ -315,6 +317,9 @@ flowchart TB
 
 下列核心目录树与改码影响面表供源码定位与二次开发时速查：
 
+<details>
+<summary>展开双端源码目录树与文件映射</summary>
+
 ```text
 vllm/
 ├── config/parallel.py                             # EPLBConfig 默认窗长 1000、间隔 3000 与分批开关
@@ -344,6 +349,8 @@ vllm-ascend/vllm_ascend/
     ├── tensor_ops.py                              # 1024 行周期路由表与 AllGather 计数辅助
     └── policy/stair.py & _stair_process.py        # StairEplbPolicy 风险搜索与持久子进程
 ```
+
+</details>
 
 | 改码或调优目标           | `vLLM` 核心文件                         | `vLLM-Ascend` 核心文件                    | 重点联动校验或关注符号                              |
 | :----------------------- | :-------------------------------------- | :---------------------------------------- | :-------------------------------------------------- |

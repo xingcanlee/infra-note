@@ -1,14 +1,18 @@
 import { useMemo, useState } from 'react';
 import { type Step } from 'astro-wisp/explainers';
 import {
+  FlowPath,
+  InteractiveCell,
+  InteractiveFigure,
   Segmented,
-  SlotStrip,
-  StageBlock,
-  StatStrip,
-  StepExplainer,
+  SvgLegend,
+  SvgStage,
+  SvgTex,
   assertMaxHues,
+  toneFillVar,
+  toneStrokeVar,
+  useSvgDefs,
   type AnyTone,
-  type SlotItem,
 } from '@/explainers/kit';
 
 export type ScheduleMode = 'sync' | 'async';
@@ -19,45 +23,8 @@ export interface HybridPoolStepState {
   formulaTex: string;
 }
 
-function buildGroupSlots(ids: readonly number[], tone: AnyTone, newIdx: number): SlotItem[] {
-  return ids.map((bid, idx) => {
-    if (bid === 0) {
-      return {
-        id: `slot-${idx}`,
-        label: '块 0',
-        sublabel: 'null_block',
-        tone: 'neutral',
-        dimmed: true,
-        dashed: true,
-      };
-    }
-    const isNew = idx === newIdx;
-    return {
-      id: `slot-${idx}`,
-      label: `块 ${bid}`,
-      sublabel: isNew ? '本步分配' : '活跃缓存',
-      tone,
-      active: isNew,
-    };
-  });
-}
-
-function buildFreeHeadSlots(ids: readonly number[], recycledSet: ReadonlySet<number>): SlotItem[] {
-  return ids.map((bid, idx) => {
-    const recycled = recycledSet.has(bid);
-    return {
-      id: `free-${idx}`,
-      label: `块 ${bid}`,
-      sublabel: recycled ? 'SWA 刚归还' : '空闲队块',
-      tone: recycled ? 'v' : 'neutral',
-      active: recycled,
-    };
-  });
-}
-
 export function buildHybridSwaPoolSteps(): Step<HybridPoolStepState>[] {
-  const tones: AnyTone[] = ['q', 'v', 'error'];
-  assertMaxHues(tones);
+  assertMaxHues(['active', 'done', 'error']);
 
   return [
     {
@@ -69,7 +36,7 @@ export function buildHybridSwaPoolSteps(): Step<HybridPoolStepState>[] {
           '$B_s=4,\\; W=4 \\Rightarrow \\text{reach}=3,\\; \\text{need}=\\lceil 9/4\\rceil=3$',
       },
       caption:
-        '第 0 步（Prefill 9 个 token）：两组各领 3 个物理块（Full 持 1..3，SWA 持 4..6）；Prefill 一次性填满 3 块，进入单步 Decode 后再收紧至稳态上限 2。',
+        'Prefill 9 个 token：两组各领 3 个物理块（Full 持 1..3，SWA 持 4..6）；进入单步 Decode 后 SWA 再收紧至稳态上限 2。',
     },
     {
       label: '滑出首块',
@@ -77,10 +44,10 @@ export function buildHybridSwaPoolSteps(): Step<HybridPoolStepState>[] {
         stepIndex: 1,
         totalComputed: 9,
         formulaTex:
-          '$\\text{sync: } 9-3=6 \\ge 4 \\Rightarrow \\text{释块 4};\\quad \\text{async: } (9-3)-3=3<4$',
+          '$\\text{unprotected: } 9-3=6 \\ge 4 \\Rightarrow \\text{释块 4};\\quad \\text{protected: } (9-3)-3=3<4$',
       },
       caption:
-        '第 1 步（已计算 9 个 token）：同步调度下，跳过长度 6 整除块大小 4 得 1 块，SWA 立即归还块 4 至队头并置 0；切换到异步在途模式后，扣除 3 个在途 token，块 4 暂缓释放。',
+        '已计算 9 个 token：无保护模式下跳过 6 个 token 立即归还块 4；开启在途保护扣除 3 个在途 token 后，块 4 暂缓释放。',
     },
     {
       label: '逆序续释',
@@ -91,7 +58,7 @@ export function buildHybridSwaPoolSteps(): Step<HybridPoolStepState>[] {
           '$11-3=8 \\Rightarrow \\lfloor 8/4\\rfloor=2\\text{ 块},\\; \\text{遇到块 0 提前停止}$',
       },
       caption:
-        '第 2 步（已计算 11 个 token）：同步调度下，SWA 逆序扫描区间只释放新滑出的块 5 并归还队头，遇到第 1 步留下的块 0 立即跳出循环。',
+        '已计算 11 个 token：无保护模式下 SWA 逆序扫描释放块 5 并归还队头，遇到第 1 步留下的块 0 立即跳出循环。',
     },
     {
       label: '跨组复用',
@@ -102,119 +69,591 @@ export function buildHybridSwaPoolSteps(): Step<HybridPoolStepState>[] {
           '$\\text{Full 复用块 5},\\; \\text{SWA 领回块 4} \\Rightarrow \\text{活跃 SWA 块} = 2$',
       },
       caption:
-        '第 3 步（累计 13 个 token，需第 4 块）：Full 从队头领走刚释放的块 5，SWA 领回块 4 变为 [0, 0, 6, 4]；进入稳态单步 Decode 后活跃 SWA 块始终不超过上限 2。',
+        '累计 13 个 token 申请第 4 块：无保护模式下 Full 从队头领走刚释放的块 5，若在途 Kernel 仍在读取旧窗边沿则引发覆盖风险。',
     },
   ];
 }
 
+interface PhaseSnapshot {
+  t: number;
+  label: string;
+  computedTokens: number;
+  fullBt: readonly number[];
+  swaBt: readonly number[];
+  freeHead: readonly number[];
+  hazardBlocks: readonly number[];
+  protectedHoldBlocks: readonly number[];
+  recycledBlocks: readonly number[];
+}
+
+const STEP_T_VALUES = [0, 1, 2, 3, 4, 5, 6] as const;
+
+function getDiscreteSnapshot(t: number, isProtected: boolean): PhaseSnapshot {
+  switch (t) {
+    case 0:
+      return {
+        t: 0,
+        label: 'Prefill 9 token',
+        computedTokens: 9,
+        fullBt: [1, 2, 3],
+        swaBt: [4, 5, 6],
+        freeHead: [7, 8, 9],
+        hazardBlocks: [],
+        protectedHoldBlocks: [],
+        recycledBlocks: [],
+      };
+    case 1:
+      return isProtected
+        ? {
+            t: 1,
+            label: 'Decode 步 1（扣在途 3）',
+            computedTokens: 9,
+            fullBt: [1, 2, 3],
+            swaBt: [4, 5, 6],
+            freeHead: [7, 8, 9],
+            hazardBlocks: [],
+            protectedHoldBlocks: [4],
+            recycledBlocks: [],
+          }
+        : {
+            t: 1,
+            label: 'Decode 步 1（立即释块 4）',
+            computedTokens: 9,
+            fullBt: [1, 2, 3],
+            swaBt: [0, 5, 6],
+            freeHead: [4, 7, 8],
+            hazardBlocks: [4],
+            protectedHoldBlocks: [],
+            recycledBlocks: [4],
+          };
+    case 2:
+      return isProtected
+        ? {
+            t: 2,
+            label: 'Decode 步 2（安全释块 4）',
+            computedTokens: 11,
+            fullBt: [1, 2, 3],
+            swaBt: [0, 5, 6],
+            freeHead: [4, 7, 8],
+            hazardBlocks: [],
+            protectedHoldBlocks: [5],
+            recycledBlocks: [4],
+          }
+        : {
+            t: 2,
+            label: 'Decode 步 2（续释块 5）',
+            computedTokens: 11,
+            fullBt: [1, 2, 3],
+            swaBt: [0, 0, 6],
+            freeHead: [5, 4, 7],
+            hazardBlocks: [5],
+            protectedHoldBlocks: [],
+            recycledBlocks: [4, 5],
+          };
+    case 3:
+      return isProtected
+        ? {
+            t: 3,
+            label: 'Decode 步 3（安全复用块 4）',
+            computedTokens: 13,
+            fullBt: [1, 2, 3, 4],
+            swaBt: [0, 5, 6, 7],
+            freeHead: [8, 9, 10],
+            hazardBlocks: [],
+            protectedHoldBlocks: [5],
+            recycledBlocks: [],
+          }
+        : {
+            t: 3,
+            label: 'Decode 步 3（跨组覆写风险）',
+            computedTokens: 13,
+            fullBt: [1, 2, 3, 5],
+            swaBt: [0, 0, 6, 4],
+            freeHead: [7, 8, 9],
+            hazardBlocks: [5],
+            protectedHoldBlocks: [],
+            recycledBlocks: [],
+          };
+    case 4:
+      return isProtected
+        ? {
+            t: 4,
+            label: 'Decode 步 4（安全释块 5）',
+            computedTokens: 14,
+            fullBt: [1, 2, 3, 4],
+            swaBt: [0, 0, 6, 7],
+            freeHead: [5, 8, 9],
+            hazardBlocks: [],
+            protectedHoldBlocks: [],
+            recycledBlocks: [5],
+          }
+        : {
+            t: 4,
+            label: 'Decode 步 4（已算 14 token）',
+            computedTokens: 14,
+            fullBt: [1, 2, 3, 5],
+            swaBt: [0, 0, 6, 4],
+            freeHead: [7, 8, 9],
+            hazardBlocks: [5],
+            protectedHoldBlocks: [],
+            recycledBlocks: [],
+          };
+    case 5:
+      return isProtected
+        ? {
+            t: 5,
+            label: 'Decode 步 5（暂留块 6）',
+            computedTokens: 15,
+            fullBt: [1, 2, 3, 4],
+            swaBt: [0, 0, 6, 7],
+            freeHead: [5, 8, 9],
+            hazardBlocks: [],
+            protectedHoldBlocks: [6],
+            recycledBlocks: [5],
+          }
+        : {
+            t: 5,
+            label: 'Decode 步 5（释块 6 遇 0 停）',
+            computedTokens: 15,
+            fullBt: [1, 2, 3, 5],
+            swaBt: [0, 0, 0, 4],
+            freeHead: [6, 7, 8],
+            hazardBlocks: [6],
+            protectedHoldBlocks: [],
+            recycledBlocks: [6],
+          };
+    default:
+      return isProtected
+        ? {
+            t: 6,
+            label: 'Decode 步 6（安全扩第 5 块）',
+            computedTokens: 17,
+            fullBt: [1, 2, 3, 4, 5],
+            swaBt: [0, 0, 6, 7, 8],
+            freeHead: [9, 10, 11],
+            hazardBlocks: [],
+            protectedHoldBlocks: [6],
+            recycledBlocks: [],
+          }
+        : {
+            t: 6,
+            label: 'Decode 步 6（Full 复用块 6）',
+            computedTokens: 17,
+            fullBt: [1, 2, 3, 5, 6],
+            swaBt: [0, 0, 0, 4, 7],
+            freeHead: [8, 9, 10],
+            hazardBlocks: [6],
+            protectedHoldBlocks: [],
+            recycledBlocks: [],
+          };
+  }
+}
+
 export default function HybridSwaPoolExplainer({
-  title = '图 3：16 块共享 BlockPool 中 Full 与 SWA 双组的分配、回收与在途保护',
+  title = '图 6：16 块共享 BlockPool 中 Full 与 SWA 双组的分配、回收与在途保护',
 }: {
   title?: string;
 }) {
-  const steps = useMemo(() => buildHybridSwaPoolSteps(), []);
+  assertMaxHues(['active', 'done', 'error']);
+
+  const [stepT, setStepT] = useState<number>(2);
   const [mode, setMode] = useState<ScheduleMode>('sync');
-  const isAsync = mode === 'async';
+  const [selBlock, setSelBlock] = useState<number>(5);
+  const [hoverBlock, setHoverBlock] = useState<number | null>(null);
+
+  const isProtected = mode === 'async';
+  const snap = useMemo(() => getDiscreteSnapshot(stepT, isProtected), [stepT, isProtected]);
+  const inspectId = hoverBlock ?? selBlock;
+
+  const fullSet = useMemo(() => new Set(snap.fullBt), [snap.fullBt]);
+  const swaSet = useMemo(() => new Set(snap.swaBt.filter((b) => b > 0)), [snap.swaBt]);
+  const hazardSet = useMemo(() => new Set(snap.hazardBlocks), [snap.hazardBlocks]);
+  const holdSet = useMemo(() => new Set(snap.protectedHoldBlocks), [snap.protectedHoldBlocks]);
+  const recycledSet = useMemo(() => new Set(snap.recycledBlocks), [snap.recycledBlocks]);
+
+  const inspectDetail = useMemo(() => {
+    if (inspectId === 0) {
+      return '$B_0$ (null_block) 为只读空块哨兵，逆序释放扫描碰到 0 号块立即终止。';
+    }
+    if (hazardSet.has(inspectId)) {
+      return `当前追踪 $B_{${inspectId}}$：无在途保护下已提前归还或被 Full 复用，若前序异步 Kernel 仍在读窗边沿则存在覆盖风险。`;
+    }
+    if (holdSet.has(inspectId)) {
+      return `当前追踪 $B_{${inspectId}}$：扣除在途 3 token 后暂缓释放，待前序 Kernel 提交后再安全回池。`;
+    }
+    if (fullSet.has(inspectId)) {
+      const slotIdx = snap.fullBt.indexOf(inspectId);
+      return `当前追踪 $B_{${inspectId}}$：Full 组持有（逻辑槽位 ${slotIdx}），全程保留前缀历史 KV。`;
+    }
+    if (swaSet.has(inspectId)) {
+      const slotIdx = snap.swaBt.indexOf(inspectId);
+      return `当前追踪 $B_{${inspectId}}$：SWA 滑窗组持有（逻辑槽位 ${slotIdx}），处于活跃窗口 $\\text{reach}=3$ 内。`;
+    }
+    if (recycledSet.has(inspectId)) {
+      return `当前追踪 $B_{${inspectId}}$：SWA 已安全归还至 FreeQueue 队头，等待后续跨组分配复用。`;
+    }
+    return `当前追踪 $B_{${inspectId}}$：处于空闲队列 FreeQueue 待分配。`;
+  }, [inspectId, hazardSet, holdSet, fullSet, swaSet, recycledSet, snap.fullBt, snap.swaBt]);
+
+  const safeSkip = Math.max(0, snap.computedTokens - 3 - (isProtected ? 3 : 0));
+  const caption = isProtected
+    ? `在途保护模式（$t=${stepT}$，${snap.label}）：安全边界扣除 3 个在途 token 后仅跳过 ${safeSkip} 个 token，旧块延后至已提交阶段才归还。${inspectDetail.replace(/`/g, '')}`
+    : `无在途保护（$t=${stepT}$，${snap.label}）：按已算位置跳过 ${safeSkip} 个 token 立即回收旧块并允许 Full 跨组领走。${inspectDetail.replace(/`/g, '')}`;
 
   return (
-    <StepExplainer
+    <InteractiveFigure
       title={title}
-      label="SWA 与 Full 共享物理池动态分配推演"
-      steps={steps}
-      controls={
+      label="16 块共享 BlockPool 中 Full 与 SWA 双组的分配、回收与在途保护"
+      caption={caption}
+      onReset={() => {
+        setStepT(2);
+        setMode('sync');
+        setSelBlock(5);
+        setHoverBlock(null);
+      }}
+      headerExtra={
         <Segmented
-          ariaLabel="调度模式切换"
+          ariaLabel="切换在途保护模式"
           value={mode}
           onChange={setMode}
           options={[
-            { id: 'sync', label: '同步调度 (in_flight=0)' },
-            { id: 'async', label: '异步在途 (in_flight=3)' },
+            { id: 'sync', label: '无保护（覆盖风险）' },
+            { id: 'async', label: '在途保护（延后释放）' },
           ]}
         />
       }
-      getFormula={(step) => step.state.formulaTex}
+      controls={
+        <div className="wisp-tl-bar">
+          <div className="wisp-tl-bar__left">
+            <div className="wisp-play-bar" role="group" aria-label="选择离散推进步 t=0..6">
+              {STEP_T_VALUES.map((tVal) => (
+                <button
+                  key={tVal}
+                  type="button"
+                  className="wisp-play-btn"
+                  data-active={stepT === tVal ? 'true' : undefined}
+                  aria-pressed={stepT === tVal}
+                  onClick={() => setStepT(tVal)}
+                >
+                  {`t=${tVal}`}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="wisp-tl-bar__right">
+            <span className="wisp-tl-bar__hint">点击 16 块共享池追踪页表指针</span>
+          </div>
+        </div>
+      }
     >
-      {(step) => {
-        const s = step.state;
-        const idx = s.stepIndex;
+      <HybridPoolSvg
+        snap={snap}
+        isProtected={isProtected}
+        safeSkip={safeSkip}
+        inspectId={inspectId}
+        fullSet={fullSet}
+        swaSet={swaSet}
+        hazardSet={hazardSet}
+        holdSet={holdSet}
+        recycledSet={recycledSet}
+        onSelectBlock={setSelBlock}
+        onHoverBlock={setHoverBlock}
+      />
+    </InteractiveFigure>
+  );
+}
 
-        const fullBt = idx < 3 ? [1, 2, 3] : isAsync ? [1, 2, 3, 4] : [1, 2, 3, 5];
-        const swaBt =
-          idx === 0
-            ? [4, 5, 6]
-            : idx === 1
-              ? isAsync
-                ? [4, 5, 6]
-                : [0, 5, 6]
-              : idx === 2
-                ? isAsync
-                  ? [0, 5, 6]
-                  : [0, 0, 6]
-                : isAsync
-                  ? [0, 5, 6, 7]
-                  : [0, 0, 6, 4];
+function HybridPoolSvg({
+  snap,
+  isProtected,
+  safeSkip,
+  inspectId,
+  fullSet,
+  swaSet,
+  hazardSet,
+  holdSet,
+  recycledSet,
+  onSelectBlock,
+  onHoverBlock,
+}: {
+  snap: PhaseSnapshot;
+  isProtected: boolean;
+  safeSkip: number;
+  inspectId: number;
+  fullSet: ReadonlySet<number>;
+  swaSet: ReadonlySet<number>;
+  hazardSet: ReadonlySet<number>;
+  holdSet: ReadonlySet<number>;
+  recycledSet: ReadonlySet<number>;
+  onSelectBlock: (id: number) => void;
+  onHoverBlock: (id: number | null) => void;
+}) {
+  const { hatch } = useSvgDefs();
 
-        const freeHead =
-          idx === 0
-            ? [7, 8, 9, 10]
-            : idx === 1
-              ? isAsync
-                ? [7, 8, 9, 10]
-                : [4, 7, 8, 9]
-              : idx === 2
-                ? isAsync
-                  ? [4, 7, 8, 9]
-                  : [5, 4, 7, 8]
-                : isAsync
-                  ? [8, 9, 10, 11]
-                  : [7, 8, 9, 10];
+  const poolX = (b: number) => 16 + b * 42;
+  const fullSlotX = (idx: number) => 76 + idx * 52;
+  const swaSlotX = (idx: number) => 424 + idx * 52;
 
-        const recycledSet = new Set<number>(
-          idx === 1 && !isAsync ? [4] : idx === 2 ? (isAsync ? [4] : [4, 5]) : [],
-        );
+  return (
+    <SvgStage
+      width={700}
+      height={320}
+      ariaLabel="16 块共享物理 BlockPool 与 Full/SWA 双逻辑页表步进演化画布"
+    >
+      <SvgLegend
+        x={16}
+        y={10}
+        itemGap={114}
+        items={[
+          { label: 'Full 占用', tone: 'active' },
+          { label: 'SWA 活跃', tone: 'done' },
+          { label: '已回收 / null', tone: 'neutral', dashed: true },
+          { label: '覆盖风险', tone: 'error', hatched: true },
+        ]}
+      />
+      <SvgTex
+        x={684}
+        y={16}
+        width={210}
+        anchor="end"
+        muted
+        size={12}
+        tex={`B_s=4,\\; \\text{reach}=3,\\; T=${snap.computedTokens}`}
+      />
 
-        const swaLive = swaBt.filter((b) => b !== 0).length;
-        const fullNew = idx === 0 ? 2 : idx === 3 ? 3 : -1;
-        const swaNew = idx === 0 ? 2 : idx === 3 ? 3 : -1;
+      {/* 16 Physical Blocks in shared BlockPool */}
+      <text x={16} y={44} className="wisp-svg-title">
+        共享物理池 BlockPool
+      </text>
+      <SvgTex
+        x={684}
+        y={42}
+        width={280}
+        anchor="end"
+        size={12}
+        tone={isProtected ? 'done' : 'error'}
+        text={`安全边界 $\\text{skip} = ${snap.computedTokens} - 3${isProtected ? ' - 3' : ''} = ${safeSkip}$`}
+      />
+
+      {Array.from({ length: 16 }, (_, b) => {
+        const bx = poolX(b);
+        const isNull = b === 0;
+        const isHazard = hazardSet.has(b);
+        const isHold = holdSet.has(b);
+        const isFull = fullSet.has(b);
+        const isSwa = swaSet.has(b);
+        const isRecycled = recycledSet.has(b);
+        const isInspected = inspectId === b;
+
+        const tone: AnyTone = isHazard
+          ? 'error'
+          : isFull
+            ? 'active'
+            : isSwa || isHold
+              ? 'done'
+              : 'neutral';
+
+        const roleTag = isNull
+          ? 'null'
+          : isHazard
+            ? isFull
+              ? '覆写'
+              : '风险'
+            : isHold
+              ? '暂留'
+              : isFull
+                ? 'Full'
+                : isSwa
+                  ? 'SWA'
+                  : isRecycled
+                    ? '队头'
+                    : 'Free';
 
         return (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-            <StatStrip
-              items={[
-                { label: 'Full 占用块数', value: fullBt.length, tone: 'q' },
-                {
-                  label: 'SWA 活跃块数',
-                  value: swaLive,
-                  suffix:
-                    idx === 0 ? ' (Prefill 峰值)' : isAsync ? ' (含在途保护)' : ' (Decode 上限 2)',
-                  tone: isAsync && swaLive > 2 ? 'error' : 'v',
-                },
-                {
-                  label: '已跳过 token 数',
-                  value: Math.max(0, s.totalComputed - (isAsync ? 3 : 0) - 3),
-                  tone: 'neutral',
-                },
-              ]}
+          <InteractiveCell
+            key={`pool-${b}`}
+            label={`物理块 B${b} (${roleTag})`}
+            active={isInspected}
+            onActivate={() => onSelectBlock(b)}
+            onHover={(h) => onHoverBlock(h ? b : null)}
+          >
+            <rect
+              x={bx}
+              y={54}
+              width={38}
+              height={46}
+              rx={3}
+              fill={isHazard ? hatch('error') : isNull ? hatch('neutral') : toneFillVar(tone)}
+              stroke={isInspected ? 'var(--wisp-accent)' : toneStrokeVar(tone)}
+              strokeWidth={isInspected ? 2.2 : 1.15}
+              strokeDasharray={isNull || (!isFull && !isSwa && !isHazard) ? '3 2' : undefined}
             />
-
-            <StageBlock title="Full Attention 逻辑页表" badge="全程保留" tone="q">
-              <SlotStrip items={buildGroupSlots(fullBt, 'q', fullNew)} focusLayoutId="full-bt" />
-            </StageBlock>
-
-            <StageBlock
-              title="SWA 逻辑页表 (sliding_window=4, block_size=4)"
-              badge={isAsync ? '扣除在途 3 token 后释放' : '立即归还过期块'}
-              tone={isAsync && idx >= 1 ? 'error' : 'v'}
+            <text
+              x={bx + 19}
+              y={73}
+              textAnchor="middle"
+              className="wisp-svg-mono"
+              fill={isNull ? 'var(--wisp-muted)' : toneStrokeVar(tone)}
             >
-              <SlotStrip items={buildGroupSlots(swaBt, 'v', swaNew)} focusLayoutId="swa-bt" />
-            </StageBlock>
-
-            <StageBlock title="共享 BlockPool 空闲队列头部（前 4 槽）" tone="neutral">
-              <SlotStrip items={buildFreeHeadSlots(freeHead, recycledSet)} />
-            </StageBlock>
-          </div>
+              {`B${b}`}
+            </text>
+            <text x={bx + 19} y={90} textAnchor="middle" className="wisp-svg-note">
+              {roleTag}
+            </text>
+          </InteractiveCell>
         );
-      }}
-    </StepExplainer>
+      })}
+
+      {/* Clean whitespace corridor: pointer FlowPaths from page tables up to BlockPool */}
+      {snap.fullBt.map((bid, idx) => {
+        const sx = fullSlotX(idx) + 23;
+        const px = poolX(bid) + 19;
+        const active = inspectId === bid;
+        return (
+          <FlowPath
+            key={`fp-full-${idx}-${bid}`}
+            d={`M ${sx} 194 C ${sx} 152, ${px} 148, ${px} 102`}
+            tone={hazardSet.has(bid) ? 'error' : 'active'}
+            active={active}
+            dimmed={!active}
+            flow={active}
+            strokeWidth={active ? 1.9 : 1.2}
+          />
+        );
+      })}
+
+      {snap.swaBt.map((bid, idx) => {
+        if (bid === 0) return null;
+        const sx = swaSlotX(idx) + 23;
+        const px = poolX(bid) + 19;
+        const active = inspectId === bid;
+        return (
+          <FlowPath
+            key={`fp-swa-${idx}-${bid}`}
+            d={`M ${sx} 194 C ${sx} 152, ${px} 148, ${px} 102`}
+            tone={holdSet.has(bid) || !hazardSet.has(bid) ? 'done' : 'error'}
+            active={active}
+            dimmed={!active}
+            flow={active}
+            strokeWidth={active ? 1.9 : 1.2}
+          />
+        );
+      })}
+
+      {/* Full Attention Page Table (Left) */}
+      <text x={16} y={182} className="wisp-svg-title">
+        Full 页表
+      </text>
+      <text x={16} y={218} className="wisp-svg-mono" fill="var(--wisp-muted)">
+        Full BT
+      </text>
+      {[0, 1, 2, 3, 4].map((idx) => {
+        const bid = snap.fullBt[idx];
+        const sx = fullSlotX(idx);
+        const hasVal = bid !== undefined;
+        const isHazard = hasVal && hazardSet.has(bid);
+        const isInspected = hasVal && inspectId === bid;
+        const tone: AnyTone = !hasVal ? 'neutral' : isHazard ? 'error' : 'active';
+        return (
+          <g key={`fbt-${idx}`} opacity={hasVal ? 1 : 0.32}>
+            <rect
+              x={sx}
+              y={194}
+              width={46}
+              height={40}
+              rx={3}
+              fill={isHazard ? hatch('error') : toneFillVar(tone)}
+              stroke={isInspected ? 'var(--wisp-accent)' : toneStrokeVar(tone)}
+              strokeWidth={isInspected ? 2.1 : 1.15}
+              strokeDasharray={hasVal ? undefined : '3 2'}
+            />
+            <text
+              x={sx + 23}
+              y={212}
+              textAnchor="middle"
+              className="wisp-svg-mono"
+              fill={toneStrokeVar(tone)}
+            >
+              {hasVal ? `B${bid}` : '—'}
+            </text>
+            <text x={sx + 23} y={226} textAnchor="middle" className="wisp-svg-note">
+              {`#${idx}`}
+            </text>
+          </g>
+        );
+      })}
+
+      {/* SWA Sliding Window Page Table (Right) */}
+      <text x={362} y={182} className="wisp-svg-title">
+        SWA 滑窗页表
+      </text>
+      <SvgTex
+        x={684}
+        y={178}
+        width={180}
+        anchor="end"
+        muted
+        size={11.5}
+        text={isProtected ? '$\\text{in\\_flight} = 3$' : '$\\text{in\\_flight} = 0$'}
+      />
+      <text x={362} y={218} className="wisp-svg-mono" fill="var(--wisp-muted)">
+        SWA BT
+      </text>
+      {[0, 1, 2, 3, 4].map((idx) => {
+        const bid = snap.swaBt[idx];
+        const sx = swaSlotX(idx);
+        const hasVal = bid !== undefined;
+        const isNull = bid === 0;
+        const isHold = hasVal && holdSet.has(bid);
+        const isInspected = hasVal && inspectId === bid;
+        const tone: AnyTone = !hasVal || isNull ? 'neutral' : 'done';
+        return (
+          <g key={`sbt-${idx}`} opacity={hasVal ? 1 : 0.32}>
+            <rect
+              x={sx}
+              y={194}
+              width={46}
+              height={40}
+              rx={3}
+              fill={isNull ? hatch('neutral') : toneFillVar(tone)}
+              stroke={isInspected ? 'var(--wisp-accent)' : toneStrokeVar(tone)}
+              strokeWidth={isInspected ? 2.1 : 1.15}
+              strokeDasharray={!hasVal || isNull ? '3 2' : undefined}
+            />
+            <text
+              x={sx + 23}
+              y={212}
+              textAnchor="middle"
+              className="wisp-svg-mono"
+              fill={isNull ? 'var(--wisp-muted)' : toneStrokeVar(tone)}
+            >
+              {!hasVal ? '—' : isNull ? '0' : `B${bid}`}
+            </text>
+            <text x={sx + 23} y={226} textAnchor="middle" className="wisp-svg-note">
+              {isHold ? '暂留' : isNull ? 'null' : `#${idx}`}
+            </text>
+          </g>
+        );
+      })}
+
+      {/* FreeQueue head & steady-state bound */}
+      <line x1={16} y1={258} x2={684} y2={258} stroke="var(--wisp-border)" strokeWidth={1} />
+      <text x={16} y={284} className="wisp-svg-mono" fill="var(--wisp-fg)">
+        {`FreeQueue 队头: [${snap.freeHead.map((b) => `B${b}`).join(', ')}, ...]`}
+      </text>
+      <SvgTex
+        x={684}
+        y={281}
+        width={260}
+        anchor="end"
+        muted
+        size={12}
+        text={
+          snap.t >= 2 && !isProtected
+            ? '遇 $B_0$ 早停 · 活跃 SWA $\\le 2$ 块'
+            : '稳态活跃上限 $\\lceil (3+1)/4 \\rceil + 1 = 2$ 块'
+        }
+      />
+    </SvgStage>
   );
 }

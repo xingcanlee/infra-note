@@ -8,6 +8,8 @@ tags: [vLLM-Ascend, Architecture, KV Cache, Attention, MLA]
 toc: true
 ---
 
+import AscendKvLayoutExplainer from './explainers/AscendKvLayoutExplainer';
+
 > 源码基准：`vllm-ascend@b776261` ｜ `vllm@99b0b0b0`
 
 在[《vLLM 引擎核心架构》第 5 章](../../vllm/05-worker-and-model-runner-v2/)中，vLLM 通过 `GPUWorker` 与 **MRV2（Model Runner V2，设备常驻模型运行器）** 将请求状态常驻在显存中，靠轻量指令驱动前向计算。将该执行栈直接部署到 **NPU（Neural Processing Unit，神经网络处理器）** 时，会在进程启动、批元数据准备和物理显存布局三个阶段连续触碰硬件边界。
@@ -40,6 +42,10 @@ toc: true
 
 进入运行器构造后，`NPUModelRunner` 声明启用标准化共享底层缓冲，并在 `torch_cuda_wrapper` 上下文内调用 `GPUModelRunner.__init__` 完成通用状态创建[^npu-mr-init]。
 
+> [!TIP] 继承与局部替换的工程取舍
+>
+> 直接继承 `GPUWorker` 与 `GPUModelRunner` 并局部替换请求状态、输入缓冲和兼容块表，可复用上游 MRV2 调度主循环，避免维护整套独立 Runner 分支。
+
 随后它删去父类的请求状态、输入缓冲与投机解码器，替换为携带 `num_computed_tokens_cpu` 视图的 `AscendRequestState` 与预留 FIA 槽位的 `AscendInputBuffers`[^npu-mr-init][^ascend-state][^ascend-input]。310P 兼容栈则通过 `NPUWorker310` 与 `NPUModelRunner310V2` 继承同一基类，禁用共享底池并切到 CPU 块表[^worker-310p][^mr-310p]。
 
 图 2 汇总了 `NPUWorker`、`NPUModelRunner` 与 MRV2 状态、块表及静态图管理器之间的继承与组合关系。
@@ -48,42 +54,31 @@ toc: true
 classDiagram
   direction TB
   class GPUWorker {
-    +init_device()
-    +determine_available_memory()
+    +init_device() / determine_available_memory()
   }
   class NPUWorker {
-    +allow_internal_format = True
-    +adapt_patch()
-    +SleepWakeupManager sleep_wakeup_manager
+    +allow_internal_format / +adapt_patch()
   }
   class NPUWorker310 {
     +determine_available_memory()
   }
   class GPUModelRunner {
-    +execute_model()
-    +initialize_kv_cache()
+    +execute_model() / initialize_kv_cache()
   }
   class NPUModelRunner {
-    +supports_standardized_shared_kv_backing = True
-    +Stream update_stream
-    +AscendRequestState req_states
-    +AscendInputBuffers input_buffers
+    +update_stream / +req_states / +input_buffers
   }
   class NPUModelRunner310V2 {
     +supports_standardized_shared_kv_backing = False
   }
   class AscendBlockTables {
-    +int32 slot_mappings
-    +compute_slot_mappings()
+    +slot_mappings / +compute_slot_mappings()
   }
   class AttentionGroup {
-    +int kernel_block_size
-    +Tensor kernel_block_table
-    +map_to_kernel_block_table()
+    +kernel_block_size / +map_to_kernel_block_table()
   }
   class ModelAclGraphManager {
-    +run_fullgraph()
-    +UpdatableGraph replay
+    +run_fullgraph() / +UpdatableGraph replay
   }
   GPUWorker <|-- NPUWorker
   NPUWorker <|-- NPUWorker310
@@ -131,15 +126,19 @@ sequenceDiagram
 
 当物理缓存池按 `initialize_kv_cache` 分配并绑定至各层后，服务进入稳态推理。我们现在用一组可手算的缩小尺寸混合批样本，贯穿追踪每步前向中 `NPUModelRunner` 如何把离散请求打包为昇腾硬件可消费的扁平张量[^ascend-block-table][^fia-pad-loc]。
 
-设定运行样本参数如下：调度器逻辑块大小 $B = 128$，注意力算子物理块大小 $B_k = 64$（即切分比 `blocks_per_kv_block = 2`），当前运行在 `FULL` ACL Graph 捕获桶 `padded_tokens = 4`、`padded_reqs = 4` 下。
-
-批次内包含两条真实请求。Req A 处于 Decode 阶段，槽号 `req_state_idx = 2`，历史已算 $129$ 个 token，本步在位置 $p = 129$ 调度 $1$ 个查询 token，逻辑块表为 `[3, 7]`。Req B 处于 Chunked Prefill 阶段，槽号 `req_state_idx = 5`，历史已算 $63$ 个 token，本步在位置 $p = 63, 64$ 调度 $2$ 个查询 token，逻辑块表为 `[4]`。
+> [!NOTE] 贯穿样本：双粒度块表与 FULL 图填充参数
+>
+> - **块粒度与图桶**：调度器逻辑块 $B = 128$，注意力算子物理块 $B_k = 64$（切分比 `blocks_per_kv_block = 2`），当前运行在 `FULL` ACL Graph 捕获桶 `padded_tokens = 4`、`padded_reqs = 4` 下。
+> - **Req A（Decode）**：槽号 `req_state_idx = 2`，历史已算 $129$ 个 token，本步在位置 $p = 129$ 调度 $1$ 个查询 token，逻辑块表为 `[3, 7]`。
+> - **Req B（Chunked Prefill）**：槽号 `req_state_idx = 5`，历史已算 $63$ 个 token，本步在位置 $p = 63, 64$ 调度 $2$ 个查询 token，逻辑块表为 `[4]`。
 
 在逻辑层到算子层的映射上，vLLM 主线自 PR #57169 与 `vllm-ascend` PR #20758 起将两种粒度彻底解耦[^attn-group][^ascend-block-table]。共享的 `AscendBlockTables` 始终保留调度器粒度 `[3, 7]` 与 `[4]`，它的 Triton 核函数直接用 $B = 128$ 算出 `int32` 槽位。
 
 具体到贯穿样本，Req A 的 $p = 129$ 落在逻辑块 7 偏移 1 处，得槽位 $7 \times 128 + 1 = 897$。Req B 的 $p = 63, 64$ 落在逻辑块 4 偏移 63 与 64 处，得槽位 $575$ 与 $576$，第 4 个图填充位写回 `PAD_SLOT_ID = -1`[^ascend-block-table]。
 
-而需要更小页宽的 `AttentionGroup` 则在其私有 `kernel_block_table` 上把 `[3, 7]` 乘以切分比 2 并加偏移 `[0, 1]`，展开为 `[6, 7, 14, 15]`[^attn-group]。此时若按 $B_k = 64$ 反查 $p = 129$，它落入块 14 偏移 1 处，$14 \times 64 + 1 = 897$，物理位置分毫不差，同时允许同一缓存组内不同注意力层独立选用算子块大小[^attn-group]。
+而需要更小页宽的 `AttentionGroup` 则在其私有 `kernel_block_table` 上把 `[3, 7]` 乘以切分比 2 并加偏移 `[0, 1]`，展开为 `[6, 7, 14, 15]`[^attn-group]。此时若按 $B_k = 64$ 反查 $p = 129$，它落入块 14 偏移 1 处，与管理器粒度严格对应[^attn-group]：
+
+$$p = 129 \implies 7 \times 128 + 1 = 897 \quad\Longleftrightarrow\quad 14 \times 64 + 1 = 897$$
 
 进入注意力前，这 3 个真实 token 的累加边界 `query_start_loc_np` 为 `[0, 1, 3]`。若直接按 FULL 图填充把 `hidden_states` 补零到 4 行，FIA 的 TND 模式会因末位元素 $3 \ne 4$ 触发错误码 561002[^fia-pad-loc]。为此运行器把边界缓冲放大到 `max_num_reqs + 2`，在混合批末尾追加 1 条虚拟填充请求，将边界改写为 `[0, 1, 3, 4]` 对齐图输入形状，如图 5 所示[^ascend-input][^fia-pad-loc]。
 
@@ -217,7 +216,7 @@ slot_ids = tl.where(is_real_req, slot_ids, PAD_ID)
 tl.store(slot_mapping_ptr + offset, slot_ids, mask=valid)
 ```
 
-需注意 Triton 核内执行 `tl.gather` 时把块号暂存窗口转为了 `float32`，因此逻辑块 ID 必须落在 `float32` 可精确表示的整数范围内[^triton-slot]。在运行图重放时，`ModelAclGraphManager` 通过 `update_stream` 在主计算流完成图发射后异步把最新的 `actual_seq_lengths` 等元数据写入算子任务槽位，避免在图捕获后遗留过期标量[^aclgraph-update-stream]。
+需注意 Triton 核内执行 `tl.gather` 时把块号暂存窗口转为了 `float32`，因此逻辑块 ID 必须落在 `float32` 可精确表示的整数范围内[^triton-slot]。在运行图重放时，`ModelAclGraphManager` 通过 `update_stream` 在主计算流完成图发射后异步把最新的 `actual_seq_lengths` 等元数据写入算子任务槽位，避免在图捕获后遗留过期标量[^aclgraph-update-stream]。该 Triton 核在 DCP 上下文并行下的交错分片映射细节见[第 12 章](../../implementations/12-kv-cache-lifecycle-and-cp/)。
 
 ## 物理格式演化：BSND、BNSD 到五维分形与共享布局
 
@@ -229,7 +228,11 @@ tl.store(slot_mapping_ptr + offset, slot_ids, mask=valid)
 
 切为 `BNSD` 后，`DeviceOperator.reshape_and_cache` 把写入分流到 `csrc/torch_binding.cpp` 暴露的自定义绑核接口，向闭源 `aclnnScatterPaKvCache` 透传 NHSD 离散模式。标准 `BSND` 路径则直接调用 `torch_npu.npu_scatter_pa_kv_cache` 并传入常规模式[^device-op][^csrc-scatter]。
 
-然而到了 Decode 阶段，昇腾 Cube 矩阵计算单元每次按 $32\text{ B}$ 行宽加载分形块。在 `BSND` 或 `BNSD` 下，一个连续注意力头的多个 token 沿 $B_s$ 方向相邻存放时，彼此地址间隔仍高达 $D$ 个元素（如 `MLA` 下 $D = 512$，BF16 跨度达 $1024\text{ B}$）。为此 `vllm-ascend` 引入五维 **PA_NZ（Paged Attention FRACTAL_NZ，分形页式注意力格式）**，把隐藏维 $D$ 拆为外层切片 $D / z$ 与内层对齐尾维 $z$：
+> [!TIP] 为何四维布局在 Decode 阶段仍受限于步长
+>
+> 在 `BSND` 或 `BNSD` 下，一个连续注意力头的相邻 token 地址间隔高达 $D$ 个元素（如 `MLA` 取 $D = 512$、BF16 跨度达 $1024\text{ B}$），远超昇腾 Cube 单元单次加载的 $32\text{ B}$ 分形行宽。
+
+进入 Decode 阶段后，昇腾 Cube 矩阵计算单元每次按 $32\text{ B}$ 行宽加载分形块。为此 `vllm-ascend` 引入五维 **PA_NZ（Paged Attention FRACTAL_NZ，分形页式注意力格式）**，把隐藏维 $D$ 拆为外层切片 $D / z$ 与内层对齐尾维 $z$：
 
 $$(B_n,\; N_{\text{kv}},\; B_s,\; D) \;\longrightarrow\; \left(B_n,\; N_{\text{kv}},\; \frac{D}{z},\; B_s,\; z\right), \quad z = \frac{32\text{ B}}{\text{sizeof}(\text{dtype})}$$
 
@@ -264,25 +267,36 @@ torch_npu.npu_scatter_pa_kv_cache(
 )
 ```
 
+在图 8 中切换 `ND 连续`、`NZ 分形` 与 `BSND / BHSD` 视图，并点击任意 $(s, h, d)$ 逻辑坐标，可实时追踪一维物理地址算式与相邻 token 跨度变化。
+
+<AscendKvLayoutExplainer client:visible title="图 8：昇腾 KV Cache 布局演化与物理地址偏移追踪" />
+
 ### 共享物理底池与 KVPP 分层缓存演化
 
-单层布局优化之外，现代大模型同时从两个维度挤压显存容量。模型维存在全注意力、**SWA（Sliding Window Attention，滑动窗口注意力）** 与 Mamba 状态混排，集群维则面临多卡潜变量冗余。这迫使 KV 分配机制进一步演化[^attn-utils-alloc][^kvpp-doc]。
-
-在模型维，vLLM `#51718` 将多组异构缓存统一塞进单一连续底池。`allocate_kv_cache_main` 优先按 `2 MiB` 对齐基址（满足 Mooncake 等 KV 传输要求）分配整段原始字节张量 `raw_backing`，随后依架构选择两条视图构造路径[^attn-utils-alloc]。
+单层布局优化之外，现代大模型在模型维存在全注意力、**SWA（Sliding Window Attention，滑动窗口注意力）** 与 Mamba 状态混排，在集群维则面临多卡潜变量冗余[^attn-utils-alloc][^kvpp-doc]。在模型维，vLLM `#51718` 通过 `allocate_kv_cache_main` 按 `2 MiB` 对齐基址分配整段 `raw_backing`，再依架构选择两条视图构造路径[^attn-utils-alloc]。
 
 针对通用混排与组合视图，系统通过 `torch.as_strided` 按物理页步幅 `page_stride_bytes` 切出各组 KV、Mamba 状态或 MLA 切片视图。Gemma 4 在等页长且无对齐填充时直接对半切出对称 KV 视图复用同一底池（详见[04 SWA 滑动窗口与混合 KV 管理](../../implementations/04-swa-hybrid-kv/)）[^attn-utils-alloc]。
 
-针对 DeepSeek-V4/V4.1 统一视图，运行器经 `unified_allocate_kv_cache` 与 `create_kv_cache_runtime_views` 按后端描述的字节偏移直接生成视图，跳过旧版逐层拼接。同时由 `AscendV2KVBlockZeroer` 解包元组或 `C8_MXFP` 缓存并保留静态 V 缩放常量[^attn-utils-alloc][^v2-zeroer]。
+针对 DeepSeek-V4/V4.1 统一视图，运行器经 `unified_allocate_kv_cache` 与 `create_kv_cache_runtime_views` 按后端描述的字节偏移直接生成视图，跳过旧版逐层拼接。同时由 `AscendV2KVBlockZeroer` 解包元组或 `C8_MXFP` 缓存并保留静态 V 缩放常量[^attn-utils-alloc][^v2-zeroer]。关于昇腾 `AscendKVCacheConfigBuilder` 插件接管、混合非连续跨步视图及 `patch_bind_kv_cache` 的完整对照，见[12 vLLM 与昇腾 KV Cache 管理与上下文并行](../../implementations/12-kv-cache-lifecycle-and-cp/)。
 
-在集群维，`MLA` 与稀疏注意力只有 $1$ 个潜变量头，无法沿 `TP` 或 **PCP（Prefill Context Parallelism，预填充上下文并行）** 切分头维。开启 `KVPP` 后，每个流水线阶段按 `kvpp_size = PCP × TP` 将目标层均分给各卡持久保存，同时将本地 Draft 缓存留在各自显存中。推理每步再划出 2 块最大目标层尺寸的交替暂存缓冲。依托 **HCCS（Huawei Cache Coherence System，华为高速片间互联）** 或 RDMA 广播流，硬件边算第 $i$ 层边广播第 $i + 1$ 层（图 8，详见[第 4 章](../04-hccl-parallel-groups-and-comm/)）[^kvpp-placement][^kvpp-runtime]。每卡单块消耗物理字节数为：
+> [!TIP] 从单卡共享底池到集群级 KVPP 切分
+>
+> 单物理底池解决了单卡内混排模型的对齐与碎片问题，但无法消除 `MLA` 单头潜变量在 `TP` 与 `PCP` 卡间的整组重复存储，因此集群维还须引入 `KVPP`。
+
+在集群维，`MLA` 与稀疏注意力只有 $1$ 个潜变量头，无法沿 `TP` 或 **PCP（Prefill Context Parallelism，预填充上下文并行）** 切分头维。开启 `KVPP` 后，每个流水线阶段按 `kvpp_size = PCP × TP` 将目标层均分给各卡持久保存，同时将本地 Draft 缓存留在各自显存中。推理每步再划出 2 块最大目标层尺寸的交替暂存缓冲。依托 **HCCS（Huawei Cache Coherence System，华为高速片间互联）** 或 RDMA 广播流，硬件边算第 $i$ 层边广播第 $i + 1$ 层（图 9，详见[第 4 章](../04-hccl-parallel-groups-and-comm/)）[^kvpp-placement][^kvpp-runtime]。每卡单块消耗物理字节数为：
 
 $$B_{\text{kvpp}} = B_{\text{owned}} + B_{\text{draft}} + 2 \cdot B_{\max}, \quad N_{\text{blocks}} = \left\lfloor \frac{M_{\text{avail}}}{B_{\text{kvpp}}} \right\rfloor$$
 
-![上方展示 2 MiB 对齐的单物理底池通过 as_strided 切出 K/V、对齐填充与 Mamba 状态视图；下方展示 KVPP 四卡分层持久持有目标层并复用 S0 与 S1 双暂存缓冲重叠 HCCS 或 RDMA 广播](./diagrams/03-shared-pool-and-kvpp.drawio '图 8：单物理底池跨步视图与 KVPP 分层持久及双暂存重叠机制')
+![上方展示 2 MiB 对齐的单物理底池通过 as_strided 切出 K/V、对齐填充与 Mamba 状态视图；下方展示 KVPP 四卡分层持久持有目标层并复用 S0 与 S1 双暂存缓冲重叠 HCCS 或 RDMA 广播](./diagrams/03-shared-pool-and-kvpp.drawio '图 9：单物理底池跨步视图与 KVPP 分层持久及双暂存重叠机制')
 
 ### 贯穿样本验证：块表映射、FIA 填充与分形预算
 
-下面这段 $45$ 行 CPU Python 脚本用前文同一批贯穿样本参数（逻辑块 `[3, 7]` 与 `[4]`、$B=128, B_k=64$、混合批 `[1, 2]` 填充至 $4$、`PA_NZ` $z=16$ 及 $256\text{ MiB}$ `KVPP` 预算）直接验证所有下标与字节算式。脚本未调用真实 NPU 算子，真机端到端行为**未实测**。
+采用前文同一批贯穿样本参数（逻辑块 `[3, 7]` 与 `[4]`、$B=128, B_k=64$、混合批 `[1, 2]` 填充至 $4$ 与 $256\text{ MiB}$ 预算）做本地 CPU 算术验证，可算出展开块 `[6, 7, 14, 15]`、槽位 `[897, 575, 576, -1]` 与对齐边界 `[0, 1, 3, 4]`。
+
+分形重排后相邻 token 步长由 $512$ 收窄至 $16$，且 `KVPP` 在 $256\text{ MiB}$ 预算下可容纳 $728$ 块（全量副本仅 $404$ 块）；脚本未调用真实 NPU 算子，真机端到端行为**未实测**。
+
+<details>
+<summary>展开贯穿样本 CPU 校验脚本与真实输出（41 行）</summary>
 
 ```python
 def verify_ascend_kv_sample() -> None:
@@ -337,11 +351,13 @@ pa_nz_5d=(1, 0, 2, 5, 3), stride_nd=512, stride_nz=16
 kvpp_blocks: replicated=404, kvpp=728
 ```
 
+</details>
+
 ### 昇腾四代芯片分支与 310P 兼容隔离
 
-上述运行器与 KV 物理布局并非一刀切，而是根据[第 2 章](../02-hardware-abstraction-cpu-binding-and-memory/)介绍的 `HardwareProfile` 与设备适配器在四代芯片间分流，如图 9 与表 3 所示[^hw-profile][^device-op][^mr-310p][^block-table-310p]：
+上述运行器与 KV 物理布局并非一刀切，而是根据[第 2 章](../02-hardware-abstraction-cpu-binding-and-memory/)介绍的 `HardwareProfile` 与设备适配器在四代芯片间分流，如图 10 与表 3 所示[^hw-profile][^device-op][^mr-310p][^block-table-310p]：
 
-![三列对比 310P、A2 与 A3、A5 四代芯片从 Worker 与 BlockTables 到 KV 格式与写入算子的分支差异](./diagrams/03-ascend-gen-kv-branches.drawio '图 9：昇腾四代芯片在 MRV2 块表、KV 物理格式与写入算子上的分支对比')
+![三列对比 310P、A2 与 A3、A5 四代芯片从 Worker 与 BlockTables 到 KV 格式与写入算子的分支差异](./diagrams/03-ascend-gen-kv-branches.drawio '图 10：昇腾四代芯片在 MRV2 块表、KV 物理格式与写入算子上的分支对比')
 
 | 芯片代际 | 运行器与块表分支                              | 支持的 KV 物理格式                        | 写入算子与关键硬件约束                                         |
 | :------- | :-------------------------------------------- | :---------------------------------------- | :------------------------------------------------------------- |
@@ -356,9 +372,9 @@ kvpp_blocks: replicated=404, kvpp=728
 
 ## 附录：双端对照、源码导航与验证边界
 
-图 10 从全局视角汇总了 `vLLM`（GPU）与 `vLLM-Ascend`（NPU）在 MRV2 启动、批准备、物理布局与前向同步四个阶段的核心分叉：
+图 11 从全局视角汇总了 `vLLM`（GPU）与 `vLLM-Ascend`（NPU）在 MRV2 启动、批准备、物理布局与前向同步四个阶段的核心分叉：
 
-```mermaid caption="图 10：vLLM 与 vLLM-Ascend 在 Worker、MRV2 与 KV 布局上的四阶段执行分叉总览"
+```mermaid caption="图 11：vLLM 与 vLLM-Ascend 在 Worker、MRV2 与 KV 布局上的四阶段执行分叉总览"
 flowchart TB
   CFG["阶段 1：启动与补丁<br/>VllmConfig.use_v2_model_runner"] --> GPU_W["vLLM GPU：GPUWorker + GPUModelRunner<br/>原生 CUDA UVA 与 Triton 环境"]
   CFG --> NPU_W["vLLM-Ascend：NPUWorker + NPUModelRunner<br/>双进程 Patch + UvaBufferWrapper 兜底"]
@@ -383,6 +399,9 @@ flowchart TB
 ### 源码目录树与改码影响面
 
 下列目录树与改码影响表覆盖本文核验的全部上游双端入口：
+
+<details>
+<summary>展开仓库目录树与核心模块路径</summary>
 
 ```text
 vllm/v1/worker/
@@ -410,6 +429,8 @@ vllm_ascend/
 └── _310p/                                   # worker_310p.py、worker/v2/block_table.py、attention/attention_v1.py
 ```
 
+</details>
+
 | 修改目标                    | `vllm` 核心文件                 | `vllm-ascend` 核心文件                                         | 重点联动校验或关注符号                     |
 | :-------------------------- | :------------------------------ | :------------------------------------------------------------- | :----------------------------------------- |
 | 调整逻辑块与算子块切分策略  | `v1/worker/utils.py`            | `worker/utils.py`、`worker/v2/block_table.py`、`attn_utils.py` | `AttentionGroup.kernel_block_table` 容量   |
@@ -421,6 +442,9 @@ vllm_ascend/
 
 下表基于本地仓库历史核验了本文核心机制的引入与重构记录（本地无 NPU/GPU 真机，硬件与单测均**未实测**）：
 
+<details>
+<summary>展开关键实现提交记录与上游单测对照表（8 项）</summary>
+
 | 关键实现点                         | 引入提交与 PR 编号                   | 单测文件覆盖                                      | 验证状态与硬件依赖              |
 | :--------------------------------- | :----------------------------------- | :------------------------------------------------ | :------------------------------ |
 | `NPUWorker` 正式继承 `GPUWorker`   | `vllm-ascend` `f69732c`（PR #20865） | `test_worker_inheritance.py`、`test_worker_v2.py` | 源码核验（含 CPU Mock，未实测） |
@@ -431,6 +455,8 @@ vllm_ascend/
 | `C8_MXFP` `PA_NZ` 与 Kimi 打包集成 | `vllm-ascend` `c86ef6a`（PR #22115） | `test_mxfp_c8.py`、`test_kv_block_zeroer.py`      | 源码核验，需 A5（未实测）       |
 | 休眠模式接入 `CaMemAllocator` 后端 | `vllm-ascend` `14d1ddb`（PR #22822） | `test_sleep_parameter_retention.py`               | 源码核验，需 NPU（未实测）      |
 | 槽位单测对齐管理器块语义           | `vllm-ascend` `71c741a`（PR #23026） | `test_v2_block_table.py`                          | 源码核验（未实测）              |
+
+</details>
 
 ### 互斥约束、开闭源边界与上游单测
 

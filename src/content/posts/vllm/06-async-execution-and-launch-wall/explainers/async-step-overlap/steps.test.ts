@@ -29,20 +29,21 @@ describe('async-step-overlap sync vs step_with_batch_queue explainer', () => {
     }
   });
 
-  it('renders clean SSR markup with StepExplainer, StageBlock, TimelineGantt, StatStrip, and KaTeX', () => {
+  it('renders clean SSR markup with InteractiveFigure, SvgStage, SvgScrubber, TimelineControls, and KaTeX', () => {
     const html = renderToStaticMarkup(
       createElement(AsyncStepOverlapExplainer, {
         title: '图 4：EngineCore 同步步进与 step_with_batch_queue 异步流水推演',
       }),
     );
     expect(html).toContain('wisp-explainer');
-    expect(html).toContain('wisp-step-body');
-    expect(html).toContain('wisp-block');
-    expect(html).toContain('wisp-gantt');
-    expect(html).toContain('wisp-stats');
+    expect(html).toContain('wisp-canvas-fig');
+    expect(html).toContain('wisp-svg-stage');
+    expect(html).toContain('viewBox="0 0 700 330"');
+    expect(html).toContain('wisp-scrubber');
+    expect(html).toContain('wisp-tl-bar');
     expect(html).toMatch(/wisp-tex|katex/);
+    expect(html).not.toContain('katex-error');
     expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
-    expect(html).not.toMatch(/\brx=["']2["']/);
     expect(html).not.toMatch(/\bNaN\b/);
     expect(html).not.toContain('undefined');
   });

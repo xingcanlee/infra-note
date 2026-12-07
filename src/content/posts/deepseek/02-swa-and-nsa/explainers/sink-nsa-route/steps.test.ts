@@ -44,18 +44,21 @@ describe('sink-nsa-route 8-token scale invariants', () => {
     }
   });
 
-  it('renders SSR markup with LabExplainer, Segmented, Slider, SlotStrip, StatStrip, and KaTeX math', () => {
+  it('renders SSR markup with InteractiveFigure, SvgStage, Segmented, Slider, and KaTeX math', () => {
     const html = renderToStaticMarkup(
-      createElement(SinkNsaRouteExplainer, { title: '图 1：SWA、Sink 与 NSA 三分支对比' }),
+      createElement(SinkNsaRouteExplainer, {
+        title: '图 11：从全量注意力、SWA 到 NSA 三分支的可见范围与权重对比',
+      }),
     );
-    expect(html).toContain('wisp-lab');
+    expect(html).toContain('wisp-canvas-fig');
+    expect(html).toContain('wisp-svg-stage');
+    expect(html).toContain('0 0 700 310');
+    expect(html).toContain('wisp-svg-tex');
     expect(html).toContain('wisp-seg');
     expect(html).toContain('wisp-slider');
-    expect(html).toContain('wisp-strip');
-    expect(html).toContain('wisp-stats');
     expect(html).toMatch(/wisp-tex|katex/);
+    expect(html).not.toContain('katex-error');
     expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
-    expect(html).not.toMatch(/\brx=["']2["']/);
     expect(html).not.toMatch(/\bNaN\b/);
     expect(html).not.toContain('undefined');
   });

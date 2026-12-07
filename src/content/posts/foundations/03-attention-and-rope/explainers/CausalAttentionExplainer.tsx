@@ -1,12 +1,19 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { type Step, type Tone } from 'astro-wisp/explainers';
 import {
-  MatrixGrid,
-  SlotStrip,
-  StageBlock,
-  StatStrip,
-  StepExplainer,
+  FlowPath,
+  InteractiveCell,
+  InteractiveFigure,
+  Segmented,
+  SvgLegend,
+  SvgStage,
+  SvgTex,
+  VisualBar,
   assertMaxHues,
+  toneFillVar,
+  toneStrokeVar,
+  useSvgDefs,
+  type AnyTone,
 } from '@/explainers/kit';
 
 export interface CausalAttentionState {
@@ -26,11 +33,9 @@ export interface CausalAttentionState {
   focusRowText: string;
 }
 
-const TOKENS = ['猫', '坐在', '垫', '上'];
-const COL_IDX = ['$t=0$', '$t=1$', '$t=2$', '$t=3$'];
-const DIM_COLS = ['$d_0$', '$d_1$', '$d_2$', '$d_3$'];
+const TOKENS = ['猫', '坐在', '垫', '上'] as const;
 
-const SCALED_S: (number | null)[][] = [
+const SCALED_S: number[][] = [
   [1.0, 0.0, 0.0, 0.0],
   [0.5, 0.5, 0.0, 0.0],
   [0.5, 1.0, 0.5, 1.0],
@@ -44,14 +49,14 @@ const CAUSAL_MASKS: boolean[][] = [
   [false, false, false, false],
 ];
 
-const PROBS_P: (number | null)[][] = [
+const PROBS_P: number[][] = [
   [1.0, 0.0, 0.0, 0.0],
   [0.5, 0.5, 0.0, 0.0],
   [0.2741, 0.4519, 0.2741, 0.0],
   [0.3112, 0.1888, 0.1888, 0.3112],
 ];
 
-const OUT_O: (number | null)[][] = [
+const OUT_O: number[][] = [
   [1.0, 0.0, 0.5, 0.0],
   [0.5, 0.5, 0.25, 0.25],
   [0.4111, 0.5889, 0.4111, 0.2259],
@@ -73,8 +78,7 @@ const NO_MASKS: boolean[][] = [
 ];
 
 export function buildCausalAttentionSteps(): Step<CausalAttentionState>[] {
-  const tones: Tone[] = ['active', 'highlight', 'done'];
-  assertMaxHues(tones);
+  assertMaxHues(['active', 'done', 'error']);
 
   const row2Focus = new Set(['2,0', '2,1', '2,2', '2,3']);
   const futureCell = new Set(['2,3']);
@@ -108,7 +112,7 @@ export function buildCausalAttentionSteps(): Step<CausalAttentionState>[] {
         stepIndex: 1,
         formulaTex: '$S_{i,j} \\leftarrow -\\infty\\; (j > i),\\quad 6/16\\text{ 未来单元屏蔽}$',
         centerTitle: '因果掩码 $S + M_{\\text{triu}}\\;[4, 4]$',
-        centerTone: 'highlight',
+        centerTone: 'error',
         centerValues: SCALED_S,
         centerMasks: CAUSAL_MASKS,
         selectedCenter: row2Focus,
@@ -120,7 +124,7 @@ export function buildCausalAttentionSteps(): Step<CausalAttentionState>[] {
         focusRowText: '$S[2] \\to [0.5, 1.0, 0.5, -\\infty]$',
       },
       caption:
-        '对主对角线上方（$j > i$）叠加因果掩码 $M_{\\text{triu}}$，把 6 个未来位置置为 $-\\infty$（虚线格）。第 $t=2$ 行仅保留 $[0.5, 1.0, 0.5, -\\infty]$，阻断未来信息泄露。',
+        '对主对角线上方（$j > i$）叠加因果掩码 $M_{\\text{triu}}$，把 6 个未来位置置为 $-\\infty$（斜线遮蔽）。第 $t=2$ 行仅保留 $[0.5, 1.0, 0.5, -\\infty]$，阻断未来信息泄露。',
     },
     {
       label: '行内 Softmax 归一',
@@ -150,7 +154,7 @@ export function buildCausalAttentionSteps(): Step<CausalAttentionState>[] {
         stepIndex: 3,
         formulaTex: '$O = P \\cdot V \\in \\mathbb{R}^{4 \\times 4},\\quad \\text{复杂度 } O(T^2)$',
         centerTitle: '注意力权重矩阵 $P\\;[4, 4]$',
-        centerTone: 'active',
+        centerTone: 'done',
         centerValues: PROBS_P,
         centerMasks: CAUSAL_MASKS,
         centerRowSums: [1.0, 1.0, 1.0, 1.0],
@@ -168,120 +172,387 @@ export function buildCausalAttentionSteps(): Step<CausalAttentionState>[] {
   ];
 }
 
+type StageKey = '0' | '1' | '2' | '3';
+
 export default function CausalAttentionExplainer({
-  title = '图 1：4 个 token 因果自注意力计算全链路（$QK^\\top / \\sqrt{d_k} \\to \\text{Mask} \\to \\text{Softmax} \\to PV$）',
+  title = '图 5：4 个 token 因果自注意力计算全链路（$QK^\\top / \\sqrt{d_k} \\to \\text{Mask} \\to \\text{Softmax} \\to PV$）',
 }: {
   title?: string;
 }) {
-  const steps = useMemo(() => buildCausalAttentionSteps(), []);
+  assertMaxHues(['active', 'done', 'error']);
+  const [stageIdx, setStageIdx] = useState<number>(2);
+  const [selectedRow, setSelectedRow] = useState<number>(2);
+  const [hoveredRow, setHoveredRow] = useState<number | null>(null);
+
+  const focusRow = hoveredRow ?? selectedRow;
+  const tok = TOKENS[focusRow];
+
+  const caption = useMemo(() => {
+    const probs = PROBS_P[focusRow].slice(0, focusRow + 1).map((v) => v.toFixed(3));
+    const scores = SCALED_S[focusRow].map((v) => v.toFixed(1));
+    switch (stageIdx) {
+      case 0:
+        return `点积缩放（聚焦 $q_${focusRow}$ “${tok}”）：除以 $\\sqrt{d_k}=2$ 将方差拉回 $1.0$，原始打分 $[${scores.join(', ')}]$ 尚未屏蔽右侧未来词。`;
+      case 1:
+        return `因果掩码（聚焦 $q_${focusRow}$ “${tok}”）：主对角线上方 $6/16$ 未来格置为 $-\\infty$（斜线遮蔽），仅保留 $0\\dots ${focusRow}$ 历史可见。`;
+      case 2:
+        return `逐行 Softmax（聚焦 $q_${focusRow}$ “${tok}”）：$\\exp(-\\infty)=0$ 自动清零未来权重，可见历史概率为 $[${probs.join(', ')}]$（总和 $1.00$），连线粗细实时反映各词权重。`;
+      case 3:
+      default: {
+        const outVec = OUT_O[focusRow].map((v) => v.toFixed(3));
+        return `加权聚合 $O = P \\cdot V$（聚焦 $q_${focusRow}$ “${tok}”）：将可见值向量按 $[${probs.join(', ')}]$ 加权汇入输出 $O_${focusRow} = [${outVec.join(', ')}]$。`;
+      }
+    }
+  }, [focusRow, stageIdx, tok]);
 
   return (
-    <StepExplainer
-      steps={steps}
+    <InteractiveFigure
       title={title}
-      label="因果自注意力逐步交互推导"
-      getFormula={(step) => step.state.formulaTex}
+      label="4×4 因果自注意力流式矩阵与权重连线追踪"
+      onReset={() => {
+        setStageIdx(2);
+        setSelectedRow(2);
+        setHoveredRow(null);
+      }}
+      controls={
+        <div className="wisp-tl-bar">
+          <div className="wisp-tl-bar__left">
+            <Segmented<StageKey>
+              ariaLabel="选择因果注意力阶段"
+              value={String(stageIdx) as StageKey}
+              onChange={(k) => setStageIdx(Number(k))}
+              options={[
+                { id: '0', label: '1. 缩放打分' },
+                { id: '1', label: '2. 因果掩码' },
+                { id: '2', label: '3. Softmax' },
+                { id: '3', label: '4. 加权求和' },
+              ]}
+            />
+          </div>
+          <div className="wisp-tl-bar__right">
+            <span className="wisp-tl-bar__hint">悬停或点击左侧 Query 行追踪可见历史</span>
+          </div>
+        </div>
+      }
+      caption={caption}
     >
-      {(step) => {
-        const s = step.state;
-        const isScoring = s.stepIndex === 0;
-        const isOutput = s.stepIndex === 3;
-        const decimals = s.stepIndex >= 2 ? 3 : 2;
+      <CausalAttentionSvg
+        stageIdx={stageIdx}
+        focusRow={focusRow}
+        onSelectRow={setSelectedRow}
+        onHoverRow={setHoveredRow}
+      />
+    </InteractiveFigure>
+  );
+}
+
+function rowY(r: number): number {
+  return 64 + r * 42;
+}
+function colX(c: number): number {
+  return 160 + c * 56;
+}
+
+function CausalAttentionSvg({
+  stageIdx,
+  focusRow,
+  onSelectRow,
+  onHoverRow,
+}: {
+  stageIdx: number;
+  focusRow: number;
+  onSelectRow: (r: number) => void;
+  onHoverRow: (r: number | null) => void;
+}) {
+  const { hatch } = useSvgDefs();
+
+  const stageTex =
+    stageIdx === 0
+      ? 'S = QK^\\top / \\sqrt{d_k}\\quad (d_k = 4)'
+      : stageIdx === 1
+        ? 'S + M_{\\text{triu}}\\quad (S_{i,j} \\leftarrow -\\infty,\\; j > i)'
+        : stageIdx === 2
+          ? 'P = \\operatorname{softmax}(S + M_{\\text{triu}})'
+          : 'O = P \\cdot V';
+
+  return (
+    <SvgStage
+      width={700}
+      height={300}
+      ariaLabel="4x4 因果自注意力 Q K 矩阵乘、上三角斜线遮蔽与按权重汇聚 V 输出舞台"
+    >
+      {/* Top stage formula via SvgTex */}
+      <SvgTex
+        x={269}
+        y={16}
+        width={300}
+        height={24}
+        tex={stageTex}
+        tone={stageIdx === 1 ? 'error' : stageIdx === 3 ? 'done' : 'active'}
+        size={12.5}
+      />
+
+      {/* Column headers: K^T */}
+      {TOKENS.map((tok, c) => {
+        const isFuture = stageIdx >= 1 && c > focusRow;
+        const cx = colX(c);
+        return (
+          <g key={`k-${c}`} opacity={isFuture ? 0.38 : 1}>
+            <rect
+              x={cx}
+              y={34}
+              width={50}
+              height={24}
+              rx={3}
+              fill={isFuture ? hatch('error') : toneFillVar('active')}
+              stroke={toneStrokeVar(isFuture ? 'error' : 'active')}
+              strokeWidth={1.1}
+              strokeDasharray={isFuture ? '3 2' : undefined}
+            />
+            <SvgTex
+              x={cx + 25}
+              y={46}
+              width={48}
+              height={22}
+              text={`$k_${c}$ ${tok}`}
+              tone={isFuture ? 'error' : 'active'}
+              size={11.5}
+            />
+          </g>
+        );
+      })}
+
+      {/* Left Column: Query Q */}
+      <SvgTex x={62} y={46} width={84} height={22} tex="Q" size={12.5} />
+      {TOKENS.map((tok, r) => {
+        const isFocus = r === focusRow;
+        const ry = rowY(r);
+        return (
+          <g key={`q-${r}`}>
+            <InteractiveCell
+              label={`Query 行 q${r} (${tok})`}
+              active={isFocus}
+              onActivate={() => onSelectRow(r)}
+              onHover={(h) => onHoverRow(h ? r : null)}
+            >
+              <rect
+                x={16}
+                y={ry}
+                width={92}
+                height={34}
+                rx={4}
+                fill={isFocus ? toneFillVar('active') : 'var(--wisp-surface)'}
+                stroke={isFocus ? 'var(--wisp-accent)' : 'var(--wisp-border)'}
+                strokeWidth={isFocus ? 2 : 1}
+              />
+              <SvgTex
+                x={62}
+                y={ry + 17}
+                width={86}
+                height={22}
+                text={`$q_${r}$ ${tok}`}
+                tone={isFocus ? 'active' : undefined}
+                size={11.5}
+              />
+            </InteractiveCell>
+            <FlowPath
+              d={`M 108 ${ry + 17} L 156 ${ry + 17}`}
+              tone="active"
+              active={isFocus}
+              dimmed={!isFocus}
+              flow={isFocus}
+              strokeWidth={isFocus ? 2 : 1}
+            />
+          </g>
+        );
+      })}
+
+      {/* Center: 4x4 Matrix Grid */}
+      {TOKENS.map((_, r) => {
+        const isFocusRow = r === focusRow;
+        const ry = rowY(r);
+        return TOKENS.map((__, c) => {
+          const cx = colX(c);
+          const isFuture = c > r;
+          const isMasked = stageIdx >= 1 && isFuture;
+          const isLeak = stageIdx === 0 && isFuture;
+          const val = stageIdx >= 2 ? PROBS_P[r][c] : SCALED_S[r][c];
+          const tone: AnyTone = isMasked || isLeak ? 'error' : 'active';
+          const numText = isMasked ? '0.00' : val.toFixed(stageIdx >= 2 ? 2 : 1);
+
+          return (
+            <InteractiveCell
+              key={`cell-${r}-${c}`}
+              label={`注意力单元 (${r}, ${c})`}
+              active={isFocusRow && !isMasked}
+              onActivate={() => onSelectRow(r)}
+              onHover={(h) => onHoverRow(h ? r : null)}
+            >
+              <g opacity={isFocusRow ? 1 : 0.42}>
+                <rect
+                  x={cx}
+                  y={ry}
+                  width={50}
+                  height={34}
+                  rx={3}
+                  fill={
+                    isMasked
+                      ? hatch('error')
+                      : isLeak
+                        ? toneFillVar('error')
+                        : toneFillVar('active')
+                  }
+                  fillOpacity={isMasked ? 0.9 : isLeak ? 0.45 : 0.25 + val * 0.75}
+                  stroke={isFocusRow && !isMasked ? 'var(--wisp-accent)' : toneStrokeVar(tone)}
+                  strokeWidth={isFocusRow ? 1.5 : 0.9}
+                  strokeDasharray={isMasked || isLeak ? '3 2' : undefined}
+                />
+                {isMasked && stageIdx === 1 ? (
+                  <SvgTex
+                    x={cx + 25}
+                    y={ry + 17}
+                    width={46}
+                    height={22}
+                    tex="-\infty"
+                    tone="error"
+                    size={11.5}
+                  />
+                ) : (
+                  <text
+                    x={cx + 25}
+                    y={ry + 21}
+                    textAnchor="middle"
+                    className="wisp-svg-mono"
+                    fill={isMasked || isLeak ? toneStrokeVar('error') : 'var(--wisp-fg)'}
+                  >
+                    {numText}
+                  </text>
+                )}
+              </g>
+            </InteractiveCell>
+          );
+        });
+      })}
+
+      {/* Right-center: Value V & Output O */}
+      <SvgTex x={499} y={46} width={80} height={22} tex="V" size={12.5} />
+      <SvgTex x={639} y={46} width={96} height={22} tex="O = P \cdot V" size={12} />
+
+      {TOKENS.map((tok, c) => {
+        const cy = rowY(c);
+        const startY = rowY(focusRow) + 17;
+        const isMasked = stageIdx >= 1 && c > focusRow;
+        const weight = stageIdx >= 2 ? PROBS_P[focusRow][c] : isMasked ? 0 : SCALED_S[focusRow][c];
+        const pathW = isMasked ? 1 : 1.0 + weight * 4.6;
+        const isFlowing = !isMasked && stageIdx >= 2 && weight > 0;
 
         return (
-          <>
-            <SlotStrip
-              columns={3}
-              compact
-              items={[
-                {
-                  id: 'q',
-                  label: 'Query $Q\\;[4, 4]$',
-                  sublabel: '4 个查询向量行',
-                  tone: 'active',
-                  active: isScoring,
-                  dimmed: isOutput,
-                },
-                {
-                  id: 'k',
-                  label: 'Key $K^\\top\\;[4, 4]$',
-                  sublabel: '构造 $K = 2I_4$ 便于核验',
-                  tone: 'highlight',
-                  active: isScoring,
-                  dimmed: isOutput,
-                },
-                {
-                  id: 'v',
-                  label: 'Value $V\\;[4, 4]$',
-                  sublabel: '待加权聚合的值矩阵',
-                  tone: 'done',
-                  active: isOutput,
-                  dimmed: !isOutput,
-                },
-              ]}
+          <g key={`v-flow-${c}`}>
+            <FlowPath
+              d={`M 380 ${startY} C 416 ${startY}, 422 ${cy + 17}, 454 ${cy + 17}`}
+              tone={isMasked ? 'error' : stageIdx === 0 && c > focusRow ? 'error' : 'active'}
+              dashed={isMasked}
+              dimmed={isMasked}
+              flow={isFlowing}
+              speed={weight >= 0.4 ? 'fast' : 'normal'}
+              strokeWidth={pathW}
             />
 
-            <div className="wisp-grid-2">
-              <StageBlock
-                title={s.centerTitle}
-                badge={
-                  s.stepIndex === 0
-                    ? '未屏蔽未来词'
-                    : s.stepIndex === 1
-                      ? '6/16 置 -∞'
-                      : '每行和 = 1.00'
-                }
-                tone={s.centerTone}
-              >
-                <MatrixGrid
-                  tone={s.centerTone}
-                  values={s.centerValues}
-                  masks={s.centerMasks}
-                  maskText="-∞"
-                  rowLabels={TOKENS}
-                  colLabels={COL_IDX}
-                  rowSums={s.centerRowSums?.map((v) => v.toFixed(2))}
-                  decimals={decimals}
-                  min={0}
-                  max={1.0}
-                  selected={s.selectedCenter}
-                  selectedTone="highlight"
-                  compact
-                />
-              </StageBlock>
+            <g opacity={isMasked ? 0.3 : 1}>
+              <rect
+                x={456}
+                y={cy}
+                width={86}
+                height={34}
+                rx={4}
+                fill={isMasked ? hatch('error') : toneFillVar('done')}
+                stroke={toneStrokeVar(isMasked ? 'error' : 'done')}
+                strokeWidth={isMasked ? 1 : 1.3}
+                strokeDasharray={isMasked ? '3 2' : undefined}
+              />
+              <SvgTex
+                x={499}
+                y={cy + 17}
+                width={80}
+                height={22}
+                text={`$v_${c}$ ${tok}`}
+                tone={isMasked ? 'error' : 'done'}
+                size={11.5}
+              />
+            </g>
 
-              <StageBlock
-                title={'输出向量 $O = P \\cdot V\\;[4, 4]$'}
-                badge={isOutput ? '上下文融合完成' : '待 $P \\cdot V$ 写入'}
-                tone={isOutput ? 'done' : 'neutral'}
-              >
-                <MatrixGrid
-                  tone="done"
-                  values={s.outputValues}
-                  rowLabels={TOKENS}
-                  colLabels={DIM_COLS}
-                  decimals={3}
-                  min={0}
-                  max={1.0}
-                  selected={s.outputSelected}
-                  selectedTone="done"
-                  dimmed={!isOutput}
-                  compact
-                />
-              </StageBlock>
-            </div>
-
-            <StatStrip
-              items={[
-                { label: '核心算子', value: s.scaleFormula, tone: 'active' },
-                { label: '方差 / 分布', value: s.varianceText, tone: 'highlight' },
-                { label: '因果约束', value: s.maskCountText, tone: 'neutral' },
-                { label: '焦点观察', value: s.focusRowText, tone: 'done' },
-              ]}
+            <FlowPath
+              d={`M 542 ${cy + 17} C 566 ${cy + 17}, 568 ${startY}, 592 ${startY}`}
+              tone={isMasked ? 'error' : 'done'}
+              dashed={isMasked}
+              dimmed={isMasked || stageIdx < 3}
+              flow={stageIdx === 3 && !isMasked && weight > 0}
+              speed={weight >= 0.4 ? 'fast' : 'normal'}
+              strokeWidth={stageIdx === 3 && !isMasked ? pathW : 1}
             />
-          </>
+          </g>
         );
-      }}
-    </StepExplainer>
+      })}
+
+      {/* Far Right: Output O rows */}
+      {TOKENS.map((tok, r) => {
+        const ry = rowY(r);
+        const isFocus = r === focusRow;
+        const isReady = stageIdx === 3;
+        return (
+          <g key={`out-${r}`} opacity={isFocus ? 1 : 0.4}>
+            <rect
+              x={594}
+              y={ry}
+              width={90}
+              height={34}
+              rx={4}
+              fill={isReady && isFocus ? toneFillVar('done') : 'var(--wisp-surface)'}
+              stroke={
+                isReady && isFocus
+                  ? toneStrokeVar('done')
+                  : isFocus
+                    ? 'var(--wisp-accent)'
+                    : 'var(--wisp-border)'
+              }
+              strokeWidth={isReady && isFocus ? 1.8 : 1}
+              strokeDasharray={isReady ? undefined : '3 2'}
+            />
+            <SvgTex
+              x={639}
+              y={ry + 17}
+              width={84}
+              height={22}
+              text={`$O_${r}$ ${tok}`}
+              tone={isReady && isFocus ? 'done' : undefined}
+              muted={!isFocus}
+              size={11.5}
+            />
+          </g>
+        );
+      })}
+
+      {/* Bottom Legend + single VisualBar */}
+      <SvgLegend
+        x={16}
+        y={246}
+        itemGap={140}
+        items={[
+          { label: '查询与概率流', tone: 'active' },
+          { label: '值聚合输出', tone: 'done' },
+          { label: '未来屏蔽 -∞', tone: 'error', hatched: true },
+        ]}
+      />
+      <VisualBar
+        x={16}
+        y={274}
+        labelWidth={86}
+        maxWidth={430}
+        ratio={(focusRow + 1) / 4}
+        label={`q${focusRow} 可见历史`}
+        valueText={`${focusRow + 1} / 4 个词${stageIdx >= 1 ? '（已屏蔽未来）' : '（未掩码）'}`}
+        tone={stageIdx === 0 && focusRow < 3 ? 'error' : 'active'}
+      />
+    </SvgStage>
   );
 }

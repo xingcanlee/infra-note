@@ -7,6 +7,8 @@ tags: [Quantization, ModelSlim, NVIDIA, Ascend]
 toc: true
 ---
 
+import QuantizationPrecisionExplainer from './explainers/QuantizationPrecisionExplainer';
+
 [04 KV Cache 与 MQA / GQA](../04-kv-cache-and-gqa/) 压低了缓存条目数，[05 FlashAttention 与硬件对齐 Kernel](../05-flash-attention/) 又消除了注意力中间矩阵的显存往返。但在线性层权重与留存的 KV Cache 上，BF16 默认仍要按每元素 2 字节从 **HBM（High Bandwidth Memory，高带宽显存）**反复搬运。
 
 受单卡带宽与容量限制，现代推理框架引入 **Quantization（量化）**来改写这笔带宽账。权重与激活压低到 FP8 乃至 OCP **MXFP4（Microscaling FP4，4 比特微缩放浮点）**后，单参数平均显存从 2.00 B 降至 1.00024 B 或 0.53125 B。与此同时，[第 02 章](../02-gpu-and-ascend-architecture/) 介绍的低精度矩阵单元还能把长序列算力峰值翻倍。
@@ -69,6 +71,13 @@ $$
 
 ![离群通道 c3 陷阱、SmoothQuant 与 Hadamard H8 均匀化以及五种方案的正常通道 SQNR 对比](./diagrams/06-outlier-quant-comparison.drawio '图 3：离群通道量化归零与 SmoothQuant / H8 旋转 / FP8 / MXFP4 保真度对比')
 
+调节图 4 中的离群通道幅值并切换四类缩放粒度，可以直观看到刻度线随步长拉宽或隔离分组时的精度落差。
+
+<QuantizationPrecisionExplainer
+  client:visible
+  title="图 4：离群通道幅度、量化刻度与分组缩放精度交互对比"
+/>
+
 围绕离群尖峰与长 $K$ 归约误差，缩放粒度按四级演进逐步收细。
 
 ### Per-Tensor 到正交旋转平滑
@@ -83,17 +92,18 @@ $$
 
 离线平滑高度依赖校准集分布，线上遇到罕见长 JSON 或代码片段仍可能冒出新尖峰。FP8 E4M3FN 自带 4 bit 指数，即便不做离线旋转，仅靠按行 `1×8` 分组在图 3 玩具矩阵上也能直接守住 32.11 dB 的保真度。
 
-DeepSeek-V3 在大规模 FP8 训练与推理中确立了混合分块策略[^ds_v3]：激活按 `1×128` 切片在线计算 `amax / 448.0`，权重按 `128×128` 方块离线配一个 FP32 `weight_scale_inv`（均摊字节仅 1.00024 B）。然而分块缩放之外，团队在 Hopper H800 上暴露出另一项隐蔽的硬件精度缺陷。FP8 **WGMMA（Warpgroup-level Matrix Multiply-Accumulate，线程组矩阵乘累加）**内部累加器只有约 14 bit 有效精度。
+DeepSeek-V3 在大规模 FP8 训练与推理中确立了混合分块策略[^ds_v3]：激活按 `1×128` 切片在线计算 `amax / 448.0`，权重按 `128×128` 方块离线配一个 FP32 `weight_scale_inv`（均摊字节仅 1.00024 B）。然而分块缩放之外，团队在 Hopper H800 上暴露出另一项硬件精度缺陷。FP8 **WGMMA（Warpgroup-level Matrix Multiply-Accumulate，线程组矩阵乘累加）**内部累加器只有约 14 bit 有效精度。
 
-用一组 2048 项累加即可复现这种“大数吃小数”漂移：若前序项出现 $1000.0$，后续紧跟 2047 个 $0.05$，理论精确和为 $1102.35$。但在约 13 bit 尾数分辨率下，$1000.0$ 附近的最小量化步长已达 $1024 \times 2^{-13} = 0.125 > 0.05$，后续小数全部在舍入中丢失，累加器直接死锁在 $1000.00$。
+> [!WARNING]
+> 约 13 bit 尾数分辨率下，若累加序列前序出现 $1000.0$、后续紧跟 2047 个 $0.05$（理论和 $1102.35$），$1000.0$ 附近的最小步长已达 $1024 \times 2^{-13} = 0.125 > 0.05$，后续小数全数在舍入中丢失，累加和直接死锁在 $1000.00$。
 
 为此，`DeepSeek-V3` 沿归约维 $K$ 每执行 $N_c = 128$ 次乘加（恰好对应 4 条 WGMMA 指令），就把局部和晋升到 CUDA Cores 的 FP32 寄存器里，乘回激活尺度 $a_s$ 与权重尺度 $b_s$ 再叠加[^ds_v3]。前面 2048 项拆成每 128 项一组独立累加再晋升后，结果恢复到 $1095.76$，绝对误差缩小 15.5 倍。
 
 ### OCP 微缩放与 NVFP4
 
-当位宽继续下探到 4-bit，必须由硬件直接接管更细粒度的缩放因子。如图 4 所示，OCP `MXFP8` 与 `MXFP4` 将缩放组缩到沿归约维连续的 32 个元素，每组仅配 1 字节 `UE8M0` 纯指数尺度，使矩阵乘单元能在取数瞬间通过指数相加或移位完成反量化。
+当位宽继续下探到 4-bit，必须由硬件直接接管更细粒度的缩放因子。如图 5 所示，OCP `MXFP8` 与 `MXFP4` 将缩放组缩到沿归约维连续的 32 个元素，每组仅配 1 字节 `UE8M0` 纯指数尺度，使矩阵乘单元能在取数瞬间通过指数相加或移位完成反量化。
 
-![Per-Token 与 Per-Channel 粗粒度、DeepSeek-V3 1×128 与 128×128 分块配 FP32 晋升累加，以及 OCP MX 32 元素微缩放几何对照](./diagrams/06-scaling-granularity-geometry.drawio '图 4：缩放粒度四级演进与 DeepSeek-V3 FP32 晋升累加几何机制')
+![Per-Token 与 Per-Channel 粗粒度、DeepSeek-V3 1×128 与 128×128 分块配 FP32 晋升累加，以及 OCP MX 32 元素微缩放几何对照](./diagrams/06-scaling-granularity-geometry.drawio '图 5：缩放粒度四级演进与 DeepSeek-V3 FP32 晋升累加几何机制')
 
 NVIDIA Blackwell 架构在此基础上补充了专属格式 **NVFP4**[^mx_spec]。它把分组缩小到每 16 个 E2M1 元素配 1 字节更高精度的 `E4M3` 局部尺度，并叠加张量级 FP32 全局尺度，借此压低 2 的幂次取整带来的量化冗余（均摊 0.5625 B/param）。
 
@@ -112,9 +122,9 @@ NVIDIA 在缺乏原生 FP8 或 FP4 Tensor Core 的旧卡上走另一条重排路
 
 前面那组编码重排后变成 `0x0e9b2471`，把偶数下标聚在低半字、奇数下标聚在高半字。前向执行时，CUDA Kernel 只需两条 `lop3` 指令配合掩码 `0x000f000f` 与 `0x00f000f0`，就能把这 32 bit 原地拆成 Tensor Core 所需的两对 `half2` 寄存器片段，彻底省掉跨线程洗牌开销[^marlin_repack]。到 SM100 原生阶段，虽然不需要软件拆包，缩放张量仍需重排为 `128×4` 交错块以对齐块缩放 MMA 指令[^mx_spec]。
 
-![4-bit 序列打包为 uint8 与 int32、Marlin 16×64 交错掩码解包，以及昇腾 FRACTAL_NZ 四维分形排布对照](./diagrams/06-packing-marlin-fractal-nz.drawio '图 5：4-bit 字节打包端序、NVIDIA Marlin 16×64 交错重排与昇腾 FRACTAL_NZ 分形排布')
+![4-bit 序列打包为 uint8 与 int32、Marlin 16×64 交错掩码解包，以及昇腾 FRACTAL_NZ 四维分形排布对照](./diagrams/06-packing-marlin-fractal-nz.drawio '图 6：4-bit 字节打包端序、NVIDIA Marlin 16×64 交错重排与昇腾 FRACTAL_NZ 分形排布')
 
-昇腾侧的 `FRACTAL_NZ` 格式则把二维行主序 $[K, N]$ 矩阵按硬件分形粒度折叠成四维 $(N_1, K_1, K_0, N_0)$ 内存块（如图 5 下区所示）[^ascend_w4a8]。其中 `C0` 块宽随类型切换：BF16 取 16，INT8 与 MXFP8 取 32，W4A8 INT4 要求对齐 $K \bmod 16 = 0$ 与 $N \bmod 64 = 0$。
+昇腾侧的 `FRACTAL_NZ` 格式则把二维行主序 $[K, N]$ 矩阵按硬件分形粒度折叠成四维 $(N_1, K_1, K_0, N_0)$ 内存块（如图 6 下区所示）[^ascend_w4a8]。其中 `C0` 块宽随类型切换：BF16 取 16，INT8 与 MXFP8 取 32，W4A8 INT4 要求对齐 $K \bmod 16 = 0$ 与 $N \bmod 64 = 0$。
 
 到 A5 架构，MXFP4 权重通过 `fp4_packed_nz` 重排，并把尺度张量重整为 `(n, k // 2, 2).transpose(-3, -2)`[^ascend_w4a8]。
 
@@ -128,19 +138,20 @@ NVIDIA 在缺乏原生 FP8 或 FP4 Tensor Core 的旧卡上走另一条重排路
 
 ## 双端代际支持与路由决策
 
-硬件矩阵单元的指令代差，直接决定了 `vLLM` 与 `vLLM-Ascend` 加载量化检查点后的分发策略。图 6 对比了两套芯片路线跨越四个代际的低比特算力底座与典型回退方案。
+硬件矩阵单元的指令代差，直接决定了 `vLLM` 与 `vLLM-Ascend` 加载量化检查点后的分发策略。图 7 对比了两套芯片路线跨越四个代际的低比特算力底座与典型回退方案。
 
-![NVIDIA GPU SM80 至 SM100 与华为昇腾 310P 至 A5 的低比特原生矩阵算力、内存格式与算子路径代际矩阵](./diagrams/06-gpu-vs-ascend-quant-matrix.drawio '图 6：NVIDIA GPU（SM80–100）与华为昇腾（310P–A5）低比特硬件能力矩阵')
+![NVIDIA GPU SM80 至 SM100 与华为昇腾 310P 至 A5 的低比特原生矩阵算力、内存格式与算子路径代际矩阵](./diagrams/06-gpu-vs-ascend-quant-matrix.drawio '图 7：NVIDIA GPU（SM80–100）与华为昇腾（310P–A5）低比特硬件能力矩阵')
 
 在 NVIDIA 端，SM80 架构只有 BF16 与 INT8 Tensor Core，加载 FP8 或 FP4 模型会回退到 Marlin 权重量化解包，只省显存拿不到双倍算力。SM89 补齐了原生 FP8 Tensor Core 但缺少 TMA 异步张量引擎。SM90 借助 WGMMA 与 TMA 跑出 `DeepGEMM` `1×128` 峰值，直到 SM100 才在硬件 MMA 中原生接入 `MXFP8` 与 `NVFP4` 块缩放乘法[^fp8_e4m3][^mx_spec]。
 
 在华为昇腾端，310P 仅支持 INT8 兼容路径，而主力卡 A2（910B）与超节点 A3 均没有原生 FP8 Cube 指令。`vllm-ascend` 因此在 `AscendFp8Config` 与 `fp8_block.py` 中直接拒绝把分块 FP8 权重静默反量化成 BF16[^ascend_mx]，强制走 `ModelSlim` 整型路线。
 
-在 **PD（Prefill-Decode Disaggregation，预填充-解码分离）**集群中，线性方案依据 `layer.is_kv_consumer` 切换策略[^ascend_mx]。Prefill 端按 token 动态量化抑制波动，Decode 端切回静态缩放消除归约启动延迟。
+> [!TIP]
+> 在 **PD（Prefill-Decode Disaggregation，预填充-解码分离）**集群中，线性量化依据 `layer.is_kv_consumer` 动态切换策略[^ascend_mx]：Prefill 端按 token 动态量化抑制波动，Decode 端切回静态缩放消除归约启动延迟。
 
-直到新一代 A5（Ascend 950）搭载原生 FP8 与微缩放计算单元，`fp8_block.py` 才放行通用 FP8 分块检查点[^ascend_mx]。加载期把 `128×128` 块重定标为 32 维一组的 `MXFP8`，前向调用 `npu_dynamic_mx_quant` 实时量化激活，并把 MoE 通信计算融合切到 `CANN_MEGAMOE_MXFP`（要求 `x_active_mask=None`）[^ascend_megamoe]。图 7 汇总了双端面对不同格式检查点时的运行时选路逻辑。
+直到新一代 A5（Ascend 950）搭载原生 FP8 与微缩放计算单元，`fp8_block.py` 才放行通用 FP8 分块检查点[^ascend_mx]。加载期把 `128×128` 块重定标为 32 维一组的 `MXFP8`，前向调用 `npu_dynamic_mx_quant` 实时量化激活，并把 MoE 通信计算融合切到 `CANN_MEGAMOE_MXFP`（要求 `x_active_mask=None`）[^ascend_megamoe]。图 8 汇总了双端面对不同格式检查点时的运行时选路逻辑。
 
-```mermaid caption="图 7：vLLM GPU 与 vLLM-Ascend 量化格式与算子路由决策"
+```mermaid caption="图 8：vLLM GPU 与 vLLM-Ascend 量化格式与算子路由决策"
 flowchart TB
   CFG["检查点量化格式入口"] --> GPU{"NVIDIA GPU 能力"}
   CFG --> NPU{"昇腾 NPU 代际"}
@@ -161,7 +172,10 @@ flowchart TB
 
 ## Python 算术验算与误差对照
 
-下方的 77 行纯 Python `math` 脚本不依赖第三方数值库，用来复现前文所有定量结论。它依次核验五种格式的均摊字节与压缩比、`[4, 8]` 离群矩阵在多种方案下的 SQNR、13 bit 尾数累加漂移与 $N_c = 128$ 晋升对比，以及 E2M1 打包端序。
+下方的 77 行纯 Python `math` 脚本不依赖第三方数值库，完整复现前文四组定量结论。脚本核验了均摊压缩比（MXFP4 达 3.76×）与 SmoothQuant 加 Hadamard 旋转（正常通道 SQNR 拉回 39.69 dB）。同时，它还复现了 $N_c=128$ 晋升如何把累加误差缩小 15.5 倍，并输出小端打包与 Marlin 交错值。
+
+<details>
+<summary>展开可运行验证代码（77 行）：核算压缩比、离群旋转 SQNR、累加漂移与打包端序</summary>
 
 ```python
 import math
@@ -242,6 +256,8 @@ print(f"FP4_all : SQNR={sqnr(X, x_fp4, nc):5.2f} dB -> MXFP4(g4)={sqnr(X, x_mx, 
 print(f"Accum   : exact={sum(terms):.2f}, raw_14b={acc_14b:.2f}, Nc128_fp32={acc_p:.2f}")
 print(f"Pack    : u8={[hex(x) for x in u8]}, marlin_u32=0x{marlin_u32:08x}")
 ```
+
+</details>
 
 本环境未安装 torch，各项数值已通过等价 Python 算术脚本核验：
 

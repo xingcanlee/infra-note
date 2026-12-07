@@ -1,0 +1,400 @@
+---
+title: '12 vLLM 与昇腾 KV Cache 管理与上下文并行'
+description: '用一条 16 token 双层微缩示例贯通逻辑页表、准入修正、5D 物理底池、非连续跨步与 PCP/DCP 上下文并行，图解对照 vLLM GPU 与 vLLM-Ascend 实现。'
+series: { id: implementations, order: 13 }
+pubDate: 2026-09-26
+draft: false
+tags: [vLLM, vLLM-Ascend, KV Cache, Context Parallel, Triton, Ascend]
+toc: true
+---
+
+import PrefillFlopsExplainer from './explainers/PrefillFlopsExplainer';
+import AdmissionRefcntExplainer from './explainers/AdmissionRefcntExplainer';
+import PhysicalMemoryLayoutExplainer from './explainers/PhysicalMemoryLayoutExplainer';
+import PcpTriangleBalanceExplainer from './explainers/PcpTriangleBalanceExplainer';
+import DcpSlotMappingExplainer from './explainers/DcpSlotMappingExplainer';
+
+> 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261`
+
+读懂 KV Cache 不需要背几十个配置类，只需抓住一个本质问题：**怎样把一条逻辑上连续的序列，放进物理上离散、异构甚至跨卡切分的 HBM 字节带里，并保证零拷贝、不越界、少算少搬。**
+
+全文锁死同一套微缩模型：一条 16 个 token 的请求、2 个注意力层（L0 与 L1）、块大小 $B_s = 4$ 与 2 张计算卡。我们将沿着同一张坐标图，依次解开逻辑准入、一维物理排布、双卡负载均摊与槽位写回四道关卡[^zhihu-kv]。
+
+## 全链路坐标系与 Prefix Cache 收益
+
+### 三级映射与双端主干演进
+
+在引擎内部，一个 token 必须跨过逻辑序列、逻辑块池、一维 HBM 底池与跨卡槽位四道边界[^vllm-block-pool]。早期的 v0.10.2 在核心模块里硬编码规划、按层申请张量并用 CPU NumPy 展平计算槽位[^zhihu-kv]。如今双端 MRV2 主线已重构为“插件规划 + 单一底池 + Triton 算子”，如图 1 所示。
+
+![顶部展示 16 个 token 依次穿过 BlockPool、一维 HBM 底池与上下文并行槽位的四阶段坐标系，下方对应每段的关键双端工程分叉](./diagrams/12-kv-pipeline-map.drawio '图 1：KV Cache 全链路四阶段坐标系与双端工程分叉')
+
+关于块池链表与双向前缀命中扫描的基础细节，可回看[vLLM 第 03 章](../../vllm/03-paged-attention-and-block-kv-cache/)与[滑窗混合 KV 管理](../04-swa-hybrid-kv/)。本章聚焦后续四段核心工程设计。
+
+### Prefix Cache 为什么能省下几十倍算力
+
+驱动整套块表与哈希复用的最大动机，是靠 **Prefix Cache（前缀缓存）** 跳过公共提示词的重复前向计算。下面以 671B 参数的 DeepSeek-V3 生产配置定量核算单层开销：$d = 7168$、$n_h = 128$、潜维 1536 与 512、`qk_nope = 128`、`qk_rope = 64`、`v_dim = 128`、激活 8 个路由专家与 1 个共享专家[^dsv3-cfg]。
+
+设总序列长为 $S$，命中前缀为 $C = p \cdot S$，新计算查询数为 $q = S - C$。在非吸收 **MLA（Multi-Head Latent Attention，多头潜在注意力）** 与 **MoE（Mixture-of-Experts，混合专家架构）** 下，计算量呈现两处明显分化：
+
+1. 查询投影、键压缩投影与 MoE 前馈仅处理 $q$ 个新 token，计算量随未命中比例 $1 - p$ 线性衰减；
+2. 解压投影必须把全长 $S$ 的潜向量恢复为多头键值，而注意力点积的有效配对数为 $0.5(1 - p^2)S^2$。
+
+当长度从 1K 增至 16K、命中率维持在 75% 时，单层算力绝对节省从 $897.4\text{ GFLOPs}$ 跃升至 $20156.8\text{ GFLOPs}$（放大 22.5 倍）。在图 2 中调节总长度与命中率滑块，可直接观察两条曲线的剪刀差。
+
+<PrefillFlopsExplainer
+  client:visible
+  title="图 2：DeepSeek-V3 单层 Prefill 算力随 Prefix Cache 命中率变化"
+/>
+
+## 逻辑池准入陷阱：共享前缀块为何不能计入回收
+
+### 滑窗请求与共享引用计数冲突
+
+前缀复用的代价，是物理块池的配额计数变得微妙。当滑窗请求与前缀缓存同时开启时，请求会在头部滑出旧块、尾部追加新块。
+
+为了防止单请求无限挤占共享池，上游 `SingleTypeKVCacheManager` 用 `cap` 限制每条请求持有的有效块数[^ascend-admission]。上游算法直接按“已持有的非空块数量”扣减额度，却忽略了一个反直觉的事实：**被兄弟请求共享的物理块释放后并不会回收到空闲队列。**
+
+在图 3 中切换两种计数模式可以看到：Req A 尾部挂着哨兵块 0、与兄弟请求 Req B 共享的块 4（`ref_cnt = 2`）以及独占块 5（`ref_cnt = 1`）。释放块 4 只会让引用计数从 2 降为 1，并不能释放出空闲容量，因此上游直接误算出了少 1 块的额度。
+
+<AdmissionRefcntExplainer
+  client:visible
+  title="图 3：共享前缀块下的滑窗准入误判与 ref_cnt==1 修复"
+/>
+
+为此，vLLM-Ascend 在 `patch_kv_cache_admission.py` 里插入了逆序扫尾修复[^ascend-admission]。算法从尾部倒着遍历，遇到 `null_block` 立即早停，并且只把 `ref_cnt == 1` 的独占块算作可回收配额：
+
+```python
+# vllm_ascend/patch/platform/patch_kv_cache_admission.py:30-50 (仅计 ref_cnt == 1 可回收块)
+    if apply_admission_cap and cap is not None:
+        blocks = self.req_to_blocks.get(request_id, ())
+        if blocks:
+            num_recyclable_blocks = 0
+            for block in reversed(blocks):
+                if block.is_null:
+                    break
+                num_recyclable_blocks += block.ref_cnt == 1
+            remaining_admission_blocks = max(0, cap - num_recyclable_blocks)
+        else:
+            num_skipped_blocks = self.get_num_skipped_tokens(total_computed_tokens) // self.block_size
+            num_tokens = min(num_tokens, (num_skipped_blocks + cap) * self.block_size)
+        apply_admission_cap = False
+```
+
+## 物理 HBM 一维字节带：5D 布局、VMM 与昇腾非连续视图
+
+### 从二维逻辑格子到一维物理字节带
+
+逻辑块号确定后，设备上的物理内存只是一整段连续的一维 HBM 字节带。`EngineCore._initialize_kv_caches` 负责打通规格采集、布局解析、可用显存探测与最终张量绑定[^vllm-core-init]。
+
+在现行 vLLM 主线中，所有 KV Cache 统一记为五维逻辑轴 `[L, B, H, N, C]`（层、块、头、槽位、字节）[^vllm-layout]。通过调整外层轴序，系统在不复制字节的前提下用 `torch.as_strided` 切出各层视图[^vllm-kv-spec]。图 4 的固定双视图把上方的 2×4 逻辑网格直接映射到下方一维 HBM 带，直观对比四种核心内存布局：
+
+- **LBHNC 层外置**：同一层的全部物理块紧邻排列，适合传统单层连续访问。
+- **BLHNC 块外置**：同一个物理块内部交错打包多层，天然支撑异构混合模型共享单池。
+- **GPU CUDA VMM**：预热与静态图捕获阶段先锁死虚拟基址并只提交最小物理页，编译结束后原地 `commit` 补满物理页而免于重捕静态图[^vllm-vmm]。
+- **昇腾非连续跨步**：拒绝 VMM 并按 2 MiB 对齐，用 `block_stride = 64` 零拷贝跨过 32 B 间隙[^ascend-noncontig][^ascend-attn-utils]。
+
+<PhysicalMemoryLayoutExplainer
+  client:visible
+  title="图 4：5D 步幅、CUDA VMM 与昇腾非连续跨步物理底池"
+/>
+
+图 5 总结了从 `EngineCore._initialize_kv_caches` 启动，直到双端建池与扩展容量完成的完整调用时序。
+
+```mermaid caption="图 5：从 _initialize_kv_caches 到双端物理分配与绑定的启动调用时序"
+sequenceDiagram
+  participant EC as EngineCore
+  participant PL as ConfigBuilder
+  participant WK as GPU / NPU Worker
+  participant MEM as ExtensibleKV / Backing
+  EC->>WK: get_kv_cache_layer_configs()
+  EC->>EC: resolve_kv_cache_layout() & adjust_dcp_interleave
+  EC->>WK: determine_available_memory()
+  EC->>PL: get_kv_cache_configs()
+  PL-->>EC: 返回 KVCacheConfig (含共享偏移与步幅)
+  EC->>WK: initialize_from_config(kv_cache_configs)
+  WK->>MEM: GPU 分配单底池或 VMM 保留空间 · NPU 按 2 MiB 对齐
+  WK->>WK: bind_kv_cache_to_layers() 绑定至各 Attention 层
+  EC->>WK: compile_or_warm_up_model() -> extend_kv_cache(num_blocks)
+```
+
+下面片段对照了 GPU 端 `ExtensibleKVCache` 的按需物理页提交与昇腾端针对元组及混合层的绑定钩子覆写[^vllm-vmm][^ascend-bind]：
+
+```python
+# vllm/v1/worker/extensible_kv_cache.py:195-210 (VMM 原地提交，UCX 可触发单段重映射)
+    def commit(self, num_blocks: int, defragment: bool = False, shrink: bool = False) -> None:
+        num_blocks = min(num_blocks, self.capacity_blocks)
+        sizes = [num_blocks * stride for stride in self.segment_strides]
+        remap = (defragment and not all(self.buffer.segments_backed_by_one_chunk(sizes))) or (
+            shrink and num_blocks < self.num_committed_blocks
+        )
+        if remap:
+            self.buffer.release_physical()
+            self.num_committed_blocks = 0
+        if num_blocks <= self.num_committed_blocks:
+            return
+        self.buffer.resize_segments_(sizes, zero_new=True)
+        self.num_committed_blocks = num_blocks
+
+# vllm_ascend/patch/worker/patch_bind_kv_cache.py:79-86 (解包特化层与元组视图)
+    unpacking_layers = (DeepseekV41CacheLayer, AscendStep5CSATailRing, AscendStep5SparseSummaryCacheLayer)
+    for layer_name, kv_cache in kv_caches.items():
+        layer = forward_context[layer_name]
+        if isinstance(layer, unpacking_layers):
+            layer.bind_kv_cache(kv_cache)
+        else:
+            layer.kv_cache = kv_cache
+```
+
+## 前向槽位映射与上下文并行（PCP 与 DCP）
+
+### 为什么 PCP 要用首尾配对拉平因果下三角
+
+单卡容不下超长上下文时，必须沿序列维度把 KV 与计算拆给多张卡[^ascend-cp]。但因果注意力只有左下角一半矩阵需要算，若把序列简单连续切片，最末尾的 Rank 需要回顾前面所有前缀，算力负载往往比首卡高出数倍。
+
+vLLM 与 vLLM-Ascend 用 `DualChunkSwap` 把序列切成 `2P` 块，让 Rank $r$ 同时认领首段块 $r$ 与对称尾段块 $2P - 1 - r$。图 6 直接画出了 8×8 因果注意力下三角，点击切换两种策略即可看到四根算力柱瞬间对齐为完全相等的 9 格。
+
+<PcpTriangleBalanceExplainer
+  client:visible
+  title="图 6：PCP 因果注意力下三角负载均衡（连续切分 vs DualChunkSwap）"
+/>
+
+在进入 Decode 阶段时，未开 DCP 会按轮询调度至单张 PCP 卡。叠加开启 DCP 后，各卡先算完局部输出 $O_j$ 与对数和指数 $L_j$，再经 `dcp_a2a_fused` 执行 All-to-All 稳定归并[^ascend-cp]。
+
+### DCP 交错分片与双粒度算子块展开
+
+对于 MLA 等只有 1 个潜变量头的架构，无法沿头维做张量并行，只能用 **DCP** 把同一块内的键值按交错粒度 $I =$ `cp_kv_cache_interleave_size` 拆到多张卡[^ascend-cp]。切分后虚拟块大小变为 $B_{\text{virt}} = B_s \cdot \text{cp\_size}$，每个位置归属卡号唯一确定：
+
+$$
+\text{rank}(p) = \left\lfloor \frac{p \bmod B_{\text{virt}}}{I} \right\rfloor \bmod \text{cp\_size}
+$$
+
+回到我们的微缩模型：调度器块表为 `block_table = [3, 7]`，块长 $B_s = 4$，`dcp_size = 2`。图 7 在同一固定舞台上演示了 `interleave = 1` 与 4 的切换，点击顶部任意位置还能直接追踪该 token 的本地槽位或 `PAD_SLOT_ID = -1` 跳过掩码[^vllm-gpu-bt]。
+
+同时，进入算子前 `AttentionGroup.map_to_kernel_block_table` 会把管理器块表 `[3, 7]` 展开为更细粒度的算子块表 `[6, 7, 14, 15]`（当算子块长 $B_k = 2$）[^vllm-worker-utils]。而在 GLM-5.2 等采用稀疏 `LightningIndexer` 的 SFA 模型上，主 KV 仍按 1:2 切分，索引缓存则必须在每张卡全量复制一份，同时平台强校验 `interleave == block_size`[^ascend-kv-spec][^ascend-platform-dcp]。
+
+<DcpSlotMappingExplainer client:visible title="图 7：DCP 虚拟块交错分片、槽位映射与算子块展开" />
+
+### GPU 与昇腾 Triton 槽位核函数及 MLA 分流边界
+
+拿到局部坐标后，GPU 与昇腾的 Triton 槽位计算算子在数据读取形态上仍有两处关键硬件分化（图 8 上半部分）[^vllm-gpu-bt][^ascend-triton-slot]：
+
+- 昇腾 NPU 上 `tl.gather` 受整数类型限制，必须先把一段连续块表窗口加载并转为 `tl.float32`，聚集后再转回 `tl.int32`（要求块编号不超出单精度精确整数上限）。
+- 昇腾避开可能退化为标量指令的 `%` 取模运算，改用 `local_positions - kv_block_size * block_indices` 算出块内偏移，并将环形缓冲组直接入口短路写回 -1。
+
+图 8 下半部分同时标出了昇腾 MLA 的物理分配门槛：仅在非 PCP、非 SFA 且连接器支持整槽读取时，分配 `[all NoPE][all RoPE][pad]` 单张底池；其余场景统统退回分离的 `(k_nope, k_pe)` 双张量元组[^ascend-kv-spec][^ascend-attn-utils]。
+
+![上半部分左右对照 GPU 直接掩码读取与昇腾连续窗 float32 gather 及乘减避模数据流，下半部分对照昇腾 MLA 单底池与分离双张量字节布局](./diagrams/12-ascend-triton-window.drawio '图 8：双端 Triton 槽位核函数数据读取对比与昇腾 MLA 分流')
+
+下面节选了昇腾 `compute_slot_mappings` Triton 核函数的窗口收集与乘减避模核心片段[^ascend-triton-slot]：
+
+```python
+# vllm_ascend/ops/triton/block_table/compute_slot_mappings.py:91-115 (乘减避模与 float32 分窗 gather)
+        block_indices = local_positions // kv_block_size
+        block_offsets = local_positions - kv_block_size * block_indices
+
+        INT32_MAX = 2147483647
+        valid_block_indices = tl.where(valid, block_indices, INT32_MAX)
+        block_idx_base = tl.min(valid_block_indices, axis=0)
+        window_offsets = block_idx_base + block_table_offsets
+        block_table_window = tl.load(
+            block_table_ptr + req_state_idx * block_table_stride + window_offsets,
+            mask=(window_offsets < block_table_stride) & is_real_req,
+            other=0,
+        ).to(tl.float32)
+        relative_block_indices = tl.where(valid & is_local, block_indices - block_idx_base, 0)
+        block_numbers = tl.gather(block_table_window, relative_block_indices, 0).to(tl.int32)
+
+        slot_ids = block_numbers * kv_block_size + block_offsets
+        if CP_SIZE != 1:
+            slot_ids = tl.where(is_local, slot_ids, PAD_ID)
+        slot_ids = tl.where(is_real_req, slot_ids, PAD_ID)
+```
+
+## 附录：双端工程落点、硬件代际与验算脚本
+
+### 双端工程扩展与芯片代际速查
+
+为了避免打断前文主线，这里把逻辑规划插件、`Ascend*Spec` 扩展、量化类型覆写及芯片代际边界统一汇总为一张速查表[^vllm-builder][^ascend-platform][^ascend-builder][^ascend-dtype][^ascend-310p-bt]：
+
+| 工程维度        | `vLLM`（GPU）                                  | `vLLM-Ascend`（NPU）                                                  |
+| :-------------- | :--------------------------------------------- | :-------------------------------------------------------------------- |
+| 规划插件与规格  | `DefaultKVCacheConfigBuilder` 与五类标准规格   | `AscendKVCacheConfigBuilder`、`KVCacheSpecRegistry` 与元组分组        |
+| 量化 dtype 扩展 | `"fp8"` 映射至 `torch.uint8` 供 CUTLASS 消费   | `kv_cache_dtype_handlers` 覆写为 `float8_e4m3fn` 并注册 `mxfp8`       |
+| 传输元数据透传  | 调度器克隆配置时不携带完整 `VllmConfig`        | `_attach_transfer_and_speculation_metadata` 挂载 `kv_transfer_config` |
+| 滑窗准入计数    | 按已有非空块扣减 `cap`                         | `patch_kv_cache_admission` 倒序早停，仅计独占块 `ref_cnt == 1`        |
+| 物理建池与对齐  | 5D 步幅置换 + `ExtensibleKVCache` VMM 按需增长 | `allocate_kv_cache_main` 2 MiB 对齐、拒绝 VMM、支持跨步非连续视图     |
+| 槽位与 CP 边界  | SM80–SM120 全系支持 GQA/MLA 的 PCP 与 DCP      | 按 RFC #21305 移除 GQA DCP；310P 禁用 CP；A2/A3 支持混合；A5 开 MXFP  |
+
+在芯片代际上，GPU 侧 SM80/89 与 SM90/100/120 均可用统一底池与 VMM 虚拟扩展。昇腾侧分化更为明显：Ascend 310P 无 Triton 环境而在 CPU 侧由 `Ascend310PBlockTables` 预展开块表并拒绝 `cp_size != 1`。A2（910B）与 A3（910C）完整支持 2 MiB 对齐、非连续视图、16 卡内混合 PCP+DCP 与 SFA 索引复制。A5（950）则进一步开放原生 FP8 与 `C8_MXFP` 分包格式[^ascend-310p-bt]。
+
+### 无加速卡 CPU Python 验算脚本与实测输出
+
+下面这段 45 行纯 Python 脚本在无加速卡环境下依次验算全文四组数值。结果对应 DeepSeek-V3 单层节省（1K 至 16K 由 897.4 增至 20156.8 GFLOPs）、准入额度（2 对 1）、跨步偏移（480 对 384 字节）与 `dcp_size = 2` 映射：
+
+<details>
+<summary>展开无加速卡 CPU Python 验算脚本与终端输出（45 行）</summary>
+
+```python
+# 1. DeepSeek-V3 671B 单层 Prefill GFLOPs (0% vs 75% Prefix Cache 命中)
+def dsv3_layer_gflops(S, cache_len):
+    q = S - cache_len
+    d, nh, qr, kvr, dn, dr, dv, mi, na, ns, nr = 7168, 128, 1536, 512, 128, 64, 128, 2048, 8, 1, 256
+    mla = (2*q*d*qr + 2*q*qr*nh*(dn+dr) + 2*q*d*(kvr+dr) + 2*S*kvr*nh*(dn+dv)
+           + 2*nh*(q*cache_len + 0.5*q*q)*(dn+dr+dv) + 2*q*(nh*dv)*d)
+    moe = q * (6*d*mi*(na+ns) + 2*d*nr)
+    return (mla + moe) / 1e9
+
+for S in (1024, 4096, 8192, 16384):
+    g0, g75 = dsv3_layer_gflops(S, 0), dsv3_layer_gflops(S, int(S * 0.75))
+    print(f'S={S:5d}: base={g0:7.1f} GFLOPs, hit75%={g75:7.1f} GFLOPs, saved={g0-g75:7.1f} ({(1-g75/g0)*100:.1f}%)')
+
+# 2. 昇腾准入补丁: 逆序扫尾仅计 ref_cnt == 1
+blocks = [(0, True, 0), (4, False, 2), (5, False, 1)]
+cap, recyclable = 3, 0
+for _, is_null, ref_cnt in reversed(blocks):
+    if is_null:
+        break
+    recyclable += int(ref_cnt == 1)
+print(f'admission: cap={cap}, naive_rem={cap - 2}, patched_rem={cap - recyclable}')
+
+# 3. 5D 跨步布局 (LBHNC vs BLHNC) 与非连续页跳过 32 B 填充
+L, B, page_bytes, payload_bytes = 2, 4, 128, 96
+lbhnc_l1_b1 = 1 * (B * payload_bytes) + 1 * payload_bytes
+blhnc_b1_l1 = 1 * (L * page_bytes) + 1 * page_bytes
+print(f'stride_bytes: LBHNC(L1,B1)={lbhnc_l1_b1}, BLHNC(B1,L1)={blhnc_b1_l1}, elem_stride={page_bytes//2}')
+
+# 4. DCP 交错分片与双粒度块表展开 (block_size=4, kernel_bs=2, dcp_size=2)
+bt = [3, 7]
+kbt = [b * 2 + off for b in bt for off in range(2)]
+def dcp_slots(interleave, rank):
+    v_bs, out = 4 * 2, []
+    for p in range(16):
+        vb_idx, vb_off = divmod(p, v_bs)
+        if (vb_off // interleave) % 2 != rank:
+            out.append(-1)
+        else:
+            loc = vb_idx * 4 + (vb_off // (interleave * 2)) * interleave + (vb_off % interleave)
+            out.append(bt[loc // 4] * 4 + (loc % 4))
+    return out
+
+print(f'kernel_bt={kbt}')
+print(f'dcp_i1_r0={dcp_slots(1, 0)}')
+print(f'dcp_i4_r0={dcp_slots(4, 0)}')
+```
+
+在本地 CPU 环境中直接运行上述脚本，实际终端输出如下：
+
+```text
+S= 1024: base= 1241.6 GFLOPs, hit75%=  344.2 GFLOPs, saved=  897.4 (72.3%)
+S= 4096: base= 5482.0 GFLOPs, hit75%= 1602.4 GFLOPs, saved= 3879.6 (70.8%)
+S= 8192: base=12338.4 GFLOPs, hit75%= 3806.1 GFLOPs, saved= 8532.2 (69.2%)
+S=16384: base=30174.3 GFLOPs, hit75%=10017.5 GFLOPs, saved=20156.8 (66.8%)
+admission: cap=3, naive_rem=1, patched_rem=2
+stride_bytes: LBHNC(L1,B1)=480, BLHNC(B1,L1)=384, elem_stride=64
+kernel_bt=[6, 7, 14, 15]
+dcp_i1_r0=[12, -1, 13, -1, 14, -1, 15, -1, 28, -1, 29, -1, 30, -1, 31, -1]
+dcp_i4_r0=[12, 13, 14, 15, -1, -1, -1, -1, 28, 29, 30, 31, -1, -1, -1, -1]
+```
+
+</details>
+
+### 源码导航与未实测单测入口
+
+<details>
+<summary>展开双端源码目录树与文件映射</summary>
+
+```text
+vllm/v1/
+├── kv_cache_layout.py                       # KVCacheLayout 六种 5D 步幅置换
+├── kv_cache_interface.py                    # KVCacheSpec 家族与 torch.as_strided 切片
+├── engine/core.py                           # _initialize_kv_caches 启动协调入口
+├── core/kv_cache_config_builder.py          # KVCacheConfigBuilder 插件抽象基类
+└── worker/
+    ├── utils.py                             # map_to_kernel_block_table 与单底池分配
+    ├── extensible_kv_cache.py               # ExtensibleKVCache CUDA VMM 按需提交
+    └── gpu/block_table.py                   # BlockTables 与 GPU Triton 槽位核
+
+vllm_ascend/
+├── platform.py                              # Builder 钩子、dtype 预加载与 SFA 校验
+├── core/
+│   ├── kv_cache_config_builder.py           # AscendKVCacheConfigBuilder 与元数据挂载
+│   ├── kv_cache_interface.py                # 五类 Ascend*Spec 与 MLA 单底池门控
+│   └── kv_cache_dtype_handlers.py           # fp8/int8/mxfp8 注册覆写
+├── patch/
+│   ├── platform/patch_kv_cache_admission.py # 仅计 ref_cnt == 1 的滑窗准入补丁
+│   └── worker/patch_bind_kv_cache.py        # 元组与特化缓存层绑定补丁
+├── worker/v2/attn_utils.py                  # allocate_kv_cache_main 与非连续视图构建
+├── ops/triton/block_table/compute_slot_mappings.py # 分窗 fp32 gather 与 int32 槽位核
+└── _310p/worker/v2/block_table.py           # Ascend310PBlockTables CPU 块展开与拦截
+```
+
+</details>
+
+> [!NOTE] 开闭源核验边界与可观测信号
+>
+> 1. **核验边界**：逻辑规划、`KVCacheLayout`、`ExtensibleKVCache`、非连续视图构建与 Triton 槽位核均已在两仓库开源路径核验；CUDA VMM 驱动、FlashAttention 二进制库及 CANN 融合算子二进制属于闭源外部库。
+> 2. **运行时日志**：开启校验时会打印 `[non-contiguous-kv-cache]`、统一底池日志 `Allocating unified KV cache` 及 `Override cp_kv_cache_interleave_size` 警告。
+
+在具备对应 CUDA 或昇腾 NPU 硬件环境的仓库根目录下，可运行下列上游单测（本地无加速卡，以下命令均**未实测**）：
+
+```bash
+# vLLM 仓（未实测）
+pytest tests/v1/core/test_kv_cache_config_builder.py \
+       tests/v1/worker/test_extensible_kv_cache.py \
+       tests/v1/worker/test_gpu_block_table.py \
+       tests/v1/worker/test_gpu_pcp_manager.py \
+       tests/distributed/test_dcp_direct_a2a_lse_reduce.py
+
+# vLLM-Ascend 仓（未实测）
+pytest tests/ut/core/test_kv_cache_config_builder.py \
+       tests/ut/core/test_kv_cache_interface.py \
+       tests/ut/patch/platform/test_patch_kv_cache_admission.py \
+       tests/ut/patch/worker/test_patch_bind_kv_cache.py \
+       tests/ut/worker/test_dcp_manager.py \
+       tests/ut/worker/v2/test_v2_block_table.py \
+       tests/ut/attention/test_sfa_dcp.py
+```
+
+[^zhihu-kv]: kaiyuan，“高效推理的核心：vLLM V1 KV cache 管理机制剖析”（`vLLM v0.10.2` 基线参考，[知乎专栏](https://zhuanlan.zhihu.com/p/1954128446398633139)）。
+
+[^dsv3-cfg]: DeepSeek-V3 671B 配置 `inference/configs/config_671B.json:1-22`（MIT）与 `inference/model.py`。
+
+[^vllm-block-pool]: `vllm/v1/core/block_pool.py` 与 `vllm/v1/core/kv_cache_utils.py:159-214,248-300`（Apache-2.0）。
+
+[^vllm-kv-spec]: `vllm/v1/kv_cache_interface.py:189-423,456-580`（Apache-2.0），`KVCacheSpec` 与 `create_kv_cache_views`。
+
+[^ascend-kv-spec]: `vllm_ascend/core/kv_cache_interface.py:137-586`（Apache-2.0），`Ascend*Spec` 注册与 MLA 单底池门控。
+
+[^ascend-dtype]: `vllm_ascend/core/kv_cache_dtype_handlers.py:21-74`（Apache-2.0），`register_kv_cache_dtype` 覆写。
+
+[^vllm-builder]: `vllm/v1/core/kv_cache_config_builder.py:19-102` 与 `kv_cache_planning.py:636-727`（Apache-2.0）。
+
+[^ascend-platform]: `vllm_ascend/platform.py:130-131,404-410`（Apache-2.0），Builder 钩子与 dtype 预加载。
+
+[^ascend-builder]: `vllm_ascend/core/kv_cache_config_builder.py:83-193,560-602`（Apache-2.0），`AscendKVCacheConfigBuilder` 与元数据挂载。
+
+[^ascend-admission]: `vllm_ascend/patch/platform/patch_kv_cache_admission.py:16-71`（Apache-2.0），仅计 `ref_cnt == 1` 准入补丁。
+
+[^vllm-core-init]: `vllm/v1/engine/core.py:289-422`（Apache-2.0），`_initialize_kv_caches`。
+
+[^vllm-layout]: `vllm/v1/kv_cache_layout.py:15-58`（Apache-2.0），RFC `#42082` 五维步幅置换。
+
+[^vllm-worker-utils]: `vllm/v1/worker/utils.py:262-389,596-642`（Apache-2.0），`map_to_kernel_block_table` 与 `#51718`。
+
+[^vllm-vmm]: `vllm/v1/worker/extensible_kv_cache.py:77-250`（Apache-2.0），`ExtensibleKVCache` 与 `commit`/`defragment`。
+
+[^ascend-attn-utils]: `vllm_ascend/worker/v2/attn_utils.py:858-890,978-1165,1533-1631`（Apache-2.0），2 MiB 对齐与跨步视图。
+
+[^ascend-noncontig]: `docs/source/developer_guide/Design_Documents/non_contiguous_kv_cache.md:30-190`（Apache-2.0）。
+
+[^ascend-bind]: `vllm_ascend/patch/worker/patch_bind_kv_cache.py:65-88`（Apache-2.0），适配 `#53781` 层绑定补丁。
+
+[^vllm-gpu-bt]: `vllm/v1/worker/gpu/block_table.py:352-432`（Apache-2.0），GPU `_compute_slot_mappings_kernel`。
+
+[^ascend-cp]: `docs/source/developer_guide/Design_Documents/context_parallel.md:13-176`（Apache-2.0），PCP/DCP 与 RFC `#21305`。
+
+[^ascend-triton-slot]: `vllm_ascend/ops/triton/block_table/compute_slot_mappings.py:14-117`（Apache-2.0），分窗 `float32` gather 与 `int32` 输出。
+
+[^ascend-platform-dcp]: `vllm_ascend/platform.py:1699-1755`（Apache-2.0），`_validate_sfa_dcp_kv_sp`。
+
+[^ascend-310p-bt]: `vllm_ascend/_310p/worker/v2/block_table.py:15-139`（Apache-2.0），`Ascend310PBlockTables`。

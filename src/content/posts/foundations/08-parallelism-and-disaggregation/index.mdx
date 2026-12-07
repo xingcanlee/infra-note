@@ -7,6 +7,8 @@ tags: [Parallelism, PD Disaggregation, NIXL, Mooncake, MemFabric, NVIDIA]
 toc: true
 ---
 
+import Parallel1F1BExplainer from './explainers/Parallel1F1BExplainer';
+
 单张 80 GiB 计算卡装不下千亿级模型权重，勉强塞进单机后又会被并发长序列 KV Cache（Key-Value Cache，键值缓存）挤满显存。与此同时，衡量首字等待时间的 **TTFT（Time to First Token，首字延迟）**需要高算力并行压低。而衡量生成流畅度的 **TPOT（Time per Output Token，逐 token 生成延迟）**却忌讳频繁跨卡同步。
 
 [第 07 章](../07-interconnects-and-collectives/)把物理互连拆成了机内高带宽 Scale-Up 域与跨机 Scale-Out 网络。本章以 72B Dense（BF16 精度）与 671B DeepSeek-V3 MoE（FP8 权重）作为贯穿基准。我们将沿“显存墙与通信墙的张力 → DP → TP/SP → PP → CP/DCP → EP → PD 分离”单主轴展开，定量核算每一维切分的显存收益与通信代价。
@@ -77,9 +79,10 @@ $$
 
 即便权重已经切分，如果在 `AllReduce` 之后直接执行 `RMSNorm` 与残差相加，每张卡仍需在显存里保存完整的 $[T, d]$ 激活副本。在 $T = 32768$、$d = 7168$、$P = 8$ 的场景下，单卡激活占 $448.00\text{ MiB}$，8 卡重复存储会额外浪费 $3136.00\text{ MiB}$（$3.0625\text{ GiB}$）。
 
-**SP（Sequence Parallelism，序列并行）**把原本的 `AllReduce` 还原为等价的 `ReduceScatter` 与 `AllGather` 两步（如图 2 下半部分所示）。行并行算完后，各卡先沿序列维做 `ReduceScatter`，每张卡只拿着 $[T/P, d]$ 的局部切片完成 `RMSNorm` 与残差累加，单卡激活从 $448.00\text{ MiB}$ 降至 $56.00\text{ MiB}$。等到下一层列并行投影需要完整输入时，再用 `AllGather` 拼回 $[T, d]$。
+**SP（Sequence Parallelism，序列并行）**把原本的 `AllReduce` 还原为等价的 `ReduceScatter` 与 `AllGather` 两步（如图 2 下半部分所示）。行并行算完后，各卡先沿序列维做 `ReduceScatter`，每张卡只拿着 $[T/P, d]$ 的局部切片完成 `RMSNorm` 与残差累加，单卡激活从 $448.00\text{ MiB}$ 降至 $56.00\text{ MiB}$；等到下一层列并行投影需要完整输入时，再用 `AllGather` 拼回 $[T, d]$。
 
-由于 Ring 归约底层本就由 `ReduceScatter` 加 `AllGather` 组成，SP 没有增加任何一字节通信量，却把非张量并行算子的激活显存与计算量均摊降至 $1/P$。
+> [!TIP]
+> 由于 Ring 归约底层本就由 `ReduceScatter` 加 `AllGather` 组成，SP 没有增加任何一字节通信量，却把非张量并行算子的激活显存与计算量均摊降至 $1/P$。
 
 工程落地上，`vllm` 通过 `sequence_parallel_chunk` 切分激活，并在 MLP 层关闭 TP 通信[^vllm-sp]。`vllm-ascend` 则通过 `MatmulReduceScatterFusionPass` 把行并行矩阵乘与序列归约散射融合成单个 `npu_mm_reduce_scatter_base` 算子，掩盖通信启动延迟[^ascend-sp]。
 
@@ -89,9 +92,7 @@ $$
 
 PP 把模型的 $L$ 个网络层均分给 $p$ 个 Stage（阶段）。相邻 Stage 仅在层边界通过点对点通信（如 `vllm` 中的 `send_tensor_dict` 与 `recv_tensor_dict`[^vllm-pp]）传递一次 $[B \cdot S, d]$ 隐状态。通信频次从每层 2 次降到每 $L/p$ 层 1 次，且只需单向传输，对跨机网络延迟的容忍度远高于 TP。
 
-但层间串联会带来流水线气泡。若把整批请求作为一个整体从 Stage 0 串行推到 Stage $p-1$，任意时刻只有 1 级设备在计算，其余 $p-1$ 级都在空闲等待。
-
-将整批切分为 $m$ 个独立微批后，不同 Stage 可以同时处理不同微批。这种调度对应训练中的 **1F1B（One-Forward-One-Backward，前反向交错）**模式，在推理期则表现为多微批连续前向填充。从首微批入水到尾微批排空共耗费 $m + p - 1$ 个时间槽，其中有效计算占 $m$ 槽，空闲气泡占 $p - 1$ 槽，气泡率由如下公式给出：
+但层间串联会带来流水线气泡。若把整批作为整体从 Stage 0 串行推到 Stage $p-1$，任意时刻只有 1 级在计算。将整批切分为 $m$ 个微批（对应训练 **1F1B** 与推理微批流水）后，总耗时为 $m + p - 1$ 槽（气泡占 $p - 1$ 槽），气泡率为：
 
 $$
 r_{\text{bubble}} = \frac{p - 1}{m + p - 1}
@@ -103,6 +104,10 @@ $$
 
 代入不同微批数 $m$ 验算 $p = 4$ 的利用率变化：当 $m=1$ 时气泡率高达 $75.00\%$，增至 $m=4$ 时降至 $42.86\%$。进一步把微批拆到 $m=8$ 时气泡率降至 $27.27\%$，推到 $m=16$ 和 $m=32$ 时可分别压低到 $15.79\%$ 与 $8.57\%$。
 
+图 4 在同一套 4 级流水壁钟时间轴上，对比 GPipe 同步排空与 1F1B 前反向交错在不同微批数下的气泡率与峰值激活显存。
+
+<Parallel1F1BExplainer client:visible title="图 4：GPipe 与 1F1B 流水线时间轴及气泡率交互对照" />
+
 在离线高吞吐批量推理下，拉大 $m$ 配合连续批处理能把稳态气泡压得很低。但在线低延迟推理切微批有明显代价：拆得过碎会让单微批内的矩阵乘变瘦，拉低算力利用率，同时每个请求还要额外支付 $p - 1$ 跳跨机转发延迟。因此在线低延迟服务通常优先用机内 TP 或 PD 分离避免 PP，`NixlConnector` 也明确限制 KV 消费端必须配置 `pipeline_parallel_size = 1`[^vllm-nixl]。
 
 ## 上下文并行与 DCP：突破注意力头数与 KV 冗余
@@ -111,9 +116,9 @@ $$
 
 第二道墙在 DeepSeek MLA 上更为极端：MLA 的压缩缓存只有 1 个 576 维联合潜向量头[^vllm-mla-cache]。按前文账面，16 条 32K 请求在 DP 下共占 $34.31\text{ GiB}$；一旦开启 TP8，8 张卡被迫各自复制一份完全相同的潜向量，整机缓存膨胀至 $274.50\text{ GiB}$，其中 $240.19\text{ GiB}$（$87.5\%$）全是冗余拷贝。
 
-既然沿“头维度”切不动，就必须转而沿“序列维度”切分注意力与 KV Cache。这就是 **CP（Context Parallelism，上下文并行）**演进出的三条工程路线，如图 4 所示。
+既然沿“头维度”切不动，就必须转而沿“序列维度”切分注意力与 KV Cache。这就是 **CP（Context Parallelism，上下文并行）**演进出的三条工程路线，如图 5 所示。
 
-![Ulysses 头重排 All-to-All、Ring CP 在线归并与 vLLM DCP 交错分片 LSE 归并机制对照](./diagrams/08-cp-ulysses-ring-dcp.drawio '图 4：超长上下文并行的三条路线：Ulysses、Ring CP 与 vLLM DCP')
+![Ulysses 头重排 All-to-All、Ring CP 在线归并与 vLLM DCP 交错分片 LSE 归并机制对照](./diagrams/08-cp-ulysses-ring-dcp.drawio '图 5：超长上下文并行的三条路线：Ulysses、Ring CP 与 vLLM DCP')
 
 ### Ulysses 与 Ring CP 的长序列 Prefill 取舍
 
@@ -121,7 +126,7 @@ $$
 
 **DeepSpeed-Ulysses** 在进入注意力前做一次 `All-to-All`，把各卡原本的序列分片 $[S/P, H_q, d_h]$ 转置为“序列完整、头分片”的 $[S, H_q/P, d_h]$ 布局。本地调用标准 FlashAttention 算完后，再用一次 `All-to-All` 转回序列分片。它只需两次高效集合通信且延迟极低，但依然要求头数满足 $P \le H_{kv}$，在 MLA 单潜向量头上无法展开。
 
-**Ring CP** 则把每张卡的查询分片 $Q_i \in \mathbb{R}^{(S/P) \times H_q \times d_h}$ 留在原地，让块级键值 $KV_j$ 顺着逻辑环在 $P$ 张卡间点对点传递 $P-1$ 步（如图 4 中段）。每收到一站对端分片，记新旧两段的局部行最大值为 $m_0, m_1$、指数和为 $l_0, l_1$、未归一化分子为 $\tilde{O}_0, \tilde{O}_1$，套用[第 05 章](../05-flash-attention/)的在线 Softmax 增量公式原地归并：
+**Ring CP** 则把每张卡的查询分片 $Q_i \in \mathbb{R}^{(S/P) \times H_q \times d_h}$ 留在原地，让块级键值 $KV_j$ 顺着逻辑环在 $P$ 张卡间点对点传递 $P-1$ 步（如图 5 中段）。每收到一站对端分片，记新旧两段的局部行最大值为 $m_0, m_1$、指数和为 $l_0, l_1$、未归一化分子为 $\tilde{O}_0, \tilde{O}_1$，套用[第 05 章](../05-flash-attention/)的在线 Softmax 增量公式原地归并：
 
 $$
 m_{\text{new}} = \max(m_0, m_1), \qquad O_{\text{new}} = \frac{e^{m_0 - m_{\text{new}}} \tilde{O}_0 + e^{m_1 - m_{\text{new}}} \tilde{O}_1}{e^{m_0 - m_{\text{new}}} l_0 + e^{m_1 - m_{\text{new}}} l_1}
@@ -135,11 +140,10 @@ Ring CP 彻底摆脱了 KV 头数约束，单卡也无需留存整条长序列 K
 
 以 1M（1,048,576 tokens）上下文的 671B MLA 请求为例，单条请求 BF16 KV 缓存高达 $68.625\text{ GiB}$，几乎塞满整张 80 GiB 卡。启用 DCP 后，它直接复用现有 TP 或 PCP 进程组，不增加世界总卡数，并按 `cp_kv_cache_interleave_size` 把缓存均匀分散到各卡（粒度为 1 时第 $i$ 个 token 落在 `i % dcp_world_size` 号卡；设为 `block_size` 时则按分页块轮流填充）。
 
-Decode 每走一步，各卡只针对本地分片 KV 计算局部输出 $O_r$ 与对数指数和标量 $\mathrm{LSE}_r$，再通过两条可选路径完成跨卡归并[^vllm-dcp-ops]。
+Decode 每走一步，各卡只针对本地分片 KV 计算局部输出 $O_r$ 与对数指数和标量 $\mathrm{LSE}_r$，再通过两条可选路径完成跨卡归并[^vllm-dcp-ops]：
 
-第一条是 `ag_rs` 路径，调用 `cp_lse_ag_out_rs` 先汇聚全组 $\mathrm{LSE}_r$ 算出权重并局部加权，再通过 `ReduceScatter` 输出分片。若同时开启 `dcp_q_replicate` 在加载期复制 Query 投影，还能省掉每步 Query `AllGather`。
-
-第二条是 `a2a` 路径，在支持对称显存的高带宽域上改用单次 `All-to-All` 交换局部输出与 $\mathrm{LSE}_r$。随后由 Triton 或 CuTe DSL Kernel 原地合并，把 MLA 每层的集合通信从 3 次压至 2 次。
+- `ag_rs` 路径：调用 `cp_lse_ag_out_rs` 先汇聚全组 $\mathrm{LSE}_r$ 加权并 `ReduceScatter` 输出分片；若开启 `dcp_q_replicate`，还可省掉每步 Query `AllGather`。
+- `a2a` 路径：在支持对称显存的高带宽域上改用单次 `All-to-All` 交换局部输出与 $\mathrm{LSE}_r$，再由 Triton 或 CuTe DSL 原地合并，把 MLA 每层集合通信从 3 次压至 2 次。
 
 ## 专家并行：MoE 路由重分发与木桶效应
 
@@ -147,11 +151,11 @@ Decode 每走一步，各卡只针对本地分片 KV 计算局部输出 $O_r$ �
 
 **EP（Expert Parallelism，专家并行）**不把单个专家切碎，而是把 256 个完整路由专家均匀分散到 $E$ 张卡上（例如 64 卡 EP64 下每卡只存 4 个路由专家）。
 
-将注意力层的 **DP**（每卡只处理本地请求并消除 MLA 87.5% KV 冗余）与 MoE 层的 **EP** 组合起来，就构成了大型 MoE 集群的标准布局——**Attention DP + MoE EP**。图 5 通过一个 4 卡 Top-2 路由最小例子，追踪激活张量在 DP 与 EP 两种视角间的切换过程。
+将注意力层的 **DP**（每卡只处理本地请求并消除 MLA 87.5% KV 冗余）与 MoE 层的 **EP** 组合起来，就构成了大型 MoE 集群的标准布局——**Attention DP + MoE EP**。图 6 通过一个 4 卡 Top-2 路由最小例子，追踪激活张量在 DP 与 EP 两种视角间的切换过程。
 
-![Attention DP 路由计数、非对称 AllToAllV Dispatch、热点长尾 Grouped GEMM 与 Combine 还原全周期](./diagrams/08-ep-dispatch-combine.drawio '图 5：Attention DP + MoE EP 跨卡 Dispatch 与 Combine 周期及木桶拖尾')
+![Attention DP 路由计数、非对称 AllToAllV Dispatch、热点长尾 Grouped GEMM 与 Combine 还原全周期](./diagrams/08-ep-dispatch-combine.drawio '图 6：Attention DP + MoE EP 跨卡 Dispatch 与 Combine 周期及木桶拖尾')
 
-如图 5 所示，每张卡在 Attention DP 阶段各自持有 1 个 token，激活规整地保持在 $[1, D]$。进入 MoE 层后，路由器为每个 token 选出 Top-2 目标专家，随后触发变长 `AllToAllV` 的 Dispatch 阶段，把激活副本发往对应专家所在的物理卡。
+如图 6 所示，每张卡在 Attention DP 阶段各自持有 1 个 token，激活规整地保持在 $[1, D]$。进入 MoE 层后，路由器为每个 token 选出 Top-2 目标专家，随后触发变长 `AllToAllV` 的 Dispatch 阶段，把激活副本发往对应专家所在的物理卡。
 
 这里隐藏着两项显著的系统代价。第一是 Incast 突发写入拥塞与木桶效应：只要并发请求集中命中少数热点专家（如图中 Splits 分布变为 `[2, 4, 2, 0]`），$E_1$ 所在卡就要承接 4 路写入把缓冲扩成 $[4, D]$。紧接着的 `Grouped GEMM`（分组矩阵乘）耗时完全取决于最慢热点卡的 $2.0\times t$，算完的轻载卡与空转卡（$E_3$）全部在同步屏障前等待。
 
@@ -159,9 +163,9 @@ Decode 每走一步，各卡只针对本地分片 KV 计算局部输出 $O_r$ �
 
 ## PD 分离：解除混部抢占与跨池 KV 迁移
 
-即使单组实例选好了 `Attention DP + MoE EP` 配合适的 `SP / DCP`，只要把长文本 Prefill 与高并发 Decode 混跑在同一组机器上，系统就会陷入性能悖论，如图 6 上半部分所示。
+即使单组实例选好了 `Attention DP + MoE EP` 配合适的 `SP / DCP`，只要把长文本 Prefill 与高并发 Decode 混跑在同一组机器上，系统就会陷入性能悖论，如图 7 上半部分所示。
 
-![混部时间线排队抢占干扰与 PD 分离异构池化加 Layer-wise 异步 KV 迁移拓扑对比](./diagrams/08-pd-disaggregation-topology.drawio '图 6：混部干扰（上）与 PD 分离异构池化及双端传输栈（下）')
+![混部时间线排队抢占干扰与 PD 分离异构池化加 Layer-wise 异步 KV 迁移拓扑对比](./diagrams/08-pd-disaggregation-topology.drawio '图 7：混部干扰（上）与 PD 分离异构池化及双端传输栈（下）')
 
 混部引发两个难以调和的矛盾。第一是算力队列抢占：即便开启分块预填充，一条 32K Prompt 的集中计算仍会独占算力队列数百毫秒（示意图中约 450 ms）。这导致原本每 18 ms 稳步吐字的在线 Decode 请求被迫排队，TPOT 尾延迟飙升超过 20 倍。
 
@@ -169,7 +173,7 @@ Decode 每走一步，各卡只针对本地分片 KV 计算局部输出 $O_r$ �
 
 ### 异构配比与 KV 跨池迁移的定量边界
 
-**PD（Prefill-Decode Disaggregation，Prefill 与 Decode 分离）**把集群物理拆成两个独立扩缩容的实例池（图 6 下半部分）。代价是把算力抢占转化成了跨池状态迁移：Prefill 算完后，必须把生成好的 KV Cache 跨网送进 Decode 节点的远端 HBM。
+**PD（Prefill-Decode Disaggregation，Prefill 与 Decode 分离）**把集群物理拆成两个独立扩缩容的实例池（图 7 下半部分）。代价是把算力抢占转化成了跨池状态迁移：Prefill 算完后，必须把生成好的 KV Cache 跨网送进 Decode 节点的远端 HBM。
 
 这笔跨池传输究竟有多贵？我们用 400 Gbps RDMA（有效 45 GB/s）对 32K 请求做一次精确算术核验。对于 72B Dense（BF16 GQA，$10.00\text{ GiB}$），整条请求跨池拷贝需要 $238.61\text{ ms}$；若等整网算完再传，首字之后的第一步生成会有明显卡顿。
 
@@ -179,11 +183,12 @@ Decode 每走一步，各卡只针对本地分片 KV 计算局部输出 $O_r$ �
 
 拆池之后，Prefill 池与 Decode 池往往采用不对称并行度，例如 Prefill 开 `TP8 / PCP2`，Decode 开 `DP32 + EP32`。对于 72B 这类 GQA 模型，每张 Prefill 卡只存 $1/8$ 的 KV 头，而 Decode 卡需要完整头集或重切后的头组。KV 连接器必须在建链阶段按 TP 比例与 `block_size` 比例建立一对多映射，并约定统一内存排布。相比之下，671B MLA 在每张 Prefill 卡上自带完整的单潜向量头，Decode 卡可直接按块粒度拉取对齐。
 
-在工程代码上，NVIDIA 与华为昇腾分别沉淀了异步零拷贝传输栈。NVIDIA `vllm` 侧的 `NixlConnector` 严格隔离 `kv_producer` 与 `kv_consumer` 角色，按拓扑自动切换机内 UCX `cuda_ipc`、NVLink P2P 或跨机 GPUDirect RDMA，并在初始化时校验 PCP 与 PP 边界[^vllm-nixl]。同仓的 `MooncakeConnector` 则在注册设备显存时强制统一非 MLA 模型在异构 TP 下的缓存布局，减少跨池拼装重排[^vllm-mooncake]。
+在工程代码上，NVIDIA 与华为昇腾分别沉淀了异步零拷贝传输栈：
 
-华为昇腾 `vllm-ascend` 侧已统一收敛至 Mooncake 与 `MemFabric` 传输引擎[^ascend-release]。其中 `MooncakeLayerwiseConnector` 在每层缓存写完时打上 NPU 事件，在独立的 `resharding_stream` 上异步完成异构头切分与逐层推送[^ascend-layerwise]。
-
-底层的 `MemfabricBackend` 与 `GlobalMemfabricTE` 把传输协议抽离为配置项。同一份代码由此平滑切换超节点内 `sdma`、跨机 `device_rdma` 与新一代互连 `device_urma`[^ascend-memfabric]。
+- `vllm` 的 `NixlConnector` 严格隔离生产与消费角色，自动切换 `cuda_ipc`、NVLink P2P 或 RDMA，并要求消费端 `pipeline_parallel_size == 1`[^vllm-nixl]。
+- `vllm` 的 `MooncakeConnector` 在注册显存时强制统一非 MLA 模型在异构 TP 下的缓存布局[^vllm-mooncake]。
+- `vllm-ascend` 已收敛至 Mooncake 与 `MemFabric` 引擎[^ascend-release]，由 `MooncakeLayerwiseConnector` 在独立流异步推送[^ascend-layerwise]。
+- 底层 `MemfabricBackend` 把协议抽离为配置项，统一调度 `sdma`、`device_rdma` 与 `device_urma`[^ascend-memfabric]。
 
 ## 六维并行决策表与 Python 算术核验
 
@@ -199,24 +204,27 @@ Decode 每走一步，各卡只针对本地分片 KV 计算局部输出 $O_r$ �
 | **DCP**           | Decode KV 序列   | `AG+RS` 或 `A2A`（2–3 次/层） | MLA 冗余 $\div P$（1M 可分片）   | 复用 TP/PCP 组；超长历史对话       |
 | **EP**            | MoE 路由专家     | `AllToAllV`（2 次/层）        | 专家权重 $\div E$                | 与 Attention DP 联用服务大型 MoE   |
 
-在实际架构选型时，可以先按模型结构（Dense vs MoE）与硬件域（Scale-Up vs Scale-Out）沿图 7 的路径收敛到具体配比，再用业务延迟 SLA 决定是否启用 PD 分离。
+在实际架构选型时，可以先按模型结构（Dense vs MoE）与硬件域（Scale-Up vs Scale-Out）沿图 8 的路径收敛到具体配比，再用业务延迟 SLA 决定是否启用 PD 分离。
 
-```mermaid caption="图 7：大模型推理六维并行与 PD 分离选型决策路径"
-flowchart TD
-  Start["单卡 80 GiB 显存与延迟评估"] --> CheckMem{"单机 Scale-Up 域<br/>能否装下权重与 KV"}
-  CheckMem -->|"能装下"| DenseCheck{"模型类型与 KV 头数"}
-  CheckMem -->|"单机装不下"| ScaleOut{"跨节点或超节点拓扑"}
-  DenseCheck -->|"Dense GQA"| D1["机内 TP + SP<br/>多实例扩展 DP"]
-  DenseCheck -->|"MoE / MLA"| M1["Attention DP + MoE EP<br/>消除 87.5% KV 冗余"]
-  ScaleOut -->|"高带宽超节点"| S1["扩跨机 DP + 大 EP<br/>超长文本叠加 PCP / DCP"]
-  ScaleOut -->|"普通 RoCE 弱网"| S2["层间 PP + 大微批 m<br/>控制气泡率"]
-  D1 --> PD{"是否混部触发<br/>TPOT 尾延迟抖动"}
+```mermaid caption="图 8：大模型推理六维并行与 PD 分离选型决策路径"
+flowchart TB
+  Start(["80 GiB 单卡显存与延迟评估"]) --> CheckMem{"单机装得下权重与 KV？"}
+  CheckMem -->|"装得下"| DenseCheck{"注意力与权重结构？"}
+  CheckMem -->|"装不下"| ScaleOut{"节点间互连带宽？"}
+  DenseCheck -->|"Dense GQA"| D1["机内 TP+SP / 机间 DP"]
+  DenseCheck -->|"MoE / MLA"| M1["Attn DP + MoE EP"]
+  ScaleOut -->|"超节点高带宽"| S1["跨机 DP+EP (长文+CP)"]
+  ScaleOut -->|"RoCE 弱网"| S2["层间 PP + 大微批 m"]
+  D1 --> PD{"混部触发 TPOT 抖动？"}
   M1 --> PD
   S1 --> PD
-  PD -->|"需要独立扩缩与稳态 TPOT"| Split["启用 PD 分离架构<br/>Prefill 高 TP/PCP → Layer-wise KV → Decode DP/EP"]
+  PD -->|"需独立扩缩"| Split(["PD 分离：高 TP Prefill → 异步 KV → DP/EP Decode"])
 ```
 
-下面的纯 Python 脚本（仅依赖标准库 `math`）完整复现前文的集群算术核算。它依次计算权重显存、32K KV 容量、TP8+SP 通信字节、PP 气泡率、PD 迁移耗时，并核验 TP 切分与 Ring CP 在线 Softmax 的数值等价性：
+下面的纯 Python 脚本（仅依赖标准库）完整复现前文的集群算术核算。它核验了 72B/671B 权重与 32K 缓存（TP8 下 MLA 冗余 `240.19 GiB`）、TP8+SP 通信量、PP 气泡率（`75.00%` 至 `8.57%`）、PD 迁移耗时，以及 TP 与 Ring CP 等价性。
+
+<details>
+<summary>展开可运行验证代码（57 行）：核算 6D 并行显存通信、PP 气泡率、PD 迁移与等价性</summary>
 
 ```python
 import math
@@ -277,6 +285,8 @@ print(f"TP8_SP(T=32768): act={m_pre/MIB:.1f} MiB -> {m_pre/P/MIB:.1f} MiB/rank |
 print("PP(p=4) bubble:", ", ".join(f"m={m}:{r:.2f}%" for m, r in bubbles.items()))
 print(f"PD(45GB/s): 72B={t_pd_72b:.2f}ms, 671B_FP8={t_pd_671b_fp8:.2f}ms ({t_pd_layer_ms:.2f}ms/layer) | diff: TP={tp_diff:.2e}, RingCP={cp_diff:.2e}")
 ```
+
+</details>
 
 运行上述脚本直接得到如下核验输出，所有数值均落到机器精度并复现前文全部显存、通信与时延结论：
 

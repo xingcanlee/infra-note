@@ -1,13 +1,18 @@
-import { useMemo } from 'react';
-import { RichText } from 'astro-wisp/explainers';
+import { useMemo, useState } from 'react';
 import {
-  SlotStrip,
-  StageBlock,
-  StatStrip,
-  StepExplainer,
+  FlowPath,
+  InteractiveCell,
+  InteractiveFigure,
+  Segmented,
+  SvgLegend,
+  SvgStage,
+  SvgTex,
+  VisualBar,
+  assertMaxHues,
   toneFillVar,
   toneStrokeVar,
-  type SlotItem,
+  useSvgDefs,
+  type AnyTone,
 } from '@/explainers/kit';
 import { buildEplbMigrationSteps } from './steps';
 
@@ -17,113 +22,404 @@ export interface EplbMigrationExplainerProps {
   title?: string;
 }
 
-export function EplbMigrationExplainer({ title }: EplbMigrationExplainerProps) {
-  const steps = useMemo(() => buildEplbMigrationSteps(), []);
+type EplbStageKey = 'hotspot' | 'plan' | 'copy' | 'swap';
+
+const INITIAL_SLOTS = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3] as const;
+const TARGET_SLOTS = [0, 1, 6, 0, 1, 7, 2, 4, 0, 0, 5, 3] as const;
+
+// For each physical slot 0..11, record source slot index if migrated, or null if kept in place
+const MIGRATION_SRC: readonly (number | null)[] = [
+  null, // S0: E0 kept
+  null, // S1: E1 kept
+  6, // S2: E2 <- E6 (from R2·S6)
+  0, // S3: E3 <- E0 (from R0·S0)
+  1, // S4: E4 <- E1 (from R0·S1)
+  7, // S5: E5 <- E7 (from R2·S7)
+  2, // S6: E6 <- E2 (from R0·S2)
+  4, // S7: E7 <- E4 (from R1·S4)
+  null, // S8: E0 kept
+  8, // S9: E1 <- E0 (from R2·S8)
+  5, // S10: E2 <- E5 (from R1·S5)
+  null, // S11: E3 kept
+];
+
+const RANK_BUF_LABELS = ['Buf: E6', 'Buf: E0,E1,E7', 'Buf: E2,E4', 'Buf: E0,E5'] as const;
+
+interface EplbStageSpec {
+  key: EplbStageKey;
+  activeMap: 'Map v0' | 'Map v1';
+  loads: readonly [number, number, number, number];
+  maxMeanRatio: number;
+  slots: readonly number[];
+  e0Replicas: number;
+}
+
+function getEplbStage(key: EplbStageKey): EplbStageSpec {
+  if (key === 'hotspot') {
+    return {
+      key,
+      activeMap: 'Map v0',
+      loads: [45.0, 15.0, 42.0, 18.0],
+      maxMeanRatio: 1.5,
+      slots: INITIAL_SLOTS,
+      e0Replicas: 2,
+    };
+  }
+  if (key === 'plan') {
+    return {
+      key,
+      activeMap: 'Map v0',
+      loads: [45.0, 15.0, 42.0, 18.0],
+      maxMeanRatio: 1.5,
+      slots: INITIAL_SLOTS,
+      e0Replicas: 4,
+    };
+  }
+  if (key === 'copy') {
+    return {
+      key,
+      activeMap: 'Map v0',
+      loads: [45.0, 15.0, 42.0, 18.0],
+      maxMeanRatio: 1.5,
+      slots: INITIAL_SLOTS,
+      e0Replicas: 4,
+    };
+  }
+  return {
+    key: 'swap',
+    activeMap: 'Map v1',
+    loads: [33.0, 33.0, 27.0, 27.0],
+    maxMeanRatio: 1.1,
+    slots: TARGET_SLOTS,
+    e0Replicas: 4,
+  };
+}
+
+export function EplbMigrationExplainer({
+  title = '图 5：四卡 12 槽实例上的动态 EPLB 重排与原子切换推演',
+}: EplbMigrationExplainerProps) {
+  assertMaxHues(['active', 'highlight', 'done']);
+
+  const [stageKey, setStageKey] = useState<EplbStageKey>('copy');
+  const [selSlot, setSelSlot] = useState<number>(3);
+  const [hoverSlot, setHoverSlot] = useState<number | null>(null);
+
+  const stage = useMemo(() => getEplbStage(stageKey), [stageKey]);
+  const inspectSlot = hoverSlot ?? selSlot;
+
+  const inspectText = useMemo(() => {
+    const rank = Math.floor(inspectSlot / 3);
+    const src = MIGRATION_SRC[inspectSlot];
+    const curExpert = stage.slots[inspectSlot] ?? 0;
+    const nextExpert = TARGET_SLOTS[inspectSlot] ?? 0;
+    if (src === null) {
+      return `当前追踪 R${rank}·S${inspectSlot}（$E_{${curExpert}}$ 原位保留，免跨卡搬运）。`;
+    }
+    const srcRank = Math.floor(src / 3);
+    return stage.key === 'swap'
+      ? `当前追踪 R${rank}·S${inspectSlot}：已从 Buffer 切入 $E_{${nextExpert}}$（源自 R${srcRank}·S${src}），静态指针原地生效。`
+      : `当前追踪 R${rank}·S${inspectSlot}（原 $E_{${INITIAL_SLOTS[inspectSlot]}}$）：规划接收 $E_{${nextExpert}}$（P2P 源自 R${srcRank}·S${src}）。`;
+  }, [inspectSlot, stage.key, stage.slots]);
+
+  const caption =
+    stage.key === 'hotspot'
+      ? `热点发现（Map v0）：逻辑载荷 $E_0=60$、$E_1=24$ 集中落在 Rank 0（45.0）与 Rank 2（42.0），最大均值比升至 $1.500$。${inspectText}`
+      : stage.key === 'plan'
+        ? `计算副本（规划 $E_0 \\to 4$ 副本）：贪心扩展高频副本并固定 $\\{S_0, S_1, S_8, S_{11}\\}$ 同卡原位保留，仅标出 8 个槽位待远程拉取。${inspectText}`
+        : stage.key === 'copy'
+          ? `异步拷贝（后台 P2P 入 Buffer）：8 个迁移槽位按无冲突批次写入各卡中转区，主前向仍沿 Map v0 重放零停顿。${inspectText}`
+          : `原子切表（Map v1 生效）：原地拷入目标槽位并刷新路由表，四卡载荷收敛为 $[33, 33, 27, 27]$，最大均值比降至 $1.100$。${inspectText}`;
 
   return (
-    <StepExplainer
-      steps={steps}
+    <InteractiveFigure
       title={title}
       label="四卡 12 槽动态 EPLB 热负载重排、异步迁移与静态图原地切表推演"
-      getFormula={(s) => s.state.formulaTex}
-    >
-      {(step) => {
-        const st = step.state;
-        const replicaItems: SlotItem[] = st.replicaCounts.map((count, eid) => ({
-          id: `rep-${eid}`,
-          label: `E${eid}`,
-          value: count,
-          sublabel: count > 1 ? `${count} 份副本` : '1 份',
-          tone: count >= 4 ? 'done' : count === 2 ? 'active' : 'neutral',
-          active: count > 1 && st.stepIndex >= 3,
-        }));
-
-        const rankLoadSummary = st.rankLoads.map((v, r) => `R${r}: ${v.toFixed(0)}`).join(' · ');
-
-        return (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
-            <StatStrip
-              items={[
-                {
-                  label: '最大均值负载比',
-                  value: st.maxMeanRatio,
-                  decimals: 3,
-                  tone: st.maxMeanRatio <= 1.15 ? 'done' : 'highlight',
-                },
-                {
-                  label: '激活路由映射',
-                  value: st.activeMapName,
-                  tone: st.activeMapName === 'Map v1' ? 'done' : 'active',
-                },
-                {
-                  label: 'Buffer 就绪槽数',
-                  value: st.bufferStagedCount,
-                  suffix: ' / 8 槽',
-                  tone: st.bufferStagedCount === 8 ? 'done' : 'neutral',
-                },
-                {
-                  label: '静态图执行状态',
-                  value: st.graphStatus,
-                  tone: st.stepIndex >= 3 ? 'done' : 'active',
-                },
+      caption={caption}
+      onReset={() => {
+        setStageKey('copy');
+        setSelSlot(3);
+        setHoverSlot(null);
+      }}
+      controls={
+        <div className="wisp-tl-bar">
+          <div className="wisp-tl-bar__left">
+            <Segmented
+              ariaLabel="切换 EPLB 重排阶段"
+              value={stageKey}
+              onChange={setStageKey}
+              options={[
+                { id: 'hotspot', label: '热点发现' },
+                { id: 'plan', label: '计算副本' },
+                { id: 'copy', label: '异步拷贝' },
+                { id: 'swap', label: '原子切表' },
               ]}
             />
-
-            <StageBlock
-              title="1. 四卡 12 槽物理专家分布（Rank 0–3，每卡 3 槽）"
-              badge={`各卡负载：${rankLoadSummary}`}
-              tone={st.stepIndex >= 3 ? 'done' : 'active'}
-            >
-              <SlotStrip
-                items={st.physicalSlots}
-                columns={3}
-                compact
-                focusLayoutId="eplb-phy-focus"
-              />
-            </StageBlock>
-
-            <div className="wisp-grid-2">
-              <StageBlock
-                title="2. 异步接收中转区（expert_buffer）"
-                badge={st.bufferStagedCount > 0 ? '跨卡 P2P 已就绪' : '无在途搬运'}
-                tone={st.bufferStagedCount > 0 ? 'done' : 'highlight'}
-              >
-                <SlotStrip items={st.bufferSlots} columns={2} compact />
-              </StageBlock>
-
-              <StageBlock
-                title="3. 逻辑专家副本计数（logical_replica_count）"
-                badge={st.replicaCounts[0] === 4 ? 'E0 扩展至 4 副本' : '初始副本分布'}
-                tone={st.replicaCounts[0] === 4 ? 'done' : 'active'}
-              >
-                <SlotStrip items={replicaItems} columns={4} compact />
-              </StageBlock>
-            </div>
-
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '0.75rem',
-                padding: '0.45rem 0.65rem',
-                borderRadius: '4px',
-                background: toneFillVar(st.stepIndex >= 3 ? 'done' : 'active'),
-                border: `1px solid ${toneStrokeVar(st.stepIndex >= 3 ? 'done' : 'active')}`,
-                fontSize: '0.75rem',
-              }}
-            >
-              <span>
-                <RichText text={`固定地址契约：${st.graphStatus}`} />
-              </span>
-              <span>
-                <RichText text={`当前可见映射：${st.activeMapName}`} />
-              </span>
-            </div>
           </div>
+          <div className="wisp-tl-bar__right">
+            <span className="wisp-tl-bar__hint">悬停或点击 4×3 专家槽追踪来源</span>
+          </div>
+        </div>
+      }
+    >
+      <EplbRackSvg
+        stage={stage}
+        inspectSlot={inspectSlot}
+        onSelectSlot={setSelSlot}
+        onHoverSlot={setHoverSlot}
+      />
+    </InteractiveFigure>
+  );
+}
+
+function EplbRackSvg({
+  stage,
+  inspectSlot,
+  onSelectSlot,
+  onHoverSlot,
+}: {
+  stage: EplbStageSpec;
+  inspectSlot: number;
+  onSelectSlot: (slotIdx: number) => void;
+  onHoverSlot: (slotIdx: number | null) => void;
+}) {
+  const { hatch } = useSvgDefs();
+
+  const slotRect = (slotIdx: number) => {
+    const r = Math.floor(slotIdx / 3);
+    const c = slotIdx % 3;
+    return {
+      x: 54 + c * 98,
+      y: 62 + r * 54,
+      w: 90,
+      h: 38,
+    };
+  };
+
+  const inspectSrc = MIGRATION_SRC[inspectSlot];
+  const srcPos = inspectSrc !== null ? slotRect(inspectSrc) : null;
+  const dstPos = slotRect(inspectSlot);
+
+  return (
+    <SvgStage
+      width={700}
+      height={310}
+      ariaLabel="4 卡 12 槽物理专家机架、Buffer 异步搬运与各卡负载均衡度交互画布"
+    >
+      <SvgLegend
+        x={16}
+        y={10}
+        itemGap={122}
+        items={[
+          { label: '热点倾斜', tone: 'highlight' },
+          { label: 'P2P 迁移', tone: 'active' },
+          { label: '切表均衡', tone: 'done' },
+        ]}
+      />
+      <SvgTex
+        x={684}
+        y={16}
+        width={250}
+        anchor="end"
+        size={12}
+        tone={stage.key === 'swap' ? 'done' : 'highlight'}
+        text={`${stage.activeMap} · $E_0 \\times ${stage.e0Replicas}$ · 均衡比 $${stage.maxMeanRatio.toFixed(3)}$`}
+      />
+
+      {/* Left: 4 Ranks x 3 Physical Slots + Buffer */}
+      <text x={16} y={46} className="wisp-svg-title">
+        4×3 物理专家槽位
+      </text>
+      <text x={352} y={46} className="wisp-svg-mono" fill="var(--wisp-muted)">
+        expert_buffer
+      </text>
+
+      {[0, 1, 2, 3].map((r) => {
+        const ry = 62 + r * 54;
+        const bufActive = stage.key === 'copy';
+        const bufPlan = stage.key === 'plan';
+        const bufDone = stage.key === 'swap';
+        const bufTone: AnyTone = bufDone
+          ? 'done'
+          : bufActive
+            ? 'active'
+            : bufPlan
+              ? 'highlight'
+              : 'neutral';
+
+        return (
+          <g key={`rank-row-${r}`}>
+            <text x={16} y={ry + 23} className="wisp-svg-mono" fill="var(--wisp-fg)">
+              {`R${r}`}
+            </text>
+
+            {[0, 1, 2].map((c) => {
+              const slotIdx = r * 3 + c;
+              const rect = slotRect(slotIdx);
+              const expertId = stage.slots[slotIdx] ?? 0;
+              const targetId = TARGET_SLOTS[slotIdx] ?? 0;
+              const isKept = MIGRATION_SRC[slotIdx] === null;
+              const isHot = expertId === 0 || expertId === 1;
+              const isInspect = inspectSlot === slotIdx;
+              const isSrc = inspectSrc === slotIdx;
+
+              const tone: AnyTone =
+                stage.key === 'swap'
+                  ? isKept
+                    ? isHot
+                      ? 'active'
+                      : 'neutral'
+                    : 'done'
+                  : isHot
+                    ? 'highlight'
+                    : isKept
+                      ? 'neutral'
+                      : 'active';
+
+              const showPending = (stage.key === 'copy' || stage.key === 'plan') && !isKept;
+
+              return (
+                <InteractiveCell
+                  key={`slot-${slotIdx}`}
+                  label={`Rank ${r} 槽位 S${slotIdx} 专家 E${expertId}`}
+                  active={isInspect}
+                  onActivate={() => onSelectSlot(slotIdx)}
+                  onHover={(h) => onHoverSlot(h ? slotIdx : null)}
+                >
+                  <rect
+                    x={rect.x}
+                    y={rect.y}
+                    width={rect.w}
+                    height={rect.h}
+                    rx={3}
+                    fill={showPending ? hatch('active') : toneFillVar(tone)}
+                    stroke={isInspect || isSrc ? 'var(--wisp-accent)' : toneStrokeVar(tone)}
+                    strokeWidth={isInspect || isSrc ? 2.2 : 1.15}
+                    strokeDasharray={showPending ? '3 2' : undefined}
+                  />
+                  <text
+                    x={rect.x + rect.w / 2}
+                    y={rect.y + 16}
+                    textAnchor="middle"
+                    className="wisp-svg-mono"
+                    fill={toneStrokeVar(tone)}
+                  >
+                    {showPending
+                      ? `S${slotIdx}: E${expertId}→E${targetId}`
+                      : `S${slotIdx}: E${expertId}`}
+                  </text>
+                  <text
+                    x={rect.x + rect.w / 2}
+                    y={rect.y + 31}
+                    textAnchor="middle"
+                    className="wisp-svg-note"
+                  >
+                    {isKept
+                      ? '原位保留'
+                      : stage.key === 'swap'
+                        ? '已切入'
+                        : stage.key === 'copy'
+                          ? 'Buf 就绪'
+                          : stage.key === 'plan'
+                            ? '待迁入'
+                            : '待重排'}
+                  </text>
+                </InteractiveCell>
+              );
+            })}
+
+            {/* Per-rank buffer status pill */}
+            <rect
+              x={352}
+              y={ry + 3}
+              width={92}
+              height={32}
+              rx={3}
+              fill={toneFillVar(bufTone)}
+              stroke={toneStrokeVar(bufTone)}
+              strokeWidth={1.1}
+              strokeDasharray={stage.key === 'hotspot' || stage.key === 'plan' ? '3 2' : undefined}
+            />
+            <text
+              x={398}
+              y={ry + 23}
+              textAnchor="middle"
+              className="wisp-svg-mono"
+              fill={toneStrokeVar(bufTone)}
+            >
+              {stage.key === 'hotspot' ? 'Buf: 空闲' : RANK_BUF_LABELS[r]}
+            </text>
+          </g>
         );
-      }}
-    </StepExplainer>
+      })}
+
+      {/* Migration source -> target FlowPath when inspecting a migrated slot */}
+      {srcPos && (
+        <FlowPath
+          d={`M ${srcPos.x + srcPos.w / 2} ${srcPos.y + srcPos.h / 2} C ${srcPos.x + srcPos.w + 30} ${srcPos.y + 19}, ${dstPos.x - 26} ${dstPos.y + 19}, ${dstPos.x + dstPos.w / 2} ${dstPos.y + dstPos.h / 2}`}
+          tone={stage.key === 'swap' ? 'done' : 'active'}
+          flow={stage.key === 'copy' || stage.key === 'plan'}
+          strokeWidth={2}
+        />
+      )}
+
+      {/* Vertical divider */}
+      <line x1={460} y1={34} x2={460} y2={292} stroke="var(--wisp-border)" strokeWidth={1} />
+
+      {/* Right: Per-rank load temperature VisualBars + SvgTex balance metrics */}
+      <text x={476} y={46} className="wisp-svg-title">
+        每卡载荷
+      </text>
+      <SvgTex x={684} y={44} width={110} anchor="end" muted size={12} tex={'\\bar{L} = 30.0'} />
+
+      {[0, 1, 2, 3].map((r) => {
+        const load = stage.loads[r] ?? 0;
+        const barTone: AnyTone = stage.key === 'swap' ? 'done' : load > 35 ? 'highlight' : 'active';
+        return (
+          <VisualBar
+            key={`load-${r}`}
+            x={476}
+            y={71 + r * 54}
+            labelWidth={32}
+            maxWidth={136}
+            height={18}
+            ratio={load / 50}
+            label={`R${r}`}
+            valueText={`${load.toFixed(0)}`}
+            tone={barTone}
+          />
+        );
+      })}
+
+      {/* Clean bottom summary via SvgTex (no box clutter) */}
+      <SvgTex
+        x={16}
+        y={286}
+        width={260}
+        anchor="start"
+        muted
+        size={12}
+        text={
+          stage.key === 'hotspot'
+            ? '倾斜热点：$E_0=60,\\; E_1=24$'
+            : stage.key === 'swap'
+              ? '原地切表：保持固定设备指针'
+              : '同卡保留 $4$ 槽，远程拉取 $8$ 槽'
+        }
+      />
+      <SvgTex
+        x={684}
+        y={286}
+        width={210}
+        anchor="end"
+        size={12.5}
+        tone={stage.key === 'swap' ? 'done' : 'highlight'}
+        tex={
+          stage.key === 'swap'
+            ? '\\text{Ratio}: 1.500 \\to 1.100'
+            : '\\text{Ratio} = \\frac{45.0}{30.0} = 1.500'
+        }
+      />
+    </SvgStage>
   );
 }
 

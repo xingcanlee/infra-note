@@ -25,7 +25,7 @@ describe('dsa-lightning-index 8-slot micro-example invariants', () => {
     expect(ALL_SLOTS).toHaveLength(8);
   });
 
-  it('builds 4 valid StepExplainer steps with balanced math and clean captions', () => {
+  it('builds 4 valid steps with balanced math and clean captions', () => {
     const steps = buildDsaLightningIndexSteps();
     expect(steps).toHaveLength(4);
     expect(steps.map((s) => s.label)).toEqual([
@@ -44,16 +44,23 @@ describe('dsa-lightning-index 8-slot micro-example invariants', () => {
     }
   });
 
-  it('renders SSR markup with StepExplainer, StageBlock, StatStrip, and KaTeX math', () => {
+  it('renders clean SSR markup with InteractiveFigure, SvgStage, all k0..k7 slots, and KaTeX math', () => {
     const html = renderToStaticMarkup(
-      createElement(DsaLightningIndexExplainer, { title: '图 1：DSA 闪电索引打分与稀疏 Gather' }),
+      createElement(DsaLightningIndexExplainer, {
+        title: '图 4：DSA Lightning Indexer 8 槽位打分与稀疏 Gather 分步推演',
+      }),
     );
-    expect(html).toContain('wisp-explainer');
-    expect(html).toContain('wisp-block');
-    expect(html).toContain('wisp-stats');
+    expect(html).toContain('wisp-canvas-fig');
+    expect(html).toContain('wisp-svg-stage');
+    expect(html).toContain('0 0 700 320');
+    expect(html).toContain('wisp-svg-tex');
+    expect(html).toContain('wisp-slider');
+    for (let i = 0; i < 8; i++) {
+      expect(html).toContain(`k${i}`);
+    }
     expect(html).toMatch(/wisp-tex|katex/);
+    expect(html).not.toContain('katex-error');
     expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
-    expect(html).not.toMatch(/\brx=["']2["']/);
     expect(html).not.toMatch(/\bNaN\b/);
     expect(html).not.toContain('undefined');
   });

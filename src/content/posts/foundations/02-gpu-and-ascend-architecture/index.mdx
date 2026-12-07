@@ -14,9 +14,7 @@ import MicroarchLatencyExplainer from './explainers/MicroarchLatencyExplainer';
 
 取一个常见生产微步作主线案例：对 $M = 64$ 个 token、特征维 $K = 512$ 的输入执行 BF16 矩阵乘并接在线归约缩放（输出维 $N = 512$）。算子先计算 $P = Q K^\top \in \mathbb{R}^{64 \times 512}$，再逐行求最大值并重缩放输出累加器。在 GPU 上盲目堆高驻留线程束反而可能拖慢该算子；而在昇腾上若让搬运引擎跨步直写片上或强留累加器，L2 实测带宽与矩阵吞吐会直接掉档[^modular-gpu][^flashmla-ascend]。
 
-决定这些现象的不是抽象峰值，而是算子穿过芯片的四道物理关卡：核发射调度、片外 **HBM（High Bandwidth Memory，高带宽显存）**访存合并、片上暂存与延迟隐藏，以及矩阵单元与累加器归约。下文沿这条前向执行主链，对照 NVIDIA **SM（Streaming Multiprocessor，流式多处理器）**与华为昇腾 **DaVinci AI Core（达芬奇算力核心）**的微架构与代际演化。
-
-下表先统一全篇的核心符号与上述 $M=64, K=512, N=512$ 案例的字节尺度：
+决定这些现象的不是抽象峰值，而是算子穿过芯片的四道物理关卡：核发射调度、片外 **HBM（High Bandwidth Memory，高带宽显存）**访存合并、片上暂存与延迟隐藏，以及矩阵单元与累加器归约。下文沿这条前向执行主链，对照 NVIDIA **SM（Streaming Multiprocessor，流式多处理器）**与华为昇腾 **DaVinci AI Core（达芬奇算力核心）**的微架构演进。先统一全篇的核心符号与上述 $M=64, K=512, N=512$ 案例的字节尺度：
 
 | 符号 / 对象              | 含义说明                                | 本案典型维度与字节占用                                |
 | :----------------------- | :-------------------------------------- | :---------------------------------------------------- |
@@ -30,13 +28,12 @@ import MicroarchLatencyExplainer from './explainers/MicroarchLatencyExplainer';
 
 理解底层行为，先要分开 **Execution Model（软件执行模型）**与 **Hardware（物理芯片硬件）**。前者规定代码如何划分并行任务，后者决定任务落到哪类算力单元与片上缓存。
 
-在 NVIDIA GPU 上，**CUDA（Compute Unified Device Architecture，通用并行计算架构）**把并行计算拆成四层，再由硬件自动派发到各个 SM[^modular-gpu]。
+在 NVIDIA GPU 上，**CUDA（Compute Unified Device Architecture，通用并行计算架构）**把并行计算拆成四级，再由硬件自动派发到各个 SM[^modular-gpu][^fa4-paper]：
 
-最底层是单个线程，每 32 个相邻线程打包为一个 **Warp（线程束）**。Warp 是 SM 的最小指令发射单位，遵照 **SIMT（Single Instruction, Multiple Threads，单指令多线程）**模型在同周期执行同一条指令。若 `if / else` 分支让组内线程分流，硬件只能按掩码串行执行各分支，产生 **Warp Divergence（分支分化）**损耗。
-
-从 Hopper 架构起，4 个连续 Warp 共 128 线程进一步组成一个 **Warpgroup（线程束组）**，用于承接异步矩阵指令与角色分工[^fa4-paper]。多个 Warp 构成一个 **CTA（CUDA Thread Block，线程块）**，每块上限通常为 1024 线程，块内通过 **SMEM（Shared Memory，片上共享内存）**交换数据。
-
-Hopper 与 Blackwell 还允许相邻 CTA 编为集群，在同一个 **GPC（Graphics Processing Cluster，图形处理集群）**内共享分布式 SMEM。顶层的 **Grid（网格）**囊括一次 Kernel 启动的全部 CTA，硬件把它们自动填进空闲 SM。
+- 单个线程与 **Warp（线程束）**是最小发射单位，每 32 个相邻线程按 **SIMT** 模型同拍执行，分支分流触发 **Warp Divergence**[^modular-gpu]。
+- **Warpgroup（线程束组）**从 Hopper 起由 4 个连续 Warp（128 线程）组成，专用于异步矩阵指令与角色分工[^fa4-paper]。
+- **CTA（CUDA Thread Block，线程块）**上限 1024 线程，块内通过 **SMEM（片上共享内存）**交换数据。
+- **GPC（图形处理集群）**与 **Grid（网格）**让 Hopper/Blackwell 相邻 CTA 共享分布式 SMEM，Grid 由硬件派发给空闲 SM。
 
 华为昇腾 DaVinci 架构采用软硬显式协同路线。它没有 32 线程锁步的硬件 Warp 池，软件发射直接以 **Block（计算核块）**为粒度映射到物理核组[^ascend-prefill]。以 Ascend 950 的 `1C2V` 核组为例，每个核组由 1 个 Scalar 标量控制核、1 个 Cube 矩阵核与 2 个 Vector 向量核解耦组成[^flashmla-ascend]。
 
@@ -61,11 +58,12 @@ Scalar 标量核负责顺序译码，向相互独立的搬运引擎与算力流�
 
 在 NVIDIA GPU 上，全局显存加载以 32 字节对齐的 **Sector（缓存扇区）**为硬件最小事务单元，每 4 个连续 Sector 组成一条 128 B 缓存行[^modular-gpu]。当 Warp 内 32 个线程连续读取 `a[tid]`（字节 `0..127`）时，硬件仅触发 4 个 Sector，有效带宽利用率达到 100%。
 
-只要起始指针顺延 4 字节变成 `a[tid+1]`，第 31 号线程就会跨入下一条缓存行的第 5 个 Sector。硬件被迫多搬 32 B（实搬 160 B），有效利用率跌至 80.0%。若步长扩大到 `a[tid*8]`（每线程间隔 32 B），32 个线程便各自独占一个 Sector，HBM 实搬 1024 B 却只消费 128 B，带宽浪费 87.5%。
+只要起始指针顺延 4 字节变成 `a[tid+1]`，第 31 号线程就会跨入下一条缓存行的第 5 个 Sector，硬件被迫实搬 160 B，有效利用率跌至 80.0%。若步长扩大到 `a[tid*8]`（每线程间隔 32 B），32 个线程便各自独占一个 Sector，HBM 实搬 1024 B 却只消费 128 B，带宽浪费 87.5%。
 
-华为昇腾 AI Core 则由 **BIU（Bus Interface Unit，总线接口单元）**负责打包突发事务[^flashmla-ascend]。BIU 遵循一条硬规则：只有当源端（HBM 全局显存）与目的端（片上缓冲）的地址**双端同时连续**时，硬件才会将读写合并为 32 B 或 256 B 对齐的突发事务[^flashmla-ascend]。
+> [!WARNING]
+> 华为昇腾 AI Core 的 **BIU（Bus Interface Unit，总线接口单元）**遵循双端连续突发规则：只有源端（HBM）与目的端（片上缓冲）地址同时连续，硬件才合并为 32 B 或 256 B 突发事务[^flashmla-ascend]。若用 `MTE2` 按固定跨步把分散 token 直接写成矩阵分形排布进 `L1`，目的地址断开会迫使 BIU 拒绝合并，导致实测 L2 带宽严重跌档。
 
-在稀疏注意力等场景中，每个 token 自身 512 B 在 HBM 里是连续的。如果用 `MTE2` 按固定跨步直接把分散 token 写成矩阵分形排布进 `L1`，由于目的地址断开，BIU 会拒绝合并访存，导致实测 L2 带宽严重跌档。图 2 对比了 GPU Sector 合并与昇腾 BIU 突发规则。
+图 2 对比了 GPU Sector 合并与昇腾 BIU 突发规则。
 
 ![NVIDIA GPU 32 字节 Sector 合并模式与华为昇腾 BIU 双端连续突发搬运规则对照](./diagrams/02-coalescing-hbm-transactions.drawio '图 2：片外 HBM 访存合并——GPU 32 B Sector 扇区与昇腾 BIU 双端连续约束')
 
@@ -122,25 +120,25 @@ $$
 
 ![NVIDIA SM80/89 cp.async+MMA、SM90 TMA+WGMMA 与 SM100 tcgen05+TMEM 三代数据流演化及 SM120 分流](./diagrams/02-gpu-sm80-to-sm100-dataflow.drawio '图 7：NVIDIA GPU 数据搬运与 Tensor Core 三代演化（SM80/89 → SM90 → SM100/120）')
 
-图 7 揭示了一条清晰的主线——把搬运与累加逐步从通用寄存器里剥离出来[^fa4-paper][^vllm-batch-inv]。在 Ampere SM80 上，硬件引入 `cp.async` 绕过寄存器直写 SMEM，配合 Warp 级同步 `mma.sync` 指令。Ada SM89 新增 FP8 矩阵指令，但 SMEM 单块上限收紧至 101,376 B，每 SM 线程上限也降为 1536[^vllm-launch][^vllm-batch-inv]。
+图 7 揭示了一条清晰的主线——把搬运与累加逐步从通用寄存器里剥离出来[^fa4-paper][^vllm-batch-inv]：
 
-进入 Hopper SM90 后，硬件新增 **TMA（Tensor Memory Accelerator，异步张量搬运引擎）**，由单线程发起多维块拷贝并卸载地址算术。矩阵引擎升级为 Warpgroup 级异步 **WGMMA（Warpgroup MMA，线程束组异步矩阵指令）**，可直读 SMEM 操作数但仍将结果写回寄存器[^fa4-paper]。以 $64 \times 512$ 输出为例，FP32 累加器吞掉 32,768 个寄存器，迫使 FlashMLA 拆出双 Warpgroup 跷跷板调度[^flashmla-hopper]。
+1. SM80 与 SM89 时期，Ampere 引入 `cp.async` 绕过寄存器直写 SMEM；Ada 新增 FP8 指令，但单块 SMEM 收紧至 101,376 B[^vllm-launch][^vllm-batch-inv]。
+2. SM90（Hopper）新增 **TMA** 引擎与异步 **WGMMA** 指令，但累加器仍占 32,768 寄存器，迫使 FlashMLA 拆出双 Warpgroup 调度[^fa4-paper][^flashmla-hopper]。
+3. SM100 与 SM120 走向分化：B200 新增 **256 KB TMEM** 与 2-CTA `tcgen05`；SM120 无 2-CTA 路线，`vLLM` 改派 FP4 `b12x` 后端[^fa4-paper][^vllm-cuda][^vllm-b12x]。
 
-到 Blackwell SM100 时，第 5 代 Tensor Core 配合每 SM 新增的 **256 KB TMEM（Tensor Memory，张量内存）**解决了这一瓶颈[^fa4-paper]。`tcgen05` 与 `UMMA` 指令单块处理 `128×N`，结果按 16 KB 粒度全异步直写 TMEM，并支持 2-CTA 集群各自暂存半块 $B$。
-
-B200 同时暴露出非对称缩放挑战。BF16 算力翻倍至 8192 FLOPs/clk/SM，但 **MUFU（Multi-Function Unit，特殊函数单元）**的指数吞吐仍停在 16 ops/clk/SM。由于 SMEM 读带宽也停在 128 B/clk/SM，FlashAttention-4 改用 FMA 多项式软模拟 `exp` 并拆出独立修正组[^fa4-paper]。消费级 SM120 线程上限为 1536/SM 且无 2-CTA 多播路线，`vLLM` 因此为其分发原生 FP4 `b12x` 后端[^vllm-cuda][^vllm-b12x]。
+> [!WARNING]
+> B200 暴露了非对称缩放瓶颈：BF16 算力翻倍至 8192 FLOPs/clk/SM，但 **MUFU（Multi-Function Unit，特殊函数单元）**指数吞吐仍停在 16 ops/clk/SM，SMEM 读带宽也停在 128 B/clk/SM，迫使 FlashAttention-4 改用 FMA 多项式软模拟 `exp`[^fa4-paper]。
 
 两类矩阵引擎在微指令几何上共享同一模板 $D = A \times B + C$：接收低精度分块 $A, B$（BF16/FP8/INT8），向 FP32 累加器写回以防止长归约维溢出[^modular-gpu]。但在**片上布局**与**累加器归约**两处，GPU 与昇腾分道扬镳（如图 8 所示）。
 
 ![矩阵指令 D=A×B+C 几何、NVIDIA SMEM Swizzle 与原地缩放对比昇腾 FRACTAL_NZ 与 L0C FixPipe 迁出约束](./diagrams/02-tensor-core-vs-cube-tiling.drawio '图 8：矩阵分块几何、SMEM Swizzle 与昇腾 FRACTAL_NZ 分形及 L0C 迁出约束')
 
-第一处分歧在内存布局。NVIDIA Tensor Core 通过 TMA 读取 16 B 对齐的 **ND（N-Dimensional，标准多维）**张量。随后算子用 XOR Swizzle 打散 SMEM 列地址，消除 32-Bank 冲突。
+第一处分歧在内存布局。NVIDIA Tensor Core 通过 TMA 读取 16 B 对齐的 **ND（N-Dimensional，标准多维）**张量。算子随后用 XOR Swizzle 打散 SMEM 列地址，消除 32-Bank 冲突。
 
-昇腾 Cube 则要求权重重排为 **`FRACTAL_NZ`（16×16 Z 字形分形布局）**，`vllm-ascend` 通常在加载权重阶段就把 `FRACTAL_ND` 离线转成 `FRACTAL_NZ`[^ascend-nz]。在 BF16 下当 $M \ge 64$ 时，Ascend 950 即可跑满每拍 4096 次 FMA。若关闭 **HF32（High-Precision Float32，19 比特高速融合浮点）**走 FP32 矩阵乘，Cube 吞吐会跌至每拍 256 次 FMA[^flashmla-ascend]。
+昇腾 Cube 则要求权重重排为 **`FRACTAL_NZ`（16×16 Z 字形分形布局）**，`vllm-ascend` 通常在加载期离线完成转换[^ascend-nz]。BF16 下 $M \ge 64$ 时 Ascend 950 跑满 4096 FMA/clk。若关闭 **HF32（High-Precision Float32，19 比特高速融合浮点）**走 FP32 矩阵乘，吞吐会跌至 256 FMA/clk[^flashmla-ascend]。
 
-第二处分歧直击在线归约算子。GPU 累加器驻留在寄存器或 TMEM，在线 Softmax 需要乘以指数缩放系数时可以原地完成。昇腾 Cube 结果存放在 256 KB 累加缓冲内，硬件只允许它作为下一拍 **MMAD（Matrix Multiply-Add，Cube 矩阵乘累加指令）**累加器或经 `FixPipe` 迁出，**无法就地乘标量系数**[^flashmla-ascend]。
-
-若强行迁回片上再经单位阵做 FP32 `MMAD`，关闭 HF32 后的 256 FMA/clk 吞吐不可接受。工程上因此把最终累加器常驻在 `UB` 上，配合 `skip-scale`（仅当最大分差超过阈值 $6$ 时才触发 `FixPipe` 迁出并累加）省下大量搬运与向量带宽[^flashmla-ascend]。
+> [!TIP]
+> 第二处分歧直击在线归约算子：GPU 累加器驻留寄存器或 TMEM，可原地乘标量；昇腾 Cube 结果存放在 256 KB `L0C`，只允许接续 **MMAD（Matrix Multiply-Add，Cube 矩阵乘累加指令）**或经 `FixPipe` 单向迁出，无法就地缩放[^flashmla-ascend]。工程上因此把最终累加器常驻 `UB`，配合 `skip-scale`（仅当最大分差超过阈值 $6$ 时才触发迁出）省下搬运与向量带宽。
 
 下面两张表分别汇总 NVIDIA 五代 SM 与华为昇腾四代芯片的微架构规格分歧：
 
@@ -161,7 +159,10 @@ B200 同时暴露出非对称缩放挑战。BF16 算力翻倍至 8192 FLOPs/clk/
 
 ## 微架构定量核验与跨后端算子分发
 
-下面这段纯 Python 脚本用真实芯片参数复核前文四道物理关卡的数值结论。脚本依次核验案例分块字节数、SM90 驻留计算、五种 GPU 访存模式的 Sector 扇出，以及昇腾 192 KB `UB` 分块上限与 `FixPipe` 拐点 `B_TOPK = 73.14`[^ascend-rope][^flashmla-ascend]。
+下面这段纯 Python 脚本用真实芯片参数复核前文四道物理关卡的数值结论。脚本验证了案例分块字节、SM90 `25.0%` 驻留率、GPU 跨步访存利用率跌至 `12.5%`，以及昇腾 192 KB `UB` 分块上限与 `FixPipe` 拐点 `B_TOPK = 73.14`[^ascend-rope][^flashmla-ascend]。
+
+<details>
+<summary>展开可运行验证代码（33 行）：核验 SM90 占用率、GPU 访存合并扇出与昇腾 UB 分块预算</summary>
 
 ```python
 # 1. Running example (M=64 vs 128, d=512) & SM90 Occupancy
@@ -198,6 +199,8 @@ for layout, n_live, width in [("NeoX_half", 8, 64), ("Interleaved_3D", 10, 128)]
     print(f"Ascend UB {layout:14s}: {per_head:4d} B/head -> max={ub_avail // per_head:2d}, pow2_tile={pow2}")
 print(f"Ascend 950 1C1V FixPipe crossover B_TOPK = {1024.0 / (16.0 - 2.0):.2f}")
 ```
+
+</details>
 
 上述纯 Python 算术脚本的运行结果与前文推导及上游实测吻合。本环境未安装 `torch`，各项数值已通过等价 Python 算术脚本核验：
 

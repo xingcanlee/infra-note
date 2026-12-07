@@ -5,10 +5,10 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('virtual:wisp/locale', () => ({ lang: 'zh-CN' }));
 
 import StreamEventPipelineExplainer, { buildStreamEventPipelineSteps } from './index';
-import { STREAM_MODE_ORDER, STREAM_PIPELINE_MODES } from './steps';
+import { STREAM_MODE_ORDER, STREAM_PIPELINE_MODES, evalStreamTopologyAt } from './steps';
 
 describe('stream-event-pipeline modes model', () => {
-  it('models all 4 stream scheduling modes with persistent lanes', () => {
+  it('models all 4 stream scheduling modes with persistent lanes and accurate event timing', () => {
     expect(STREAM_MODE_ORDER).toEqual([
       'single_fifo',
       'dual_event',
@@ -20,6 +20,7 @@ describe('stream-event-pipeline modes model', () => {
       const mode = STREAM_PIPELINE_MODES[id];
       expect(mode.lanes).toHaveLength(3);
       expect(mode.lanes.map((l) => l.id)).toEqual(['host', 'sq0', 'sq1']);
+      expect(mode.scrubberBlocks.length).toBeGreaterThan(0);
       expect(mode.caption).not.toMatch(/`|\*\*|[「」『』!！]/);
       const unescaped = mode.caption.replace(/\\\$/g, '');
       expect((unescaped.match(/\$/g) ?? []).length % 2).toBe(0);
@@ -30,6 +31,14 @@ describe('stream-event-pipeline modes model', () => {
     );
     expect(k4Dual?.start).toBe(70);
     expect(STREAM_PIPELINE_MODES.dual_event.arrows).toHaveLength(2);
+
+    const dualAt36 = evalStreamTopologyAt('dual_event', 36);
+    expect(dualAt36.forkGateActive).toBe(true);
+    expect(dualAt36.cqReturnActive).toBe(false);
+
+    const trapAt36 = evalStreamTopologyAt('host_sync_trap', 36);
+    expect(trapAt36.hostHatched).toBe(true);
+    expect(trapAt36.cqReturnActive).toBe(true);
   });
 
   it('keeps buildStreamEventPipelineSteps compatible with 4 valid entries', () => {
@@ -41,18 +50,25 @@ describe('stream-event-pipeline modes model', () => {
     }
   });
 
-  it('renders SSR markup with LabExplainer, Segmented, TimelineGantt, StatStrip, and KaTeX', () => {
+  it('renders SSR markup with InteractiveFigure, SvgStage, SvgScrubber, TimelineControls, and KaTeX', () => {
     const html = renderToStaticMarkup(
       createElement(StreamEventPipelineExplainer, {
         title: '图 1：异构流调度模式对比',
       }),
     );
-    expect(html).toContain('wisp-lab');
-    expect(html).toContain('wisp-seg');
-    expect(html).toContain('wisp-gantt');
-    expect(html).toContain('wisp-stats');
+    expect(html).toContain('wisp-canvas-fig');
+    expect(html).toContain('wisp-svg-stage');
+    expect(html).toContain('viewBox="0 0 700 340"');
+    expect(html).toContain('wisp-svg-tex');
+    expect(html).toContain('wisp-scrubber');
+    expect(html).toContain('wisp-tl-bar');
+    expect(html).toContain('单流排队');
+    expect(html).toContain('多流 Event 同步');
+    expect(html).toContain('发射气泡');
+    expect(html).toContain('Host Sync 陷阱');
     expect(html).toMatch(/wisp-tex|katex/);
     expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
-    expect(html).not.toMatch(/\brx=["']2["']/);
+    expect(html).not.toMatch(/\bNaN\b/);
+    expect(html).not.toContain('undefined');
   });
 });

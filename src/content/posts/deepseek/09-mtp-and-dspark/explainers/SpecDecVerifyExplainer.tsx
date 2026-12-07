@@ -1,19 +1,20 @@
-import * as Plot from '@observablehq/plot';
 import { useState } from 'react';
 import { type Step } from 'astro-wisp/explainers';
 import {
-  LabExplainer,
-  PlotChart,
+  FlowPath,
+  InteractiveCell,
+  InteractiveFigure,
   Segmented,
   Slider,
-  SlotStrip,
-  StageBlock,
-  StatStrip,
+  SvgLegend,
+  SvgStage,
+  SvgTex,
+  VisualBar,
   assertMaxHues,
   toneFillVar,
   toneStrokeVar,
+  useSvgDefs,
   type AnyTone,
-  type SlotItem,
 } from '@/explainers/kit';
 
 export type SpecDecPreset = 'reject_resample' | 'accept_bonus';
@@ -26,12 +27,8 @@ export interface SpecDecVerifyState {
 }
 
 const VOCAB = ['A', 'B', 'C', 'D'] as const;
-const DRAFT_Q = [0.2, 0.5, 0.2, 0.1] as const;
+const BASE_DRAFT_Q = [0.2, 0.5, 0.2, 0.1] as const;
 const TARGET_P = [0.35, 0.25, 0.3, 0.1] as const;
-const ACCEPT_RATES = VOCAB.map((_, i) => Math.min(1, TARGET_P[i] / DRAFT_Q[i]));
-const MIN_PQ = VOCAB.map((_, i) => Math.min(TARGET_P[i], DRAFT_Q[i]));
-const RESIDUAL_RAW = VOCAB.map((_, i) => Math.max(0, TARGET_P[i] - DRAFT_Q[i]));
-const RESIDUAL_Z = RESIDUAL_RAW.reduce((a, b) => a + b, 0);
 
 const PRESET_OPTIONS = [
   { id: 'reject_resample' as const, label: '拒绝重采 (u=0.72)' },
@@ -39,7 +36,7 @@ const PRESET_OPTIONS = [
 ] as const;
 
 export function buildSpecDecVerifySteps(): Step<SpecDecVerifyState>[] {
-  assertMaxHues(['active', 'highlight', 'done']);
+  assertMaxHues(['active', 'done', 'error']);
   return [
     {
       label: 'Draft 候选',
@@ -50,7 +47,7 @@ export function buildSpecDecVerifySteps(): Step<SpecDecVerifyState>[] {
         uThreshold: 0.72,
       },
       caption:
-        '4 词词表 $[A,B,C,D]$ 下，Draft 提出序列 $[A,B,C,D]$，其中 0-based 位置 $1$ 的 B 满足 $q(B)=0.50 > p(B)=0.25$。',
+        '4 候选词表 $[A,B,C,D]$ 下，Draft 提出序列 $[A,B,C,D]$，其中 0-based 位置 $1$ 的 B 满足 $q(B)=0.50 > p(B)=0.25$。',
     },
     {
       label: '阈值判定',
@@ -72,7 +69,7 @@ export function buildSpecDecVerifySteps(): Step<SpecDecVerifyState>[] {
         uThreshold: 0.72,
       },
       caption:
-        '从仅保留正差值的残差分布 $P_{\\text{res}}=[0.60,0,0.40,0]$ 重采样替代词，保持边缘分布 $\\Delta\\mathrm{TV}=0.0000$。',
+        '从仅保留正差值的残差分布 $P_{\\text{res}}=[0.60,0,0.40,0]$ 重采样替代 token，保持边缘分布 $\\Delta\\mathrm{TV}=0.0000$。',
     },
     {
       label: '全收奖励',
@@ -95,205 +92,514 @@ export default function SpecDecVerifyExplainer({
   title?: string;
 }) {
   const [u, setU] = useState<number>(0.72);
-  const isRejected = u > ACCEPT_RATES[1];
+  const [diffScale, setDiffScale] = useState<number>(1.0);
+  const [resampledIdx, setResampledIdx] = useState<number>(0);
+  const [selectedTok, setSelectedTok] = useState<number>(1);
+  const [hoveredTok, setHoveredTok] = useState<number | null>(null);
+
+  const activeTok = hoveredTok ?? selectedTok;
+
+  const draftQ = VOCAB.map((_, i) => TARGET_P[i] + diffScale * (BASE_DRAFT_Q[i] - TARGET_P[i]));
+  const acceptRates = VOCAB.map((_, i) =>
+    draftQ[i] > 1e-6 ? Math.min(1, TARGET_P[i] / draftQ[i]) : 1,
+  );
+  const minPQ = VOCAB.map((_, i) => Math.min(TARGET_P[i], draftQ[i]));
+  const residualRaw = VOCAB.map((_, i) => Math.max(0, TARGET_P[i] - draftQ[i]));
+  const overflowRaw = VOCAB.map((_, i) => Math.max(0, draftQ[i] - TARGET_P[i]));
+  const residualZ = residualRaw.reduce((a, b) => a + b, 0);
+  const pRes = residualRaw.map((v) => (residualZ > 1e-6 ? v / residualZ : 0));
+
+  const acceptB = acceptRates[1];
+  const isRejected = residualZ > 1e-6 && u > acceptB;
   const preset: SpecDecPreset = isRejected ? 'reject_resample' : 'accept_bonus';
 
-  const formulaTex = isRejected
-    ? `$u=${u.toFixed(2)} > 0.50 \\Rightarrow \\text{拒收 }B,\\; P_{\\text{final}}(x)=\\min(p,q)+\\max(0,p-q)=p(x)$`
-    : `$u=${u.toFixed(2)} \\le 0.50 \\Rightarrow \\text{全收 }[A,B,C,D]+\\text{Bonus},\\; P_{\\text{final}}(x)=p(x)$`;
+  const handleSampleDemo = () => {
+    const nextU = Number((0.08 + Math.random() * 0.84).toFixed(2));
+    setU(nextU);
+    if (residualZ > 1e-6 && nextU > acceptB) {
+      const r = Math.random();
+      setResampledIdx(r < pRes[0] ? 0 : 2);
+    }
+  };
+
+  const resTokChar = VOCAB[resampledIdx] ?? 'A';
+  const focusChar = VOCAB[activeTok];
+  const focusInfo = `当前聚焦 $${focusChar}$：$q(${focusChar})=${draftQ[activeTok].toFixed(2)},\\; p(${focusChar})=${TARGET_P[activeTok].toFixed(2)}$，接收上限 $\\min(1, p/q)=${acceptRates[activeTok].toFixed(2)}$。`;
 
   const caption = isRejected
-    ? `位置 $1$（$D_1$）的候选 $B$ 提议概率高出 $0.25$（$q=0.50 > p=0.25$），随机阈值 $u=${u.toFixed(2)} > 0.50$ 将其拒收并截断 $C,D$；多出的 $Z=0.25$ 拒绝质量按 $P_{\\text{res}}=[0.60, 0, 0.40, 0]$ 补回 $A(+0.15)$ 与 $C(+0.10)$，最终分布保持等于目标 $p(x)$。`
-    : `随机阈值 $u=${u.toFixed(2)}$ 未超过所有位置的接收上限 $\\min(1,p/q)$（最低为 $B$ 的 $0.50$），4 个 Draft token 全部通过校验并额外生成位置 4 的奖励 token；长期统计下，直接接收与残差补齐之和同样保持等于 $p(x)$。`;
+    ? `位置 $1$（$D_1$）的候选 $B$ 接收上限为 ${acceptB.toFixed(2)}，随机阈值 $u=${u.toFixed(2)} > ${acceptB.toFixed(2)}$ 将其拒收并截断 $C,D$；溢出质量 $Z=${residualZ.toFixed(2)}$ 按 $P_{\\text{res}}=[${pRes[0].toFixed(2)}, 0, ${pRes[2].toFixed(2)}, 0]$ 补抽为 $${resTokChar}^*$，边缘守恒 $\\min(p,q)+(p-q)_+ \\equiv p(x)$。${focusInfo}`
+    : `随机阈值 $u=${u.toFixed(2)}$ 未超过各候选接收上限（最低为 $B$ 的 ${acceptB.toFixed(2)}），4 个 Draft 候选全部接收并在末端采样奖励位 $p_4$。${focusInfo}`;
 
-  const slotItems: SlotItem[] = [
-    { id: 'd0', label: '$D_0$: A', value: '1.00', sublabel: '必接收', tone: 'done', active: true },
+  return (
+    <InteractiveFigure
+      title={title}
+      label="投机解码无损拒绝采样与边缘等价概率分布舞台"
+      wide
+      headerExtra={
+        <Segmented
+          options={PRESET_OPTIONS}
+          value={preset}
+          onChange={(next) => setU(next === 'reject_resample' ? 0.72 : 0.35)}
+          ariaLabel="切换拒绝重采与全收奖励预设"
+        />
+      }
+      controls={
+        <div className="wisp-tl-bar">
+          <div className="wisp-tl-bar__left">
+            <button
+              type="button"
+              className="wisp-play-btn"
+              data-active="true"
+              onClick={handleSampleDemo}
+            >
+              抽样演示
+            </button>
+            <Slider
+              label="随机阈值 $u$"
+              min={0.05}
+              max={0.95}
+              step={0.01}
+              value={u}
+              valueText={u.toFixed(2)}
+              onChange={setU}
+            />
+          </div>
+          <div className="wisp-tl-bar__right">
+            <Slider
+              label="分布差异度"
+              min={0}
+              max={1.3}
+              step={0.05}
+              value={diffScale}
+              valueText={`${Math.round(diffScale * 100)}%`}
+              onChange={setDiffScale}
+            />
+          </div>
+        </div>
+      }
+      onReset={() => {
+        setU(0.72);
+        setDiffScale(1.0);
+        setResampledIdx(0);
+        setSelectedTok(1);
+        setHoveredTok(null);
+      }}
+      caption={caption}
+    >
+      <SpecDecSvgStage
+        u={u}
+        draftQ={draftQ}
+        minPQ={minPQ}
+        residualRaw={residualRaw}
+        overflowRaw={overflowRaw}
+        pRes={pRes}
+        residualZ={residualZ}
+        acceptRates={acceptRates}
+        isRejected={isRejected}
+        resTokChar={resTokChar}
+        resampledIdx={resampledIdx}
+        activeTok={activeTok}
+        onSelectTok={setSelectedTok}
+        onHoverTok={setHoveredTok}
+      />
+    </InteractiveFigure>
+  );
+}
+
+function SpecDecSvgStage({
+  u,
+  draftQ,
+  minPQ,
+  residualRaw,
+  overflowRaw,
+  pRes,
+  residualZ,
+  acceptRates,
+  isRejected,
+  resTokChar,
+  resampledIdx,
+  activeTok,
+  onSelectTok,
+  onHoverTok,
+}: {
+  u: number;
+  draftQ: readonly number[];
+  minPQ: readonly number[];
+  residualRaw: readonly number[];
+  overflowRaw: readonly number[];
+  pRes: readonly number[];
+  residualZ: number;
+  acceptRates: readonly number[];
+  isRejected: boolean;
+  resTokChar: string;
+  resampledIdx: number;
+  activeTok: number;
+  onSelectTok: (idx: number) => void;
+  onHoverTok: (idx: number | null) => void;
+}) {
+  const { hatch } = useSvgDefs();
+
+  const pipelineSlots = [
+    {
+      id: 'd0',
+      tex: 'D_0: A',
+      sub: '必接收',
+      tone: 'done' as AnyTone,
+      dimmed: false,
+      dashed: false,
+    },
     {
       id: 'd1',
-      label: isRejected ? '$D_1$: $B \\to A^*$' : '$D_1$: B',
-      value: '0.50',
-      sublabel: isRejected ? '拒收重采' : '通过校验',
-      tone: (isRejected ? 'highlight' : 'done') as AnyTone,
-      active: true,
+      tex: isRejected ? `D_1: B \\to ${resTokChar}^*` : 'D_1: B',
+      sub: isRejected ? '拒收重采' : '通过校验',
+      tone: (isRejected ? 'error' : 'done') as AnyTone,
+      dimmed: false,
+      dashed: false,
     },
     {
       id: 'd2',
-      label: '$D_2$: C',
-      value: '1.00',
-      sublabel: isRejected ? '后缀已截断' : '通过校验',
+      tex: 'D_2: C',
+      sub: isRejected ? '截断' : '通过',
       tone: (isRejected ? 'neutral' : 'done') as AnyTone,
       dimmed: isRejected,
       dashed: isRejected,
     },
     {
       id: 'd3',
-      label: '$D_3$: D',
-      value: '1.00',
-      sublabel: isRejected ? '后缀已截断' : '通过校验',
+      tex: 'D_3: D',
+      sub: isRejected ? '截断' : '通过',
       tone: (isRejected ? 'neutral' : 'done') as AnyTone,
       dimmed: isRejected,
       dashed: isRejected,
     },
     {
       id: 'bonus',
-      label: 'Bonus',
-      value: isRejected ? '—' : '$p_4$',
-      sublabel: isRejected ? '未触发奖励' : '末端奖励采样',
+      tex: '\\text{Bonus}',
+      sub: isRejected ? '未触发' : '采样 $p_4$',
       tone: (isRejected ? 'neutral' : 'done') as AnyTone,
       dimmed: isRejected,
       dashed: isRejected,
     },
   ];
 
-  const compareRows = VOCAB.flatMap((tok, i) => [
-    { tok, series: 'Draft q(x)', prob: DRAFT_Q[i], tone: 'active' as AnyTone },
-    { tok, series: '目标 p(x)', prob: TARGET_P[i], tone: 'done' as AnyTone },
-  ]);
+  // Distribution bars (left x=46..412, y=82..234)
+  const plotLeft = 46;
+  const plotRight = 412;
+  const plotTop = 82;
+  const plotBottom = 234;
+  const plotH = plotBottom - plotTop; // 152px for [0 .. 0.62]
+  const maxProb = 0.62;
+  const probToY = (val: number) => plotBottom - (val / maxProb) * plotH;
+  const probToH = (val: number) => (val / maxProb) * plotH;
 
-  const equivRows = VOCAB.flatMap((tok, i) => [
-    { tok, kind: '直接接收 min(p,q)', val: MIN_PQ[i], tone: 'done' as AnyTone },
-    ...(RESIDUAL_RAW[i] > 0
-      ? [{ tok, kind: '残差补齐 max(0,p-q)', val: RESIDUAL_RAW[i], tone: 'highlight' as AnyTone }]
-      : []),
-  ]);
+  const groupX = (i: number) => 58 + i * 88;
+  const barW = 30;
+
+  const threshY = probToY(u * draftQ[1]);
+  const threshBadgeY = Math.min(plotBottom - 18, Math.max(plotTop + 2, threshY - 19));
 
   return (
-    <LabExplainer
-      title={title}
-      label="投机解码无损拒绝采样与边缘等价实验"
-      formula={formulaTex}
-      caption={caption}
-      onReset={() => setU(0.72)}
-      controls={
-        <>
-          <Segmented
-            options={PRESET_OPTIONS}
-            value={preset}
-            onChange={(next) => setU(next === 'reject_resample' ? 0.72 : 0.35)}
-            ariaLabel="切换拒绝重采与全收奖励预设"
-          />
-          <Slider
-            label="随机阈值 u"
-            min={0.05}
-            max={0.95}
-            step={0.01}
-            value={u}
-            valueText={u.toFixed(2)}
-            onChange={setU}
-          />
-        </>
-      }
-    >
-      <SlotStrip
-        title={
-          isRejected
-            ? '1. 并行校验与后缀截断：$D_1$ 触发拒收后沿残差补抽'
-            : '1. 并行校验全通过：激活末端奖励位置 $D_4$'
-        }
-        items={slotItems}
-        columns={5}
-      />
+    <SvgStage width={700} height={310} ariaLabel="投机解码 4 候选分布柱与残差重采样守恒舞台">
+      {/* Top 5-slot Validation Pipeline */}
+      {pipelineSlots.map((sl, idx) => {
+        const sx = 16 + idx * 136;
+        return (
+          <g key={sl.id} opacity={sl.dimmed ? 0.45 : 1}>
+            <rect
+              x={sx}
+              y={10}
+              width={124}
+              height={40}
+              rx={4}
+              fill={sl.tone === 'error' ? hatch('error') : toneFillVar(sl.tone)}
+              stroke={toneStrokeVar(sl.tone)}
+              strokeWidth={sl.id === 'd1' ? 1.8 : 1.1}
+              strokeDasharray={sl.dashed ? '3 2' : undefined}
+            />
+            <SvgTex
+              x={sx + 62}
+              y={23}
+              width={116}
+              height={18}
+              tex={sl.tex}
+              tone={sl.tone === 'neutral' ? undefined : sl.tone}
+              muted={sl.tone === 'neutral'}
+              size={12}
+            />
+            <SvgTex x={sx + 62} y={40} width={116} height={14} text={sl.sub} muted size={10.5} />
+          </g>
+        );
+      })}
 
-      <div className="wisp-grid-2">
-        <StageBlock
-          title="2. Draft $q(x)$ vs 目标 $p(x)$（$B$ 处阈值线 $u \cdot q(B)$）"
-          tone="neutral"
-        >
-          <PlotChart
-            height={210}
-            ariaLabel="Draft 与目标概率分布对比柱状图"
-            deps={[u]}
-            build={() => ({
-              marginTop: 18,
-              marginRight: 16,
-              marginBottom: 30,
-              marginLeft: 38,
-              fx: { label: null },
-              x: { label: null, axis: null },
-              y: { domain: [0, 0.58], grid: true, label: '概率' },
-              marks: [
-                Plot.barY(compareRows, {
-                  fx: 'tok',
-                  x: 'series',
-                  y: 'prob',
-                  fill: (d: (typeof compareRows)[number]) => toneFillVar(d.tone),
-                  stroke: (d: (typeof compareRows)[number]) => toneStrokeVar(d.tone),
-                  strokeWidth: 1.5,
-                  rx: 3,
-                }),
-                Plot.ruleY([u * DRAFT_Q[1]], {
-                  stroke: isRejected ? toneStrokeVar('highlight') : toneStrokeVar('done'),
-                  strokeWidth: 1.75,
-                  strokeDasharray: '4,2',
-                }),
-                Plot.text(compareRows, {
-                  fx: 'tok',
-                  x: 'series',
-                  y: 'prob',
-                  text: (d: (typeof compareRows)[number]) => d.prob.toFixed(2),
-                  dy: -7,
-                  fill: 'var(--wisp-fg)',
-                }),
-              ],
-            })}
-          />
-        </StageBlock>
+      {/* Left Distribution Grid (no outer gray card) */}
+      {[0, 0.2, 0.4, 0.6].map((tk) => {
+        const gy = probToY(tk);
+        return (
+          <g key={`p-tk-${tk}`}>
+            <line
+              x1={plotLeft}
+              y1={gy}
+              x2={plotRight}
+              y2={gy}
+              stroke="var(--wisp-border)"
+              strokeWidth={1}
+              strokeDasharray={tk === 0 ? undefined : '3 3'}
+            />
+            <SvgTex
+              x={plotLeft - 6}
+              y={gy}
+              width={32}
+              height={18}
+              anchor="end"
+              tex={tk.toFixed(1)}
+              muted
+              size={11.5}
+            />
+          </g>
+        );
+      })}
 
-        <StageBlock title="3. 边缘等价：$\min(p,q) + \max(0,p-q) = p$" tone="done">
-          <PlotChart
-            height={210}
-            ariaLabel="直接接收与残差重采样概率堆叠等价图"
-            deps={[u]}
-            build={() => ({
-              marginTop: 18,
-              marginRight: 16,
-              marginBottom: 30,
-              marginLeft: 38,
-              x: { label: null },
-              y: { domain: [0, 0.58], grid: true, label: '边缘概率' },
-              marks: [
-                Plot.barY(
-                  equivRows,
-                  Plot.stackY({
-                    x: 'tok',
-                    y: 'val',
-                    fill: (d: (typeof equivRows)[number]) => toneFillVar(d.tone),
-                    stroke: (d: (typeof equivRows)[number]) => toneStrokeVar(d.tone),
-                    strokeWidth: 1.5,
-                    rx: 3,
-                  }),
-                ),
-                Plot.text(
-                  VOCAB.map((tok, i) => ({ tok, total: TARGET_P[i] })),
-                  {
-                    x: 'tok',
-                    y: 'total',
-                    text: (d: { total: number }) => d.total.toFixed(2),
-                    dy: -8,
-                    fill: 'var(--wisp-fg)',
-                    fontWeight: 600,
-                  },
-                ),
-              ],
-            })}
-          />
-        </StageBlock>
-      </div>
+      {/* 4 Token Side-by-Side Distribution Bars */}
+      {VOCAB.map((tok, idx) => {
+        const gx = groupX(idx);
+        const q = draftQ[idx];
+        const p = TARGET_P[idx];
+        const ov = minPQ[idx];
+        const res = residualRaw[idx];
+        const over = overflowRaw[idx];
+        const isFocus = idx === activeTok;
 
-      <StatStrip
+        const qx = gx + 4;
+        const px = gx + barW + 8;
+
+        return (
+          <InteractiveCell
+            key={`tok-dist-${tok}`}
+            label={`token ${tok}，Draft q=${q.toFixed(2)}，Target p=${p.toFixed(2)}，接收率 ${(acceptRates[idx] * 100).toFixed(0)}%`}
+            active={isFocus}
+            onActivate={() => onSelectTok(idx)}
+            onHover={(h) => onHoverTok(h ? idx : null)}
+          >
+            {isFocus && (
+              <rect
+                x={gx - 2}
+                y={70}
+                width={barW * 2 + 16}
+                height={202}
+                rx={4}
+                fill="var(--wisp-surface)"
+                stroke="var(--wisp-accent)"
+                strokeWidth={1.2}
+                strokeDasharray="3 2"
+              />
+            )}
+
+            {/* Left Bar: Draft q(x) */}
+            <rect
+              x={qx}
+              y={probToY(ov)}
+              width={barW}
+              height={probToH(ov)}
+              rx={2}
+              fill={toneFillVar('done')}
+              stroke={toneStrokeVar('done')}
+              strokeWidth={1.25}
+            />
+            {over > 1e-4 && (
+              <rect
+                x={qx}
+                y={probToY(q)}
+                width={barW}
+                height={probToH(over)}
+                rx={2}
+                fill="var(--wisp-bg)"
+                stroke={toneStrokeVar('error')}
+                strokeWidth={1.5}
+                strokeDasharray="3 2"
+              />
+            )}
+            <SvgTex
+              x={qx + barW / 2}
+              y={probToY(q) - 9}
+              width={34}
+              height={16}
+              tex={q.toFixed(2)}
+              size={11}
+            />
+
+            {/* Right Bar: Target p(x) */}
+            <rect
+              x={px}
+              y={probToY(ov)}
+              width={barW}
+              height={probToH(ov)}
+              rx={2}
+              fill={toneFillVar('done')}
+              stroke={toneStrokeVar('done')}
+              strokeWidth={1.25}
+            />
+            {res > 1e-4 && (
+              <rect
+                x={px}
+                y={probToY(p)}
+                width={barW}
+                height={probToH(res)}
+                rx={2}
+                fill={hatch('active')}
+                stroke={toneStrokeVar('active')}
+                strokeWidth={1.3}
+              />
+            )}
+            <SvgTex
+              x={px + barW / 2}
+              y={probToY(p) - 9}
+              width={34}
+              height={16}
+              tex={p.toFixed(2)}
+              size={11}
+            />
+
+            {/* Labels q(x), p(x), Token */}
+            <SvgTex
+              x={qx + barW / 2}
+              y={plotBottom + 11}
+              width={30}
+              height={16}
+              tex="q(x)"
+              muted
+              size={11}
+            />
+            <SvgTex
+              x={px + barW / 2}
+              y={plotBottom + 11}
+              width={30}
+              height={16}
+              tex="p(x)"
+              muted
+              size={11}
+            />
+            <SvgTex
+              x={gx + barW + 4}
+              y={plotBottom + 28}
+              width={74}
+              height={18}
+              tex={`${tok}\\;(${Math.round(acceptRates[idx] * 100)}\\%)`}
+              tone={isFocus ? 'active' : undefined}
+              size={11.5}
+            />
+          </InteractiveCell>
+        );
+      })}
+
+      {/* Horizontal threshold marker u * q(B) */}
+      {draftQ[1] > 0 && (
+        <g pointerEvents="none">
+          <line
+            x1={groupX(1) + 1}
+            y1={threshY}
+            x2={groupX(1) + barW + 6}
+            y2={threshY}
+            stroke={toneStrokeVar(isRejected ? 'error' : 'done')}
+            strokeWidth={2}
+            strokeDasharray="4 2"
+          />
+          <rect
+            x={groupX(1) - 8}
+            y={threshBadgeY}
+            width={62}
+            height={17}
+            rx={3}
+            fill="var(--wisp-bg)"
+            stroke={toneStrokeVar(isRejected ? 'error' : 'done')}
+            strokeWidth={1}
+          />
+          <SvgTex
+            x={groupX(1) + 23}
+            y={threshBadgeY + 8.5}
+            width={60}
+            height={16}
+            tex={`u\\cdot q=${(u * draftQ[1]).toFixed(2)}`}
+            tone={isRejected ? 'error' : 'done'}
+            size={10.5}
+          />
+        </g>
+      )}
+
+      {/* Legend at bottom-left */}
+      <SvgLegend
+        x={16}
+        y={286}
+        itemGap={122}
         items={[
-          { label: '$B$ 接收上限', value: 0.5, decimals: 2, tone: 'active' },
-          {
-            label: isRejected ? '当前裁决（拒收 $B$）' : '当前裁决（全收）',
-            value: u,
-            prefix: 'u = ',
-            decimals: 2,
-            tone: isRejected ? 'highlight' : 'done',
-          },
-          { label: '总拒绝质量 $Z$', value: RESIDUAL_Z, decimals: 2, tone: 'highlight' },
-          { label: '边缘误差 $\\Delta\\mathrm{TV}$', value: 0, decimals: 4, tone: 'done' },
+          { label: '重叠接受', tone: 'done' },
+          { label: '残差补齐', tone: 'active', hatched: true },
+          { label: '溢出拒收', tone: 'error', dashed: true },
         ]}
       />
-    </LabExplainer>
+
+      {/* FlowPath from B's overflow zone -> Residual Resample */}
+      {overflowRaw[1] > 1e-4 && (
+        <FlowPath
+          d={`M ${groupX(1) + barW + 4} ${probToY((TARGET_P[1] + draftQ[1]) / 2)} C 350 96, 415 124, 456 124`}
+          tone={isRejected ? 'error' : 'active'}
+          flow={isRejected}
+          dashed={!isRejected}
+          dimmed={!isRejected}
+          strokeWidth={isRejected ? 2.1 : 1.3}
+        />
+      )}
+
+      {/* Right Residual Resample Panel (no outer gray card) */}
+      <SvgTex
+        x={456}
+        y={82}
+        width={228}
+        height={22}
+        anchor="start"
+        tex="P_{\text{res}}(x) = \operatorname{norm}(p-q)_+"
+        size={12}
+      />
+
+      {VOCAB.map((tok, idx) => {
+        const y = 104 + idx * 32;
+        const pct = pRes[idx];
+        const isResampledTarget = isRejected && idx === resampledIdx;
+        return (
+          <VisualBar
+            key={`pres-${tok}`}
+            x={456}
+            y={y}
+            labelWidth={28}
+            maxWidth={112}
+            ratio={pct}
+            label={`${tok}:`}
+            valueText={`${(pct * 100).toFixed(0)}% (+${residualRaw[idx].toFixed(2)})`}
+            tone={isResampledTarget ? 'error' : pct > 0 ? 'active' : 'neutral'}
+            hatched={pct > 0}
+            dimmed={pct === 0}
+          />
+        );
+      })}
+
+      {/* Bottom-right Equivalence Conservation Formulas */}
+      <SvgTex
+        x={570}
+        y={254}
+        width={228}
+        height={22}
+        tex="\min(p,q) + (p-q)_+ \equiv p(x)"
+        tone="done"
+        size={12}
+      />
+      <SvgTex
+        x={570}
+        y={282}
+        width={228}
+        height={20}
+        tex={`Z=${residualZ.toFixed(2)},\\; \\Delta\\mathrm{TV}=0.0000`}
+        muted
+        size={11.5}
+      />
+    </SvgStage>
   );
 }

@@ -1,17 +1,17 @@
 import { useMemo, useState } from 'react';
-import { RichText, type Step } from 'astro-wisp/explainers';
-import { Circle, Coordinates, Polygon, Vector } from 'mafs';
+import { type Step } from 'astro-wisp/explainers';
 import {
-  AnimatedNumber,
-  LabExplainer,
-  MafsCanvas,
-  MafsTex,
+  FlowPath,
+  InteractiveCell,
+  InteractiveFigure,
+  Segmented,
   Slider,
-  SlotStrip,
-  StageBlock,
-  StatStrip,
+  SvgStage,
+  SvgTex,
   assertMaxHues,
+  toneFillVar,
   toneStrokeVar,
+  type AnyTone,
 } from '@/explainers/kit';
 
 export interface RopeRotationState {
@@ -23,12 +23,14 @@ export interface RopeRotationState {
   formulaTex: string;
 }
 
+export type RopeLayoutMode = 'neox' | 'gptj';
+
 const THETAS = [1.0, 0.1, 0.01, 0.001] as const;
 const Q_B = [1.2, -0.4, 0.8, 0.3, -0.6, 1.1, 0.2, -0.5] as const;
 const K_B = [-0.5, 0.9, 0.4, -1.1, 0.7, 0.2, -0.8, 0.6] as const;
 
-const Q_BASE_RAD = (20 * Math.PI) / 180;
-const K_BASE_RAD = (55 * Math.PI) / 180;
+const Q_BASE_RAD = (22 * Math.PI) / 180;
+const K_BASE_RAD = (64 * Math.PI) / 180;
 
 function compute8dRopeDot(dist: number): number {
   let sum = 0;
@@ -43,10 +45,6 @@ function compute8dRopeDot(dist: number): number {
     sum += (q0 * k0 + q1 * k1) * c + (q0 * k1 - q1 * k0) * s;
   }
   return sum;
-}
-
-function rad2vec(rad: number, radius = 1): [number, number] {
-  return [radius * Math.cos(rad), radius * Math.sin(rad)];
 }
 
 export function buildRopeRotationSteps(): Step<RopeRotationState>[] {
@@ -108,153 +106,407 @@ export function buildRopeRotationSteps(): Step<RopeRotationState>[] {
 }
 
 export default function RopeRotationExplainer({
-  title = '图 2：RoPE 二维旋转相对不变性、频谱速度衰减与通道配对模式',
+  title = '图 3：RoPE 二维旋转相对不变性、频谱速度衰减与通道配对模式',
 }: {
   title?: string;
 }) {
   assertMaxHues(['active', 'highlight', 'done']);
-  const [delta, setDelta] = useState(2);
-  const [dist, setDist] = useState(3);
+  const [tPos, setTPos] = useState(2);
+  const [jPos, setJPos] = useState(5);
+  const [pairIdx, setPairIdx] = useState(0);
+  const [layoutMode, setLayoutMode] = useState<RopeLayoutMode>('neox');
 
-  const m = delta;
-  const n = delta + dist;
+  const dist = jPos - tPos;
   const dotVal = useMemo(() => compute8dRopeDot(dist), [dist]);
+  const theta = THETAS[pairIdx] ?? 1.0;
 
-  const qAng = Q_BASE_RAD + m * THETAS[0];
-  const kAng = K_BASE_RAD + n * THETAS[0];
-  const qVec = rad2vec(qAng, 0.96);
-  const kVec = rad2vec(kAng, 0.96);
-  const qLbl = rad2vec(qAng, 1.15);
-  const kLbl = rad2vec(kAng, 1.15);
-
-  const sectorPoints = useMemo(() => {
-    const pts: [number, number][] = [[0, 0]];
-    const span = kAng - qAng;
-    const steps = 20;
-    for (let i = 0; i <= steps; i++) {
-      pts.push(rad2vec(qAng + (span * i) / steps, 0.45));
-    }
-    return pts;
-  }, [qAng, kAng]);
-
-  const formulaTex = `$m=${m},\\; n=${n},\\; d=n-m=${dist} \\;\\Longrightarrow\\; \\langle R_{${m}}q,\\, R_{${n}}k \\rangle = ${dotVal.toFixed(6)}$`;
-  const caption = `当前绝对位置 $m=${m},\\; n=${n}$（整体平移 $\\Delta=${delta}$），相对距离 $d=${dist}$。拖动整体平移 $\\Delta$ 时，$R_m q$、$R_n k$ 与相对扇形在单位圆上同步旋转，夹角与全 8 维点积（$${dotVal.toFixed(6)}$）保持不变；右侧四个频段对照 $\\theta_i = 1.0 \\to 0.001\\;\\text{rad/tok}$ 的多尺度衰减。`;
+  const caption = useMemo(() => {
+    const layoutText =
+      layoutMode === 'neox'
+        ? 'NeoX 半分将 $(x_i, x_{i+4})$ 配对以利连续访存'
+        : 'GPT-J 交错将相邻 $(x_{2i}, x_{2i+1})$ 直接看作复数实虚部';
+    return `当前 $t=${tPos},\\; j=${jPos}$（相对位移 $j-t=${dist}$），聚焦第 $m=${pairIdx}$ 对子空间（$\\theta_${pairIdx}=${theta}$）：无论绝对位置如何平移，全 8 维内积恒为 $${dotVal.toFixed(6)}$；${layoutText}。`;
+  }, [dist, dotVal, jPos, layoutMode, pairIdx, tPos, theta]);
 
   return (
-    <LabExplainer
+    <InteractiveFigure
       title={title}
-      label="RoPE 二维旋转几何与多频衰减交互"
-      formula={formulaTex}
-      caption={caption}
+      label="RoPE 2D 单位圆旋转几何盘、多频角速度与通道配对交互"
       onReset={() => {
-        setDelta(2);
-        setDist(3);
+        setTPos(2);
+        setJPos(5);
+        setPairIdx(0);
+        setLayoutMode('neox');
       }}
-      controls={
-        <>
-          <Slider
-            label="整体平移 Δ"
-            min={0}
-            max={20}
-            step={1}
-            value={delta}
-            valueText={`Δ=${delta} (m=${m})`}
-            onChange={setDelta}
-          />
-          <Slider
-            label="相对距离 d"
-            min={0}
-            max={8}
-            step={1}
-            value={dist}
-            valueText={`d=${dist} (n=${n})`}
-            onChange={setDist}
-          />
-        </>
+      headerExtra={
+        <Segmented
+          ariaLabel="通道配对布局"
+          value={layoutMode}
+          onChange={setLayoutMode}
+          options={[
+            { id: 'neox', label: 'NeoX 半分' },
+            { id: 'gptj', label: 'GPT-J 交错' },
+          ]}
+        />
       }
-    >
-      <div className="wisp-grid-2">
-        <StageBlock title={`第 0 对子空间 ($m=${m},\\;n=${n},\\;d=${dist}$)`} tone="active">
-          <MafsCanvas
-            height={250}
-            viewBox={{ x: [-1.4, 1.4], y: [-1.35, 1.35] }}
-            ariaLabel="RoPE 单位圆旋转几何画布"
-          >
-            <Coordinates.Cartesian xAxis={{ labels: false }} yAxis={{ labels: false }} />
-            <Circle center={[0, 0]} radius={1} strokeStyle="dashed" weight={1.2} />
-            <Polygon points={sectorPoints} color={toneStrokeVar('done')} fillOpacity={0.22} />
-            <Vector tail={[0, 0]} tip={qVec} color={toneStrokeVar('active')} weight={2.5} />
-            <Vector tail={[0, 0]} tip={kVec} color={toneStrokeVar('highlight')} weight={2.5} />
-            <MafsTex at={qLbl} tex={`R_{${m}} q`} color={toneStrokeVar('active')} />
-            <MafsTex at={kLbl} tex={`R_{${n}} k`} color={toneStrokeVar('highlight')} />
-          </MafsCanvas>
-        </StageBlock>
-
-        <div className="wisp-step-body">
-          <StageBlock title="4 频段旋转速度 ($\theta_i = 10^{-i}\;\text{rad/tok}$)" tone="neutral">
-            <div className="wisp-grid-2">
-              {THETAS.map((theta, idx) => (
-                <div key={theta} className="wisp-slot" data-tone={idx === 0 ? 'active' : 'neutral'}>
-                  <div className="wisp-slot__label">
-                    <RichText text={`$\\theta_${idx} = ${theta}$`} />
-                  </div>
-                  <div className="wisp-slot__val">
-                    <AnimatedNumber
-                      value={m * theta}
-                      format={{
-                        minimumFractionDigits: theta < 0.01 ? 3 : 2,
-                        maximumFractionDigits: theta < 0.01 ? 3 : 2,
-                      }}
-                    />{' '}
-                    rad
-                  </div>
-                  <div className="wisp-slot__sub">
-                    差角 {(dist * theta).toFixed(theta < 0.01 ? 3 : 2)} rad
-                  </div>
-                </div>
-              ))}
-            </div>
-          </StageBlock>
-
-          <SlotStrip
-            title="两种等效通道配对布局"
-            columns={2}
-            items={[
-              {
-                id: 'neox',
-                label: 'NeoX 配对 (vLLM 默认)',
-                value: '[0..d/2) ↔ [d/2..d)',
-                sublabel: '前半 i 与后半 i+d/2 组合',
-                tone: 'active',
-                active: true,
-              },
-              {
-                id: 'gptj',
-                label: 'GPT-J / DeepSeek 复数',
-                value: '(0,1), (2,3), (4,5), (6,7)',
-                sublabel: '相邻 (2i, 2i+1) · V4 尾切片',
-                tone: 'highlight',
-                active: true,
-              },
-            ]}
-          />
+      controls={
+        <div className="wisp-tl-bar">
+          <div className="wisp-tl-bar__left">
+            <Slider
+              label="位置 t (Q)"
+              min={0}
+              max={24}
+              step={1}
+              value={tPos}
+              valueText={`t=${tPos}`}
+              onChange={setTPos}
+            />
+            <Slider
+              label="位置 j (K)"
+              min={0}
+              max={24}
+              step={1}
+              value={jPos}
+              valueText={`j=${jPos}`}
+              onChange={setJPos}
+            />
+          </div>
+          <div className="wisp-tl-bar__right">
+            <button
+              type="button"
+              className="wisp-play-btn"
+              onClick={() => {
+                setTPos((v) => (v < 21 ? v + 1 : 0));
+                setJPos((v) => (tPos < 21 ? Math.min(24, v + 1) : Math.max(0, v - tPos)));
+              }}
+            >
+              同步平移 +1 (验不变性)
+            </button>
+          </div>
         </div>
-      </div>
-
-      <StatStrip
-        items={[
-          { label: '查询位置 $m$', value: m, prefix: 'm = ', decimals: 0, tone: 'active' },
-          { label: '键位置 $n$', value: n, prefix: 'n = ', decimals: 0, tone: 'highlight' },
-          {
-            label: '相对距离 $d = n-m$',
-            value: dist,
-            suffix: ' tokens',
-            decimals: 0,
-            tone: 'done',
-          },
-          { label: '全 8 维点积 (不变量)', value: dotVal, decimals: 6, tone: 'done' },
-        ]}
+      }
+      caption={caption}
+    >
+      <RopeSvgStage
+        tPos={tPos}
+        jPos={jPos}
+        pairIdx={pairIdx}
+        layoutMode={layoutMode}
+        dotVal={dotVal}
+        onSelectPair={setPairIdx}
       />
-    </LabExplainer>
+    </InteractiveFigure>
+  );
+}
+
+const CX = 148;
+const CY = 146;
+const R_CIRCLE = 84;
+
+function polarToSvg(rad: number, r: number): [number, number] {
+  return [CX + r * Math.cos(rad), CY - r * Math.sin(rad)];
+}
+
+function RopeSvgStage({
+  tPos,
+  jPos,
+  pairIdx,
+  layoutMode,
+  dotVal,
+  onSelectPair,
+}: {
+  tPos: number;
+  jPos: number;
+  pairIdx: number;
+  layoutMode: RopeLayoutMode;
+  dotVal: number;
+  onSelectPair: (idx: number) => void;
+}) {
+  const theta = THETAS[pairIdx] ?? 1.0;
+  const qAng = Q_BASE_RAD + tPos * theta;
+  const kAng = K_BASE_RAD + jPos * theta;
+  const [qx, qy] = polarToSvg(qAng, R_CIRCLE - 4);
+  const [kx, ky] = polarToSvg(kAng, R_CIRCLE - 4);
+  const [qlx, qly] = polarToSvg(qAng, R_CIRCLE + 22);
+  const [klx, kly] = polarToSvg(kAng, R_CIRCLE + 22);
+  const decimals = theta < 0.01 ? 3 : 2;
+
+  const sectorD = useMemo(() => {
+    const pts: string[] = [`M ${CX} ${CY}`];
+    const span = kAng - qAng;
+    const steps = 24;
+    for (let s = 0; s <= steps; s++) {
+      const [px, py] = polarToSvg(qAng + (span * s) / steps, 42);
+      pts.push(`L ${px.toFixed(1)} ${py.toFixed(1)}`);
+    }
+    pts.push('Z');
+    return pts.join(' ');
+  }, [qAng, kAng]);
+
+  const pairs: readonly [number, number][] =
+    layoutMode === 'neox'
+      ? [
+          [0, 4],
+          [1, 5],
+          [2, 6],
+          [3, 7],
+        ]
+      : [
+          [0, 1],
+          [2, 3],
+          [4, 5],
+          [6, 7],
+        ];
+  const activePair = pairs[pairIdx] ?? pairs[0];
+
+  return (
+    <SvgStage
+      width={700}
+      height={300}
+      ariaLabel="RoPE 二维单位圆旋转几何盘、可点击频率维度条与 NeoX/GPT-J 通道配对连线"
+    >
+      {/* Left: 2D Unit Circle (clean open canvas, no big gray box) */}
+      <SvgTex
+        x={16}
+        y={16}
+        width={240}
+        height={22}
+        anchor="start"
+        text={`2D 子空间 $m=${pairIdx}$ ($\\theta_${pairIdx}=${theta}$)`}
+        size={12}
+      />
+
+      <line
+        x1={CX - R_CIRCLE - 14}
+        y1={CY}
+        x2={CX + R_CIRCLE + 14}
+        y2={CY}
+        stroke="var(--wisp-border)"
+        strokeWidth={1}
+      />
+      <line
+        x1={CX}
+        y1={CY - R_CIRCLE - 14}
+        x2={CX}
+        y2={CY + R_CIRCLE + 14}
+        stroke="var(--wisp-border)"
+        strokeWidth={1}
+      />
+      <circle
+        cx={CX}
+        cy={CY}
+        r={R_CIRCLE}
+        fill="var(--wisp-bg)"
+        stroke="var(--wisp-muted)"
+        strokeWidth={1.1}
+        strokeDasharray="4 3"
+      />
+
+      {/* Sector wedge between R(t)q and R(j)k */}
+      <path
+        d={sectorD}
+        fill={toneFillVar('done')}
+        stroke={toneStrokeVar('done')}
+        strokeWidth={1.1}
+        opacity={0.78}
+      />
+
+      {/* Vectors R(t)q and R(j)k */}
+      <FlowPath
+        d={`M ${CX} ${CY} L ${qx.toFixed(1)} ${qy.toFixed(1)}`}
+        tone="active"
+        strokeWidth={2.4}
+      />
+      <FlowPath
+        d={`M ${CX} ${CY} L ${kx.toFixed(1)} ${ky.toFixed(1)}`}
+        tone="highlight"
+        strokeWidth={2.4}
+      />
+      <circle cx={CX} cy={CY} r={3.5} fill="var(--wisp-fg)" />
+
+      {/* Vector tip SvgTex labels */}
+      <SvgTex
+        x={qlx}
+        y={qly}
+        width={76}
+        height={22}
+        tex={`\\mathbf{R}(${tPos})q`}
+        tone="active"
+        size={12}
+      />
+      <SvgTex
+        x={klx}
+        y={kly}
+        width={76}
+        height={22}
+        tex={`\\mathbf{R}(${jPos})k`}
+        tone="highlight"
+        size={12}
+      />
+
+      {/* Bottom angle & invariant readout via SvgTex */}
+      <SvgTex
+        x={CX}
+        y={276}
+        width={264}
+        height={22}
+        tex={`(j-t)\\theta_${pairIdx}=${((jPos - tPos) * theta).toFixed(decimals)}\\;\\text{rad},\\; \\langle\\cdot\\rangle=${dotVal.toFixed(4)}`}
+        tone="done"
+        size={11.5}
+      />
+
+      {/* Right Top: Clickable Frequency Dimension Bars */}
+      <SvgTex
+        x={316}
+        y={16}
+        width={280}
+        height={22}
+        anchor="start"
+        text="频率子空间 $\theta_m$（点击切换）"
+        size={12}
+      />
+
+      {THETAS.map((th, idx) => {
+        const ry = 36 + idx * 31;
+        const isSel = idx === pairIdx;
+        const qPhase = (tPos * th) % (2 * Math.PI);
+        const barRatio = Math.max(0.05, qPhase / (2 * Math.PI));
+        const tone: AnyTone = isSel ? 'done' : 'active';
+        const dDec = th < 0.01 ? 3 : 2;
+
+        return (
+          <InteractiveCell
+            key={`freq-${idx}`}
+            label={`选择频率通道对 ${idx}，角速度 ${th}`}
+            active={isSel}
+            onActivate={() => onSelectPair(idx)}
+          >
+            <rect
+              x={316}
+              y={ry}
+              width={368}
+              height={25}
+              rx={3}
+              fill={isSel ? toneFillVar('done') : 'var(--wisp-bg)'}
+              stroke={isSel ? toneStrokeVar('done') : 'var(--wisp-border)'}
+              strokeWidth={isSel ? 1.6 : 1}
+            />
+            <SvgTex
+              x={326}
+              y={ry + 12.5}
+              width={116}
+              height={20}
+              anchor="start"
+              tex={`m=${idx},\\;\\theta_${idx}=${th}`}
+              tone={isSel ? 'done' : undefined}
+              size={11.5}
+            />
+
+            <rect
+              x={458}
+              y={ry + 7.5}
+              width={106}
+              height={10}
+              rx={2}
+              fill="var(--wisp-surface)"
+              stroke="var(--wisp-border)"
+              strokeWidth={0.8}
+            />
+            <rect
+              x={458}
+              y={ry + 7.5}
+              width={Math.round(106 * barRatio)}
+              height={10}
+              rx={2}
+              fill={toneFillVar(tone)}
+              stroke={toneStrokeVar(tone)}
+              strokeWidth={1}
+            />
+
+            <SvgTex
+              x={674}
+              y={ry + 12.5}
+              width={100}
+              height={20}
+              anchor="end"
+              tex={`(j-t)\\theta_${idx}=${((jPos - tPos) * th).toFixed(dDec)}`}
+              tone={isSel ? 'done' : undefined}
+              muted={!isSel}
+              size={11.5}
+            />
+          </InteractiveCell>
+        );
+      })}
+
+      {/* Right Bottom: NeoX Half-Split vs GPT-J Interleaved Pairing */}
+      <SvgTex
+        x={316}
+        y={178}
+        width={350}
+        height={22}
+        anchor="start"
+        text={
+          layoutMode === 'neox'
+            ? 'NeoX 半分配对 $(x_i, x_{i+4})$'
+            : 'GPT-J 交错配对 $(x_{2i}, x_{2i+1})$'
+        }
+        size={12}
+      />
+
+      {pairs.map(([a, b], idx) => {
+        const ax = 324 + a * 45 + 19;
+        const bx = 324 + b * 45 + 19;
+        const midX = (ax + bx) / 2;
+        const archH = layoutMode === 'neox' ? 34 + idx * 5 : 22;
+        const isSel = idx === pairIdx;
+        return (
+          <g key={`arc-${idx}`} opacity={isSel ? 1 : 0.35}>
+            <path
+              d={`M ${ax} 248 Q ${midX} ${248 - archH}, ${bx} 248`}
+              fill="none"
+              stroke={toneStrokeVar(isSel ? 'done' : 'active')}
+              strokeWidth={isSel ? 2.2 : 1.2}
+              strokeDasharray={isSel ? undefined : '3 2'}
+            />
+          </g>
+        );
+      })}
+
+      {Array.from({ length: 8 }, (_, ch) => {
+        const cx = 324 + ch * 45;
+        const inActive = ch === activePair[0] || ch === activePair[1];
+        const belongsToIdx = pairs.findIndex(([a, b]) => a === ch || b === ch);
+        return (
+          <InteractiveCell
+            key={`ch-${ch}`}
+            label={`通道 x${ch}，属于配对 ${belongsToIdx}`}
+            active={inActive}
+            onActivate={() => {
+              if (belongsToIdx >= 0) onSelectPair(belongsToIdx);
+            }}
+          >
+            <rect
+              x={cx}
+              y={250}
+              width={38}
+              height={28}
+              rx={3}
+              fill={inActive ? toneFillVar('done') : 'var(--wisp-bg)'}
+              stroke={inActive ? toneStrokeVar('done') : 'var(--wisp-border)'}
+              strokeWidth={inActive ? 1.8 : 1}
+            />
+            <SvgTex
+              x={cx + 19}
+              y={264}
+              width={34}
+              height={20}
+              tex={`x_${ch}`}
+              tone={inActive ? 'done' : undefined}
+              size={12}
+            />
+          </InteractiveCell>
+        );
+      })}
+    </SvgStage>
   );
 }

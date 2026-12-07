@@ -51,20 +51,22 @@ describe('prefix-cache-lru 6-block pool chained hash, touch, reverse free, and h
     expect(steps[5].state.freeQueue.map((q) => q.id)).toEqual(['q-1']);
   });
 
-  it('renders clean SSR markup with StepExplainer, SlotStrip, StageBlock, StatStrip, and no hex/shadows', () => {
+  it('renders clean 700x320 SSR markup with discrete 6-step buttons, SvgStage, and KaTeX', () => {
     const html = renderToStaticMarkup(
       createElement(PrefixCacheLruExplainer, {
         title: '图 6：6 块物理 KV 池的前缀命中摘除、逆序释放与队头驱逐推演',
       }),
     );
     expect(html).toContain('wisp-explainer');
-    expect(html).toContain('wisp-step-body');
-    expect(html).toContain('wisp-block');
-    expect(html).toContain('wisp-strip');
-    expect(html).toContain('wisp-stats');
+    expect(html).toContain('wisp-canvas-fig');
+    expect(html).toContain('wisp-svg-stage');
+    expect(html).toContain('viewBox="0 0 700 320"');
+    expect(html).toContain('wisp-play-bar');
+    expect(html).not.toContain('wisp-scrubber');
+    expect(html).toContain('FreeKVCacheBlockQueue');
     expect(html).toMatch(/wisp-tex|katex/);
+    expect(html).not.toContain('katex-error');
     expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
-    expect(html).not.toMatch(/\brx=["']2["']/);
     expect(html).not.toMatch(/\bNaN\b/);
     expect(html).not.toContain('undefined');
   });

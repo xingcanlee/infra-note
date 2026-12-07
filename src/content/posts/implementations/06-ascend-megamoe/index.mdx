@@ -157,19 +157,18 @@ W4A8 这处分叉源于算子推导输入维度的契约差异。常规分组矩
 
 ![三条通信演进路径对照：AlltoAll 使用 Pinned 元数据与主动 resize_(0) 释放；分立 MC2 经 dispatch_v2 与 combine_v2 往返 HBM；单算子融合一次对称内存读写输出 16x1024](./diagrams/06-fused-mc2-three-in-one.drawio '图 4：AlltoAll、分立 MC2 与单算子通算融合路径及张量流转对照')
 
-`AllGatherCommImpl` 通过 `npu_moe_init_routing_v2` 完成重排，并用 `npu_moe_token_unpermute` 还原顺序，绕开了 `npu_moe_finalize_routing` 的已知精度缺陷[^ascend-comm]。
-
-`AlltoAllCommImpl` 则用 `Pinned Memory（锁页内存）` 异步拷出切分计数，交换结束后立刻调用 `.untyped_storage().resize_(0)` 释放缓冲[^ascend-disp]。
-
-`MC2CommImpl` 调用 `npu_moe_distribute_dispatch_v2` 与 `combine_v2` 通信，跳过 DP 同步时设满 `global_bs` 并置空掩码[^ascend-disp]。
-
-`FusedMC2CommImpl` 在条件就绪时直调 `cann_ops_transformer.ops.mega_moe`，否则降级到仓内开源的 `dispatch_ffn_combine`（上限 65536）[^ascend-comm]。
+- `AllGatherCommImpl` 通过 `npu_moe_init_routing_v2` 重排并用 `npu_moe_token_unpermute` 还原，绕开 `npu_moe_finalize_routing` 精度缺陷[^ascend-comm]。
+- `AlltoAllCommImpl` 用 `Pinned Memory` 异步拷出切分计数，通信结束后立刻调用 `.untyped_storage().resize_(0)` 释放缓冲[^ascend-disp]。
+- `MC2CommImpl` 调用 `npu_moe_distribute_dispatch_v2` 与 `combine_v2` 通信，跳过 DP 同步时设满 `global_bs` 并置空掩码[^ascend-disp]。
+- `FusedMC2CommImpl` 条件就绪时直调 `cann_ops_transformer.ops.mega_moe`，否则降级到仓内 `dispatch_ffn_combine`（上限 65536）[^ascend-comm]。
 
 ### 单步前向调用时序与分组矩阵乘算子
 
-走分立 AlltoAll 或 MC2 路径时，`MoECommMethod.fused_experts` 将重排后的局部 token 交给 `apply_moe_mlp` 处理。未融合激活的方案依次调用 `apply_gmm1`、`_unified_apply_activation` 与 `apply_gmm2`（上下投影内部均调用 `npu_grouped_matmul`）[^ascend-routed][^ascend-mlp]。
+走分立 AlltoAll 或 MC2 路径时，`MoECommMethod.fused_experts` 将重排后的局部 token 交给 `apply_moe_mlp` 处理，按是否融合激活分两条路：
 
-启用融合激活时，W8A8 发射 `grouped_matmul_swiglu_quant_weight_nz` 融合算子[^ascend-weights]。W4A8 则调用 `grouped_matmul_swiglu_quant_v2`，或者针对 Kimi K3 走分组矩阵乘加 `dequant_situ_quant`[^ascend-weights]。
+- 未融合激活时依次调用 `apply_gmm1`、`_unified_apply_activation` 与 `apply_gmm2`，上下投影均调 `npu_grouped_matmul`[^ascend-routed][^ascend-mlp]。
+- 启用融合激活时，W8A8 发射 `grouped_matmul_swiglu_quant_weight_nz`[^ascend-weights]。
+- W4A8 融合激活调用 `grouped_matmul_swiglu_quant_v2`，Kimi K3 则走分组矩阵乘加 `dequant_situ_quant`[^ascend-weights]。
 
 切入 `FusedMC2CommImpl` 后，上述分发、两次分组矩阵乘、激活与合并步骤被压平为单次对称缓冲读写与算子调用[^ascend-comm]。
 
@@ -236,7 +235,8 @@ return shared_out, routed_out
 
 一旦启用 `enable_fused_mc2=3`（图 6 下半部分），`AscendConfig` 会自动关闭双流重叠，把共享专家的 `GMM1 + 激活 + GMM2` 并入 `MegaMoE` 算子内部对本地 token 原地执行[^ascend-cfg][^ascend-shared]。
 
-由于算子一次返回路由与共享之和，`AscendMoERunner.forward` 必须在调用后显式重设 `shared_output = None`，让 TorchDynamo 特化裁剪加法分支[^ascend-moe]。否则图内 `fake_impl` 申报的张量输出会在重放收到 `None` 时触发 Schema 报错[^ascend-moe]。
+> [!WARNING] mode=3 必须显式置空 shared_output 以防 Dynamo Schema 报错
+> 由于算子一次返回路由与共享之和，`AscendMoERunner.forward` 必须在调用后显式重设 `shared_output = None`，让 TorchDynamo 特化裁剪加法分支[^ascend-moe]。否则图内 `fake_impl` 申报的张量输出会在重放收到 `None` 时触发 Schema 报错[^ascend-moe]。
 
 同时，模型外部的路由缩放因子由 `ascend_megamoe_fold_scale` 传入 `FusedMC2CommImpl`[^ascend-moe]。算子前预先将其乘入 `topk_weights` 而跳过输出端缩放，防止连带放大共享分支输出[^ascend-comm]。
 
@@ -320,7 +320,8 @@ elif self.token_dispatcher.global_bs == 0 and fused_experts_input.routing.mc2_ma
 
 因此 `FusedMC2CommImpl` 强制从编译期一致的 `global_bs // ep_world_size` 或 `max_num_tokens_per_rank` 推导上限[^ascend-comm]。在 GPU SM90 上，`_mean_num_tokens` 先求跨 DP 均值再选定统一的 `BLOCK_M` 切分粒度[^vllm-mega]。
 
-若运维主动设置正数 `mega_moe_max_tokens`（如 64）以压缩工作空间显存，实际缓冲上限将收紧为 $\min(64, 128) = 64$；一旦路由偏斜导致单卡接收 token 超出该值，算子会截断超额部分并引起精度下降[^ascend-cfg][^ascend-comm]。
+> [!WARNING] mega_moe_max_tokens 设为正数存在超额截断风险
+> 若运维主动设置正数 `mega_moe_max_tokens`（如 64）以压缩工作空间显存，实际缓冲上限将收紧为 $\min(64, 128) = 64$；一旦路由偏斜导致单卡接收 token 超出该值，算子会截断超额部分并引起精度下降[^ascend-cfg][^ascend-comm]。
 
 第二道防线是**图捕获零抖动与休眠重绑**。初始化时 `load_cann_mega_moe_ops` 预加载 `comm_context` 扩展并缓存签名参数白名单，同时 `select_mega_moe_activation_kwargs` 提前解析 SwiGLU-OAI 或 SiTU 参数，防止在 **TorchDynamo** 追踪期间懒编译或传入不兼容关键字[^ascend-utils][^ascend-comm]。
 
@@ -378,6 +379,9 @@ flowchart TB
 
 下列目录树与修改影响面表涵盖 Python 调度层与仓内 `csrc/` 开源算子层：
 
+<details>
+<summary>展开双端源码目录树与文件映射</summary>
+
 ```text
 vllm/
 ├── config/kernel.py                              # NATIVE_MEGA_MOE_BACKENDS 与后端声明
@@ -407,6 +411,8 @@ vllm-ascend/
         ├── moe_mlp.py / moe_utils.py             # apply_moe_mlp、ACL dtype 元组与 ABI 加载
         └── token_dispatcher.py                   # AllGather / AlltoAllV / MC2 分发器
 ```
+
+</details>
 
 | 修改目标                   | `vllm` 核心文件              | `vllm-ascend` 核心文件                                    | 重点联动校验或关注符号                     |
 | :------------------------- | :--------------------------- | :-------------------------------------------------------- | :----------------------------------------- |

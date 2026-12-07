@@ -13,7 +13,7 @@ const SERIES_EXPECTED = [
   { id: 'vllm', count: 10 },
   { id: 'vllm-ascend', count: 7 },
   { id: 'execgraph', count: 8 },
-  { id: 'implementations', count: 12 },
+  { id: 'implementations', count: 13 },
   { id: 'ops', count: 5 },
 ] as const;
 
@@ -132,7 +132,7 @@ describe('infra-note content integrity', () => {
         Array.from({ length: count }, (_, idx) => ({ id, order: idx + 1 })),
       );
     }
-    expect(allPosts).toHaveLength(63);
+    expect(allPosts).toHaveLength(64);
 
     const topDirs = readdirSync(POSTS).filter((d) => statSync(join(POSTS, d)).isDirectory());
     expect(topDirs.sort()).toEqual([
@@ -185,7 +185,7 @@ describe('infra-note content integrity', () => {
 
   it('removes legacy toy.py scripts and verifies 4-way visual routing + GPU/NPU code coverage', () => {
     const chapterPosts = allPosts.filter((p) => p.series.order >= 2);
-    expect(chapterPosts).toHaveLength(56);
+    expect(chapterPosts).toHaveLength(57);
 
     const aboutText = readFileSync(join(PAGES, 'about.md'), 'utf8');
     expect(aboutText).not.toMatch(/\btoy\.py\b|verify_toys/);

@@ -1,6 +1,6 @@
 # 系列规划与交付总账
 
-本文记录 `infra-note` 全站**七大系列**（共 `63` 篇文章：`7` 篇系列导览 + `56` 篇精讲正文章）的正交职责划分、四选一可视化路由与双硬件源码对照结构。写作细则见 `design/writing-guide.md`。
+本文记录 `infra-note` 全站**七大系列**（共 `64` 篇文章：`7` 篇系列导览 + `57` 篇精讲正文章）的正交职责划分、四选一可视化路由与双硬件源码对照结构。写作细则见 `design/writing-guide.md`。
 
 ## 全站架构：七大系列与正交分层
 
@@ -10,7 +10,7 @@
 
 ## 可复用组件与单源图表（文章就近 `explainers/` + `astro-wisp` + 单源 `.drawio`/`.excalidraw`）
 
-- **交互式讲解架构**：`26` 枚文章专属 `<Explainer>` 组件（`23` 枚 HTML 步进/交互组件 + `3` 枚 Mafs 数学交互组件）随文章就近存放在各自 `src/content/posts/<series>/<slug>/explainers/` 下，复用 `src/explainers/kit/` 三层原语与 `astro-wisp/explainers` 外壳（新增覆盖 `deepseek/04`、`foundations/09`、`vllm/03`、`vllm/06`、`execgraph/06`、`implementations/07` 与 `implementations/11`）。
+- **交互式讲解架构**：`32` 枚文章专属 `<Explainer>` 组件（`6` 枚固定舞台语义 SVG + `22` 枚 HTML 步进/交互组件 + `4` 枚 Mafs/Plot 数学交互组件）随文章就近存放在各自 `src/content/posts/<series>/<slug>/explainers/` 下，复用 `src/explainers/kit/` 三层原语与 `astro-wisp/explainers` 外壳（新增覆盖 `deepseek/04`、`foundations/09`、`vllm/03`、`vllm/06`、`execgraph/06`、`implementations/07`、`implementations/11` 与 `implementations/12`）。
 - **静态图表工作流（`design/diagram-workflow.md`）**：流程、分层、双端对照与状态转换优先采用 Pele（Mermaid）；LLM 论文结构图、矩阵网格与等比时间线直接以未压缩 `.drawio` / `.excalidraw` 为唯一真相源，配合 `wisp diagram lint --fix`、`pnpm diagram build` 与明暗 PNG 目视验收交付。
 
 ---
@@ -76,7 +76,7 @@
 |   `1`   | `vllm-ascend/index.mdx`                          | OOT 零分叉插件定位与昇腾六章底座导览                                 |
 |   `2`   | `01-oot-plugin-and-patch-architecture`           | `entry_points`、`PrivateUse1`、六大 OOT 钩子与双进程 `patch/` 边界   |
 |   `3`   | `02-hardware-abstraction-cpu-binding-and-memory` | 四代昇腾规格与 `HardwareProfile`、ARM CPU 亲和性、`CaMem` 与 MC2     |
-|   `4`   | `03-npu-worker-runner-and-kv-layout`             | `NPUWorker`/MRV2、`AscendBlockTables`、`PA_NZ` 分形、PCP/DCP 与 KVPP |
+|   `4`   | `03-npu-worker-runner-and-kv-layout`             | `NPUWorker`/MRV2、`AscendBlockTables`、`PA_NZ` 分形、共享底池与 KVPP |
 |   `5`   | `04-hccl-parallel-groups-and-comm`               | 昇腾专属通信组、`HCCL_BUFFSIZE` 旁路规则与四路 MoE 分发路由骨架      |
 |   `6`   | `05-mooncake-pd-and-kv-pool`                     | Mooncake Pull / Layerwise Push / D2RH、MemFabric 与分层 KV 卸载      |
 |   `7`   | `06-quantization-and-custom-ops`                 | ModelSlim 量化路由与 Triton/AscendC 自定义算子接入路径               |
@@ -98,13 +98,13 @@
 
 ---
 
-## 系列六：双端核心实现：注意力、MoE 与模型落地（`series.id = implementations`，`order: 1..12`，`pubDate: 2026-10-03..2026-10-14`）
+## 系列六：双端核心实现：注意力、MoE 与模型落地（`series.id = implementations`，`order: 1..13`，`pubDate: 2026-09-15..2026-09-26`）
 
 基于五层源码剖析范式（配置开关 → 插件挂载 → 单 token 张量主路径 → 通信与静态图边界 → NVIDIA SM80–120 vs 昇腾 310P/A2/A3/A5 代际分支与验证改码入口）。
 
 | `order` | 目录 / 篇目                         | 核心双端源码内容                                                        |
 | :-----: | :---------------------------------- | :---------------------------------------------------------------------- |
-|   `1`   | `implementations/index.mdx`         | 注意力、MoE 与前沿模型双端源码实现十一张导览                            |
+|   `1`   | `implementations/index.mdx`         | 注意力、MoE、KV Cache 与前沿模型双端源码实现十二章导览                  |
 |   `2`   | `01-model-registration-and-weights` | DeepSeek 模型演进、OOT/Patch 替换边界与权重加载重排链路                 |
 |   `3`   | `02-mla-dual-backend`               | `FlashMLABackend` 与 `AscendMLAImpl`（`PA_NZ`、`UpdatableGraph`）全追踪 |
 |   `4`   | `03-sparse-attention-dsa-csa-ced`   | DSA 索引、CSA/CSA2 状态缓存、HSI 分层索引与 CED 有界重放                |
@@ -116,6 +116,7 @@
 |  `10`   | `09-engram-offload-and-prefetch`    | Triton 两阶段哈希、`DPSharedEngramStorage` 与 A3/A5 卸载异步流          |
 |  `11`   | `10-mtp-and-dspark-spec-decode`     | `deepseek_mtp.py` 与 `dspark` 草稿校验及滑窗索引契约                    |
 |  `12`   | `11-deepseek-v41-pipeline-and-dbo`  | `DeepseekV41ForCausalLM` 整网装配、GPU DBO 与昇腾单批异步流水           |
+|  `13`   | `12-kv-cache-lifecycle-and-cp`      | 单例贯通、5 个交互舞台、5D/VMM、非连续视图、Triton 槽位与 PCP/DCP       |
 
 ---
 
@@ -133,6 +134,6 @@
 
 ## 系列质量门与站点校验（`content.test.ts`、`style.test.ts` 与 `explainers.test.ts`）
 
-- **四选一可视化与零遗留**：全站 `63` 篇文章按需组合 `Mermaid`、`Draw.io`、`Excalidraw` 与交互式 `<Explainer>` 组件，所有 `diagrams/` 目录零孤立未引用文件，`pnpm diagram lint --strict` 与 `pnpm diagram build` 零告警通过。
+- **四选一可视化与零遗留**：全站 `64` 篇文章按需组合 `Mermaid`、`Draw.io`、`Excalidraw` 与交互式 `<Explainer>` 组件，所有 `diagrams/` 目录零孤立未引用文件，`pnpm diagram lint --strict` 与 `pnpm diagram build` 零告警通过。
 - **交互组件与风格门禁测试**：`src/explainers/__tests__/explainers.test.ts` 验证全部交互组件的步骤边界、公式配对与零硬编码 `#hex` SSR 渲染；`src/style.test.ts` 校验全站标题、小标题、句段长度、单段符号密度、直译黑名单与弯引号一致性。
 - **写作与构建门禁**：`check_post.py --all --strict` 返回 `0 error / 0 warning`；`pnpm format:check`、`pnpm check` 与 `pnpm build` 全部通过。

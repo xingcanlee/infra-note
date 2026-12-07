@@ -12,7 +12,7 @@ import HybridSwaPoolExplainer from './explainers/HybridSwaPoolExplainer';
 
 > 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261`
 
-前置阅读建议结合[分页 KV 缓存池](../../vllm/03-paged-attention-and-block-kv-cache/)与[昇腾分形缓存](../../vllm-ascend/03-npu-worker-runner-and-kv-layout/)。本文锁定 **Gemma 4（全注意力 + SWA 混排）** 与一条 16 块共享池示例（`block_size=4`，`sliding_window=4`），顺着一条请求从内存池初始化到算子前向输出的完整生命线，同阶段对照 `vLLM` 与 `vLLM-Ascend` 的设计分叉。图 1 先总览启动期显存布局与单步三泳道执行路径。
+前置阅读建议结合[分页 KV 缓存池](../../vllm/03-paged-attention-and-block-kv-cache/)与[昇腾分形缓存](../../vllm-ascend/03-npu-worker-runner-and-kv-layout/)；5D 布局、`ExtensibleKVCache` 与上下文并行见[12 vLLM 与昇腾 KV Cache 管理与上下文并行](../12-kv-cache-lifecycle-and-cp/)。本文锁定 **Gemma 4（全注意力 + SWA 混排）** 与一条 16 块共享池示例（`block_size=4`，`sliding_window=4`），顺着一条请求从内存池初始化到算子前向输出的完整生命线，同阶段对照 `vLLM` 与 `vLLM-Ascend` 的设计分叉。图 1 先总览启动期显存布局与单步三泳道执行路径。
 
 ![顶部启动期将混排 KVCacheSpec 按页对齐分组并在 GPU 统一底池或昇腾按页比缩减与 gemma4_text 对半切分间分流，下方三泳道串联调度器双向前缀命中、扣在途释放与跨组复用，再分别进入 GPU BlockTables 置零防 NaN 与昇腾 FIA sparse_mode=4 带状掩码及 UpdatableGraph 按层更新](./diagrams/04-swa-e2e-overview.drawio '图 1：混合 KV 启动期显存布局与单步调度双端前向三泳道总览')
 
@@ -144,6 +144,8 @@ sequenceDiagram
 
 把图 6 顶部的模式切换为“异步在途（`in_flight=3`）”，就会看到下一步保护机制。在异步调度或投机解码下，前一步的 Kernel 可能还在队列里执行，或者随后会因校验失败回滚。若仍按乐观的已算位置立即回收，正在读取窗口边缘的算子就会读到已被别组覆盖的新数据。因此 `KVCacheManager.allocate_slots` 传给 `remove_skipped_blocks` 的安全边界，会先扣除 `request.num_in_flight_tokens`，把块 4 暂缓留到安全提交后再释放[^vllm-alloc-free]。
 
+此外，当共享前缀块 `ref_cnt > 1` 无法随释放归还容量时，vLLM-Ascend 还通过 `patch_kv_cache_admission` 仅统计 `ref_cnt == 1` 的可回收块，详见[第 12 章](../12-kv-cache-lifecycle-and-cp/)。
+
 ## 前缀缓存：空洞块表的双向命中与兄弟组对齐
 
 上一节展示的“边计算、边置空”策略，直接给接下来的前缀缓存（Prefix Caching）命中带来了新挑战。全注意力组的前缀命中从左到右连续不断；而 SWA 组通过 `reachable_block_mask` 写入前缀缓存时，只保留对齐段尾和共享边界的块，前面滑出窗口的位置全部填着 `NULL`[^vllm-swa-mgr]。
@@ -154,7 +156,10 @@ sequenceDiagram
 
 在这套不动点迭代流程里，调度器刻意把 `FullAttentionManager` 排在最前。全注意力满足“向下封闭性”（只要命中长度达到 $L$，任意更短前缀也必然命中），因此只需从左到右查表一次收紧全局上界 `hit_length`；随后即使后续迭代继续收紧上界，Full 组也无需重新查表，只需原地截断列表即可。
 
-轮到 `SlidingWindowManager.find_longest_cache_hit` 时，它从上界末尾倒序向左扫描：若仍沿用图 6 的 $W = 4,\; B_s = 4$，连续命中门槛 $\lceil (4 - 1) / 4 \rceil$ 仅为 1 块，单个尾块就会直接命中早停。因此图 7 改用 $W = 8,\; B_s = 4$，使连续块门槛达到 $\lceil (8 - 1) / 4 \rceil = 2$。此时算法遇到孤立尾块 b5 后因相邻 b4 为 `NULL` 而清零计数，继续向左在 b3 与 b2 凑足 2 个连续块才早停收敛，并删去右端残留零碎命中[^vllm-coord][^vllm-swa-mgr]：
+轮到 `SlidingWindowManager.find_longest_cache_hit` 时，它从上界末尾倒序向左扫描：若仍沿用图 6 的 $W = 4,\; B_s = 4$，连续命中门槛 $\lceil (4 - 1) / 4 \rceil$ 仅为 1 块，单个尾块就会直接命中早停。因此图 7 改用 $W = 8,\; B_s = 4$，使连续块门槛达到 $\lceil (8 - 1) / 4 \rceil = 2$。此时算法遇到孤立尾块 b5 后因相邻 b4 为 `NULL` 而清零计数，继续向左在 b3 与 b2 凑足 2 个连续块才早停收敛，并删去右端残留零碎命中[^vllm-coord][^vllm-swa-mgr]。
+
+<details>
+<summary>展开混合协调器不动点与 SWA 右向左早停核心源码切片（29 行）</summary>
 
 ```python
 # vllm/v1/core/kv_cache_coordinator.py:746-785 (不动点循环核心)
@@ -187,6 +192,8 @@ sequenceDiagram
             else:
                 num_contiguous_blocks = 0
 ```
+
+</details>
 
 当模型同时配了多组同规格的 SWA 层且开启投机解码（如 MTP / EAGLE）时，还要守住一条写入边界一致性。上游只给包含投机层的组标上 `use_eagle = True`，使其尾部多保留 1 块用于校验预看的边界块，其余同规格 SWA 兄弟组仍为 `False`，尾部少留 1 块。
 
@@ -317,6 +324,9 @@ flowchart TB
 
 下列核心目录树与改码影响面表供定位具体源码文件时速查：
 
+<details>
+<summary>展开双端源码目录树与文件映射</summary>
+
 ```text
 vllm/
 ├── config/compilation.py                         # resolve_cudagraph_mode_and_sizes 图等级聚合
@@ -352,6 +362,8 @@ vllm_ascend/
 │   └── attention_c8_mxfp.py                      # C8_MXFP 量化拒绝 SWA 拦截
 └── _310p/attention/attention_v1.py               # 310P 兼容栈（未接滑窗参数）
 ```
+
+</details>
 
 | 修改目标                    | `vllm` 核心文件                                | `vllm-ascend` 核心文件                                     | 重点联动校验或关注符号                                      |
 | :-------------------------- | :--------------------------------------------- | :--------------------------------------------------------- | :---------------------------------------------------------- |

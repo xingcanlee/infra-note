@@ -147,21 +147,26 @@ $$
 
 按索引离散 Gather 让每条缓存字节数直接卡住 HBM（High Bandwidth Memory，高带宽显存）访存上限。`fp8_ds_mla` 将每条主缓存从 BF16 的 1,152 B 压至 656 B；算上 132 B 索引键合计 788 B/token。计入 **MTP（Multi-Token Prediction，多 token 预测）**共 62 层后，单条 128K 主缓存从 8.72 GiB 降至 4.96 GiB。若仅算 61 个常规层，占用由 8.58 GiB 降至 4.88 GiB[^flashmla]。
 
-压缩字节数后，算子立刻撞上反量化算力墙[^flashmla]。Hopper H800 单个 **SM（Streaming Multiprocessor，流式多处理器）**每周期可执行 4,096 FLOPs（$989\text{ TFLOPS} / 1830\text{ MHz} / 132\text{ SMs}$）。单个 **CTA（CUDA Thread Block，CUDA 线程块）**算完 64 个查询头仅需约 $64 \times (576 + 512) \times 2 / 4096 = 34$ 周期 MMA。但 H800 缺少 FP8 E4M3 直转 BF16 指令，CUDA Core 需经四步转换反量化 512 维潜向量，耗时 $(\frac{1}{64} + \frac{1}{64} + \frac{1}{16} + \frac{1}{256}) \times 512 = 50$ 周期，把朴素稀疏算子锁死在 250 TFLOPS[^flashmla]。
-
-因为 128 个查询头共享同一份低秩潜向量，FlashMLA 将两个各管 64 头的 CTA 编入同一 Cluster 协同解码[^flashmla]（图 7 上区）。第一步在各自 SM 上并行反量化：CTA 0 与 CTA 1 用 128-bit 只读缓存加载指令分别取回一半 256 维 FP8 切片。反量化耗时由 50 周期腰斩至 25 周期，低于 34 周期的 MMA 耗时。
-
-第二步通过 **DSMEM（Distributed Shared Memory，分布式共享内存）**跨块互换。两个 CTA 写入本地共享内存的同时，用 `st.async` 将结果直写进搭档 CTA 的共享内存。经 Cluster Transaction Barrier 同步后，双方各自拼齐完整 512 维 BF16。
-
-这套 2-CTA Crossover 设计在 H800 SXM5 上（`batch_size=128, topk=2048`）跑出 410 TFLOPS（放大 `topk=32768` 可达 460 TFLOPS）[^flashmla]。由于固定前导与尾声开销在短序列占比较高，稀疏算子在 $L \approx 3000$ token 处与 BF16 稠密实现打平（图 7 下区）。短序列 Prefill 会回退 Masked Dense MHA，超过 3,000 token 再切入稀疏路径[^ds32][^flashmla][^vllm-v32]。
+压缩字节数后，算子立刻撞上反量化算力墙[^flashmla]。Hopper H800 单个 **SM（Streaming Multiprocessor，流式多处理器）**每周期可执行 4,096 FLOPs（$989\text{ TFLOPS} / 1830\text{ MHz} / 132\text{ SMs}$）。单个 **CTA（CUDA Thread Block，CUDA 线程块）**算完 64 个查询头仅需约 34 周期 MMA。但 H800 缺少 FP8 E4M3 直转 BF16 指令，CUDA Core 需经四步转换反量化 512 维潜向量，耗时 50 周期，把朴素稀疏算子锁死在 250 TFLOPS[^flashmla]。图 7 对比了单 CTA 瓶颈与 2-CTA DSMEM 协同方案。
 
 ![上区对比单 CTA 50 周期反量化瓶颈与 2-CTA 各自反量化 256 维后经 DSMEM 互换推至 410 TFLOPS，下区展示 L 约 3000 token 的吞吐交叉尺](./diagrams/03-dsa-2cta-crossover.drawio '图 7：Hopper 2-CTA DSMEM 互换打破反量化瓶颈，以及 L 约 3,000 token 的吞吐交叉尺')
+
+因为 128 个查询头共享同一份低秩潜向量，FlashMLA 将两个各管 64 头的 CTA 编入同一 Cluster，分两步协同打破瓶颈[^flashmla]：
+
+1. CTA 0 与 CTA 1 用 128-bit 只读加载指令各自取回一半 256 维 FP8 切片并行反量化，耗时由 50 周期腰斩至 25 周期。
+2. 两者写入本地共享内存的同时，经 **DSMEM（分布式共享内存）**用 `st.async` 直写搭档内存并同步拼齐 512 维 BF16。
+
+> [!TIP] 2-CTA 吞吐表现与长短序列回退拐点
+> 2-CTA Crossover 在 H800 SXM5（`batch_size=128, topk=2048`）跑出 410 TFLOPS（`topk=32768` 可达 460 TFLOPS），在 $L \approx 3000$ token 处与 BF16 稠密实现打平；短序列 Prefill 会回退 Masked Dense MHA，超过 3,000 token 再切入稀疏路径[^ds32][^flashmla][^vllm-v32]。
 
 在具体代码落地中，`vLLM` 的 `DeepseekV32Attention`、`DeepseekV32Indexer` 与 Hopper 2-CTA 调度，以及 `vllm-ascend` 的 `AscendSFABackend` 昇腾双流静态图实现，已整理在[03 稀疏注意力：DSA、CSA 与 CED](../../implementations/03-sparse-attention-dsa-csa-ced/)。
 
 ## PyTorch 参考实现与数值核验
 
-下面 60 行独立 PyTorch 代码采用缩微玩具维度（$L=128, H^I=8, d^I=96$；主干取 $d_c=16, d_h=16, d_v=16, d_r=8$，默认 $m_{\text{scale}}=1.0$），验证前 64 维 NeoX 旋转、ReLU 正齐次折叠等价性、8 槽样本打分与非对称稀疏 MQA 输出形状：
+下面给出独立 PyTorch 缩微参考实现（$L=128, H^I=8, d^I=96$；主干 $d_c=16, d_h=16, d_v=16, d_r=8$，默认 $m_{\text{scale}}=1.0$），集中验证前 64 维 NeoX 旋转、ReLU 正齐次折叠等价性、8 槽打分与非对称稀疏 MQA 形状。本环境未安装 `torch`，等价 Python 算术脚本已核验正齐次折叠最大误差为 `4.44e-16 < 1e-12`：
+
+<details>
+<summary>展开可运行验证代码（57 行）：NeoX 前 64 维旋转、ReLU 缩放折叠等价性与稀疏 MQA 核验</summary>
 
 ```python
 import math
@@ -223,7 +228,7 @@ if __name__ == "__main__":
     print(f"ex_scores={[round(x, 1) for x in ex_scores.tolist()]} ex_topk={ex_topk.tolist()} fold_ok={fold_err < 1e-12} out={tuple(out.shape)}")
 ```
 
-在安装有 PyTorch 的环境中运行上述脚本，打印结果如下（本环境未安装 `torch`，`ex_scores`、`ex_topk`、稀疏 MQA 输出形状与正齐次折叠最大误差 `4.44e-16 < 1e-12` 已通过等价 Python 算术脚本核验）：
+</details>
 
 ```text
 ex_scores=[0.0, 3.8, 0.4, 5.1, 0.0, 2.6, 0.2, 4.3] ex_topk=[1, 3, 7] fold_ok=True out=(4, 16)

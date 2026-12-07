@@ -12,11 +12,11 @@ import RequestLifecycleExplainer from './explainers/request-lifecycle';
 
 > 源码基准：`vllm@99b0b0b0`
 
-把开源大模型部署为在线服务时，最直观的做法是用 FastAPI 包一层 HuggingFace 的 `model.generate()`。高并发请求涌入后，这套单进程方案会接连撞上三个工程瓶颈，早期的 vLLM V0 也因状态补丁过多而难以继续叠加异步优化[^vllm-v1-blog]。
+把开源大模型部署为在线服务时，最直观的做法是用 FastAPI 包一层 HuggingFace 的 `model.generate()`。高并发请求涌入后，这套单进程方案会接连撞上三个工程瓶颈，早期的 vLLM V0 也因状态补丁过多而难以继续叠加异步优化[^vllm-v1-blog]：
 
-第一个瓶颈是 **GIL（Global Interpreter Lock，全局解释器锁）**与文本处理阻塞。BPE 分词、聊天模板渲染、多模态解码与流式文本拼接都跑在 Python 线程里，与设备驱动发射争抢同一个进程和解释器锁，导致加速卡算力在步间反复空转。
-
-第二个瓶颈是请求级串行锁死批形状，短请求必须等整批最长序列生成结束才一起返回，也无法按步流式输出。第三个瓶颈是先加载再切分引发的 **OOM（Out of Memory，显存溢出）**。以 405B 稠密模型 **BF16（Brain Floating Point 16，脑浮点 16 位格式）**权重为例，全量约占 $810\text{ GiB}$。若在 16 张 80 GiB H100 上先读入全量权重再切分，单卡瞬时峰值直接超出 80 GiB 上限[^vllm-arch-doc]。
+- **GIL（Global Interpreter Lock，全局解释器锁）** 与文本阻塞：BPE 分词、模板渲染、多模态解码与流式拼接争抢 Python 解释器锁，导致算力空转。
+- 请求级串行锁死批形状：短请求必须等整批最长序列生成结束才一起返回，也无法按步流式输出。
+- 先加载再切分引发 **OOM（Out of Memory，显存溢出）**：405B **BF16（Brain Floating Point 16，脑浮点格式）** 约 $810\text{ GiB}$，16 张 80 GiB 卡先全量读入即溢出[^vllm-arch-doc]。
 
 为了同时隔离阻塞并消除跨进程传输开销，vLLM V1 拆出了启动期握手与运行期异步重叠两条生命线，如图 1 所示。
 
@@ -28,7 +28,10 @@ import RequestLifecycleExplainer from './explainers/request-lifecycle';
 
 在线服务和离线推理分别由 `vllm serve`（经由 `vllm/entrypoints/launchers/api_server/`）与 `LLM` 类进入，最终都会把参数收敛进唯一的全局配置对象 `VllmConfig`[^vllm-entrypoints][^vllm-config]。这种集中式封装让所有深层模块只需接收一个配置对象，新增特性开关时不必改动引擎、执行器或模型构造函数签名。
 
-`VllmConfig` 内部聚合了模型、缓存、并行、调度与运行时环境变量等关键控制字段，核心默认配置如下表所示[^vllm-config][^vllm-envs]：
+`VllmConfig` 内部聚合了模型、缓存、并行、调度与运行时环境变量等控制字段（默认单步 2048 token、128 并发、`async_scheduling` 深度 2 及 256 B 零拷贝阈值）[^vllm-config][^vllm-envs]：
+
+<details>
+<summary>展开 VllmConfig 核心默认配置与环境变量表（11 项）</summary>
 
 | 配置项                                            | 所属对象与默认值                  | 工程作用说明                                                 |
 | :------------------------------------------------ | :-------------------------------- | :----------------------------------------------------------- |
@@ -43,6 +46,8 @@ import RequestLifecycleExplainer from './explainers/request-lifecycle';
 | `VLLM_MSGPACK_ZERO_COPY_THRESHOLD`                | `envs`（默认 256 B）              | 达到或超过 256 字节的张量或数组改走带外 ZMQ 零拷贝帧         |
 | `VLLM_MQ_MAX_CHUNK_BYTES_MB`                      | `envs`（默认 16 MiB）             | `shm_broadcast` 共享内存环单槽上限，超限自动溢流到网络广播   |
 | `VLLM_V1_OUTPUT_PROC_CHUNK_SIZE`                  | `envs`（默认 128）                | 前端每次连续解码的输出切片上限，防止长批卡死事件循环         |
+
+</details>
 
 拿到 `VllmConfig` 后，框架按并行拓扑拉起四层进程。最外层为 $A$ 个 `API Server`（默认等于 **DP（Data Parallelism，数据并行）**副本数），中间层为 $\text{DP}$ 个 `EngineCore`[^vllm-arch-doc]。
 
@@ -337,13 +342,11 @@ return tracker
 
 ### 双守护线程隔离与三级执行流水线
 
-解决了数据序列化带宽后，CPU 与加速卡之间的同步等待决定着端到端吞吐。vLLM V1 通过后台线程与调度队列化，将执行流水线演进了三个层级（图 8）。
+解决了数据序列化带宽后，CPU 与加速卡之间的同步等待决定着端到端吞吐。vLLM V1 通过后台线程与调度队列化，将执行流水线演进了三个层级（图 8）：
 
-第一层是前端与核心进程间解耦：`EngineCoreProc` 内启动两个后台守护线程，输入线程从 `DEALER` 解码并提前完成多模态缓存检查与语法初始化。输出线程负责 `PUSH` 写回，两者在系统 I/O 期间释放 GIL，不打断主调度循环[^vllm-core]。
-
-第二层是异步调度重叠：`VllmConfig` 默认启用 `async_scheduling`，令流水深度等于 `pp_size + async_scheduling_depth - 1`（单流水线阶段默认深度为 2）[^vllm-config]。`EngineCore` 切换到 `step_with_batch_queue`，在队列未满时发出 Step $N$ 后立刻调度 Step $N+1$，用 Step $N$ 的设备计算掩盖下步 CPU 调度与输入准备[^vllm-core][^vllm-scheduler]。
-
-第三层是设备结果异步拷贝：开启异步调度后，`WorkerProc` 额外启动后台拷贝线程。`GPUModelRunner` 在独立拷贝流上把采样结果传回主机，使主机拷贝也与计算流并行重叠[^vllm-multiproc][^vllm-runner]。
+1. 前端与核心进程解耦：`EngineCoreProc` 启动双守护线程分别处理 `DEALER` 解码与 `PUSH` 写回，I/O 期间释放 GIL 且不打断主调度循环[^vllm-core]。
+2. 异步调度重叠：默认开启 `async_scheduling`（深度 `pp_size + async_scheduling_depth - 1`），用 Step $N$ 计算掩盖 Step $N+1$ 调度[^vllm-config][^vllm-core][^vllm-scheduler]。
+3. 设备结果异步拷贝：开启异步调度后，`WorkerProc` 另起后台拷贝线程，让 `GPUModelRunner` 在独立拷贝流上与计算流并行回传结果[^vllm-multiproc][^vllm-runner]。
 
 ![第一行单进程串行耗满 14 ms 且 GPU 空转；第二行 V1 同步 step() 剥离前端但因等待 future.result() 产生 1 ms 调度气泡；第三行开启 async_scheduling 后用 GPU Step N 掩盖 Step N+1 调度并重叠 D2H 异步拷贝实现零气泡](./diagrams/01-vllm-v1-pipeline-evolution.drawio '图 8：单进程串行、V1 同步步进与异步调度三级流水演进')
 
@@ -400,6 +403,9 @@ flowchart TB
 
 下列核心目录树与改码影响面表供定位具体源码文件与协同校验点时速查：
 
+<details>
+<summary>展开源码目录树与核心入口</summary>
+
 ```text
 vllm/
 ├── entrypoints/
@@ -427,6 +433,8 @@ vllm/
         ├── gpu_worker.py                         # Worker 设备初始化、显存快照与加载入口
         └── gpu/model_runner.py                   # GPUModelRunner 前向装配与异步 D2H 拷贝
 ```
+
+</details>
 
 | 修改目标                     | 核心源码文件                                                               | 关键类与函数                                         | 重点联动校验或关注符号                                 |
 | :--------------------------- | :------------------------------------------------------------------------- | :--------------------------------------------------- | :----------------------------------------------------- |

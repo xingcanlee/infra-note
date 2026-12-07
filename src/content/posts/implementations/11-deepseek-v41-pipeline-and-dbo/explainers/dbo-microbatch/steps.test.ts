@@ -25,20 +25,18 @@ describe('dbo-microbatch route A vs route B schedule explainer', () => {
     }
   });
 
-  it('renders clean SSR markup with StepExplainer, StageBlock, TimelineGantt, StatStrip, and KaTeX', () => {
+  it('renders clean SSR markup with InteractiveFigure, SvgStage, SvgScrubber, VisualBar, and KaTeX', () => {
     const html = renderToStaticMarkup(
       createElement(DboMicrobatchExplainer, {
         title: '图 6：路线 A（GPU DBO 双微批让渡）与路线 B（单批异步 Prefetch）调度对比推演',
       }),
     );
-    expect(html).toContain('wisp-explainer');
-    expect(html).toContain('wisp-step-body');
-    expect(html).toContain('wisp-block');
-    expect(html).toContain('wisp-gantt');
-    expect(html).toContain('wisp-stats');
-    expect(html).toMatch(/wisp-tex|katex/);
+    expect(html).toContain('wisp-canvas-fig');
+    expect(html).toContain('wisp-canvas-stage');
+    expect(html).toContain('wisp-svg-stage');
+    expect(html).toContain('wisp-scrubber');
+    expect(html).toContain('wisp-tl-bar');
     expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
-    expect(html).not.toMatch(/\brx=["']2["']/);
     expect(html).not.toMatch(/\bNaN\b/);
     expect(html).not.toContain('undefined');
   });

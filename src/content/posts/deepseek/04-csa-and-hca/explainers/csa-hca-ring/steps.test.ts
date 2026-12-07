@@ -40,20 +40,24 @@ describe('csa-hca-ring streaming state cache and lcm paging invariants', () => {
     expect(steps[4].state.hcaBuffered).toBe(12);
   });
 
-  it('renders clean SSR markup with StepExplainer, SlotStrip, StageBlock, StatStrip, and no hex/shadows', () => {
+  it('renders clean SSR markup with InteractiveFigure, SvgStage, t0..t11 strip, PlayControls, and no hex/shadows', () => {
     const html = renderToStaticMarkup(
       createElement(CsaHcaRingExplainer, {
         title: '图 9：12 词流式解码写入环形 FP32 缓冲、边界压缩与 SWA/HCA 协同',
       }),
     );
-    expect(html).toContain('wisp-explainer');
-    expect(html).toContain('wisp-step-body');
-    expect(html).toContain('wisp-block');
-    expect(html).toContain('wisp-strip');
-    expect(html).toContain('wisp-stats');
+    expect(html).toContain('wisp-canvas-fig');
+    expect(html).toContain('wisp-svg-stage');
+    expect(html).toContain('wisp-play-bar');
+    expect(html).not.toContain('wisp-scrubber');
+    expect(html).toContain('0 0 700 320');
+    for (let i = 0; i < 12; i++) {
+      expect(html).toContain(`t${i}`);
+    }
+    expect(html).toContain('wisp-svg-tex');
     expect(html).toMatch(/wisp-tex|katex/);
+    expect(html).not.toContain('katex-error');
     expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
-    expect(html).not.toMatch(/\brx=["']2["']/);
     expect(html).not.toMatch(/\bNaN\b/);
     expect(html).not.toContain('undefined');
   });

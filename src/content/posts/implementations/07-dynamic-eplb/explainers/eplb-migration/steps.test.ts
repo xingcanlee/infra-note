@@ -39,20 +39,18 @@ describe('eplb-migration 4-rank 12-slot rebalance and static-graph hot-swap inva
     expect(steps[4].state.rankLoads).toEqual([33, 33, 27, 27]);
   });
 
-  it('renders clean SSR markup with StepExplainer, SlotStrip, StageBlock, StatStrip, and no hex/shadows', () => {
+  it('renders clean SSR markup with InteractiveFigure, SvgStage, SvgTex, VisualBar, and no hex/shadows', () => {
     const html = renderToStaticMarkup(
       createElement(EplbMigrationExplainer, {
         title: '图 5：四卡 12 槽实例上的动态 EPLB 重排与原子切换推演',
       }),
     );
-    expect(html).toContain('wisp-explainer');
-    expect(html).toContain('wisp-step-body');
-    expect(html).toContain('wisp-block');
-    expect(html).toContain('wisp-strip');
-    expect(html).toContain('wisp-stats');
-    expect(html).toMatch(/wisp-tex|katex/);
+    expect(html).toContain('wisp-canvas-fig');
+    expect(html).toContain('wisp-canvas-stage');
+    expect(html).toContain('wisp-svg-stage');
+    expect(html).toContain('wisp-svg-tex');
+    expect(html).toContain('wisp-seg');
     expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
-    expect(html).not.toMatch(/\brx=["']2["']/);
     expect(html).not.toMatch(/\bNaN\b/);
     expect(html).not.toContain('undefined');
   });

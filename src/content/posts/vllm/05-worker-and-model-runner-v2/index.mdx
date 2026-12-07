@@ -20,7 +20,10 @@ toc: true
 
 ### 配置开关与核心类体系
 
-在 `vLLM` 当前主线源码中，旧版耦合运行器 `gpu_model_runner.py` 与 `gpu_input_batch.py` 已经全部移除，MRV2 成为唯一的 GPU 执行器实现[^vllm-env]。与冷启动定容、异步槽深和显存放置相关的核心开关如下表所示[^vllm-worker][^vllm-cfg][^vllm-mrv2-init]：
+在 `vLLM` 当前主线源码中，旧版耦合运行器 `gpu_model_runner.py` 与 `gpu_input_batch.py` 已经全部移除，MRV2 成为唯一的 GPU 执行器实现[^vllm-env]。冷启动定容、异步槽深与静态图开关汇总如下[^vllm-worker][^vllm-cfg][^vllm-mrv2-init]：
+
+<details>
+<summary>展开 Worker 与 MRV2 核心配置及环境变量表（8 项）</summary>
 
 | 配置项或环境变量                           | 所属配置与默认值            | 作用说明                                           |
 | :----------------------------------------- | :-------------------------- | :------------------------------------------------- |
@@ -33,6 +36,8 @@ toc: true
 | `cudagraph_mode`                           | `CompilationConfig`（自动） | 控制 `ModelCudaGraphManager` 捕获分段图或全图      |
 | `VLLM_MOE_SKIP_PADDING`                    | 环境变量（`False`）         | 是否在 `InputBuffers` 中显式写入 `is_padding` 掩码 |
 
+</details>
+
 类结构上，`Worker` 仍定义在 `gpu_worker.py`（目录中并无独立 `gpu/worker.py`），通过工厂方法实例化 `vllm/v1/worker/gpu/model_runner.py` 下的 `GPUModelRunner`[^vllm-worker]。后者把请求行状态、分页块表、输入缓冲、模型专属状态、采样器与静态图管理器拆成独立组件，避免旧版单文件膨胀耦合[^vllm-mrv2-design][^vllm-mrv2-init]。
 
 图 2 汇总了 `Worker` 与 MRV2 核心模块之间的组合与继承关系：
@@ -41,42 +46,29 @@ toc: true
 classDiagram
   direction TB
   class Worker {
-    +init_device()
-    +load_model()
+    +init_device() / load_model()
     +determine_available_memory()
-    +initialize_from_config()
   }
   class GPUModelRunner {
-    +RequestState req_states
-    +BlockTables block_tables
-    +InputBuffers input_buffers
-    +execute_model()
-    +sample_tokens()
+    +req_states / +block_tables / +input_buffers
+    +execute_model() / sample_tokens()
   }
   class RequestState {
-    +StagedWriteTensor all_token_ids
-    +StagedWriteTensor num_computed_tokens
+    +all_token_ids / +num_computed_tokens
     +last_sampled_tokens
   }
   class BlockTables {
-    +list~StagedWriteTensor~ block_tables
-    +FusedStagedWriter fused_writer
-    +gather_block_tables()
-    +compute_slot_mappings()
+    +block_tables / +fused_writer
+    +gather_block_tables() / compute_slot_mappings()
   }
   class UvaBufferPool {
-    +UvaBuffer / NonUvaBuffer slots
-    +copy_to_uva()
+    +UvaBuffer slots / copy_to_uva()
   }
   class Sampler {
-    +SamplingStates sampling_states
-    +gumbel_sample()
-    +compute_topk_scores()
+    +sampling_states / gumbel_sample()
   }
   class ModelCudaGraphManager {
-    +capture()
-    +dispatch()
-    +run_fullgraph()
+    +capture() / dispatch() / run_fullgraph()
   }
   Worker *-- GPUModelRunner
   GPUModelRunner *-- RequestState
@@ -89,17 +81,15 @@ classDiagram
 
 ### 四步冷启动与显存水位探测
 
-启动空卡时，模型前向的瞬态激活峰值与图池开销随并行策略和批大小变化，无法静态写死 KV 块数。`Worker` 在冷启动阶段按四步顺序加载权重并反推可用 KV 显存[^vllm-worker][^vllm-mem]。
+启动空卡时，模型前向的瞬态激活峰值与图池开销随并行策略和批大小变化，无法静态写死 KV 块数。`Worker` 在冷启动阶段先初始化 **cuBLAS（CUDA Basic Linear Algebra Subprograms，CUDA 基础线性代数库）** 句柄基线，再按四步加载权重并反推可用 KV 显存[^vllm-worker][^vllm-mem]：
 
-第一步 `init_device` 绑定本地设备并初始化通信组，随后故意执行一次极小矩阵乘与线性层计算。这一步把 **cuBLAS（CUDA Basic Linear Algebra Subprograms，CUDA 基础线性代数库）** 句柄申请纳入基线快照，防止后续探测占满缓存后驱动申请失败[^vllm-worker]。接着冻结启动期垃圾回收堆，读取 `init_snapshot` 并按 `gpu_memory_utilization` 算出预算上限 `requested_memory`。
+1. 设备建组与快照：`init_device` 绑定设备并跑极小矩阵乘纳管 cuBLAS，再冻结 GC 按 `gpu_memory_utilization` 算预算[^vllm-worker]。
+2. 分片加载与中继：`load_model` 记录权重 `model_memory_usage`，并建 `DefaultModelState`、`Sampler` 与中继张量[^vllm-worker][^vllm-mrv2-init]。
+3. 峰值探测与图估算：`determine_available_memory` 跑 `profile_run`，再用临时池试捕全图与分段图外推内存[^vllm-worker][^vllm-cg]。
+4. 定容建池与图捕获：`initialize_from_config` 切分 KV 池与 `BlockTables`，`compile_or_warm_up_model` 完成调优并打印推荐值[^vllm-worker]。
 
-第二步 `load_model` 在 `DeviceMemoryProfiler` 上下文中按分片加载权重，记录权重净占用 `model_memory_usage`[^vllm-worker]。同一阶段还会构建 `DefaultModelState`、`Sampler` 与非首流水线阶段的常驻中继缓冲 `intermediate_tensors`[^vllm-mrv2-init]。
-
-第三步 `determine_available_memory` 以单步最大 token 数 `max_num_tokens` 运行 `profile_run` 探测峰值[^vllm-worker]。随后 `memory_profiling` 直接测算前向后的净消耗 `total_consumed`，再叠加未释放峰值差量，避免重复扣减权重和通信缓冲[^vllm-mem]。
-
-默认开启的 `profile_cudagraph_memory` 还会在临时抛弃池试捕两张最大全图与全部分段图，外推静态图池总占用[^vllm-cg]。
-
-第四步由 `initialize_from_config` 与 `compile_or_warm_up_model` 完成。前者按剩余显存整除单块字节数分配 KV 池与 `BlockTables`，后者完成算子调优、静态图捕获并打印预留 150 MiB 冗余后的 `--kv-cache-memory` 推荐值[^vllm-worker]。
+> [!TIP] 净消耗加峰值差量防重算
+> `memory_profiling` 直接测算前向后的净消耗 `total_consumed` 并叠加未释放峰值差量，避免把权重与通信缓冲重复扣减两次[^vllm-mem]。
 
 图 3 展示了四步流程及单卡 HBM 预算扣减比例，图 4 串起启动期各组件初始化与持久化分配的代码调用时序：
 
@@ -131,25 +121,26 @@ sequenceDiagram
 
 MRV2 把跨步常驻状态与单步前向输入彻底拆开[^vllm-mrv2-design][^vllm-states]。`RequestState` 与 `BlockTables` 按最大并发数 `max_num_reqs` 预分配固定行号；请求准入时从空闲栈 `free_indices` 弹出永久行号 `req_idx` 并持有至结束，抢占视同结束立即回收，恢复时按新请求重填[^vllm-mrv2-design][^vllm-mrv2-req]。
 
+> [!TIP] 永久行槽位与零重排摘除
+> 请求结束仅把 `req_idx` 压回 `free_indices` 栈，其余活跃请求在设备张量中的行号保持不变，主机只需传出连续行映射 `idx_mapping` 供 GPU 收集输入。
+
 下面用缩小配置追踪三步混合批演进：设 `max_num_reqs` $= 4$，最大长度 $M = 12$，物理块尺寸 $B = 2$，每请求最大块数 $K = 6$，单步预算 `token_budget` $= 10$。空闲栈 `free_indices` 初始为 `[0, 1, 2, 3]`，`pop()` 从栈顶依次分配行号[^vllm-states]。
 
-在 **Step 1** 中，$R_0$ 携带 $3$ 个提示词与物理块 $[1, 2]$ 占行 $3$，$R_1$ 携带 $2$ 个提示词与块 $[3]$ 占行 $2$，$R_2$ 携带 $8$ 个提示词与块 $[4, 5, 6]$ 占行 $1$。调度器给出配额 $3, 2, 5$，$R_2$ 触发 **Chunked Prefill（分块预填充）** 留 $3$ 个 token 到下步。
+在 **Step 1** 中，$R_0$ 携带 $3$ 个提示词与物理块 $[1, 2]$ 占行 $3$，$R_1$ 携带 $2$ 个提示词与块 $[3]$ 占行 $2$，$R_2$ 携带 $8$ 个提示词与块 $[4, 5, 6]$ 占行 $1$。调度器给出配额 $3, 2, 5$，$R_2$ 触发 **Chunked Prefill（分块预填充）** 留 $3$ 个 token 到下步；排序器 `sort_batch_req_ids` 按配额升序排为 $R_1, R_0, R_2$，产出 `idx_mapping` $= [2, 3, 1]$、`query_start_loc` $= [0, 2, 5, 10]$ 与 `seq_lens` $= [2, 3, 5]$[^vllm-mrv2-exec]。
 
-排序器 `sort_batch_req_ids` 按配额升序排为 $R_1, R_0, R_2$，行映射 `idx_mapping` $= [2, 3, 1]$。前缀和与总长分别为 `query_start_loc` $= [0, 2, 5, 10]$、`seq_lens` $= [2, 3, 5]$[^vllm-mrv2-exec]。
+进入 **Step 2** 时，$R_0$ 与 $R_1$ 已算完提示词并在显存 `last_sampled_tokens` 原地产生新 token，随后转为解码各算 $1$ 个 token。同时 $R_2$ 续算剩余 $3$ 个提示词，调度器为跨块的 $R_1$ 与 $R_2$ 新配物理块 $7$ 和 $8$。解码前置后批序变为 $R_0, R_1, R_2$，`idx_mapping` $= [3, 2, 1]$，前缀和与长度推进为 `query_start_loc` $= [0, 1, 2, 5]$ 与 `seq_lens` $= [4, 3, 8]$[^vllm-mrv2-exec]。
 
-进入 **Step 2** 时，$R_0$ 与 $R_1$ 已算完提示词，在显存 `last_sampled_tokens` 原地产生新 token 后转为解码各算 $1$ 个 token，而 $R_2$ 续算剩余 $3$ 个提示词。调度器为跨块的 $R_1$ 与 $R_2$ 新配物理块 $7$ 和 $8$。
-
-排序规则把解码请求前置，批序变为 $R_0, R_1, R_2$，`idx_mapping` $= [3, 2, 1]$。对应前缀和与序列长度随之推进为 `query_start_loc` $= [0, 1, 2, 5]$、`seq_lens` $= [4, 3, 8]$[^vllm-mrv2-exec]。
-
-到了 **Step 3**，$R_0$ 命中结束符退出，`finish_requests` 按全 TP 组一致的字典序移除该请求。它仅把行号 $3$ 压回 `free_indices` 栈，$R_1$ 与 $R_2$ 仍留在原行号不动[^vllm-mrv2-req]。
-
-同一步新请求 $R_3$（长度 $4$，块 $[9, 10]$）弹出刚归还的行号 $3$ 并覆写前两列，与解码 $+1$ 的 $R_1$、$R_2$ 组成 `idx_mapping` $= [2, 1, 3]$，前向仅靠该索引在 GPU 收集输入块表[^vllm-mrv2-req][^vllm-bt]。
+> [!NOTE] Step 3 槽位原地接管
+> 到 **Step 3** 时，$R_0$ 退出并仅将行号 $3$ 压回 `free_indices`（$R_1$ 与 $R_2$ 保留在原行不动）；新请求 $R_3$（长度 $4$、块 $[9, 10]$）直接弹出并覆写行 $3$，与解码 $+1$ 的 $R_1$、$R_2$ 组成 `idx_mapping` $= [2, 1, 3]$，前向仅靠该索引收集输入块表[^vllm-mrv2-req][^vllm-bt]。
 
 图 5 对照了旧版强制末尾 `swap-pop` 重排与 MRV2 在 Step 2 到 Step 3 间的零搬移常驻行收集流程：
 
 ![左侧展示旧版 V1 因持久批耦合导致的 swap-pop 整表重排，右侧展示 MRV2 行 3 释放后由 R3 原地复用且 R1 与 R2 保持不动，再经 idx_mapping Gather 生成输入块表](./diagrams/05-mrv2-persistent-row-gather.drawio '图 5：旧版 V1 耦合重排与 MRV2 常驻行零搬移 Gather 对照')
 
-下表汇总了 MRV2 在设备侧与统一虚拟内存上常驻的核心持久化张量[^vllm-states][^vllm-bt][^vllm-input][^vllm-sample-state]：
+MRV2 将 `RequestState`、`BlockTables`、`InputBuffers` 与 `SamplingStates` 等九类持久化张量按常驻位置拆分到 UVA 轮转池与 HBM 固定地址[^vllm-states][^vllm-bt][^vllm-input][^vllm-sample-state]：
+
+<details>
+<summary>展开 MRV2 设备端与 UVA 常驻持久化张量表（9 项）</summary>
 
 | 持久化张量或结构                        | 形状与数据类型                                    | 驻留位置与承载包装                | 核心用途与更新时机                                      |
 | :-------------------------------------- | :------------------------------------------------ | :-------------------------------- | :------------------------------------------------------ |
@@ -162,6 +153,8 @@ MRV2 把跨步常驻状态与单步前向输入彻底拆开[^vllm-mrv2-design][^
 | `BlockTables.slot_mappings`             | `[num_groups, round_up(max_tokens, 16)]`          | HBM（128 字节行对齐）             | 存每 token 物理槽位，切片到 `[num_groups, max_tokens]`  |
 | `InputBuffers` 核心输入张量             | `[max_tokens]` / `[max_reqs+1]`                   | HBM 固定地址                      | 承载 `input_ids`、`positions`、`query_start_loc` 等输入 |
 | `SamplingStates` 参数数组               | `[max_num_reqs]`，`float32` / `int32` / `int64`   | `UvaBackedTensor` 轮转池          | 存温度、`top_k`、`top_p`、`min_p` 与随机种子，免重构建  |
+
+</details>
 
 ### 稀疏差量打包与多组融合提交
 
@@ -235,17 +228,13 @@ sequenceDiagram
   MR->>BT: postprocess_sampled() 原地更新历史与 last_sampled
 ```
 
-在 `prepare_inputs` 与 `prepare_attn` 中，MRV2 摆脱了旧版 CPU 逐 token 循环组装，改由四组 Triton 算子并行生成固定地址输入（图 9）[^vllm-input][^vllm-bt]。
+在 `prepare_inputs` 与 `prepare_attn` 中，MRV2 摆脱了旧版 CPU 逐 token 循环组装，改由四组 Triton 算子并行生成固定地址输入（图 9）[^vllm-input][^vllm-bt]：
 
-当批次包含提示词时，`prepare_prefill_inputs` 通过 UVA 直接从 `all_token_ids` 读取提示词并写入 `input_ids`，同时把前瞻 token 写入 `next_prefill_tokens`；纯解码步直接跳过该算子[^vllm-input]。
-
-紧接着 `prepare_pos_seq_lens` 按 `num_reqs + 1` 个线程块启动。前序线程块写出每个 token 的位置与序列长度，末尾多出的 $+1$ 号块把全图填充区剩余 `seq_lens` 全部置零[^vllm-input]。
-
-进入 Step 2 与 Step 3 后，`combine_sampled_and_draft_tokens` 直接从显存 `last_sampled_tokens` 与 `draft_tokens` 读取生成结果填入 `input_ids` 解码槽位，并输出 `logits_indices`，CPU 全程无需回读刚生成的 token[^vllm-input]。
-
-最后由 `BlockTables` 完成块表收集与槽位计算[^vllm-bt]。`gather_block_tables` 按 `idx_mapping` 收集活跃行，并把填充行以及滑窗起点之前的历史块号置为哨兵 `null_block`（编号 $0$），防止注意力核读到被回收的脏块触发 `NaN` 传播[^vllm-bt]。
-
-随后 `compute_slot_mappings` 算得各步物理槽位，例如 Step 2 产出 `[5, 14, 13, 16, 17]`，Step 3 产出 `[15, 18, 19, 20, 21]`。尾部全图填充位与 `idx_mapping == -1` 的哑行则统一设为 `PAD_SLOT_ID = -1`[^vllm-bt]。
+1. `prepare_prefill_inputs` 仅在包含提示词时启动，通过 UVA 从 `all_token_ids` 写入 `input_ids` 并填充 `next_prefill_tokens`[^vllm-input]。
+2. `prepare_pos_seq_lens` 启动 `num_reqs + 1` 个线程块写出位置与序列长度，末块将静态图填充区 `seq_lens` 置零[^vllm-input]。
+3. `combine_sampled_and_draft_tokens` 在解码步直接从显存读取上步采样与候选 token，填入输入槽并输出 `logits_indices`[^vllm-input]。
+4. `gather_block_tables` 按 `idx_mapping` 收集活跃块表，并把填充行与滑窗旧块号置为哨兵 `null_block`（$0$）[^vllm-bt]。
+5. `compute_slot_mappings` 产出物理槽位（如 Step 2 为 `[5, 14, 13, 16, 17]`），尾部填充与哑行统一标为 `PAD_SLOT_ID = -1`[^vllm-bt]。
 
 ![Step 1 到 Step 3 贯穿混合批在设备侧四组 Triton 算子下的输入组装、HBM 原地解码接力与 PAD_SLOT_ID 尾填充结果](./diagrams/05-mrv2-prepare-inputs.drawio '图 9：贯穿混合批经四组 Triton 算子完成输入与物理槽位组装')
 
@@ -294,15 +283,13 @@ if computed_delta != 0:
 
 ### 无状态 Gumbel 采样与稀疏对数概率
 
-拿到隐藏状态后，旧版采样器需要调用 PyTorch `softmax` 与 `log_softmax` 在显存中展开 `[num_reqs, vocab_size]` 全词表浮点张量；当词表规模达到 $15$ 万以上且并发升高时，极易触发显存尖峰[^vllm-mrv2-design]。MRV2 用 Triton 重写的 `Sampler` 通过两条算子路线消除了全词表中间缓冲（图 10 上半部分）[^vllm-sampler][^vllm-gumbel][^vllm-logprob]。
+拿到隐藏状态后，旧版采样器需要调用 PyTorch `softmax` 与 `log_softmax` 在显存中展开 `[num_reqs, vocab_size]` 全词表浮点张量；当词表规模达到 $15$ 万以上且并发升高时，极易触发显存尖峰[^vllm-mrv2-design]。MRV2 用 Triton 重写的 `Sampler` 通过两条算子路线消除了全词表中间缓冲（图 10 上半部分）[^vllm-sampler][^vllm-gumbel][^vllm-logprob]：
 
-第一条路线是两阶段 Gumbel-Max 无状态采样。`gumbel_sample` 先按 `BLOCK_SIZE = 1024` 沿词表分块并行寻找局部最大值，再由归约算子按 `NaN` 优先规则挑出全局赢家[^vllm-gumbel]。
+- 两阶段 Gumbel-Max 无状态采样：`gumbel_sample` 按 `BLOCK_SIZE = 1024` 分块求极值再归约，借助 `murmur3_uniform32` 现场加噪实现免同步复现[^vllm-gumbel]。
+- 先筛选后算稀疏对数概率：`compute_topk_scores` 先选前 $k$ 索引并与采样 token 拼成至多 $k + 1$ 列，流式算完 `max + logsumexp` 后仅写回 $[B, k + 1]$ 缓冲[^vllm-logprob]。
 
-每个分块内的噪声由 `murmur3_uniform32` 按 `(seed, pos, vocab_offset)` 现场哈希生成，拆分高低 $16$ 位保住 $u \to 0$ 尾部精度并用 $8$ 阶多项式计算对数。基于位置和种子的无状态随机流让投机 Draft 与目标验证无需同步宿主 RNG 即可复现一致噪声[^vllm-gumbel]。
-
-第二条路线是先筛选后计算稀疏对数概率。需要返回对数概率时，`compute_topk_scores` 先取前 $k$ 个索引并与采样 token 拼成至多 $k + 1$ 列，再由流式核函数扫描词表算出 `max + logsumexp`，仅写回这 $k + 1$ 列的对数概率，把显存占用从 $[B, V]$ 压低到 $[B, k + 1]$[^vllm-logprob]。
-
-此外，投机解码单条请求对应多个 `logits` 行时，`Sampler` 内所有处理算子（偏置、惩罚、禁用词、思考预算、温度与过滤）统一按 `expanded_idx_mapping` 间接寻址读取请求参数，无需在主机侧重复扩展张量[^vllm-sampler]。
+> [!TIP] 间接寻址消除主机扩展
+> 投机解码单条请求对应多个 `logits` 行时，`Sampler` 内所有处理算子统一按 `expanded_idx_mapping` 间接读取请求参数，无需在主机侧重复扩展张量[^vllm-sampler]。
 
 ```python
 # vllm/v1/worker/gpu/sample/gumbel.py:127-212 (32 位分半保尾精度与无状态 Gumbel-Max 采样)
@@ -329,7 +316,8 @@ return tl.max(logits, axis=0, return_indices=True)
 
 运行时 `dispatch` 优先匹配均一解码图，混合批或变长验证批再按批大小、最长查询长度与激活 LoRA 数匹配最小兼容图[^vllm-cg]。针对自回归投机解码，`AutoRegressiveSpeculator` 还支持把多步 Draft 前向整体捕获进单张全图，步间通过 `update_draft_decode_metadata` 原地更新注意力元数据，免去逐 token 重放开销[^vllm-ar-spec]。
 
-采样完成后的主机回传同样采用异步优先策略。`GPUModelRunner.sample_tokens` 刻意在调用 `postprocess_sampled` 之前创建 `AsyncOutput`（图 10 下半部分）[^vllm-mrv2-exec][^vllm-async]。
+> [!TIP] 拷贝流必须在原地更新前分叉
+> `GPUModelRunner.sample_tokens` 刻意在调用 `postprocess_sampled` 之前创建 `AsyncOutput`（图 10 下半部分）[^vllm-mrv2-exec][^vllm-async]，让拷贝与状态写回并行重叠。
 
 独立拷贝流 `copy_stream` 等待主流到达采样结束点后，立即以非阻塞 **D2H（Device-to-Host，设备到主机拷贝）** 搬运 `sampled_token_ids` 与对数概率到 CPU Pinned 张量，并记录 `blocking=True` 的休眠型 `copy_event`[^vllm-async]。主计算流随即接续推进状态写回与投机 Draft 提议，CPU 也能立刻筹备下一轮调度；直到外层循环必须检查停机条件并生成文本时，才调用 `get_output()` 等待事件完成[^vllm-async]。
 
@@ -360,6 +348,9 @@ flowchart TB
 
 下列目录树与改码影响面表供定位 MRV2 相关文件与评估修改边界时速查：
 
+<details>
+<summary>展开源码目录树与核心入口</summary>
+
 ```text
 vllm/v1/worker/
 ├── gpu_worker.py                  # Worker 四步冷启动、显存探测与 KV 池初始化入口
@@ -378,6 +369,8 @@ vllm/v1/worker/
     ├── sample/                    # Sampler、SamplingStates、Gumbel-Max 与稀疏 Top-K 对数概率
     └── spec_decode/               # 投机解码调度与 AutoRegressiveSpeculator 多步融合静态图
 ```
+
+</details>
 
 | 修改目标                   | 核心源码文件                                             | 重点联动校验或关注符号                                      |
 | :------------------------- | :------------------------------------------------------- | :---------------------------------------------------------- |
