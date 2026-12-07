@@ -10,7 +10,7 @@
 
 ## 可复用组件与单源图表（文章就近 `explainers/` + `astro-wisp` + 单源 `.drawio`/`.excalidraw`）
 
-- **交互式讲解架构**：`20` 枚文章专属 `<Explainer>` 组件随文章就近存放在各自 `src/content/posts/<series>/<slug>/explainers/` 下，复用 `src/explainers/kit/` 三层原语与 `astro-wisp/explainers` 外壳。
+- **交互式讲解架构**：`26` 枚文章专属 `<Explainer>` 组件（`23` 枚 HTML 步进/交互组件 + `3` 枚 Mafs 数学交互组件）随文章就近存放在各自 `src/content/posts/<series>/<slug>/explainers/` 下，复用 `src/explainers/kit/` 三层原语与 `astro-wisp/explainers` 外壳（新增覆盖 `deepseek/04`、`foundations/09`、`vllm/03`、`vllm/06`、`execgraph/06`、`implementations/07` 与 `implementations/11`）。
 - **静态图表工作流（`design/diagram-workflow.md`）**：流程、分层、双端对照与状态转换优先采用 Pele（Mermaid）；LLM 论文结构图、矩阵网格与等比时间线直接以未压缩 `.drawio` / `.excalidraw` 为唯一真相源，配合 `wisp diagram lint --fix`、`pnpm diagram build` 与明暗 PNG 目视验收交付。
 
 ---
@@ -121,13 +121,13 @@
 
 ## 系列七：部署配置与故障排查手册（`series.id = ops`，`order: 1..5`，`pubDate: 2026-09-28..2026-10-02`）
 
-| `order` | 目录 / 篇目                           | Diátaxis 类型与核心参考                                             |
-| :-----: | :------------------------------------ | :------------------------------------------------------------------ |
-|   `1`   | `ops/index.mdx`                       | 配置与排障四章参考导览                                              |
-|   `2`   | `01-vllm-launch-config-and-tuning`    | CLI 到 `VllmConfig` 参数耦合与生产启动模板                          |
-|   `3`   | `02-ascend-launch-config-and-env`     | `--additional-config`、`AscendConfig`、HCCL 与驱动环境变量          |
-|   `4`   | `03-profiling-and-gpu-debugging`      | `nsys` 采集陷阱、Trace 异常模式与 GPU 二分排障                      |
-|   `5`   | `04-ascend-profiling-and-error-codes` | `torch_npu.profiler` 管道指标与 `207008`/`507011`/`507057` 排查清单 |
+| `order` | 目录 / 篇目                           | Diátaxis 类型与核心参考                                                   |
+| :-----: | :------------------------------------ | :------------------------------------------------------------------------ |
+|   `1`   | `ops/index.mdx`                       | 配置与排障四章参考导览                                                    |
+|   `2`   | `01-vllm-launch-config-and-tuning`    | CLI 到 `VllmConfig` 校验耦合、预算手算与调优决策（5 张 Draw.io）          |
+|   `3`   | `02-ascend-launch-config-and-env`     | `--additional-config`、`AscendConfig`、四代门禁与环境变量（5 张 Draw.io） |
+|   `4`   | `03-profiling-and-gpu-debugging`      | `nsys` 采集陷阱、Trace 病理算术与 GPU 二分排障（4 张 Draw.io）            |
+|   `5`   | `04-ascend-profiling-and-error-codes` | `torch_npu.profiler`、`plog` 跨层定位与错误码排查清单（4 张 Draw.io）     |
 
 ---
 

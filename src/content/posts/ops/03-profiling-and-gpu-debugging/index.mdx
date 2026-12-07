@@ -1,231 +1,306 @@
 ---
 title: '03 GPU 性能观测与线上故障定位'
-description: '静态图启用后的服务卡顿、通信挂死与偶发乱码难从常规日志定位。本文映射 TTFT、TPOT 与 Goodput 指标和五类 Trace 异常模式，规避 with_stack 采集开销干扰，给出二分排障树与尾部越界复现。'
+description: '静态图与异步调度上线后，P99 尾延迟升高、吞吐下跌与间歇乱码往往相互掩盖。本文核对 vLLM V1 指标分诊、nsys 与 torch.profiler 采集窗口控制、四类 Trace 病理量化算术及四层二分排障矩阵。'
 pubDate: 2026-09-13
 draft: false
 series: { id: ops, order: 4 }
-tags: [vLLM, Profiling, CUDA Graph, Roofline, Debugging]
+tags: [vLLM, Profiling, CUDA Graph, Debugging, NCCL]
 toc: true
 ---
 
-vLLM 与 vLLM-Ascend 同时开启连续批调度、异步发射队列、分段编译与静态图重放后，线上压测与模型适配期常出现吞吐下跌、解码间隔周期性拉长、多卡集合通信挂死或间歇输出乱码。定位这类运行期故障的第一步，是将业务侧指标拆解到对应的硬件子系统与调度环节。
+> 源码基准：`vllm@99b0b0b0` ｜ 环境说明：本环境未安装 `torch`，各项 Trace 耗时拆解数值已通过等价纯 Python 算术脚本核验；真实 GPU 运行、`nsys` 波形抓取与 NCCL 调试输出在本篇均属未实测。
 
-本文基于 `vllm@99b0b0b0` 与 `vllm-ascend@b776261` 核对双仓诊断与剖析实现。
+线上同时开启连续批调度、异步调度与静态图重放后，服务常出现 P99 尾延迟抖动、有效吞吐下跌、多卡挂死或间歇乱码。若未经分诊就直接拉起全量 Trace 录制或强制同步开关，不仅会把磁盘写满，还会扭曲原本的时间线特征。
 
-## 推理服务时延指标与观测映射
+运维排障需遵循从低开销到重侵入的递进路径：先用零开销 Prometheus 指标缩小故障域，再控制采样窗口抓取硬件轨迹，最后按四层二分矩阵隔离根因。
 
-评估在线推理服务核心看 **TTFT（Time to First Token，首字延迟）**与 **TPOT（Time Per Output Token，解码步间延迟）**。两者在 **SLO（Service Level Objective，服务等级目标）**约束下共同决定有效吞吐 **Goodput**。
+## 零开销 Prometheus 指标初步分诊
 
-```mermaid caption="图 1：单条推理请求端到端时延指标拆解时序"
-sequenceDiagram
-    participant CLI as 客户端
-    participant API as Frontend
-    participant SCH as Scheduler
-    participant GPU as Worker
-    CLI->>API: HTTP 请求
-    API->>SCH: 分词入队 (Queue)
-    SCH->>GPU: Prefill 矩阵乘
-    GPU-->>CLI: 首 token (TTFT)
-    loop Decode 步进
-        SCH->>GPU: 步间访存 (TPOT)
-        GPU-->>CLI: SSE 流式返回
-    end
-    Note over CLI,GPU: 全程计为端到端延迟与 Goodput
-```
+### 时延与排队指标的统计口径
 
-![vLLM 官方请求生命周期时延区间指标定义](./images/vllm-metrics-intervals.png '图 2：vLLM 官方文档定义的请求状态区间（ARRIVED/QUEUED/SCHEDULED 到 TTFT 与 ITL，来源 vLLM 官方文档，Apache-2.0）')
+评估在线推理服务主要跟踪 **TTFT（Time to First Token，首字延迟）** 与 **ITL（Inter-Token Latency，步间输出延迟）**[^vllm-metrics-doc]。单请求维度的生成速度则用 **TPOT（Time Per Output Token，单 token 解码延迟）** 衡量[^vllm-metrics-doc]。
 
-在如图 1 与图 2 所示的请求生命周期中，排队、Prefill（预填充）计算与解码步间 HBM（High Bandwidth Memory，高带宽显存）访存决定各阶段耗时[^vllm-metrics-doc]。下表将业务指标异常映射到对应的硬件瓶颈与核查目标：
+如图 1 所示，一条请求从抵达前端到返回结束，依次经过等待、调度入批、Prefill（预填充）与多步 Decode（解码）阶段[^vllm-metrics-doc]。
 
-| 业务观测指标     | 主导硬件与调度瓶颈               | 首选核查观测目标                          |
-| ---------------- | -------------------------------- | ----------------------------------------- |
-| 首字延迟 TTFT    | 调度排队、Prefill 算力与分块配额 | 队列深度、前缀命中率与 Tensor Core 利用率 |
-| 解码延迟 TPOT    | HBM 带宽、CPU 发射瓶颈与图回退   | 静态图分桶命中率、Host 发射间隔与同步等待 |
-| 有效吞吐 Goodput | SLO 约束下的并发混排与 KV 抢占   | KV 块抢占次数与数据并行跨卡同步尾延迟     |
+![vLLM 官方请求生命周期时延区间指标定义](./images/vllm-metrics-intervals.png '图 1：vLLM V1 请求生命周期中的队列等待、TTFT 与 ITL 区间定义（来源 vLLM 官方文档，Apache-2.0）')
 
-单纯调大并发批大小能推高总 token 产出，但一旦触发长请求阻塞或 KV Cache 抢占抖动，尾部延迟就会越过 SLO，导致 Goodput 下降。
+在 `vllm/v1/metrics/loggers.py` 中，V1 引擎通过 `/metrics` 暴露了一组低开销 Prometheus 指标[^vllm-metrics-loggers]。看图分诊时先区分三条统计口径差异：
 
-## Trace 采集工具链与开销控制
+1. `vllm:time_to_first_token_seconds` 计入排队耗时，须联查 `vllm:request_queue_time_seconds` 与 Prefill 耗时[^vllm-metrics-loggers]。
+2. `vllm:inter_token_latency_seconds` 按每次流式输出事件采样，而 `vllm:request_time_per_output_token_seconds` 在请求结束时按总生成耗时均摊[^vllm-metrics-stats][^vllm-metrics-doc]。
+3. 开启投机解码使单步返回多个 `token` 时，ITL 与 TPOT 的均值权重会分离；仅输出单个 `token` 的请求在 TPOT 直方图中记为 $0$[^vllm-metrics-doc]。
 
-把指标异常定位到算子时间线，需要用平台剖析器采集 **Host（主机）**与 **Device（设备）**双轨 **Trace（执行时间线）**。在 NVIDIA GPU 上，vLLM 通过 `ProfilerConfig` 封装 `torch`、`cuda` 与 Triton `proton` 三种采集模式[^vllm-profiler-cfg]。
+若服务启用了多前端进程（`--api-server-count > 1`），`setup_multiprocess_prometheus` 会配置 `PROMETHEUS_MULTIPROC_DIR` 汇总跨进程指标[^vllm-prom-mp]。手工指定该环境变量时，重启前必须清空目录，否则历史采样会污染当前曲线[^vllm-prom-mp]。
 
-启动 `nsys profile` 前将 `VLLM_WORKER_MULTIPROC_METHOD` 设为 `spawn`，避免默认的 `fork` 模式干扰采样。命令中需传入 `--trace-fork-before-exec=true` 与 `--cuda-graph-trace=node`，展开静态图内部节点[^vllm-profiling-doc]。
+### 抢占与传输阻塞的零开销线索
 
-在华为昇腾 **NPU（Neural Processing Unit，神经网络处理器）**上，`TorchNPUProfilerWrapper` 封装 `torch_npu.profiler`[^ascend-profiler]。它默认开启 `Level1` 与 `PipeUtilization`，导出 Cube、Vector 与 **MTE（Memory Transfer Engine，数据搬运引擎）**利用率[^ascend-profiler]。昇腾侧配置与异步错误码见[04 昇腾性能剖析与异步错误码清单](../04-ascend-profiling-and-error-codes/)和[《vLLM-Ascend 插件底座》](../../vllm-ascend/)。
+无需重启服务或挂载剖析器，下述指标组合即可把线上异常拆解到对应子系统[^vllm-metrics-loggers][^vllm-sched-preempt]：
 
-做延迟归因前，先设 `--profiler-config.torch_profiler_with_stack=false` 关闭栈回溯（昇腾对应 `with_modules`）[^vllm-profiler-cfg][^ascend-profiler]。该选项默认开启，会在每次算子发射时回溯 Python 调用栈并增加数微秒 CPU 开销。在分段图或 Eager 短算子区间上，栈回溯开销会把 Host 发射块拉得比 Device Kernel 更宽，制造出“CPU 发射跟不上硬件”的假象。
+| 异常现象              | 核心观测指标                                                         | 指向子系统与下一步方向                |
+| :-------------------- | :------------------------------------------------------------------- | :------------------------------------ |
+| TTFT 抬升但算力未满   | `vllm:num_requests_waiting_by_reason` 为 `deferred`                  | LoRA 预算、请求阻塞或 KV 传输受阻     |
+| PD 分离首字突发拉长   | `vllm:num_requests_kv_fetch_by_stage` 滞留 `in_progress`             | 异步 KV 拉取拥塞，查网络或连接器      |
+| P99 ITL 周期性毛刺    | `vllm:kv_cache_usage_perc` 逼近 $1.0$ 且 `vllm:num_preemptions` 上升 | KV 块耗尽触发抢占重算，进入窗口剖析   |
+| 吞吐低于单卡 Roofline | 排队为 $0$ 但 `vllm:iteration_tokens_total` 偏小                     | CPU 发射气泡或静态图退回，采集 `nsys` |
 
-在昇腾平台上，启用 `torch_npu.profiler` 时禁止同时开启 `msmonitor_use_daemon`[^ascend-profiler]。两者会争抢底层 **CANN（Compute Architecture for Neural Networks，异构计算架构）**性能计数器与事件通道。因此 `TorchNPUProfilerWrapper` 初始化检测到冲突后会直接抛出 `RuntimeError` 中断启动[^ascend-profiler]。
+日常日志轮询默认由 `VLLM_LOG_STATS_INTERVAL`（默认 $10.0\text{ s}$）控制打印频率[^vllm-envs][^vllm-llm-engine]。临场排查排队或抢占尖峰时，可临时将该变量调小至 $1.0$ 秒以观察队列瞬时波动[^vllm-troubleshoot]。
 
-## 五类 Profiler 性能异常模式
+## 三层观测链路与采集窗口控制
 
-采集到无额外开销干扰的 Trace 后，对照主机发射轨、设备计算轨与通信轨，可将线上异常归入图 3 所示五种模式。
+### 控制面到后端的源码落点
 
-![nsys 与 torch_npu.profiler 五类线上时间线模式：健康静态图重放 (94%)、发射受限（Launch-bound）锯齿 (38%)、Host 隐式同步排空、DP 跨卡长尾 (58%) 与 Padding 尾部越界](./diagrams/08-profiler-five-signatures.drawio '图 3：nsys 与 torch_npu.profiler 五类故障模式诊断对照')
-
-健康重放基线对应图 3 模式 1。Host 轨仅出现一条约 $0.08\text{ ms}$ 的单次图重放指令（`cudaGraphLaunch` 或昇腾 `aclmdlRI`），主机随后立即准备下一步元数据。设备轨上 Norm、Attention、MoE 与 LM Head 算子紧密相连，计算或带宽利用率稳定在 $90\%$ 以上。
-
-发射受限（Launch-bound）锯齿对应图 3 模式 2，反映静态图静默退回。关闭 `with_stack` 后若设备轨仍被空白切碎，说明请求绕过了静态图分桶，退回逐算子 Eager 或 `CUDAGraphMode.NONE` 路径。常见诱因是批大小超出最大捕获档位、混合批受限降级，或 `splitting_ops` 遗漏导致编译失败。
-
-主机隐式同步排空对应图 3 模式 3。时间线出现长条 `cudaStreamSynchronize` 或 `aclrtSynchronizeStream` 并紧邻 $4$ 字节传输时，设备轨会大段空转。该行为源自 **D2H（Device-to-Host，设备到主机）**阻塞等待，表明热路径混入了 `.item()`、`.cpu()` 或 `torch.nonzero()` 等同步读写。
-
-跨卡长尾等待对应图 3 模式 4，多见于同时开启 **DP（Data Parallelism，数据并行）**与 **EP（Expert Parallelism，专家并行）**的 MoE 集群。快卡（如 Rank 0）本地计算很快结束，却在 `NCCL` 或 `HCCL` 通信轨长时间停滞。
-
-根源通常是同组慢卡（如 Rank 1）承接了长上下文 Prefill。即便经过 `dispatch_cg_and_sync_dp` 对齐批形状，各卡注意力计算量仍不均衡，快卡只能在 `All-to-All` 屏障前等待[^vllm-dp-utils]。
-
-Padding 尾部越界与异步内存错误对应图 3 模式 5。其时间线外观与健康基线接近，但模型输出间歇乱码，或在昇腾后续无关同步点报异步错误码 507011。
-
-根因通常有两类：一是批缩容后未将尾部无效 `slot_mapping` 刷写为 `PAD_SLOT_ID = -1`，使重放 Kernel 覆写其他请求的 KV 块[^vllm-block-table][^vllm-attn-utils]。二是如[04 昇腾性能剖析与异步错误码清单](../04-ascend-profiling-and-error-codes/)与[07 vLLM-Ascend 执行图：NPU 适配与排障](../../execgraph/07-acl-graph-fullstack-and-vllm-ascend/)所述，传入异步 `FULL` 图的持久缓冲（如 `sinks`）提前释放[^ascend-sparse-mla]。
-
-## 从指标异常到二分隔离与诊断开关
-
-同时开启 `torch.compile`、静态图重放与异步调度时，混合故障的根因难以直接判断。按图 4 的四步二分隔离流程，结合诊断开关可逐层锁定问题源。
-
-```mermaid caption="图 4：从指标异常到二分隔离与平台诊断开关排障树"
-flowchart TD
-    S["指标异常 / 507011"] --> E["1. --enforce-eager 直跑"]
-    E --> Q1{"Eager 报错?"}
-    Q1 -->|是| F1["LAUNCH_BLOCKING=1<br/>定位越界算子"]
-    Q1 -->|否| C["2. cudagraph_mode=NONE"]
-    C --> Q2{"compile 正常?"}
-    Q2 -->|异常| F2["fail_on_recompile<br/>拦截 Dynamo Guard"]
-    Q2 -->|正常| G["3. 静态图 Trace"]
-    G --> Q3{"异常表现?"}
-    Q3 -->|锯齿同步| F3["核对分桶与<br/>with_stack=false"]
-    Q3 -->|乱码越界| F4["4. DEBUG 查指针<br/>核对 -1 槽与 sinks"]
-```
-
-1. 开启 `--enforce-eager` 绕过编译与静态图。若仍报错或数值异常，设 `CUDA_LAUNCH_BLOCKING=1` 或 `ASCEND_LAUNCH_BLOCKING=1` 同步定位触发算子[^vllm-troubleshoot][^ascend-launch]。
-2. Eager 正常时设 `cudagraph_mode=NONE` 排查 `VLLM_COMPILE`，并用 `torch.compiler.set_stance("fail_on_recompile")` 拦截重新编译[^vllm-wrapper]。
-3. 编译子图正常后再恢复静态图，结合 `VLLM_LOGGING_LEVEL=DEBUG` 自动校验每次重放的输入 `data_ptr()` 是否漂移[^vllm-cudagraph-wrapper][^ascend-aclgraph]。
-4. 最后设 `VLLM_GPU_SYNC_CHECK=error` 抓出隐式同步点[^vllm-sync-debug]，并核查 `PAD_SLOT_ID = -1` 尾部刷写与持久张量生命周期。
-
-## 跨请求数据污染复现与双仓对照
-
-以下脚本仅用标准库 `math` 构造第 5 类跨请求 KV 缓存污染复现。物理 KV 池共 8 个槽位，健康解码的请求 Req B 占用物理块 `[4, 5]` 并具有稳定注意力输出基准。
-
-同批静态图（容量 $B_{\text{cap}} = 4$）上的请求 Req A 从上一步 $B = 4$ 缩容为本步 $B = 2$，尾部两槽带有无效激活。脚本对比“未刷写尾部槽位覆写 `[4, 5]`”与“刷写 `PAD_SLOT_ID = -1` 跳过写回”两种路径下 Req B 的输出差异：
-
-```python
-import math
-
-PAD_SLOT_ID = -1
-NUM_PHYSICAL_SLOTS = 8
-SINK_SLOT = NUM_PHYSICAL_SLOTS
-
-
-def dot(a: list[float], b: list[float]) -> float:
-    return sum(x * y for x, y in zip(a, b))
-
-
-def softmax(xs: list[float]) -> list[float]:
-    m = max(xs)
-    exps = [math.exp(x - m) for x in xs]
-    total = sum(exps)
-    return [e / total for e in exps]
-
-
-def cos_sim(a: list[float], b: list[float]) -> float:
-    return dot(a, b) / (math.sqrt(dot(a, a)) * math.sqrt(dot(b, b)))
-
-
-def attn_req_b(pool_ext: list[list[float]], q_b: list[float]) -> list[float]:
-    """计算健康请求 Req B 在物理槽 [4, 5] 上的注意力输出。"""
-    k = pool_ext[4:6]
-    scale = math.sqrt(len(q_b))
-    scores = softmax([dot(q_b, k_i) / scale for k_i in k])
-    return [sum(scores[i] * k[i][d] for i in range(2)) for d in range(len(q_b))]
-
-
-def index_copy(pool_ext: list[list[float]], slots: list[int], rows: list[list[float]]) -> list[list[float]]:
-    out = [list(r) for r in pool_ext]
-    for slot, row in zip(slots, rows):
-        out[slot] = list(row)
-    return out
-
-
-# 物理 KV 池末尾多挂 1 个 Padding 吸收槽（Sink slot），用于在固定形状下模拟 Kernel 内 slot >= 0 跳过写回
-kv_pool_ext = [[0.0] * 4 for _ in range(NUM_PHYSICAL_SLOTS + 1)]
-kv_pool_ext[4] = [1.0, 2.0, -1.0, 0.5]
-kv_pool_ext[5] = [-0.5, 1.5, 2.0, -1.0]
-q_b = [1.0, 0.5, -0.5, 1.0]
-
-ref_out_b = attn_req_b(kv_pool_ext, q_b)
-
-# Req A 本步从 B=4 缩容为 B=2（实际占用物理槽 [0, 1]），尾部填充位带入无效激活
-new_kv_a = [
-    [0.2, 0.1, 0.3, 0.4],
-    [0.5, 0.2, 0.1, 0.3],
-    [-4.0, -3.0, 4.0, -2.0],
-    [-3.0, -4.0, 3.0, -3.0],
-]
-
-# 故障路径：静态图尾部残留上轮旧槽位 [4, 5]，越界覆写 Req B 的活跃 KV 块
-buggy_pool = index_copy(kv_pool_ext, [0, 1, 4, 5], new_kv_a)
-corrupted_out_b = attn_req_b(buggy_pool, q_b)
-
-# 修复路径：尾部刷写为 PAD_SLOT_ID = -1，由 slot >= 0 掩码屏蔽物理块写入
-fixed_slots = [0, 1, PAD_SLOT_ID, PAD_SLOT_ID]
-routed_slots = [s if s >= 0 else SINK_SLOT for s in fixed_slots]
-fixed_pool = index_copy(kv_pool_ext, routed_slots, new_kv_a)
-safe_out_b = attn_req_b(fixed_pool, q_b)
-
-cos_buggy = cos_sim(ref_out_b, corrupted_out_b)
-err_buggy = max(abs(a - b) for a, b in zip(ref_out_b, corrupted_out_b))
-cos_fixed = cos_sim(ref_out_b, safe_out_b)
-err_fixed = max(abs(a - b) for a, b in zip(ref_out_b, safe_out_b))
-assert err_fixed == 0.0 and cos_buggy < 0.0 and err_buggy > 1.0
-
-print(f"buggy_req_b: cos_sim={cos_buggy:.6f}, max_err={err_buggy:.6f}")
-print(f"fixed_req_b: cos_sim={cos_fixed:.6f}, max_err={err_fixed:.6f}")
-```
-
-运行上述验证脚本，输出如下：
+当指标确认存在步间耗时异常后，再通过 vLLM V1 的分层控制流下发采样开关。以下源码目录树列出指标统计、HTTP 控制面与剖析器后端的真实落点：
 
 ```text
-buggy_req_b: cos_sim=-0.891582, max_err=5.457450
-fixed_req_b: cos_sim=1.000000, max_err=0.000000
+vllm/
+├── config/
+│   └── profiler.py                  # ProfilerConfig 校验与目录/迭代窗配置
+├── entrypoints/serve/profile/
+│   └── api_router.py                # /start_profile 与 /stop_profile 路由
+├── profiler/
+│   ├── wrapper.py                   # Torch / Cuda / Proton 三类包装器与状态机
+│   └── utils.py                     # ProfilerEvent 格式化与表格打印工具
+├── utils/
+│   └── gpu_sync_debug.py            # VLLM_GPU_SYNC_CHECK 同步与伪异步检测
+└── v1/
+    ├── metrics/
+    │   ├── loggers.py               # Prometheus 指标定义与周期上报
+    │   ├── stats.py                 # IterationStats 与 FinishedRequestStats
+    │   └── prometheus.py            # 多进程 PROMETHEUS_MULTIPROC_DIR 管理
+    └── worker/
+        ├── gpu_worker.py            # Worker.profile 与 annotate_profile 钩子
+        └── gpu/
+            ├── block_table.py       # PAD_ID = -1 尾部槽位刷写 Kernel
+            ├── dp_utils.py          # dispatch_cg_and_sync_dp 跨卡同步
+            ├── kv_connector.py      # ActiveKVConnector 同步/异步 KV 传输钩子
+            └── model_runner.py      # 前向执行与异步输出组装主流程
 ```
 
-未刷写 $-1$ 槽位时，仅两个填充位越界写入就让 Req B 输出方向反转，余弦相似度跌至 $-0.891582$，最大误差达 $5.457450$。刷写 `PAD_SLOT_ID = -1` 并经 `slot >= 0` 掩码保护后，误差归零。下表归纳双仓在观测与诊断上的对应实现：
+图 2 汇总了从零开销指标采样到 HTTP 控制面，再下沉至三类硬件后端的完整分层调用链路[^vllm-api-router][^vllm-async-llm][^vllm-gpu-worker][^vllm-profiler-wrapper]。
 
-| 观测与诊断维度     | GPU（`vLLM`）                         | 昇腾 NPU（`vLLM-Ascend`）                                  |
-| ------------------ | ------------------------------------- | ---------------------------------------------------------- |
-| Profiler 后端封装  | `ProfilerConfig`（`torch`/`cuda`）    | `TorchNPUProfilerWrapper`（`PipeUtilization`）             |
-| 地址与同步调试开关 | `VLLM_LOGGING_LEVEL=DEBUG` 配同步检查 | `ACLGraphWrapper` 指针断言配 `device_print`[^ascend-utils] |
-| 同步定位与异步错误 | `CUDA_LAUNCH_BLOCKING=1` 定位算子     | `ASCEND_LAUNCH_BLOCKING=1` 定位 207008/507011              |
-| 尾部越界写入防护   | `BlockTables` 擦除 $-1$ 槽位          | 复用 $-1$ 槽并校验持久 `sinks`[^ascend-sparse-mla]         |
+![顶部第 1 层展示 Scheduler 统计、IterationStats 与 Prometheus 指标暴露，中间第 2 层展示 api_router、AsyncLLM 与 EngineCore 到 Worker 的 /start_profile 控制链及步进注解钩子，底部第 3 层展示 Torch、Cuda 与 Proton 三种剖析器包装后端](./diagrams/03-gpu-observability-stack.drawio '图 2：vLLM V1 三层可观测性与剖析控制流全貌')
 
-昇腾侧 `torch_npu.profiler` 配置细则与异步错误码（207008、507011、507057）的定位清单见[04 昇腾性能剖析与异步错误码清单](../04-ascend-profiling-and-error-codes/)。
+在 `vllm@99b0b0b0` 中，早期文档常见的 `VLLM_TORCH_PROFILER_DIR` 环境变量已从环境变量模块移除，所有剖析参数统一交由 `--profiler-config`（对应 `ProfilerConfig`）管理[^vllm-profiler-cfg][^vllm-envs]。启动服务时只有当剖析器类型字段非空，API 路由层才会挂载 `/start_profile` 与 `/stop_profile` 端点[^vllm-api-router]。
 
-需追踪执行器与静态图实现，可查阅[《vLLM 引擎核心架构》](../../vllm/)、[《vLLM-Ascend 插件底座》](../../vllm-ascend/)与[《推理执行图：CUDA Graph 与 ACL Graph》](../../execgraph/)。硬件与模型背景见[《硬件、算子与分布式基础》](../../foundations/)与[《DeepSeek 模型架构演进》](../../deepseek/)。
+请求触发采集后，`AsyncLLM` 会获取进程内会话锁并经 `EngineCore` 向所有 Worker 广播 `profile` 指令[^vllm-async-llm][^vllm-engine-core]。工作进程在 `Worker.profile` 中按拓扑 Rank 生成独立前缀，再由 `WorkerProfiler` 在每次 `execute_model` 时推进图 3 所示的状态机[^vllm-gpu-worker][^vllm-profiler-wrapper]。
 
-[^vllm-metrics-doc]: `vllm` 仓库（Apache-2.0 协议），`docs/design/metrics.md` 与 [vLLM 性能指标设计文档](https://docs.vllm.ai/en/latest/design/metrics/)（`ARRIVED`/`QUEUED`/`SCHEDULED`/`TTFT`/`ITL` 区间定义）。
+```mermaid caption="图 3：WorkerProfiler 延迟触发与迭代窗口状态流转"
+stateDiagram-v2
+    [*] --> IDLE: 初始化 WorkerProfiler
+    IDLE --> DELAY_WAIT: start_profile 且 delay > 0
+    IDLE --> WARMUP: start_profile 且 delay = 0
+    DELAY_WAIT --> WARMUP: step() 满 delay_iterations
+    WARMUP --> ACTIVE: warmup_iterations 结束
+    ACTIVE --> STOP_FLUSH: 达 max_iterations 或 /stop_profile
+    STOP_FLUSH --> IDLE: 落盘并重置状态标志
+```
 
-[^vllm-profiler-cfg]: `vllm` 仓库（Apache-2.0 协议），`vllm/config/profiler.py:65-160` 中的 `ProfilerConfig`（`torch` / `cuda` / `proton` 采集模式与默认开启的 `torch_profiler_with_stack`）及 `vllm/profiler/wrapper.py:229-320`。
+若启用了 `VLLM_CUSTOM_SCOPES_FOR_PROFILING` 或 `VLLM_NVTX_SCOPES_FOR_PROFILING`，调度器与引擎步进也会通过作用域工具函数注入区间标签[^vllm-v1-utils][^vllm-envs]。
 
-[^vllm-profiling-doc]: `vllm` 仓库，`docs/contributing/profiling.md:1-30, 230-278`（Nsight Systems `nsys profile --trace-fork-before-exec=true --cuda-graph-trace=node`、`VLLM_WORKER_MULTIPROC_METHOD=spawn` 与 PyTorch Profiler 开销说明）。
+此外，`ProfilerConfig` 提供 `detailed_trace_annotation` 开关，开启后可在每步注解中输出上下文与解码请求的 `sq`、`sk` 与 `sqsk` 算力强度代理指标[^vllm-gpu-worker][^vllm-profiler-cfg]。
 
-[^ascend-profiler]: `vllm-ascend` 仓库（Apache-2.0 协议），`vllm_ascend/profiler/torch_npu_profiler.py:29-86` 中的 `TorchNPUProfilerWrapper`（`ProfilerLevel.Level1`、`AiCMetrics.PipeUtilization`、`with_modules` 开销注释及与 `msmonitor_use_daemon` 的互斥异常）。
+### 窗口采集陷阱与防失真配置
 
-[^vllm-dp-utils]: `vllm` 仓库，`vllm/v1/worker/gpu/dp_utils.py:232` 中的 `dispatch_cg_and_sync_dp`。
+未经窗口过滤就直接采集线上 Trace，会同时破坏磁盘容量与测量精度。图 4 对照了反例全量采集与正例窗口对齐的核心差异[^vllm-profiling-doc][^vllm-profiler-cfg]。
 
-[^vllm-block-table]: `vllm` 仓库，`vllm/v1/worker/gpu/block_table.py:351-432` 中的 `_compute_slot_mappings_kernel`（从真实 token 数到 `max_num_tokens` 刷写 `PAD_ID = -1`）。
+![上方反例展示权重加载、compile 调优与 CUDA Graph 捕获阶段全程录制且开启 with_stack=True 导致磁盘写满并拉宽 Host 发射间隙；下方正例展示跳过冷启动与预热后仅在稳态 Decode 激活窗口，关闭栈回溯并开启节点级图追踪](./diagrams/03-nsys-capture-window-pitfalls.drawio '图 4：nsys 与 PyTorch Profiler 采集窗口对齐对照')
 
-[^vllm-attn-utils]: `vllm` 仓库，`vllm/v1/attention/backends/utils.py:55` 中的 `PAD_SLOT_ID = -1`。
+使用 NVIDIA Nsight Systems（`nsys`）时须规避三类环境与标志陷阱。
 
-[^ascend-sparse-mla]: `vllm-ascend` 仓库，`vllm_ascend/attention/sparse_flash_mla.py:63-78` 中的 `_ensure_sinks`（长效引用约束与异步报错 507011）。
+第一，vLLM 默认使用 `fork` 拉起多进程 Worker，直接挂载 `nsys` 会导致子进程丢失 CUDA 追踪上下文。启动前须设 `VLLM_WORKER_MULTIPROC_METHOD=spawn` 并传入 `--trace-fork-before-exec=true`[^vllm-envs][^vllm-profiling-doc]。
 
-[^vllm-troubleshoot]: `vllm` 仓库，`docs/usage/troubleshooting.md:54-70`（`CUDA_LAUNCH_BLOCKING=1` 与 `VLLM_GPU_SYNC_CHECK=error` 定位算子故障）。
+第二，若未传 `--cuda-graph-trace=node`，整张 CUDA Graph 重放在时间线上只显示一条 `cudaGraphLaunch` 块，无法分辨内部算子耗时[^vllm-profiling-doc]。
 
-[^ascend-launch]: `vllm-ascend` 仓库，`examples/run_dp_server.sh:12`（`ASCEND_LAUNCH_BLOCKING` 同步发射调试环境变量）。
+第三，若漏配 `--capture-range=cudaProfilerApi`，`nsys` 会把权重加载、Inductor 调优与数百个静态图捕获期全部写进文件。因此须配合 `--profiler-config.profiler=cuda` 仅截取稳态区间[^vllm-profiling-doc][^vllm-profiler-wrapper]。
 
-[^vllm-wrapper]: `vllm` 仓库，`vllm/compilation/wrapper.py:212-240`（`torch.compiler.set_stance("fail_on_recompile")` 重新编译拦截）。
+切换到 `torch.profiler` 抓算子详情时，同样存在三处源码级失真源：
 
-[^vllm-cudagraph-wrapper]: `vllm` 仓库，`vllm/compilation/cuda_graph.py:277-280, 343-352`（`VLLM_LOGGING_LEVEL=DEBUG` 地址一致性检查）。
+`torch_profiler_with_stack` 在配置中默认为 `True`[^vllm-profiler-cfg]。每次发射算子都会在主机端回溯 Python 调用栈，在 Eager 或分段图区间把 Host 发射块拉得比 GPU 算子更宽，制造出虚假的 CPU 发射瓶颈。
 
-[^ascend-aclgraph]: `vllm-ascend` 仓库，`vllm_ascend/compilation/acl_graph.py:39-52, 123, 249-258, 289-296`（`ACLGraphWrapper` Debug 态指针断言及 207008 资源上限提示）。
+`AsyncLLM` 前端 CPU 剖析器默认记录整个会话跨度，不遵守 `delay_iterations` 与 `max_iterations`[^vllm-profiler-wrapper]。启用延迟窗口时，须同步设置 `ignore_frontend=true` 或把活动集限缩为 CUDA 端[^vllm-profiler-cfg][^vllm-profiling-doc]。
 
-[^vllm-sync-debug]: `vllm` 仓库，`vllm/utils/gpu_sync_debug.py:30-83`（`VLLM_GPU_SYNC_CHECK` 主机-设备同步检测）。
+停止采集会触发 `tensorboard_trace_handler` 序列化压缩与统计表汇总打印[^vllm-profiler-wrapper]。官方文档指出，Llama-70B 约 $100$ 条请求的 Trace 在 H100 上落盘需要约 $10$ 分钟[^vllm-profiling-doc]。在生产流量中若不限迭代上限就调用 `/stop_profile`，落盘会长时间阻塞 Worker 线程并造成服务步长断崖。
 
-[^ascend-utils]: `vllm-ascend` 仓库，`vllm_ascend/utils.py:332-400`（`register_device_print` 与 `device_print`）及 `vllm_ascend/worker/worker.py:593`。
+以下 `nsys` 与 `torch.profiler` 命令模板均已在 `vllm@99b0b0b0` 核对参数合法性，在无 GPU 环境下属`未实测`命令：
+
+```bash
+# 未实测：Nsight Systems 精准截取稳态 Decode（spawn + 图节点展开 + API 窗口）
+VLLM_WORKER_MULTIPROC_METHOD=spawn \
+nsys profile \
+  --trace-fork-before-exec=true \
+  --cuda-graph-trace=node \
+  --capture-range=cudaProfilerApi \
+  --capture-range-end=repeat \
+  vllm serve /models/Llama-3.1-8B-Instruct \
+  --profiler-config.profiler=cuda
+
+# 未实测：触发 /start_profile 延迟跳过 200 步并仅采 10 步稳态
+curl -X POST http://localhost:8000/start_profile \
+  -H "Content-Type: application/json" \
+  -d '{"profile_prefix":"steady_decode","delay_iterations":200,"max_iterations":10}'
+```
+
+若需同时分析静态图重放期各个 Kernel 归属且减少 Trace 体积，可在 Triton $\ge 3.7$ 环境启用 `proton` 模式并打开 `proton_graph_attribution=true`，在图捕获期记录元数据、在稳态期轻量按阶段写盘[^vllm-profiler-cfg][^vllm-profiler-wrapper]。
+
+## 四类典型 Trace 病理拆解与算术核验
+
+### 四类时间线几何与算术模型
+
+排除了栈回溯与冷启动噪声后，线上 Trace 异常可归纳为图 5 所示的四类时间线特征。我们在统一的 $10.0\text{ ms}$ 观测窗口下对齐坐标刻度，量化每类病理的设备有效占比与损耗比例。
+
+![四行分别对齐 0.0ms 到 10.0ms 刻度轴：病理 1 展示 Host 每次 1.5ms 发射切割 1.0ms Device 算子；病理 2 展示 wait_for_save 或同步调用导致算力空转 4.5ms；病理 3 展示 DP 快卡 Rank 0 等待慢卡 Rank 1 长 Prefill 的 4.5ms 屏障空等；病理 4 展示 KV 满触发抢占后产生 8.0ms 重算锯齿](./diagrams/03-trace-pathology-signatures.drawio '图 5：四类典型 Trace 病理波形与间隙定量对照')
+
+**病理 1：CPU 发射气泡**。健康静态图重放仅由单次约 $0.08\text{ ms}$ 的 `cudaGraphLaunch` 触发，设备轨连续工作 $9.40\text{ ms}$（占比 $94.0\%$）。一旦批次超出最大捕获档位或混入动态控制流退回 Eager，假设每步 $4$ 个片段各自消耗 $1.50\text{ ms}$ 主机发射与 $1.00\text{ ms}$ 设备算子，设备有效计算降为 $4.00\text{ ms}$（$40.0\%$），主机气泡高达 $60.0\%$。
+
+**病理 2：异步 KV 传输阻塞与隐式同步**。在 `ActiveKVConnector` 中，若调度步携带 `has_sync_kv_loads` 标志，前向必须先完成同步加载；若异步保存未在后处理前完成，`wait_for_save` 也会直接阻塞线程[^vllm-kv-connector]。同理，热路径误入 `.item()` 或非 `Pinned Memory（锁页内存）` 拷贝时，主机轨会出现长条 `cudaStreamSynchronize`。在 $10.0\text{ ms}$ 窗口内，前序计算 $3.50\text{ ms}$ 与后续计算 $2.00\text{ ms}$ 被 $4.50\text{ ms}$ 同步空转切开（阻塞率 $45.0\%$）；改为真正异步重叠后，单步可收窄至 $5.90\text{ ms}$（节省 $41.0\%$）。
+
+**病理 3：DP 屏障尾部拖曳**。开启 **DP（Data Parallelism，数据并行）** 与 **EP（Expert Parallelism，专家并行）** 时，各卡每步先经 `dispatch_cg_and_sync_dp` 执行主机侧归约以对齐批大小与图模式[^vllm-dp-utils]。当 Rank 0 仅运行 $2.50\text{ ms}$ 的 Decode 批次时，同组 Rank 1 可能正在处理 $7.00\text{ ms}$ 的长 Prefill 分块。这导致 Rank 0 在随后的 `All-to-All` 集合通信屏障前被迫空等 $4.50\text{ ms}$（占窗口 $45.0\%$），快卡有效工作占比跌至 $55.0\%$。
+
+**病理 4：抢占重算锯齿**。当 `vllm:kv_cache_usage_perc` 触顶，`Scheduler` 的抢占流程会释放运行中请求的物理块并将已计算 `token` 数清零，同时把请求退回等待队列[^vllm-sched-preempt]。请求再次被调度时必须重新计算历史上下文 KV。在正常步长 $1.00\text{ ms}$ 的连续 Decode 流中，一次包含 $1.00\text{ ms}$ 调度清理与 $8.00\text{ ms}$ 重算 Prefill 的抢占事件，会让单步突增至 $10.00\text{ ms}$（$10.0\times$ 尖峰），使 $10$ 步窗口均值从 $1.00\text{ ms}$ 抬升至 $1.90\text{ ms}$（恶化 $+90.0\%$）。
+
+### 等价算术核验脚本与结果
+
+以下纯 Python 脚本不依赖 `torch` 与 GPU 硬件，用于复核图 5 中四类病理的时间占比与恶化倍率：
+
+```python
+WINDOW_MS = 10.0
+
+# 1. CPU 发射气泡 vs 健康 CUDA Graph 重放基线
+cg_active_ms = 9.40
+launch_wall_active_ms = 4 * 1.00
+launch_wall_bubble_ms = WINDOW_MS - launch_wall_active_ms
+print(
+    f"[1] cpu_launch_wall: active={launch_wall_active_ms / WINDOW_MS:.1%}, "
+    f"bubble={launch_wall_bubble_ms / WINDOW_MS:.1%}, "
+    f"cg_baseline={cg_active_ms / WINDOW_MS:.1%}"
+)
+
+# 2. KV Transfer / 隐式同步阻塞 vs 异步 Pinned 重叠
+kv_pre_ms, kv_stall_ms, kv_post_ms = 3.50, 4.50, 2.00
+kv_active_ms = kv_pre_ms + kv_post_ms
+kv_overlapped_ms = kv_active_ms + 0.40
+print(
+    f"[2] kv_sync_stall: active={kv_active_ms / WINDOW_MS:.1%}, "
+    f"stall={kv_stall_ms / WINDOW_MS:.1%}, "
+    f"overlapped_step={kv_overlapped_ms:.2f}ms "
+    f"(save {(WINDOW_MS - kv_overlapped_ms) / WINDOW_MS:.1%})"
+)
+
+# 3. DP Barrier 尾部拖曳（Rank 0 快卡 vs Rank 1 慢卡）
+r0_compute_ms, r1_compute_ms, comm_post_ms = 2.50, 7.00, 3.00
+r0_wait_ms = r1_compute_ms - r0_compute_ms
+r0_busy_ms = r0_compute_ms + comm_post_ms
+print(
+    f"[3] dp_straggler: r0_busy={r0_busy_ms / WINDOW_MS:.1%}, "
+    f"barrier_wait={r0_wait_ms / WINDOW_MS:.1%}, "
+    f"r1_compute={r1_compute_ms:.2f}ms"
+)
+
+# 4. 抢占重算锯齿（10 步窗口：9 稳态步 + 1 抢占重算步）
+decode_ms, preempt_sched_ms, recompute_ms = 1.00, 1.00, 8.00
+steady_10_ms = 10 * decode_ms
+preempt_step_ms = preempt_sched_ms + recompute_ms + decode_ms
+sawtooth_10_ms = 9 * decode_ms + preempt_step_ms
+print(
+    f"[4] preemption_sawtooth: steady_mean={steady_10_ms / 10:.2f}ms, "
+    f"sawtooth_mean={sawtooth_10_ms / 10:.2f}ms "
+    f"(+{(sawtooth_10_ms - steady_10_ms) / steady_10_ms:.1%}), "
+    f"spike={preempt_step_ms / decode_ms:.1f}x"
+)
+```
+
+在当前 CPU 环境直接执行上述脚本，实测控制台输出如下：
+
+```text
+[1] cpu_launch_wall: active=40.0%, bubble=60.0%, cg_baseline=94.0%
+[2] kv_sync_stall: active=55.0%, stall=45.0%, overlapped_step=5.90ms (save 41.0%)
+[3] dp_straggler: r0_busy=55.0%, barrier_wait=45.0%, r1_compute=7.00ms
+[4] preemption_sawtooth: steady_mean=1.00ms, sawtooth_mean=1.90ms (+90.0%), spike=10.0x
+```
+
+## 四层二分排障矩阵与环境变量核验
+
+### 从静态图逐层剥离到算子定位
+
+当性能退化伴随乱码、非法访存或进程挂死时，需按“先拆执行图、再查同步、最后落算子与通信”的顺序二分隔离。图 6 给出了面向 GPU 服务的四层二分决策树。
+
+![自上而下依次判定第 1 层 CUDA Graph、第 2 层 torch.compile、第 3 层 Async 与调度同步以及第 4 层 Kernel 与 NCCL 通信，每层给出单一二分开关与两侧分支处置命令](./diagrams/03-gpu-bisect-isolation-tree.drawio '图 6：GPU 线上异常四层二分排障决策树')
+
+**第 1 层（CUDA Graph 剥离）**：追加 `--enforce-eager` 绕过图捕获与 `torch.compile`。若故障在 Eager 下依然复现，直接跳过中间两层进入第 4 层同步定位[^vllm-troubleshoot]。
+
+**第 2 层（编译与静态图区分）**：保持编译但设 `cudagraph_mode=NONE`。若仅编译正常，说明问题发生在静态图重放阶段：开启 `VLLM_LOGGING_LEVEL=DEBUG` 激活 `CUDAGraphWrapper` 调试模式，在重放时断言输入张量 `data_ptr()` 未漂移[^vllm-cudagraph-wrapper]。同时核查静态图批缩容时，槽位映射 Triton Kernel 是否将尾部间隙刷写为 `PAD_SLOT_ID = -1`，防止旧请求槽位越界覆写[^vllm-block-table][^vllm-attn-utils]。
+
+若在禁用静态图后仅编译态仍触发异常或频发卡顿，使用 `torch.compiler.set_stance("fail_on_recompile")` 配合 `TORCH_LOGS="+dynamic"` 抓出触发重新编译的 Dynamo Guard 符号[^vllm-wrapper][^vllm-compile-dbg]。
+
+**第 3 层（隐式同步与调度检查）**：设置 `VLLM_GPU_SYNC_CHECK=error` 启动服务[^vllm-envs][^vllm-troubleshoot]。同步检测模块会在预热与首轮编译完成后自动激活，不仅拦截 `.item()`、`.cpu()` 等显式同步，还会拦截非 `Pinned Memory` 或非密集排布 CPU 张量的伪异步 `non_blocking=True` 拷贝[^vllm-gpu-worker][^vllm-gpu-sync]。
+
+**第 4 层（单卡算子与多卡 NCCL）**：单卡错误堆栈若仍指向异步提交点，在 Eager 模式下设 `CUDA_LAUNCH_BLOCKING=1` 强制同步暴露报错算子，必要时挂载 `compute-sanitizer --tool memcheck` 排查越界读写[^vllm-troubleshoot]。多卡挂死则设 `NCCL_DEBUG=TRACE` 并核对 `VLLM_HOST_IP` 与 `NCCL_SOCKET_IFNAME` 网卡绑定[^vllm-troubleshoot]。
+
+### 环境变量与源码核验清单
+
+下表汇总了本文核对自 `vllm@99b0b0b0` 仓库的排障环境变量与底层默认值，严禁混用早期版本已废弃的变量名：
+
+| 开关 / 环境变量                      | 默认值与源码位置                 | 核心排障用途与副作用边界                                       |
+| :----------------------------------- | :------------------------------- | :------------------------------------------------------------- |
+| `VLLM_LOGGING_LEVEL`                 | `INFO`（`vllm/envs.py`）         | 设为 `DEBUG` 可打印算子选择明细并启用重放 `data_ptr()` 校验    |
+| `VLLM_GPU_SYNC_CHECK`                | `None`（`gpu_sync_debug.py`）    | 设为 `warn` 或 `error`，预热后拦截热路径 GPU-CPU 隐式同步      |
+| `VLLM_TRACE_FUNCTION`                | $0$（`vllm/envs.py`）            | 设为 $1$ 记录全量函数调用以抓挂死点，但会降速 $100\times$ 以上 |
+| `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS` | $300$（`multiproc_executor.py`） | 控制 `collective_rpc` 执行超时，大批量长请求重负载时可适当放宽 |
+| `VLLM_ALLOW_RUNTIME_LORA_UPDATING`   | `False`（`envs.py`）             | 允许动态增删 LoRA 适配器，禁止与 `--api-server-count > 1` 并用 |
+| `CUDA_LAUNCH_BLOCKING`               | CUDA 运行时变量                  | 设为 $1$ 将异步 Kernel 错误同步回溯到具体发射行                |
+| `TORCH_LOGS`                         | PyTorch 运行时变量               | 设为 `"+dynamic"` 或 `"output_code"` 排查 Guard 重新编译与代码 |
+
+> [!NOTE]
+> `vllm@99b0b0b0` 中并不存在名为 `VLLM_RPC_TIMEOUT` 或 `VLLM_TORCH_PROFILER_DIR` 的环境变量：多进程执行器超时统一由 `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS` 控制[^vllm-multiproc-exec]，剖析输出目录统一经 `--profiler-config.torch_profiler_dir` 传入[^vllm-profiler-cfg]。
+
+完成 GPU 侧观测与二分定位后，若服务部署在华为昇腾 NPU 上，可继续阅读[04 昇腾性能剖析与异步错误码清单](../04-ascend-profiling-and-error-codes/)，对照 `TorchNPUProfilerWrapper` 采集约束与异步错误码排查路径。如需追溯执行图捕获与调度器底层实现，可回查[《推理执行图：CUDA Graph 与 ACL Graph》](../../execgraph/)与[《vLLM 引擎核心架构》](../../vllm/)。
+
+[^vllm-metrics-doc]: `vllm` 仓库（Apache-2.0 协议），`docs/design/metrics.md:24-82`（`ARRIVED`/`QUEUED`/`SCHEDULED`/`TTFT`/`ITL` 区间定义与 ITL/TPOT 权重差异）。
+
+[^vllm-metrics-loggers]: `vllm` 仓库，`vllm/v1/metrics/loggers.py:542-641, 752-759, 944-1033`（`vllm:num_requests_waiting_by_reason`、`vllm:num_requests_kv_fetch_by_stage`、`vllm:kv_cache_usage_perc`、`vllm:num_preemptions` 及各时延直方图）。
+
+[^vllm-metrics-stats]: `vllm` 仓库，`vllm/v1/metrics/stats.py:544, 578, 603, 633-652`（`mean_time_per_output_token` 与迭代步延迟采集）。
+
+[^vllm-prom-mp]: `vllm` 仓库，`vllm/v1/metrics/prometheus.py:17-54`（`setup_multiprocess_prometheus` 与 `PROMETHEUS_MULTIPROC_DIR` 清理要求）。
+
+[^vllm-sched-preempt]: `vllm` 仓库，`vllm/v1/core/sched/scheduler.py:1831-1878, 3483` 中的 `_preempt_request`（清零 `num_computed_tokens` 并递增 `num_preemptions`）及 `kv_cache_manager.usage` 采集。
+
+[^vllm-envs]: `vllm` 仓库，`vllm/envs.py:41, 48-49, 68, 96, 132, 270, 306-307, 687-688, 2014-2015`（`VLLM_LOGGING_LEVEL`、`VLLM_LOG_STATS_INTERVAL`、`VLLM_TRACE_FUNCTION`、`VLLM_WORKER_MULTIPROC_METHOD`、`VLLM_GPU_SYNC_CHECK`、`VLLM_ALLOW_RUNTIME_LORA_UPDATING`、`VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS` 与剖析作用域开关）。
+
+[^vllm-llm-engine]: `vllm` 仓库，`vllm/v1/engine/llm_engine.py:332-367, 481`（`record_function_or_nullcontext` 区间打点与 `VLLM_LOG_STATS_INTERVAL` 周期日志输出）。
+
+[^vllm-troubleshoot]: `vllm` 仓库，`docs/usage/troubleshooting.md:48-96, 125-210`（`VLLM_LOGGING_LEVEL=DEBUG`、`VLLM_LOG_STATS_INTERVAL=1.`、`CUDA_LAUNCH_BLOCKING=1`、`NCCL_DEBUG=TRACE`、`VLLM_TRACE_FUNCTION=1` 与 `VLLM_GPU_SYNC_CHECK=error`）。
+
+[^vllm-api-router]: `vllm` 仓库，`vllm/entrypoints/serve/profile/api_router.py:20-68`（`StartProfileRequest`、`/start_profile`、`/stop_profile` 与 `attach_router` 条件注册）。
+
+[^vllm-async-llm]: `vllm` 仓库，`vllm/v1/engine/async_llm.py:242, 1165-1200`（`AsyncLLM.start_profile` / `stop_profile` 与前端 CPU 剖析器生命周期）。
+
+[^vllm-gpu-worker]: `vllm` 仓库，`vllm/v1/worker/gpu_worker.py:1285-1287, 1392-1516, 1585-1645`（`enable_gpu_sync_check()` 激活、`annotate_profile` 中的 Roofline 注解与 `Worker.profile`）。
+
+[^vllm-profiler-wrapper]: `vllm` 仓库，`vllm/profiler/wrapper.py:36-197, 228-466, 468-701, 789-809`（`WorkerProfiler` 抽象状态机、`TorchProfilerWrapper._stop` 落盘与 `key_averages` 打印、`ProtonProfilerWrapper`、`CudaProfilerWrapper` 与 `create_frontend_profiler`）。
+
+[^vllm-profiler-cfg]: `vllm` 仓库，`vllm/config/profiler.py:65-302`（`ProfilerConfig` 默认 `torch_profiler_with_stack=True`、`ignore_frontend`、`delay_iterations` / `max_iterations`、`warmup_iterations` 与 Proton 约束校验）。
+
+[^vllm-engine-core]: `vllm` 仓库，`vllm/v1/engine/core.py:901-915`（`EngineCore.profile` 向 `model_executor.profile` 转发）。
+
+[^vllm-v1-utils]: `vllm` 仓库，`vllm/v1/utils.py:806-822`（`record_function_or_nullcontext` 对 `torch.autograd.profiler.record_function` 与 `nvtx.annotate` 的动态绑定）。
+
+[^vllm-profiling-doc]: `vllm` 仓库，`docs/contributing/profiling.md:1-60, 103-131, 230-280`（`torch.profiler` 约 100 请求在 H100 需 ~10 分钟刷盘、`VLLM_WORKER_MULTIPROC_METHOD=spawn`、`--trace-fork-before-exec=true`、`--cuda-graph-trace=node` 与 `--capture-range=cudaProfilerApi`）。
+
+[^vllm-kv-connector]: `vllm` 仓库，`vllm/v1/worker/gpu/kv_connector.py:86-165`（`ActiveKVConnector.pre_forward` 中的 `has_sync_kv_loads` 与 `post_forward` 中的 `wait_for_save()`）。
+
+[^vllm-dp-utils]: `vllm` 仓库，`vllm/v1/worker/gpu/dp_utils.py:69-81, 232-255`（`sync_cudagraph_and_dp_padding` 主机 `cpu_all_reduce_` 与 `dispatch_cg_and_sync_dp`）。
+
+[^vllm-cudagraph-wrapper]: `vllm` 仓库，`vllm/compilation/cuda_graph.py:190, 277-280, 343-352`（`CUDAGraphWrapper.is_debugging_mode` 与输入张量 `data_ptr()` 断言）。
+
+[^vllm-block-table]: `vllm` 仓库，`vllm/v1/worker/gpu/block_table.py:351-385`（`_compute_slot_mappings_kernel` 从真实 token 数到 `max_num_tokens` 刷写 `PAD_ID = -1`）。
+
+[^vllm-attn-utils]: `vllm` 仓库，`vllm/v1/attention/backends/utils.py:55`（`PAD_SLOT_ID = -1`）。
+
+[^vllm-wrapper]: `vllm` 仓库，`vllm/compilation/wrapper.py:87-95, 233-242`（`_call_with_optional_nvtx_range` 与 `torch.compiler.set_stance("fail_on_recompile")`）。
+
+[^vllm-compile-dbg]: `vllm` 仓库，`docs/design/debug_vllm_compile.md:238-242, 305`（`TORCH_LOGS="+dynamic"` 与 `TORCH_LOGS=output_code`）。
+
+[^vllm-gpu-sync]: `vllm` 仓库，`vllm/utils/gpu_sync_debug.py:42-83, 243-367`（`enable_gpu_sync_check`、`_sync_warning_hook` 与 `_checked_to`/`_checked_cuda`/`_checked_copy_` 伪异步拷贝拦截）。
+
+[^vllm-multiproc-exec]: `vllm` 仓库，`vllm/v1/executor/multiproc_executor.py:431-470`（`collective_rpc` 使用 `envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS`）。

@@ -1,6 +1,6 @@
 ---
-title: '01 vLLM 启动配置、核心参数与调优'
-description: '参数配置不当常引发显存溢出、吞吐下跌或编译退化。本文梳理 vLLM V1 从 CLI 到 VllmConfig 的参数流向、核心开关的耦合约束与典型生产启动模板。'
+title: '01 vLLM 启动配置、预算手算与调优'
+description: '显存水位、批配额与静态图档位耦合常引发 OOM 或尾延迟毛刺。本文核对 vLLM V1 配置解析链路，给出预算手算模板、冲突矩阵与二分排障路径。'
 series: { id: ops, order: 2 }
 pubDate: 2026-09-11
 draft: false
@@ -8,126 +8,208 @@ tags: [vLLM, Configuration, Deployment]
 toc: true
 ---
 
-本手册基于 `vllm@99b0b0b0` 核对配置源码，涵盖 vLLM V1 的启动配置参考与调优步骤，适用 `vllm serve` 命令行、Python `LLM()` 入口与 `VLLM_*` 环境变量[^vllm-arg-utils][^vllm-envs]。
+> 源码基准：`vllm@99b0b0b0` ｜ 环境说明：本环境未安装 `torch`，各项预算数值已通过等价纯 Python 算术脚本核验；真实 GPU 吞吐、延迟与显存峰值在本篇均属未实测。
 
-显存预算、单步批上限、并行切分与图捕获档位彼此耦合。例如 `--max-num-batched-tokens` 小于 `--max-num-seqs` 时校验会直接退出，误留 `--enforce-eager` 则会跳过编译与静态图。如需先了解调度器、分页块表与静态图原理，可查阅[《vLLM 引擎核心架构》](../../vllm/)与[《推理执行图：CUDA Graph 与 ACL Graph》](../../execgraph/)。
+线上部署推理服务时，最常见的失误是把互相牵制的参数拆开单调。把 `--max-num-batched-tokens` 压到低于 `--max-num-seqs` 会让校验在拉起 Worker 前直接报错退出[^vllm-sched-cfg]。把 `--gpu-memory-utilization` 留得过高却放开图捕获上限，则会在高并发下触发频繁抢占甚至显存溢出。
 
-## 从 CLI 到 VllmConfig 的参数流向
+调度器与静态图的底层机制分别见[《vLLM 引擎核心架构》](../../vllm/)与[《推理执行图：CUDA Graph 与 ACL Graph》](../../execgraph/)。下面按参数流向、定量手算、并行拓扑与排障路径展开核对。
 
-`vllm serve` 与离线类 `LLM()` 共用 `EngineArgs` 解析骨架[^vllm-arg-utils]。启动时 vLLM 先读取命令行参数与环境变量，再汇总写入全局 `VllmConfig` 对象并透传至前端、调度器与工作进程[^vllm-vllm-cfg]。
+## 从 CLI 到 VllmConfig 的参数流向与跨模块门禁
 
-如图 1 所示，`VllmConfig` 按职责将配置项拆入互不重叠的子配置类：
+### 解析入口与硬件默认值分层
 
-```mermaid caption="图 1：EngineArgs 到 VllmConfig 核心子配置组合关系"
-classDiagram
-    direction TB
-    class EngineArgs {
-        +from_cli_args()
-        +create_engine_config()
-    }
-    class VllmConfig {
-        +model_config
-        +cache_config
-        +parallel_config
-        +scheduler_config
-        +compilation_config
-        +kv_transfer_config
-    }
-    class CacheConfig {
-        +gpu_memory_utilization
-        +block_size
-        +cache_dtype
-    }
-    class SchedulerConfig {
-        +max_num_seqs
-        +max_num_batched_tokens
-        +async_scheduling
-    }
-    EngineArgs ..> VllmConfig : 解析生成
-    VllmConfig *-- CacheConfig
-    VllmConfig *-- SchedulerConfig
-```
+`vllm serve` 命令行与 Python `LLM()` 接口共用 `EngineArgs` 参数骨架，在线异步服务额外通过 `AsyncEngineArgs` 追加请求日志开关[^vllm-arg-utils]。进程启动后，`EngineArgs.create_engine_config` 先初始化日志与平台注册，检测投机解码模型覆盖关系，再按设备规格推导出两项关键批处理默认值[^vllm-arg-utils]。
 
-所有互斥检查与默认值推导都在拉起工作进程前完成，非法参数组合会在加载权重前提前报错退出[^vllm-arg-utils][^vllm-sched-cfg]。
+在 `get_batch_defaults` 中，vLLM 会探测当前 GPU 显存与设备型号[^vllm-arg-utils]：
 
-## 显存、并发与调度核心参数
+| 设备显存与型号分档                              | `LLM()` 默认批上限 | 在线服务默认批上限 | 默认 `max_num_seqs` |
+| :---------------------------------------------- | :----------------- | :----------------- | :------------------ |
+| $\ge 160\text{ GiB}$（B200 / B300 等）          | $16384$            | $16384$            | $1024$              |
+| $\ge 70\text{ GiB}$ 且非 A100 / GB10（H800 等） | $16384$            | $8192$             | $1024$              |
+| 其余设备（A100 / L40S / 小显存卡）              | $8192$             | $2048$             | $256$               |
 
-以 80 GiB 单卡为例计算显存与调度联动关系。设模型权重占 $38\text{ GiB}$，激活峰值探测与静态图池占 $6\text{ GiB}$。
+若开启 `--performance-mode throughput`，且用户未显式传入这两个参数，vLLM 会将默认 `max_num_batched_tokens` 与 `max_num_seqs` 同时翻倍[^vllm-arg-utils]。若部署开启了批量数据并行 MoE（Mixture of Experts，混合专家模型），未指定 `max_num_batched_tokens` 时会收窄到 $256$[^vllm-arg-utils][^vllm-sched-cfg]。
 
-设 `--gpu-memory-utilization` 为 $0.9$ 时，显存预算上限为 $80 \times 0.9 = 72\text{ GiB}$，可用 KV 缓存池为 $72 - 38 - 6 = 28\text{ GiB}$。将该值调至 $0.95$ 可增加 $4\text{ GiB}$ 缓存，但会压缩通信缓冲余量。
+如图 1 所示，所有环境变量、CLI 标志与默认推导最终汇总为聚合根 `VllmConfig` 及其下属子配置，并在拉起多进程 Worker 之前经过统一的跨模块一致性校验[^vllm-vllm-cfg]：
 
-表 1 汇总常用显存、上下文与连续批调度参数的默认值及约束[^vllm-arg-utils][^vllm-cache-cfg][^vllm-sched-cfg]：
+![顶部两个入口汇聚到 EngineArgs.create_engine_config 完成默认参数与拓扑推断，中间展开 VllmConfig 九大核心子配置，底部在 VllmConfig 初始化校验框内按调度显存、编译图捕获与通信异步三路门禁拦截非法组合](./diagrams/01-vllm-cli-to-config-pipeline.drawio '图 1：vLLM CLI 参数经 EngineArgs 到 VllmConfig 与跨模块门禁校验链路')
 
-| 参数开关                   | 默认值或典型值                 | 工程作用与联动约束                                                                                           |
-| :------------------------- | :----------------------------- | :----------------------------------------------------------------------------------------------------------- |
-| `--gpu-memory-utilization` | 估算模式 $0.92$，可扩展 $1.0$  | 限定 vLLM 显存占用比例，决定可用 KV 块总数[^vllm-cache-cfg][^vllm-opt-guide]                                 |
-| `--max-model-len`          | 读模型配置或手动截断           | 限制单序列上下文上限，过大压低最大并发度[^vllm-arg-utils]                                                    |
-| `--kv-cache-dtype`         | `auto`（可选 FP8）             | 压缩 KV 缓存字节宽度，单块可纳 `token` 数翻倍[^vllm-cache-cfg]                                               |
-| `--block-size`             | GPU 常设 $16\text{–}64$        | 决定页粒度与尾部填充开销，昇腾等后端有固定约束[^vllm-cache-cfg]                                              |
-| `--enable-prefix-caching`  | 默认 `True`                    | 开启[链式前缀缓存](../../vllm/03-paged-attention-and-block-kv-cache/)，系统提示复用场景必开[^vllm-cache-cfg] |
-| `--max-num-seqs`           | 按设备容量设上限               | 限制单步并发激活序列行数，影响 ModelRunner V2 常驻行表[^vllm-sched-cfg]                                      |
-| `--max-num-batched-tokens` | 默认配额（须 $\ge$ 并发数）    | 控制单步 `token_budget`，须不小于并发数以保障每条序列至少推进 $1$ 个 `token`[^vllm-sched-cfg]                |
-| `--enable-chunked-prefill` | 默认 `True`                    | 允许长提示分块嵌入解码批，平滑 TPOT 尾延迟[^vllm-sched-cfg]                                                  |
-| `--scheduling-policy`      | `fcfs` / `priority`            | 决定入队顺序以及显存不足时的抢占淘汰顺序[^vllm-sched-cfg]                                                    |
-| `--async-scheduling`       | 按平台默认开启（深度 $\ge 2$） | 启用跨步乐观占位流水，掩盖主机编排与回传耗时[^vllm-sched-cfg]                                                |
+### 优化级别与跨配置校验顺序
 
-图 2 梳理了显存预算与步级 `token` 预算两条耦合线如何共同约束首字延迟（TTFT）与解码步长（TPOT）：
+`VllmConfig` 顶层暴露 `-O0` 至 `-O3` 四档优化级别（`OptimizationLevel`），用于统一注入算子融合策略与静态图模式默认值，同时保留用户显式传入的覆盖值[^vllm-vllm-cfg]：
 
-```mermaid caption="图 2：显存预算、批上限与延迟目标参数耦合路径"
+| 优化级别 | 算子融合（`PassConfig`）                    | 默认 `cudagraph_mode` | 适用阶段与冷启动权衡               |
+| :------- | :------------------------------------------ | :-------------------- | :--------------------------------- |
+| `-O0`    | 全部关闭，`use_inductor_graph_partition` 关 | `NONE`                | 最快冷启动与问题隔离调试           |
+| `-O1`    | 开启 Norm / Act 融合，开 FlashInfer 自调优  | `PIECEWISE`           | 开发验证与频繁切换模型权重         |
+| `-O2`    | 补全 AllReduce+RMS 等融合 passes（默认）    | `FULL_AND_PIECEWISE`  | 常规生产在线服务默认基线           |
+| `-O3`    | 当前源码等价于 `-O2` 映射表                 | `FULL_AND_PIECEWISE`  | 预留激进融合档位，实际行为同 `-O2` |
+
+在拉起 GPU Worker 前，`VllmConfig` 的初始化校验按固定顺序统一校验全局状态。图 2 标出其中最容易改写用户预期的几处自动覆写与拦截点[^vllm-vllm-cfg]：
+
+```mermaid caption="图 2：VllmConfig 初始化阶段的跨配置校验与自动覆写顺序"
 flowchart TB
-    MEM["--gpu-memory-utilization<br/>--kv-cache-dtype / --max-model-len"] --> POOL["KV Cache 总块数"]
-    SCHED["--max-num-batched-tokens >= --max-num-seqs<br/>--enable-chunked-prefill"] --> STEP["单步配额 token_budget"]
-    POOL --> CONC["最大并发容量与抢占率"]
-    STEP --> SLO["TTFT 与 TPOT 延迟权衡"]
+  S1["1. 解析模型钩子与 kv_cache_dtype 兼容检查"] --> S2["2. async_scheduling 判定与 DP NCCL 同步开关"]
+  S2 --> S3["3. enforce_eager 强制关闭编译与 CUDA Graph"]
+  S3 --> S4["4. 应用 O0..O3 默认值与 platform 覆写"]
+  S4 --> S5["5. 计算 CUDA Graph 分桶与分段切割算子"]
+  S5 --> S6["6. 验证 KV Transfer 与 Hybrid KV 管理器"]
 ```
 
-低时延解码场景可将 `max_num_batched_tokens` 设为 $2048\text{–}4096$，避免大块 Prefill 拉长单步耗时。离线高吞吐场景可调高至 $8192$ 以上并放大 `max_num_seqs`[^vllm-sched-cfg]。
+如果配置了 `--enforce-eager`，校验器不仅把编译模式和 `cudagraph_mode` 设为 `NONE`，在未开启容错模式时还会顺带关闭 JIT Kernel 预热，避免首步触发不必要的编译耗时[^vllm-vllm-cfg]。同样地，当后端使用不兼容全图捕获的异步 KV 连接器时，`cudagraph_mode` 也会被自动降级为 `PIECEWISE`[^vllm-vllm-cfg]。
 
-## 并行拓扑、图编译与高阶特性开关
+## 显存水位、调度预算与静态图分桶定量手算
 
-在集群并行、执行图与生产特性上，下表参数决定进程拓扑、发射壁垒与输出形态[^vllm-arg-utils][^vllm-comp-cfg][^vllm-envs]：
+下面以同一组可手算配置贯穿全节：在 $4\times\text{H800}$（单卡 $80\text{ GiB}$ HBM，即高带宽显存）上以张量并行度 `TP=4` 部署 `Llama-3.1-70B-Instruct`（BF16 精度，共 $80$ 层，$8$ 个 KV 头，单头维数 $128$，目标上下文 `max_model_len=32768`）。
 
-| 参数或环境变量                   | 常见取值                           | 核心工程影响                                                                                    |
-| :------------------------------- | :--------------------------------- | :---------------------------------------------------------------------------------------------- |
-| `-tp` / `-pp` / `-dp`            | 正整数（$1, 2, 4, 8\dots$）        | 切分张量、流水与数据副本，`DP > 1` 触发波次协调[^vllm-arg-utils]                                |
-| `--enable-expert-parallel`       | `False` / `True`                   | 复用 `DP * PCP * TP` 为专家并行组，不增加卡数                                                   |
-| `--distributed-executor-backend` | `mp` / `ray` / `external_launcher` | `mp` 主打单机多卡，`ray` 管跨机，`external_launcher` 配 `torchrun`                              |
-| `--enforce-eager`                | 默认 `False`                       | 关闭图编译与静态图，只用于问题隔离与调试[^vllm-arg-utils]                                       |
-| `--compilation-config`           | `cudagraph_mode` 等 JSON           | 切换 `NONE`/`PIECEWISE`/`FULL_AND_PIECEWISE` 及捕获档位[^vllm-comp-cfg]                         |
-| `--speculative-config`           | `method`、`num_speculative_tokens` | 配置[投机解码](../../vllm/08-speculative-decoding-engine/)方案，与捕获分桶联动[^vllm-arg-utils] |
-| `--kv-transfer-config`           | `kv_connector`、`kv_role`          | 配置[NIXL / Mooncake PD 连接器](../../vllm/07-dp-coordination-and-kv-transfer/)                 |
-| `--reasoning-parser`             | 模型对应解析器名                   | 开启[思考链解析](../../vllm/09-structured-outputs-and-parsing/)（配合 `--tool-call-parser`）    |
-| `VLLM_WORKER_MULTIPROC_METHOD`   | `fork` / `spawn`                   | 控制多进程拉起方式，CUDA 下建议或强制 `spawn`[^vllm-envs]                                       |
-| `VLLM_LOGGING_LEVEL`             | 默认 `INFO`（可选 `DEBUG`）        | 调节 vLLM 日志级别，定位启动与调度状态[^vllm-envs]                                              |
-| `VLLM_GPU_SYNC_CHECK`            | `None`（可选 `warn` / `error`）    | 配合[GPU 排障](../03-profiling-and-gpu-debugging/)定位隐式主机同步[^vllm-envs]                  |
+### HBM 水位扣减与 KV Cache 块配额
 
-针对不同业务 SLO 目标，可按图 3 的决策分支快速选定参数基线：
+在工作进程初始化阶段，`Worker.determine_available_memory` 决定单卡最终能分到多少字节用于 KV Cache[^vllm-gpu-worker]。扣减顺序分为三步：
 
-```mermaid caption="图 3：按业务目标选择 vLLM V1 关键参数配置分支"
-flowchart TB
-    GOAL["确定服务核心目标"] --> Q1{"是否主打超低解码延迟？"}
-    Q1 -- "是" --> LOW["调小 max_num_batched_tokens (2K-4K)<br/>开启 FULL_DECODE_ONLY + Spec Decode"]
-    Q1 -- "否" --> Q2{"是否长上下文高并发吞吐？"}
-    Q2 -- "是" --> LONG["开 Chunked Prefill + Prefix Caching<br/>配 FP8 KV 与较高 max_num_seqs"]
-    Q2 -- "否" --> DIST["MoE 选 DP + EP + PIECEWISE<br/>按需开启 kv_transfer_config 做 PD 分离"]
+1. 若开启可扩展 KV Cache（驱动支持 VMM 时 CUDA 默认开启），显存占比上限默认取 $1.0$；传统预估模式默认取 $0.92$[^vllm-cache-cfg]。
+2. 若手动传入 `--kv-cache-memory-bytes`，Worker 仍执行一次探测以完成编译，但直接按该字节数预留并忽略占比上限[^vllm-gpu-worker]。
+3. 默认路径按公式计算可用空间：$M_{\text{kv}} = M_{\text{total}} \times u - M_{\text{non\_kv}} - M_{\text{cg}}$，其中 $M_{\text{non\_kv}}$ 包含权重与激活峰值，$M_{\text{cg}}$ 为静态图捕获池预估占用[^vllm-gpu-worker]。
+
+在我们的 $4\times\text{H800}$ 示例中，将 `--gpu-memory-utilization` 显式设为 $0.90$，单卡总预算为 $80 \times 0.90 = 72.0\text{ GiB}$。假设 `TP=4` 分片后权重占 $33.0\text{ GiB}$，激活峰值探测与静态图池合计占 $5.0\text{ GiB}$，剩余可用 KV Cache 池为 $72.0 - 33.0 - 5.0 = 34.0\text{ GiB}$（合 $36{,}507{,}222{,}016\text{ B}$）。
+
+每新增一个 `token` 的 KV Cache 字节数由注意力结构决定[^vllm-kv-iface]：
+
+$$
+B_{\text{tok}} = L \times \left(\frac{H_{\text{kv}}}{\text{TP}}\right) \times (d_k + d_v) \times b_{\text{elem}}
+$$
+
+代入 BF16（$b_{\text{elem}} = 2$）：单卡分得 $8 / 4 = 2$ 个 KV 头，每层每 `token` 占 $2 \times (128 + 128) \times 2 = 1024\text{ B}$，全网 $80$ 层合计 $81{,}920\text{ B} = 80\text{ KiB}$。以默认块大小 `block_size=64` 计算[^vllm-cache-cfg]，单个物理块占 $64 \times 80\text{ KiB} = 5.0\text{ MiB}$，总块数为 $\lfloor 34.0 \times 1024 / 5.0 \rfloor = 6963$ 块，总计可容纳 $445{,}632$ 个 `token`，等价于 $13.6$ 条满长 $32768$ 上下文的并发请求。
+
+如图 3 所示，如果改用 `--kv-cache-dtype fp8`（$b_{\text{elem}} = 1$），单 `token` 占用降为 $40\text{ KiB}$，块数翻倍至 $13926$ 块，满长并发上限提升至 $27.2$ 条：
+
+![左侧按比例切分 80 GiB 单卡显存为 8.0 GiB 未申请余量、33.0 GiB 模型权重、5.0 GiB 激活与静态图池和 34.0 GiB 可用 KV Cache 池，右侧对照 BF16 与 FP8 两种精度的单 token 字节数、单块大小、总块数与 32K 并发数](./diagrams/01-vllm-memory-kv-budget.drawio '图 3：80 GiB H800 单卡显存瓜分口径与 BF16 / FP8 KV Cache 块数手算对照')
+
+> [!NOTE]
+> 如果是 DeepSeek-V3 这类采用 **MLA（Multi-head Latent Attention，多头潜在注意力）** 的模型，物理层只存单份压缩潜向量与位置编码向量，`MLAAttentionSpec` 中 `head_size_v` 固定为 $0$，单层单 `token` 按 $(d_c + d_{\text{rope}}) \times b_{\text{elem}}$ 计算且默认不在 TP 间切分 KV 头[^vllm-kv-iface]。
+
+### 调度批配额、分块步长与抢占阈值
+
+在每个调度步里，`Scheduler` 先把单步预算 `token_budget` 初始化为 `max_num_scheduled_tokens`（未配投机解码时等于 `max_num_batched_tokens`），优先扣减所有正在 Decode（解码）的运行请求，再用剩余额度推进 Prefill（预填充）队列[^vllm-sched-core]。
+
+延续上述场景，假设此时有 $64$ 条并发请求处于 Decode 阶段，每步消耗 $64$ 个 `token`，此时新到达一条 $16384$ `token` 的长上下文请求：
+
+- 设 `max_num_batched_tokens=4096` 时，每步余量 $4032$ `token`，长请求需 $5$ 步完成 Prefill，ITL 保持平滑。
+- 设 `max_num_batched_tokens=16384` 时，每步余量 $16320$ `token`，仅需 $2$ 步即可完成，TTFT 更短但单步峰值高 $4\times$。
+
+图 4 直观对比了这两种预算切分几何，以及 KV 块耗尽时的准入与抢占触发链[^vllm-sched-cfg][^vllm-sched-core]：
+
+![上方对比 4K 预算分 5 步平滑 Chunked Prefill 与 16K 预算集中 2 步完成造成的 ITL 峰值差异，下方展示从 max_num_seqs 准入检查、watermark 预留校验到 Decode 块耗尽触发 FCFS 抢占的流转链路](./diagrams/01-vllm-scheduler-budget-tradeoff.drawio '图 4：单步 token_budget 切分权衡与 KV 块抢占触发路径')
+
+当多个请求同时增长导致 $6963$ 块即将用尽时，调度器默认采用 `fcfs` 策略淘汰队尾最后到达的运行请求并释放其物理块，被抢占请求退回等待队列并在后续重新计算 Prefill[^vllm-sched-core]。配置 `--watermark 0.05` 会在准入新请求时强制保留 $\lfloor 6963 \times 0.05 \rfloor = 348$ 块缓冲，能有效遏制临界状态下的反复抢占抖动[^vllm-sched-cfg]。
+
+### 静态图分桶策略与填充开销
+
+开启 `-O2`（默认 `FULL_AND_PIECEWISE`）后，CUDA Graph 不能像编译图那样自动适配任意长度，只能按离散档位捕获并在运行时向上填充对齐[^vllm-comp-cfg]。在 Hopper 架构（如 H800）上，平台默认通用捕获上限 `legacy_max_tokens` 为 $512$（Blackwell SM100 才启用独立的 $8192$ 拆分档位）[^vllm-cuda-plat][^vllm-comp-cfg]。
+
+当 `max_num_seqs=128` 且未配投机解码时，H800 默认最大捕获批大小为 $\min(4096, \min(128 \times 1 \times 2, 512)) = 256$[^vllm-vllm-cfg]。默认 `balanced` 模式会生成 $[1, 2, 4]$ 加上 $[8, 256)$ 步长 $8$ 的网格并补上 $256$，共 $35$ 个档位；若真实 Decode 批大小为 $17$，它会落入 $24$ 号档位，产生 $(24 - 17) / 24 = 29.17\%$ 的计算填充浪费。若切换为 `--performance-mode interactivity`，$1$ 到 $32$ 会逐一捕获，总档位增至 $60$ 个，$17$ 并发时的填充开销降为 $0.00\%$，代价是额外消耗静态图捕获池显存[^vllm-vllm-cfg]。
+
+下面的纯 Python 脚本完整复现上述显存、分块与静态图分桶算术（无外部依赖，可直接运行）：
+
+```python
+import math
+
+GIB = 1024**3
+MIB = 1024**2
+
+
+def estimate_kv_budget(
+    hbm_gib=80.0,
+    gpu_util=0.90,
+    weights_gib=33.0,
+    act_and_cg_gib=5.0,
+    layers=80,
+    kv_heads=8,
+    tp=4,
+    head_dim=128,
+    kv_bytes=2,
+    block_size=64,
+    max_len=32768,
+):
+    avail_bytes = int(hbm_gib * GIB * gpu_util) - int((weights_gib + act_and_cg_gib) * GIB)
+    bytes_per_tok = layers * (kv_heads // tp) * (2 * head_dim) * kv_bytes
+    page_bytes = block_size * bytes_per_tok
+    blocks = avail_bytes // page_bytes
+    total_toks = blocks * block_size
+    return avail_bytes / GIB, bytes_per_tok // 1024, page_bytes / MIB, blocks, total_toks, total_toks / max_len
+
+
+def build_sm90_grid(max_num_seqs, max_num_batched_tokens, mode="balanced"):
+    max_cg = min(max_num_batched_tokens, min(max_num_seqs * 2, 512))
+    sizes = list(range(1, min(max_cg, 32) + 1)) if mode == "interactivity" else [i for i in (1, 2, 4) if i <= max_cg]
+    if max_cg >= 8:
+        sizes += list(range(8, min(max_cg + 1, 256), 8))
+    if max_cg >= 256:
+        sizes += list(range(256, max_cg + 1, 16))
+    if max_num_batched_tokens <= max_cg:
+        sizes.append(max_num_batched_tokens)
+    return sorted(set(sizes))
+
+
+for label, kv_b in (("BF16", 2), ("FP8 ", 1)):
+    kv_g, tok_kib, blk_mib, blks, toks, seqs = estimate_kv_budget(kv_bytes=kv_b)
+    print(f"{label}: kv={kv_g:.1f} GiB, tok={tok_kib} KiB, block={blk_mib:.1f} MiB, blocks={blks}, toks={toks}, max_32k={seqs:.1f}")
+
+for budget in (4096, 16384):
+    rem = budget - 64
+    print(f"budget={budget}: prefill_per_step={rem}, steps_for_16384={math.ceil(16384 / rem)}")
+
+for mode in ("balanced", "interactivity"):
+    grid = build_sm90_grid(128, 4096, mode)
+    hit = next(s for s in grid if s >= 17)
+    pad_pct = (hit - 17) / hit * 100
+    print(f"mode={mode:13s}: grid_len={len(grid)}, batch=17->bucket={hit}, padding={pad_pct:.2f}%")
 ```
 
-## 优化级别与生产启动模板
+运行上述脚本输出如下：
 
-依据 vLLM 官方优化指南[^vllm-opt-guide]，命令行提供 `-O0` 至 `-O3` 四档优化级别，用于权衡冷启动时间与稳态性能：
+```text
+BF16: kv=34.0 GiB, tok=80 KiB, block=5.0 MiB, blocks=6963, toks=445632, max_32k=13.6
+FP8 : kv=34.0 GiB, tok=40 KiB, block=2.5 MiB, blocks=13926, toks=891264, max_32k=27.2
+budget=4096: prefill_per_step=4032, steps_for_16384=5
+budget=16384: prefill_per_step=16320, steps_for_16384=2
+mode=balanced     : grid_len=35, batch=17->bucket=24, padding=29.17%
+mode=interactivity: grid_len=60, batch=17->bucket=17, padding=0.00%
+```
 
-| 优化级别 | 算子融合与图策略                                   | 适用阶段                 |
-| :------- | :------------------------------------------------- | :----------------------- |
-| `-O0`    | 关闭编译融合与静态图                               | 最快冷启动调试与功能验证 |
-| `-O1`    | `Dynamo` 与 `Inductor` 轻量融合，配分段 CUDA Graph | 开发环境或频繁换模场景   |
-| `-O2`    | 默认值：拓展编译范围、额外融合与整图加分段图       | 常规在线生产集群默认配置 |
-| `-O3`    | 预留激进且耗时更长的实验性融合（当前等价 `-O2`）   | 离线极限压测探索         |
+## 并行拓扑、PD 分离与高危参数冲突矩阵
 
-需要缩短冷启动耗时时，复用 `VLLM_CACHE_ROOT` 编译缓存并设置 `VLLM_FORCE_AOT_LOAD=1`，在缓存失效时直接报错而非静默重新编译。固定规格集群还可记录首启日志打印的 `--kv-cache-memory-bytes` 数值，在后续启动时传入以跳过显存峰值探测[^vllm-opt-guide]。
+### 三类生产并行拓扑与通讯约束
 
-日志出现 `Preemption` 告警时，优先调高 `--gpu-memory-utilization` 或取消显式上限。同时开启 `--kv-cache-dtype fp8`，并确认 `--enable-prefix-caching` 已启用[^vllm-opt-guide]。
+当单机单卡或纯张量并行无法吞下模型权重或满足并发要求时，需要在 `ParallelConfig` 与 `KVTransferConfig` 中组合数据并行、专家并行与 PD 分离参数[^vllm-par-cfg][^vllm-kvt-cfg]。图 5 对照了三类主流集群拓扑的核心启动标志与底线门禁：
 
-下面给出三组可直接套用的在线服务启动骨架。模板一面向低时延对话，启用张量并行、前缀缓存与 EAGLE-3 投机解码：
+![三层水平拓扑矩阵：拓扑一为单机 TP=4/8 走 NVLink AllReduce，拓扑二为多机 MoE 开启 DP=2 TP=8 EP=16 并使用 mp 后端与异步协调，拓扑三为 Prefill 与 Decode 分离实例经 KVTransferConfig 连接](./diagrams/01-vllm-parallel-pd-launch-matrix.drawio '图 5：单机 TP、多机 MoE DP+EP 与 PD 分离启动参数拓扑矩阵')
+
+在跨机部署与通信选择上有三条实操约束直接来自源码校验：
+
+1. 多机数据并行（`--nnodes > 1`）强制要求 `--data-parallel-backend mp`，同时节点总卡数必须整除 `nnodes`[^vllm-arg-utils]。
+2. 开启 `--enable-expert-parallel` 后专家并行的组大小复用 `DP * PCP * TP`；默认异步调度下会关闭 NCCL DP 同步[^vllm-par-cfg][^vllm-vllm-cfg]。
+3. 配 `NixlConnector` 或 `MooncakeConnector` 时需避开 `expandable_segments:True`；PD 结合 `DCP > 1` 仅限 MLA 模型[^vllm-vllm-cfg]。
+
+### 高危参数耦合与冲突排查矩阵
+
+下表汇总 `VllmConfig` 与各子配置类在启动前直接抛错或静默降级的高频冲突组合[^vllm-arg-utils][^vllm-vllm-cfg][^vllm-sched-cfg][^vllm-model-cfg]：
+
+| 冲突参数组合                                        | 触发结果与源码行为                            | 正确修正方式                                      |
+| :-------------------------------------------------- | :-------------------------------------------- | :------------------------------------------------ |
+| `max_num_batched_tokens < max_num_seqs`             | 直接抛 `ValueError` 中止启动                  | 保持批配额不小于并发上限                          |
+| 关闭 Chunked Prefill 且批配额小于模型长度           | 抛 `ValueError`（无法调度整条长提示）         | 保留 Chunked Prefill 或调高批配额                 |
+| 误留 `--enforce-eager` 或 `TORCH_COMPILE_DISABLE=1` | 强制关闭编译与静态图，吞吐与 ITL 退化         | 仅调试时启用，生产移除并保持 `-O2`                |
+| 普通 `nvfp4` KV Cache 用于 DeepSeek 等 MLA 模型     | 抛 `ValueError` 拒绝不兼容布局                | 改用 `fp8`、`auto` 或稀疏 MLA 专用 `nvfp4_ds_mla` |
+| 显式设 `--kv-cache-dtype` 为不匹配的 `fp16`/`bf16`  | 拒绝与模型权重不一致的浮点 KV 类型            | 设为 `auto` 或与权重精度保持一致                  |
+| 设置 `--mamba-block-size` 却关闭 Prefix Caching     | 抛 `ValueError`（仅前缀复用开启时有效）       | 启用 `--enable-prefix-caching` 或删去该参数       |
+| MoE 多 DP 下启用动态投机解码                        | 警告并静默回退到静态 `num_speculative_tokens` | 使用静态投机步数防止 DP 步长死锁                  |
+| `--enable-expert-parallel` 与全异步 DBO 混用不当    | ROCm DeepEP 下强制禁用异步调度或直接拒启      | 核对 `all2all_backend` 与平台白名单               |
+
+## 生产启动模板、二分排障路径与源码索引
+
+### 三类典型场景生产启动模板
+
+模板一面向低时延对话服务，以 $4\times\text{H800}$ 部署 $70\text{B}$ 稠密模型，配合 `interactivity` 细粒度静态图与 EAGLE-3 投机解码压低单请求延迟：
 
 ```bash
 VLLM_WORKER_MULTIPROC_METHOD=spawn \
@@ -135,12 +217,14 @@ vllm serve /models/Llama-3.1-70B-Instruct \
   -tp 4 \
   --gpu-memory-utilization 0.90 \
   --max-model-len 32768 \
+  --max-num-seqs 128 \
   --max-num-batched-tokens 4096 \
+  --performance-mode interactivity \
   --enable-prefix-caching \
   --speculative-config '{"method":"eagle3","model":"/models/EAGLE3","num_speculative_tokens":3}'
 ```
 
-模板二面向长上下文吞吐与智能体工具调用，压低 KV 占用并挂载前端思考与工具解析器：
+模板二面向长上下文智能体与工具调用吞吐场景，开启 FP8 KV Cache 翻倍并发容量，并用较大的批配额加速长文档读取：
 
 ```bash
 vllm serve /models/Qwen3-32B \
@@ -154,62 +238,82 @@ vllm serve /models/Qwen3-32B \
   --tool-call-parser hermes
 ```
 
-模板三面向大规模 MoE 集群（启用内部数据并行负载均衡、专家并行与全异步队列）：
+模板三面向大规模 MoE 集群，以跨节点 `DP+EP` 切分专家，保留默认 `async_scheduling` 掩盖主机编排耗时，并通过独立 `decode_cudagraph_capture_request_sizes` 控制解码图池上限：
 
 ```bash
+VLLM_WORKER_MULTIPROC_METHOD=spawn \
 vllm serve /models/DeepSeek-V3 \
-  -dp 2 -tp 8 \
+  -dp 2 -tp 8 --nnodes 2 --node-rank 0 \
+  --data-parallel-backend mp \
   --enable-expert-parallel \
-  --async-scheduling \
-  --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE"}'
+  --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","max_decode_cudagraph_capture_requests":256}'
 ```
 
-部署自检时避开三处高频参数冲突：
+### 四类线上症状二分排障与关键环境变量
 
-- **配额倒置崩溃**：`max_num_batched_tokens` 小于 `max_num_seqs` 时启动校验立即退出[^vllm-sched-cfg]。
-- **外部启动并发冲突**：用 `external_launcher` 时依赖外部 `RANK`，vLLM 会关闭内部多进程。
-- **静默回退 Eager**：误留 `--enforce-eager` 或分桶未覆盖真实批大小会跳过静态图，引发发射瓶颈。
+上线压测或生产运行遇阻时，按图 6 从现象切入参数二分定位，不要同时修改多组开关：
 
-## 配置源码目录与排障衔接
+![四行水平症状排查路径：分别针对启动运行 OOM、TTFT 偏高排队、ITL 与 TPOT 抖动、低吞吐与抢占四类现象给出诊断分支与对应调参动作](./diagrams/01-vllm-tuning-decision-tree.drawio '图 6：OOM、高 TTFT、ITL 抖动与低吞吐四类症状参数二分排障路径')
 
-所有启动开关的解析、约束校验与环境变量懒求值集中在 `vllm/engine/arg_utils.py`、`vllm/envs.py` 与 `vllm/config/` 子目录下：
+除命令行开关外，以下环境变量直接决定多进程安全、编译缓存复用与显存预估口径[^vllm-envs][^vllm-gpu-worker]：
+
+| 环境变量                                   | 默认值   | 生产调优与排障作用                                                     |
+| :----------------------------------------- | :------- | :--------------------------------------------------------------------- |
+| `VLLM_WORKER_MULTIPROC_METHOD`             | `fork`   | CUDA 多卡与多模态建议显式设为 `spawn` 避免上下文继承卡死               |
+| `VLLM_CACHE_ROOT`                          | 用户缓存 | 持久化 `torch.compile` 编译缓存，搭配 `VLLM_FORCE_AOT_LOAD=1` 加速冷启 |
+| `VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS` | $1$      | 默认预估静态图显存池，置 $0$ 时需自行调低显存利用率防 OOM              |
+| `VLLM_GPU_SYNC_CHECK`                      | `None`   | 设为 `warn` 或 `error` 协助定位隐式主机设备同步阻塞                    |
+| `VLLM_LOGGING_LEVEL`                       | `INFO`   | 设为 `DEBUG` 可打印显存扣减明细与最终静态图捕获档位列表                |
+
+### 核心配置源码目录与延伸阅读
+
+所有启动参数解析、默认值推导、交叉校验与环境变量注册均集中在以下真实源码路径[^vllm-arg-utils][^vllm-vllm-cfg][^vllm-envs]：
 
 ```text
 vllm/
-├── envs.py                     # 全部环境变量定义、校验与懒求值注册表
+├── envs.py                             # 环境变量注册、校验与懒求值定义
 ├── engine/
-│   └── arg_utils.py            # EngineArgs / AsyncEngineArgs CLI 参数解析总入口
+│   └── arg_utils.py                    # EngineArgs / AsyncEngineArgs 解析与默认推导
+├── platforms/
+│   └── cuda.py                         # CUDA 后端、SM100/SM90 图档位默认上限
+├── v1/
+│   ├── kv_cache_interface.py           # AttentionSpec / MLAAttentionSpec 块字节计算
+│   ├── core/sched/scheduler.py         # token_budget 扣减、Chunked Prefill 与抢占
+│   └── worker/gpu_worker.py            # determine_available_memory 显存探测扣减
 └── config/
-    ├── vllm.py                 # VllmConfig 聚合根与各子配置交叉一致性检查
-    ├── cache.py                # CacheConfig（显存利用率、块尺寸、缓存精度）
-    ├── scheduler.py            # SchedulerConfig（配额上限、分块与异步深度）
-    ├── parallel.py             # ParallelConfig（TP/PP/DP/EP 与执行器后端）
-    └── compilation.py          # CompilationConfig（图模式枚举与捕获档位列表）
+    ├── vllm.py                         # VllmConfig 聚合根、-O0..-O3 与跨模块门禁
+    ├── cache.py                        # CacheConfig（显存水位、block_size、KV 精度）
+    ├── scheduler.py                    # SchedulerConfig（批配额、watermark、异步深度）
+    ├── parallel.py                     # ParallelConfig（TP/PP/DP/EP 与 All-to-All）
+    ├── compilation.py                  # CompilationConfig（图模式与拆分捕获网格）
+    ├── kv_transfer.py                  # KVTransferConfig（PD 分离连接器与角色）
+    └── model.py                        # ModelConfig（并行头数整除与硬件兼容性校验）
 ```
 
-如图 4 所示，任何高级特性参数都通过 `EngineArgs` 落入对应子配置并在 `VllmConfig` 中完成交叉校验：
+若上线后观察到步间气泡、Host 发射毛刺或隐式同步停顿，继续查看[03 GPU 性能观测与线上故障定位](../03-profiling-and-gpu-debugging/)采集 Trace 验证。若集群运行在昇腾 NPU 上，对照[02 昇腾启动配置、扩展参数与环境变量](../02-ascend-launch-config-and-env/)核对 `--additional-config` 与 HCCL 参数边界。
 
-```mermaid caption="图 4：vLLM 启动参数解析、环境读取与配置校验源码链路"
-flowchart TB
-  ENV["vllm/envs.py"] -->|"环境开关"| ARG["engine/arg_utils.py: EngineArgs"]
-  CLI["CLI / LLM() 入参"] --> ARG
-  ARG -->|"实例化"| CFG["config/vllm.py: VllmConfig"]
-  CFG --> C1["cache.py & scheduler.py"]
-  CFG --> C2["parallel.py & compilation.py"]
-```
+[^vllm-arg-utils]: `vllm` 仓库 `vllm/engine/arg_utils.py:2252-2945, 2967-3285`（`EngineArgs.create_engine_config`、`get_batch_defaults` 与 `AsyncEngineArgs`），Apache-2.0。
 
-上线压测若出现 TTFT 波动、静态图静默回退或跨卡超时，按[03 GPU 性能观测与线上故障定位](../03-profiling-and-gpu-debugging/)采集 Trace 并二分排查。昇腾 NPU 集群参数对照[02 昇腾启动配置、扩展参数与环境变量](../02-ascend-launch-config-and-env/)，vLLM 核心机制回查[《vLLM 引擎核心架构》](../../vllm/)。
+[^vllm-vllm-cfg]: `vllm` 仓库 `vllm/config/vllm.py:178-393, 444-555, 1106-1391, 1584-2930, 3754-3816`（`OptimizationLevel`、`VllmConfig` 跨模块校验与图分桶计算），Apache-2.0。
 
-[^vllm-arg-utils]: `vllm` 仓库 `vllm/engine/arg_utils.py:461-880, 947-1420`（`EngineArgs` 字段默认值与 `add_cli_args` CLI 开关绑定），Apache-2.0。
+[^vllm-cache-cfg]: `vllm` 仓库 `vllm/config/cache.py:182-517`（`CacheConfig` 默认块大小、可扩展 KV Cache 与 `resolved_gpu_memory_utilization`），Apache-2.0。
 
-[^vllm-vllm-cfg]: `vllm` 仓库 `vllm/config/vllm.py:444-560`（`VllmConfig` 聚合并校验全部子配置对象），Apache-2.0。
+[^vllm-sched-cfg]: `vllm` 仓库 `vllm/config/scheduler.py:24-288, 395-440`（`SchedulerConfig`、`watermark`、`async_scheduling_depth` 与 `verify_max_model_len`），Apache-2.0。
 
-[^vllm-cache-cfg]: `vllm` 仓库 `vllm/config/cache.py:185-360, 494-517`（`CacheConfig` `gpu_memory_utilization`、`cache_dtype`、`block_size` 与 `enable_prefix_caching`），Apache-2.0。
+[^vllm-comp-cfg]: `vllm` 仓库 `vllm/config/compilation.py:37-221, 491-810`（`CompilationMode`、`CUDAGraphMode`、`CompilationConfig` 与分桶网格函数），Apache-2.0。
 
-[^vllm-sched-cfg]: `vllm` 仓库 `vllm/config/scheduler.py:47-285, 395-425`（`SchedulerConfig`、`max_num_batched_tokens >= max_num_seqs` 约束与 `async_scheduling_depth`），Apache-2.0。
+[^vllm-par-cfg]: `vllm` 仓库 `vllm/config/parallel.py:248-368, 682-771, 980-1020, 1182-1407`（`ParallelConfig`、`use_all2all`、`use_batched_dp_moe` 与校验逻辑），Apache-2.0。
 
-[^vllm-comp-cfg]: `vllm` 仓库 `vllm/config/compilation.py:491-805`（`CompilationConfig`、`cudagraph_mode` 与 `cudagraph_capture_sizes`），Apache-2.0。
+[^vllm-kvt-cfg]: `vllm` 仓库 `vllm/config/kv_transfer.py:85-219`（`KVTransferConfig`、`kv_role` 与连接器内存访问声明），Apache-2.0。
 
-[^vllm-envs]: `vllm` 仓库 `vllm/envs.py:41-98, 687-980`（`VLLM_LOGGING_LEVEL`、`VLLM_WORKER_MULTIPROC_METHOD` 与 `VLLM_GPU_SYNC_CHECK`），Apache-2.0。
+[^vllm-model-cfg]: `vllm` 仓库 `vllm/config/model.py:1653-1734`（`ModelConfig.verify_with_parallel_config`），Apache-2.0。
 
-[^vllm-opt-guide]: [vLLM 官方优化与调优指南](https://docs.vllm.ai/en/latest/configuration/optimization/)（`-O0` 至 `-O3` 优化等级、`VLLM_CACHE_ROOT` 编译缓存复用及抢占缓解策略）。
+[^vllm-cuda-plat]: `vllm` 仓库 `vllm/platforms/cuda.py:368-520, 640-653`（CUDA 平台配置更新与 `get_cudagraph_capture_defaults`），Apache-2.0。
+
+[^vllm-gpu-worker]: `vllm` 仓库 `vllm/v1/worker/gpu_worker.py:740-908`（`Worker.determine_available_memory` 显存扣除与 CUDA Graph 估算），Apache-2.0。
+
+[^vllm-kv-iface]: `vllm` 仓库 `vllm/v1/kv_cache_interface.py:456-540`（`AttentionSpec` 与 `MLAAttentionSpec` 单页字节算式），Apache-2.0。
+
+[^vllm-sched-core]: `vllm` 仓库 `vllm/v1/core/sched/scheduler.py:702-992, 1337-1390, 1831-1878`（`Scheduler.schedule` 步级配额与抢占处理），Apache-2.0。
+
+[^vllm-envs]: `vllm` 仓库 `vllm/envs.py:34-126, 351, 660-976, 2395`（`VLLM_WORKER_MULTIPROC_METHOD`、`VLLM_CACHE_ROOT`、`VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS` 与 `VLLM_GPU_SYNC_CHECK`），Apache-2.0。

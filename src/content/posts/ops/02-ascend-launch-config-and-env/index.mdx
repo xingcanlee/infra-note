@@ -1,6 +1,6 @@
 ---
 title: '02 昇腾启动配置、扩展参数与环境变量'
-description: 'vllm-ascend 正将旧环境变量统一收敛进 additional-config。本文梳理昇腾三层配置边界、AscendConfig 扩展参数、HCCL 与驱动环境变量及生产启动模板。'
+description: '昇腾部署涉及三层配置边界、硬件代际门禁与物理资源上限。本文对照源码梳理环境变量、AscendConfig 覆盖流水线、四代芯片差异、显存与通道手算及冲突排查方法。'
 series: { id: ops, order: 3 }
 pubDate: 2026-09-12
 draft: false
@@ -8,128 +8,209 @@ tags: [vLLM-Ascend, Configuration, HCCL, Deployment]
 toc: true
 ---
 
-本手册基于 `vllm-ascend@b776261` 核对源码，涵盖 `vllm-ascend` 的三层配置参考与生产启动模板，适用华为昇腾 Atlas 310P、A2、A3 与 A5 服务器[^ascend-add-doc][^ascend-env-doc]。
+> 源码基准：`vllm-ascend@b776261` ｜ `vllm@99b0b0b0` ｜ `torch_npu@d09e29e` ｜ `cann-runtime@1954820`
 
-三层配置边界混淆常引发部署故障：遗漏 `HCCL_BUFFSIZE` 而改上层开关会导致 MC2 地址错位，沿用已移除的 `VLLM_ASCEND_*` 旧环境变量则会失效或冲突。通用 vLLM 参数见[01 vLLM 启动配置、核心参数与调优](../01-vllm-launch-config-and-tuning/)。如需先了解 OOT 插件挂载、硬件抽象与静态图原理，可查阅[《vLLM-Ascend 插件底座》](../../vllm-ascend/)与[《推理执行图：CUDA Graph 与 ACL Graph》](../../execgraph/)。
+把 `vllm` 推理服务部署到华为昇腾 **NPU（Neural Processing Unit，神经网络处理器）** 时，参数分别从操作系统环境变量、CLI 标志与 `--additional-config` JSON 三道入口注入[^ascend-add-doc][^ascend-env-doc]。平台校验器会强制改写多项上游默认行为，并对 `310P`、`A2`、`A3` 与 `A5` 四代芯片施加不同能力门禁[^ascend-platform][^ascend-hw-profile]。若沿用 GPU 参数或已移除的旧环境变量，服务会在启动期触发断言退出、静默回退到 Eager 执行，或因通信缓冲挤占 HBM 引发显存溢出。
 
-## 三层配置边界与环境变量迁移趋势
+本文依据上述静态源码核对配置入口、覆盖流水线、四代芯片差异与冲突排查路径。文中显存与通道配额数值均通过等价 Python 算术脚本在本地无 `torch` 环境下复现；真实 NPU 启动显存峰值、通信延时与端到端吞吐均属`未实测`。通用上游参数见[01 vLLM 启动配置、核心参数与调优](../01-vllm-launch-config-and-tuning/)，插件挂载与静态图底座见[《vLLM-Ascend 插件底座》](../../vllm-ascend/)与[《推理执行图》](../../execgraph/)。
 
-`vllm-ascend` 的运行时配置按生效层级分为三道边界，自外向内依次接管[^ascend-add-doc][^ascend-env-doc]：
+## 配置入口与平台强制覆盖流水线
 
-1. **驱动与通信环境变量**：进程启动前由 Shell 注入，控制可见 NPU、HCCL 缓冲池及同步调试。
-2. **上游 `vllm serve` 参数**：与 GPU 共享的 `-tp` / `-dp` / `--quantization` 等标志，汇总入全局 `VllmConfig`。
-3. **插件扩展 JSON 配置**：经 `--additional-config` 传入 `AscendConfig`[^ascend-cfg-cls]，统一管理亲和性、分形布局、通算融合与均衡开关。
+### 核心源码入口与目录结构
 
-自 `vllm-ascend` PR #9064 起，官方正把原先零散的 `VLLM_ASCEND_*` 插件环境变量全面迁移进 `--additional-config`[^ascend-add-doc][^ascend-env-doc]。新部署应一律优先使用 `--additional-config`，旧环境变量将在未来版本移除。
+`vllm-ascend` 的环境变量解析、扩展 JSON 校验、平台强改写、ARM 绑核与硬件能力画像分别落在下列源码模块中[^ascend-envs][^ascend-cfg-cls][^ascend-platform]：
 
-图 1 展示了进程初始化时三层配置如何汇总到 `NPUPlatform.check_and_update_config` 完成验证：
-
-```mermaid caption="图 1：昇腾三层启动配置汇总与平台校验流向"
-flowchart TB
-    OS["OS 环境变量<br/>VISIBLE_DEV · HCCL"] --> PLT
-    CLI["CLI 参数<br/>-tp/-dp · quant"] --> PLT
-    ADD["additional-config<br/>MC2 · weight_nz"] --> PLT["NPUPlatform.check_and_update_config"]
-    PLT --> WRK["NPUWorker / 通信组 / 算子生效"]
+```text
+vllm_ascend/
+├── envs.py                             # 构建期与兼容环境变量声明及 0/1 布尔校验
+├── ascend_config.py                    # AscendConfig 强类型树与 derive_and_validate()
+├── platform.py                         # NPUPlatform.check_and_update_config() 10 步覆盖
+├── cpu_binding.py                      # ARM 核池切分（topo_affinity / global_slice / A5 核簇）
+├── utils.py                            # block_size 刷新、enable_sp() 与 mc2 缓冲旁路
+├── compilation/
+│   └── acl_graph.py                    # ACLGraphWrapper（207008 与旧 HDK 捕获异常提示）
+├── device_allocator/
+│   └── camem.py                        # CaMemAllocator 休眠池及可扩展内存段互斥断言
+└── device/
+    ├── hardware.py                     # 310P / A2 / A3 / A5 的 SOC 编号与名称映射
+    └── hardware_profile.py             # 四代 HardwareCapability 能力位与行为策略注册表
 ```
 
-## AscendConfig 核心扩展参数域
+### 从三层输入到执行器注入的覆盖链
 
-在线通过 `--additional-config='{...}'` 传入的 JSON 由 `vllm_ascend/ascend_config.py` 解析为强类型配置树[^ascend-cfg-cls]。如图 2 所示，`AscendConfig` 在顶层平铺开关之外，还组合了多个专职子配置对象：
+三层配置按先构建扩展对象、再执行平台校准的顺序汇合（图 1）[^ascend-cfg-cls][^ascend-platform]。首先，`init_ascend_config` 从 `additional_config` 剔除上游注入的过渡键与纯派生键，其余字段交由带 `extra="forbid"` 的 Pydantic 数据类校验，拼写错误会立刻报错退出[^ascend-cfg-strip]。
 
-```mermaid caption="图 2：AscendConfig 与核心子配置对象组合关系"
-classDiagram
-    direction TB
-    class AscendConfig {
-        +enable_cpu_binding
-        +weight_nz_mode
-        +enable_fused_mc2
-        +enable_kv_nz
-    }
-    class EplbConfig {
-        +dynamic_eplb
-        +eplb_policy_type
-    }
-    class KVPPConfig {
-        +size: int
-        +from_vllm_config()
-    }
-    class XliteGraphConfig {
-        +enabled
-        +full_mode
-    }
-    class RlConfig
-    AscendConfig *-- EplbConfig
-    AscendConfig *-- KVPPConfig
-    AscendConfig *-- XliteGraphConfig
-    AscendConfig *-- RlConfig
+随后 `AscendConfig.derive_and_validate` 完成跨配置互斥校验。例如同时开启 `enable_force_eplb` 与 `dynamic_eplb` 时会直接抛错[^ascend-cfg-derive]。
+
+当强化学习模式 `rl_config.enabled` 开启时，`RlConfig.apply` 会把 `weight_nz_mode` 强制改写为 $0$，并从 `PYTORCH_NPU_ALLOC_CONF` 中剥离 `expandable_segments`[^ascend-rl-apply]。
+
+最后，`NPUPlatform.check_and_update_config` 依次执行 $10$ 步改写，统一接管编译后端、内存分配器与超时阈值[^ascend-platform]。
+
+在编译阶段，平台会强制禁用 Inductor 后端并把 `oot_compiler` 指向 `AscendCompiler`，同时在标准芯片上将 `custom_ops` 设为 `["all"]`[^ascend-plat-comp]。
+
+在调度适配阶段，平台将休眠后端从 `"cumem"` 归一为 `"camem"`，并把 `--numa-bind` 转为启用 `enable_cpu_binding` 后清空配套节点与核列表参数[^ascend-plat-fix]。
+
+在超时与分配器收敛阶段，若 `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS` 小于 $1836$ 秒，平台会将其改写为 $3000$ 秒[^ascend-plat-timeout]。未显式指定静态图上限时，捕获大小会按 `min(max_num_seqs * decode_query_len, 512)` 自动收敛[^ascend-cg-cap]。当未开启 `enable_sleep_mode` 且不存在拆分冲突时，平台还会向 `PYTORCH_NPU_ALLOC_CONF` 追加 `expandable_segments:True`[^ascend-plat-alloc]。
+
+![顶部三层输入进入阶段一 AscendConfig 进行字段剥离、跨配置推导与 RL 强改写，再经过阶段二 NPUPlatform 的兼容清洗、编译器替换与分配器环境写回，最终注入 NPUWorker 与 ACLGraphWrapper](./diagrams/02-ascend-config-override-pipeline.drawio '图 1：CLI、环境变量与 additional-config 经 AscendConfig 与 NPUPlatform 覆盖生效全链路')
+
+### 环境变量真值清单与迁移边界
+
+自 `vllm-ascend` PR #9064 起，插件开关正逐步迁入 `--additional-config`[^ascend-add-doc][^ascend-env-doc]。表 1 汇总仍在源码中真实消费的构建、通信与运行期环境变量及消费位置[^ascend-envs][^ascend-platform][^torch-npu-opts]：
+
+| 环境变量                           | 默认值或典型取值             | 真实消费位置                                     | 工程作用与互斥约束                                                                     |
+| :--------------------------------- | :--------------------------- | :----------------------------------------------- | :------------------------------------------------------------------------------------- |
+| `ASCEND_RT_VISIBLE_DEVICES`        | 未设（全卡可见）             | `platform.py:114`、`cpu_binding.py:25`           | 限制进程可见 NPU；与 `--device-ids` 并用时后者为该列表 0-based 下标                    |
+| `HCCL_BUFFSIZE`                    | MB 整数（常用 $256$–$2048$） | `utils.py:1313`、`ascend_forward_context.py:269` | 控制两卡共享通信窗大小；`mc2` 通信组主动旁路 `pg_options` 直接读取该值                 |
+| `HCCL_OP_EXPANSION_MODE`           | 未设（推荐 `"AIV"`）         | `device/device_op.py:1323`                       | 设为 `"CCU_SCHED"` 时切 `comm_mode="ccu"`；生产通信密集场景常设 `"AIV"`                |
+| `TASK_QUEUE_ENABLE`                | $1$（可选 $0$/$1$/$2$）      | `OptionsManager.cpp:658`、`NPUGraph.cpp:250`     | 设为 $2$ 可加速 Eager 下发，但在 `ACLGraph` 捕获入口直接触发 `TORCH_CHECK` 报错        |
+| `PYTORCH_NPU_ALLOC_CONF`           | 非休眠自动补可扩展段         | `platform.py:1771,1789`、`camem.py:129`          | `expandable_segments:True` 与休眠内存池互斥；`pin_memory_expandable_segments` 禁图捕获 |
+| `COMPILE_CUSTOM_KERNELS`           | `True`（仅收 `"0"`/`"1"`）   | `envs.py:64`                                     | 控制是否编译 `csrc/` 扩展算子；非 `"0"`/`"1"` 字符串导入阶段直接抛 `ValueError`        |
+| `SOC_VERSION` / `ASCEND_HOME_PATH` | `None`（自动探测）           | `envs.py:74,79`                                  | 编译安装期指定芯片家族（如 `910B`/`910C`）与 CANN 工具链安装根目录                     |
+| `HCCL_SO_PATH`                     | `None`（`libhccl.so`）       | `envs.py:82`                                     | 指定 `PyHcclCommunicator` 动态加载的底层 **HCCL** 共享库路径                           |
+| `VLLM_ASCEND_ENABLE_BATCH_MEMCPY`  | `None`（`"0"`/`"1"`）        | `envs.py:94`                                     | 控制 KV 卸载批量异步拷贝路径，`None` 表示由 CANN 头文件自动探测                        |
+| `VLLM_ASCEND_ENABLE_FLASHCOMM1`    | `"0"`                        | `ascend_config.py:882`、`patch_qwen3_5.py:67`    | `enable_flashcomm1` 的过渡环境变量回退，推荐直接改用 JSON 开关                         |
+| `VLLM_ASCEND_LW_DEFER_LAST_SAVE`   | `"0"`                        | `ascend_store/layerwise/pool_worker.py:79`       | 控制 `AscendStore` 逐层 KV 池化延迟保存最后一层，仅层式存储路径消费                    |
+| `DYNAMIC_EPLB`                     | `"false"`                    | `envs.py:91`、`platform.py:1188`                 | 仅 Model Runner V1 消费；Model Runner V2 已忽略并提示改用 `--enable-eplb`              |
+
+下列旧版环境变量已从运行时移除或仅保留迁移告警提示，新部署必须改写为 `--additional-config` 对应键[^ascend-add-doc]：
+
+- `VLLM_ASCEND_ENABLE_NZ` 迁入 `weight_nz_mode`；`VLLM_ASCEND_ENABLE_MLAPO` 迁入 `enable_mlapo`。
+- `VLLM_ASCEND_ENABLE_FUSED_MC2` 迁入 `enable_fused_mc2`；`MSMONITOR_USE_DAEMON` 迁入 `msmonitor_use_daemon`。
+- `VLLM_ASCEND_BALANCE_SCHEDULING` 迁入 `scheduler_config.enable_balance_scheduling`。
+- `VLLM_ASCEND_KVPOOL_RANGE_DEBUG` 迁入 `kv_pool_range_debug`。
+
+### AscendConfig 核心开关与耦合约束
+
+除上述环境变量外，上线前最常调整的 `--additional-config` 字段及其真实默认值和耦合禁忌如表 2 所示[^ascend-cfg-cls][^ascend-add-doc]：
+
+| JSON 参数路径                 | 默认值                             | 真实校验与运行消费位置                              | 耦合禁忌与工程边界                                                                                      |
+| :---------------------------- | :--------------------------------- | :-------------------------------------------------- | :------------------------------------------------------------------------------------------------------ |
+| `enable_cpu_binding`          | `True`                             | `ascend_config.py:687`、`worker.py:1141`            | 仅 ARM 宿主生效；容器 `cpuset` 每卡少于 $5$ 核（A5 少于 $3$ 核）会报错或跳过                            |
+| `weight_nz_mode`              | $1$                                | `ascend_config.py:750,795`、`rl_config.apply:401`   | $0$ 关，$1$ 仅量化权重转 `FRACTAL_NZ`，$2$ 兼顾浮点权重；RL 模式强置 $0$                                |
+| `enable_kv_nz`                | `False`                            | `ascend_config.py:1010`、`mla_v1.py:1130,2010`      | 仅限非稀疏 MLA 的 PD Decode `kv_consumer` 节点；开启后会禁用 `prolog_v3` 与 `FlashMLA`                  |
+| `enable_kvpp`                 | `False`                            | `ascend_config.py:76-117`、`parallel_state.py:138`  | 组大小 `TP * PCP`，要求非混合 MLA、关闭 DCP、且仅兼容 Eager 或 `PIECEWISE`                              |
+| `enable_fused_mc2`            | $0$                                | `ascend_config.py:804-822,959`                      | $1$ 走 `dispatch_ffn_combine`，$2$/$3$ 走 `MegaMoE`；与共享专家多流及 `hierarchy` 互斥                  |
+| `mc2_comm_alg`                | `""`                               | `ascend_config.py:1112-1142,1472`                   | `"hierarchy"` 限 A2/A3 且专家数 $\le 512$；`"fullmesh_v2"` 限 A3；A3 传入 `"fullmesh"` 转 `fullmesh_v1` |
+| `enable_prefill_mc2`          | `False`                            | `ascend_forward_context.py:271`                     | 计入 `Prefill` 分桶的 MC2 缓冲上限；常规建议单卡不超过 $512$ `token`                                    |
+| `mega_moe_max_tokens`         | $0$（自动推导）                    | `ascend_config.py:724`、`moe_comm_method.py:426`    | 非 $0$ 时截断超额接收 `token` 会降低精度；$0$ 在普通 MC2 路径回退 $65536$                               |
+| `enable_flashcomm1`           | `False`                            | `ascend_config.py:879-918`、`platform.py:1509`      | 开启后自动关闭 `quantized_all_reduce_config`，并强制静态图档位对齐 `tp_size` 倍数                       |
+| `mlapo_keep_prefill_weights`  | `False`                            | `ascend_config.py:975-986`                          | 仅 MLA 开启 `enable_mlapo` 时合法；D 节点建议开启，防止局部重算或抢占崩溃                               |
+| `ascend_compilation_config`   | `enable_npugraph_ex: true`         | `ascend_config.py:121-177`                          | 设 `enable_static_kernel=true` 时自动默认开启 `enable_super_kernel`；图模式 `NONE` 全关                 |
+| `quantized_all_reduce_config` | `enable: false`（$32\text{ MiB}$） | `ascend_config.py:414-469`                          | A2 默认 `int8`（`TP <= 8`），A5 默认 `mxfp8`（`TP` 为 `1/2/4/8`）；A3 不支持                            |
+| `xlite_graph_config`          | `enabled: false`                   | `ascend_config.py:1626-1660`、`platform.py:1406`    | 仅兼容序列因果链投机解码且禁用 `PP > 1`；推荐 `block_size=128`                                          |
+| `eplb_config`                 | `load_collection_phase: "all"`     | `ascend_config.py:288-346`、`platform.py:1163-1229` | MRV2 仅消费 `load_collection_phase` 与 `stair_config`，配合 `--enable-eplb` 使用                        |
+| `msmonitor_use_daemon`        | `False`                            | `ascend_config.py:748`、`worker.py:950`             | 开启常驻监控；与 `torch_npu.profiler` 剖析互斥，采集时须保持 `False`                                    |
+
+> [!NOTE]
+> 在线服务严禁开启 `enable_force_eplb: true`。该开关用固定轮询替代真实 MoE 路由输出，仅供离线测算通信上限，开启后会彻底破坏模型输出精度[^ascend-cfg-derive]。
+
+## 四代昇腾硬件配置边界
+
+`vllm-ascend` 不在业务逻辑中直接比对芯片名称字符串，而是在构建期生成设备枚举，启动绑定物理卡后再通过 `check_ascend_device_type` 校验真卡 `soc_version` 并索引到不可变的 `HardwareProfile`[^ascend-dev-cfg][^ascend-hw-profile]。四代硬件的能力位分布与核心开关边界如图 2 所示：
+
+![矩阵横向对比 Atlas 310P、Atlas A2、Atlas A3 与 Atlas A5 四代硬件，纵向涵盖 Worker 适配族、原生权重格式、weight_nz_mode、CPU 绑核与寻址、MC2 与 MegaMoE、npugraph_ex 静态图以及 FP8 缓存与稀疏 KV 卸载七大配置门禁](./diagrams/02-ascend-4gen-env-flag-matrix.drawio '图 2：310P、Atlas A2、A3 与 A5 四代昇腾硬件能力门禁与开关兼容矩阵')
+
+不同代际在上线配置时需绕开各自的物理与软件栈边界[^ascend-hw-profile][^ascend-hw-id]：
+
+Atlas 310P（SoC 编号 200 至 205）缺少原生 BF16 计算单元与图扩展能力，启动时必须显式传入 `--dtype float16`[^ascend-hw-profile]。配置校验器会自动关闭 `npugraph_ex` 与超级核编译，`WeightLayoutPolicy.FORCE_NZ` 强制转换分形权重，MoE 通信退回 `ALLGATHER`[^ascend-cfg-cls][^ascend-hw-profile]。
+
+Atlas A2（910B，SoC 编号 220 至 225）采用单卡直连寻址 `DIRECT`，ARM 宿主走 `topo_affinity` 并预留 $2$ 个 IRQ 核，每卡至少需要 $5$ 个 CPU 核[^ascend-cpu-bind]。它支持 `W4A8` 与普通 `CANN_MEGAMOE`，但不支持 `enable_fused_mc2=3` 共享专家融合，跨机主要依赖 RoCE 网络。
+
+Atlas A3（910C，SoC 编号 250 至 256）每张物理卡合封双芯粒 `DUAL_CHIP_CARD`，通过 `card_id = npu // 2` 与 `chip_id = npu % 2` 寻址[^ascend-cpu-bind]。由于全互联 HCCS 拉平了各 NPU 到 NUMA 的访问距离，CPU 绑核切换为 `GLOBAL_SLICE`。通信侧独占 `MC2_FULLMESH_V2_COMM` 与 INT8 融合模式 `CANN_MEGAMOE_SHARED_EXPERT_FUSION`[^ascend-hw-profile]。
+
+Atlas A5（Ascend 950PR 与 950DT，SoC 编号 260）新增 FP8、HIF8、MXFP8 与 MXFP4 原生格式，支持 `FP8_ATTENTION` 与 MXFP 模式 $3$ 融合[^ascend-hw-profile]。其 CPU 绑核按核簇切分并跳过 IRQ 绑定，要求容器携带 `--pid=host` 以绑定 `uvb_poll_window_thread`[^ascend-cpu-bind]。同时 `SparseKVOffloadConfig` 在 `is_950()` 下会被显式拒绝[^ascend-sparse-offload]。
+
+## 显存、HCCL 缓冲与物理通道三重配额
+
+即使配置字段全部通过 `AscendConfig` 校验，线上启动仍受制于三道硬资源上限。它们分别是 HBM 容量预算、HCCL 对称缓冲挤压，以及单卡 $1024$ 组物理 SQ/CQ（提交与完成队列）通道池（图 3）[^ascend-worker-mem][^cann-sqcq]。
+
+![上半部分按 64 GiB 等比例展示 A2 32B W8A8、A3 EP+MC2 (1024 MB) 与缓冲膨胀 (2048 MB) 下 KV Cache 被权重与非 Torch 通信缓冲挤压的变化；下半部分展示 FULL_DECODE_ONLY 与 PIECEWISE 在 1024 组物理 SQ/CQ 通道池下的消耗边界与 207008 报错条件](./diagrams/02-ascend-hbm-hccl-sqcq-budget.drawio '图 3：NPU 显存利用上限、HCCL 缓冲与 SQ/CQ 1024 物理通道三重资源配额')
+
+在 `NPUWorker.determine_available_memory` 与 `compile_or_warm_up_model` 中，框架按以下公式切分单卡可用 KV Cache 容量[^ascend-worker-mem][^ascend-worker-sugg]：
+
+$$\text{Budget} = M_{\text{total}} \times u, \qquad \text{KV}_{\text{avail}} = \text{Budget} - \left(M_{\text{weights}} + M_{\text{torch\_peak}} + M_{\text{non\_torch}}\right)$$
+
+$$\text{KV}_{\text{suggested}} = \text{KV}_{\text{avail}} - M_{\text{aclgraph}} - 150\text{ MiB}$$
+
+其中 $M_{\text{total}}$ 为总显存，$u$ 为 `--gpu-memory-utilization`（默认 $0.90$），$M_{\text{torch\_peak}}$ 为 `profile_run` 测得的激活峰值。$M_{\text{non\_torch}}$ 计入运行时上下文与 HCCL 缓冲，$M_{\text{aclgraph}}$ 为静态图私有池占用。末尾还会扣减固定 $150\text{ MiB}$（约 $0.1465\text{ GiB}$）安全余量[^ascend-worker-sugg]。
+
+在 **HCCL** 缓冲控制上，普通通信组采用默认 $200\text{ MB}$ 缓冲上限，但 `"mc2"` 组主动返回空 `pg_options` 并直接读取环境变量 `HCCL_BUFFSIZE`[^ascend-utils-mc2]。
+
+开启 `MegaMoE`（`enable_fused_mc2=2/3`）时，对称缓冲接收上限为 `max_recv_token_num`。该值等于 `num_max_tokens_per_rank` 与 `ep_world_size`、`min(num_topk, expert_per_rank)` 的乘积[^ascend-megamoe-buf]。它随 EP 规模与批上限成比例占用显存。
+
+下面以文档标明的 Atlas 800I A2（单卡 $64\text{ GB}$）与 Atlas 800I A3（单节点 $16$ 逻辑 Die，每 Die 对应 $64\text{ GB}$）为例做定量预算对照[^ascend-minimax-spec]。两者均按 $u = 0.90$（即单 Die 预算上限 $57.60\text{ GiB}$）计算，下文涉及的权重、激活峰值、图池与非 Torch 占用均为算术假设输入，非真机实测值。
+
+在 A2 单机四卡场景（`TP=4`，设 `HCCL_BUFFSIZE=256`），假设单卡权重 $9.50\text{ GiB}$、激活峰值 $3.20\text{ GiB}$。再假设非 Torch 与通信缓冲共 $2.40\text{ GiB}$、图池 $1.60\text{ GiB}$。代入公式得 $\text{KV}_{\text{avail}} = 42.50\text{ GiB}$，扣减图池与 $150\text{ MiB}$ 余量后剩 $40.75\text{ GiB}$。按 $64$ 层每卡 $2$ 个 GQA KV 头、头维 $128$ 的 BF16 布局估算，每 token 占 $65536\text{ B}$，约可容纳 $667705$ 个 token。
+
+在 A3 多机大 EP 场景（`EP=32`，假设 DeepSeek-V3 W8A8 模型），设单 Die 权重 $39.00\text{ GiB}$、激活峰值 $3.00\text{ GiB}$、图池 $2.20\text{ GiB}$。当 `HCCL_BUFFSIZE=1024` 使非 Torch 缓冲占 $4.20\text{ GiB}$ 时，扣减后剩余 $\text{KV}_{\text{suggested}} = 9.05\text{ GiB}$。按 $61$ 层 BF16 MLA $576$ 维即每 token $70272\text{ B}$ 计算，可容纳约 $138335$ 个 token。
+
+若在同配置下把 `HCCL_BUFFSIZE` 与对称缓冲推高至 2048 MB 档位，使非 Torch 占用升至 $8.20\text{ GiB}$，可用 KV 容量会骤降到 $5.05\text{ GiB}$。此时仅剩约 $77216$ 个 token，容量降幅达 $44.2\%$。
+
+与此同时，CANN Runtime 的 `DeviceSqCqPool` 规定单逻辑设备物理 SQ/CQ 通道上限为 `RT_DEVICE_SQCQ_RES_MAX_NUM = 1024`[^cann-sqcq]。图捕获期由影子模型流写主机内存而不占物理通道，但首次 `Replay` 会调用 `BuildSqCq` 按流数量与子图数集中借出物理通道[^cann-build-sqcq]。
+
+在 `PIECEWISE` 模式下，一个 $60$ 层模型若叠加 $16$ 组 `cudagraph_capture_sizes`，极易撞破 $1024$ 通道上限。此时会触发错误码 207008（`ACL_ERROR_RT_NO_STREAM_RESOURCE`）报错[^ascend-aclgraph][^ascend-faq-207008]。
+
+下列 $26$ 行纯 Python 脚本可直接复现上述三组配额数值（本环境未安装 `torch`，各项预算数值已通过等价 Python 算术脚本核验，真实 NPU 显存占用与吞吐`未实测`）：
+
+```python
+def budget_report(
+    name: str,
+    total_gib: float,
+    util: float,
+    weights_gib: float,
+    act_peak_gib: float,
+    non_torch_gib: float,
+    aclgraph_gib: float,
+    kv_bytes_per_tok: int,
+) -> None:
+    budget = total_gib * util
+    safety = 150 / 1024
+    kv_avail = budget - (weights_gib + act_peak_gib + non_torch_gib)
+    kv_sugg = kv_avail - aclgraph_gib - safety
+    max_tokens = int(kv_sugg * (1024**3) // kv_bytes_per_tok)
+    print(
+        f"{name}: budget={budget:.2f} GiB, avail={kv_avail:.2f} GiB, "
+        f"suggested={kv_sugg:.2f} GiB, approx_tokens={max_tokens}"
+    )
+
+
+# 1) A2 TP=4 部署 32B W8A8: 64 层, 2 KV 头/卡, head_dim=128, BF16 -> 65536 B/token
+budget_report("A2-TP4-BUFF256M", 64.0, 0.90, 9.50, 3.20, 2.40, 1.60, 65536)
+# 2) A3 EP+MC2 部署 MLA MoE: 61 层, rank+rope=576, BF16 -> 70272 B/token
+budget_report("A3-EP-BUFF1024M", 64.0, 0.90, 39.00, 3.00, 4.20, 2.20, 70272)
+budget_report("A3-EP-BUFF2048M", 64.0, 0.90, 39.00, 3.00, 8.20, 2.20, 70272)
 ```
 
-按照硬件布局、分布式通信与执行图守卫三大维度，生产环境最高频的 `--additional-config` 参数如下[^ascend-add-doc][^ascend-cfg-cls]：
+脚本实际打印输出如下：
 
-| 参数路径                      | 默认值                                    | 核心作用与生效边界                                                                                                |
-| :---------------------------- | :---------------------------------------- | :---------------------------------------------------------------------------------------------------------------- |
-| `enable_cpu_binding`          | `True`                                    | ARM 宿主下自动启用[CPU 亲和性绑定](../../vllm-ascend/02-hardware-abstraction-cpu-binding-and-memory/)与防重叠分配 |
-| `weight_nz_mode`              | $1$                                       | $0$ 关闭 NZ，$1$ 仅量化权重转 `FRACTAL_NZ`，$2$ 兼顾浮点权重                                                      |
-| `enable_kv_nz`                | `False`                                   | 仅对 MLA 模型在 PD 分离 D 节点生效，开启解码侧五维 `PA_NZ` 分形 KV 布局[^ascend-cfg-cls]                          |
-| `enable_kvpp`                 | `False`                                   | 跨越 `PCP * TP` 切分目标层 KV，用片间广播换取显存容量                                                             |
-| `enable_fused_mc2`            | $0$                                       | $0$ 关闭，$1$ 走 `dispatch_ffn_combine`，$2$/$3$ 启用 CANN `MegaMoE`                                              |
-| `mc2_comm_alg`                | `""`                                      | 设融合通信算法，`"hierarchy"` 限 A2/A3 且与融合 MC2 互斥，`"fullmesh_v2"` 限 A3                                   |
-| `enable_prefill_mc2`          | `False`                                   | 单卡 MC2 上限 $512$ `token`，按 `max_num_batched_tokens` 预留时建议不超过 `tp * 512`                              |
-| `mega_moe_max_tokens`         | $0$（MegaMoe 自动推导，MC2 回退 $65536$） | 融合 MC2 每卡接收 token 缓冲参考上限，超限会引发精度退化[^ascend-cfg-cls]                                         |
-| `eplb_config`                 | `dynamic_eplb: false`                     | 开启动态专家均衡（需配 `DYNAMIC_EPLB=true`）与 `eplb_policy_type`（$0\text{–}3$）[^ascend-eplb-cfg]               |
-| `enable_flashcomm1`           | `False`                                   | 开启 MoE 序列并行通信，配细粒度 `finegrained_tp_config` 使用                                                      |
-| `xlite_graph_config`          | `enabled: false`                          | 切换 Xlite 轻量执行图，`full_mode` 控制 Prefill 与解码 token 上限                                                 |
-| `mlapo_keep_prefill_weights`  | `False`                                   | D 节点保留 MLAPO Prefill 权重，防局部重算或抢占回退崩溃                                                           |
-| `runtime_config` / `kv_trace` | `None` / `enabled: false`                 | 配置在线守卫阈值与 ModelRunner V2 越界转储追踪目录                                                                |
-| `msmonitor_use_daemon`        | `False`                                   | 开启常驻监控；与 `torch_npu.profiler` 互斥，不可同时开启                                                          |
-
-在线业务不可开启 `enable_force_eplb: True`。该开关用固定轮询替代真实 MoE 路由以测算理论通信上限，会导致模型输出精度失效，且与 `eplb_config.dynamic_eplb` 互斥[^ascend-add-doc][^ascend-cfg-cls]。
-
-## 驱动层与构建期关键环境变量
-
-尽管插件自身开关已迁入 JSON，`ASCEND_RT_VISIBLE_DEVICES`、底层驱动通信库以及 `vllm_ascend/envs.py` 中声明的构建与兼容环境变量依然直接影响运行时行为[^ascend-env-doc][^ascend-envs]：
-
-| 环境变量                           | 默认或典型值               | 适用阶段与核心作用                                                                    |
-| :--------------------------------- | :------------------------- | :------------------------------------------------------------------------------------ |
-| `ASCEND_RT_VISIBLE_DEVICES`        | 如 `0,1,2,3`               | 运行期隔离可见 NPU 设备编号，与 `--device-ids` 协同[^ascend-env-doc]                  |
-| `HCCL_BUFFSIZE`                    | 如 $200$ 或更大（MB）      | 决定 `mc2` 通信组缓冲窗；组配置主动旁路让位于它                                       |
-| `ASCEND_LAUNCH_BLOCKING`           | $0$（排障设 $1$）          | 强制同步发射算子，定位 [507011](../04-ascend-profiling-and-error-codes/) 等首出错算子 |
-| `VLLM_ASCEND_ENABLE_BATCH_MEMCPY`  | `None`（`"0"` / `"1"`）    | 控制 KV 卸载批量异步拷贝路径，由 `os.getenv` 读取[^ascend-envs]                       |
-| `SOC_VERSION` / `ASCEND_HOME_PATH` | `npu-smi` 探测 / CANN 路径 | 编译安装期指定芯片家族（如 910B/910C）与工具链位置[^ascend-envs]                      |
-| `COMPILE_CUSTOM_KERNELS`           | `True`（$1$/$0$）          | 控制是否编译 `csrc/` 下 AscendC 与 ACLNN 扩展算子[^ascend-envs]                       |
-| `HCCL_SO_PATH`                     | `libhccl.so`               | 指定 `PyHcclCommunicator` 动态加载的底层通信库路径[^ascend-envs]                      |
-
-其中 `COMPILE_CUSTOM_KERNELS` 与 `VERBOSE` 由内部布尔解析器校验，仅接受字符串 `"0"` 或 `"1"`（留空退回默认值）[^ascend-envs]。若误填 true 或 yes 等字符串，模块导入阶段会直接抛出 `ValueError`。
-
-## 昇腾芯片约束与典型启动模板
-
-在不同代际的昇腾服务器上线前，先对齐[芯片语义约束](../../vllm-ascend/02-hardware-abstraction-cpu-binding-and-memory/)与推荐开关。下表列出四代硬件的上线配置基线[^ascend-rtd-cfg]：
-
-| 昇腾硬件代际 | 硬件约束与适配策略                        | 推荐开启的关键性能选项                                               |
-| :----------- | :---------------------------------------- | :------------------------------------------------------------------- |
-| Atlas 310P   | `--dtype float16`（无原生 BF16 计算单元） | 自动走 `NPUWorker310`，强制启用 `FRACTAL_NZ` 权重布局                |
-| Atlas A2     | 单芯直连，默认 `topo_affinity` 亲和绑核   | `"weight_nz_mode":1`、`"enable_cpu_binding":true`                    |
-| Atlas A3     | 双芯合封（`global_slice` 绑核）配双芯寻址 | 调高 `HCCL_BUFFSIZE`，选 `"hierarchy"` 或 `"fullmesh_v2"`            |
-| Atlas A5     | 原生支持 `FP8` / `MXFP4` 与算子内共享融合 | `"enable_fused_mc2":2` 或 $3$（支持 `CANN_MEGAMOE_MXFP` 与共享融合） |
-
-围绕图 3 的场景分支，可快速组合各代硬件的在线服务参数：
-
-```mermaid caption="图 3：昇腾 NPU 四类生产部署场景启动参数决策树"
-flowchart TB
-    ASC["昇腾部署场景选择"] --> S1{"MoE 或大集群 EP？"}
-    S1 -- "否" --> M1["A2/A3 TP + ModelSlim<br/>weight_nz=1 + 全图桶"]
-    S1 -- "是" --> S2{"PD 分离部署？"}
-    S2 -- "否" --> M2["设 HCCL_BUFFSIZE + MC2<br/>按需开动态 eplb_config"]
-    S2 -- "是" --> M3["Mooncake + kv_nz<br/>开 mlapo 预填权重保护"]
-    M1 --> SPEC["开投机时: K+1<=16<br/>捕获桶配 n*(K+1) 倍数"]
-    M2 --> SPEC
-    M3 --> SPEC
+```text
+A2-TP4-BUFF256M: budget=57.60 GiB, avail=42.50 GiB, suggested=40.75 GiB, approx_tokens=667705
+A3-EP-BUFF1024M: budget=57.60 GiB, avail=11.40 GiB, suggested=9.05 GiB, approx_tokens=138335
+A3-EP-BUFF2048M: budget=57.60 GiB, avail=7.40 GiB, suggested=5.05 GiB, approx_tokens=77216
 ```
 
-结合图 3，以下三组启动骨架覆盖单机量化、大规模 MoE 以及 PD 分离加投机解码的主流上线场景。模板一面向 A2/A3 单机四卡量化在线服务（开启量化权重 NZ 格式并让插件自动绑定 ARM 核心）：
+## 多机拓扑配线与生产启动模板
+
+### 多机 A3 集群互联与环境变量配线
+
+双机 Atlas 800I A3 每机含 $16$ 个逻辑 Die，整体可编排为 `DP=4, TP=8, EP=32`。节点内由双向 $784\text{ GB/s}$ 的 **HCCS（华为高速片间互联）** 承担卡间归约，跨机由 **RoCE（融合以太网 RDMA）** 与高速互联控制面协同（图 4）[^ascend-large-ep][^ascend-cpu-bind]。
+
+所有节点必须统一注入 `HCCL_IF_IP`、`HCCL_SOCKET_IFNAME`、`GLOO_SOCKET_IFNAME` 与 `TP_SOCKET_IFNAME`，并保持 `HCCL_BUFFSIZE` 一致。这能防止 `mc2` 组初始化对称缓冲时因各 Rank 大小不一而触发 507057 远端异常[^ascend-large-ep][^ascend-megamoe-buf]。
+
+![顶部显示两节点必须一致的 HCCL_BUFFSIZE、HCCL_OP_EXPANSION_MODE=AIV、TASK_QUEUE_ENABLE=1 与网卡绑定环境变量；中部展示节点 0 与节点 1 各自通过 D2D HCCS 互联两个 TP=8 副本并采用 global_slice 绑核；底部展示跨机 mc2 通信域、FlashComm1 与 MRV2 EPLB 异步迁移路由](./diagrams/02-ascend-a3-multinode-mc2-env.drawio '图 4：多机 Atlas A3（DP+EP+MC2+FlashComm1）环境变量与双层互联配线')
+
+### 三套生产启动模板
+
+以下三套启动骨架已按 `vllm-ascend@b776261` 源码剔除旧版废弃键（如改 `weight_nz_mode` 替代旧版 `enable_weight_nz_layout`，改上游 `--enable-eplb` 替代被 MRV2 忽略的 `DYNAMIC_EPLB`）。所有命令在无 NPU 环境下均属`未实测`，部署前需替换为实际权重路径与网卡名。
+
+模板一面向 Atlas 800I A2 单机四卡 W8A8 量化在线服务，保持 `TASK_QUEUE_ENABLE=1` 以兼容 ACLGraph，并开启量化权重分形与 ARM 自动绑核：
 
 ```bash
-ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
+# 未实测：Atlas 800I A2 单机四卡 W8A8 在线服务
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+export TASK_QUEUE_ENABLE=1
+
 vllm serve /models/Qwen3-32B-W8A8 \
   -tp 4 \
   --quantization ascend \
@@ -137,66 +218,126 @@ vllm serve /models/Qwen3-32B-W8A8 \
   --additional-config '{"weight_nz_mode":1,"enable_cpu_binding":true}'
 ```
 
-模板二面向 Atlas A3 上 `DP + EP` 大规模 MoE 集群服务（设置 `DYNAMIC_EPLB=true` 与 `HCCL_BUFFSIZE`，启用融合 MC2、`fullmesh_v2` 与动态 EPLB）：
+模板二面向多机 Atlas 800I A3 大规模 `DP + EP + MC2 + FlashComm1` MoE 集群（本示例展示跨机单副本或多节点协同的关键节点侧启动参数，开启 MRV2 上游异步 EPLB 与 `fullmesh_v2`）[^ascend-cfg-cls][^ascend-plat-eplb]：
 
 ```bash
-HCCL_BUFFSIZE=1024 DYNAMIC_EPLB=true \
+# 未实测：Atlas 800I A3 多机 EP + MC2 + FlashComm1 + MRV2 EPLB
+export HCCL_IF_IP=192.0.0.1
+export HCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+export TP_SOCKET_IFNAME=eth0
+export HCCL_BUFFSIZE=1024
+export HCCL_OP_EXPANSION_MODE=AIV
+export TASK_QUEUE_ENABLE=1
+
 vllm serve /models/DeepSeek-V3-W8A8 \
-  -dp 2 -tp 8 \
+  --distributed-executor-backend mp \
+  -dp 4 -tp 8 \
   --enable-expert-parallel \
+  --enable-eplb \
+  --eplb-config '{"policy":"stair","communicator":"hixl"}' \
   --quantization ascend \
-  --additional-config '{"enable_fused_mc2":1,"mc2_comm_alg":"fullmesh_v2","eplb_config":{"dynamic_eplb":true,"eplb_policy_type":2}}'
+  --gpu-memory-utilization 0.90 \
+  --additional-config '{"enable_fused_mc2":1,"mc2_comm_alg":"fullmesh_v2","enable_flashcomm1":true,"eplb_config":{"load_collection_phase":"decode"}}'
 ```
 
-模板三面向 Mooncake PD 分离的 Decode 节点叠开 MTP 投机解码。因 `FIA` 算子单轮解码最多处理 $16$ 个查询 `token`，该配置保留本地 Prefill 权重防回退崩溃，并将静态图捕获桶对齐至 $n \times (K + 1)$ 倍数[^ascend-spec-align]：
+模板三面向 Mooncake **PD 分离**的 Decode 节点并叠加 MTP 投机解码。按源码对齐规则，需保留 MLAPO Prefill 权重以防局部重算回退崩溃，同时将 `FULL_DECODE_ONLY` 静态图档位对齐为 $n \times (K + 1)$ 且满足 $K + 1 \le 16$[^ascend-cfg-cls][^ascend-spec-align]：
 
 ```bash
-HCCL_BUFFSIZE=1024 \
+# 未实测：Mooncake PD 分离 Decode 节点 + PA_NZ + MLAPO 保护 + MTP 对齐
+export HCCL_BUFFSIZE=1024
+export TASK_QUEUE_ENABLE=1
+
 vllm serve /models/DeepSeek-V3-W8A8 \
   -tp 8 \
   --quantization ascend \
   --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer"}' \
   --speculative-config '{"method":"mtp","num_speculative_tokens":1}' \
   --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[2,4,8,16]}' \
-  --additional-config '{"enable_kv_nz":true,"mlapo_keep_prefill_weights":true}'
+  --additional-config '{"enable_kv_nz":true,"mlapo_keep_prefill_weights":true,"weight_nz_mode":1}'
 ```
 
-## 配置源码目录与排障衔接
+## 高频配置冲突排查与核验入口
 
-昇腾侧扩展开关解析与硬件约束校验集中在 `ascend_config.py`、`envs.py` 与 `platform.py` 中：
+启动阶段最常遇到的配置故障集中在内存分配器互斥、`PA_NZ` 角色错配、`HCCL_BUFFSIZE` 缓冲失衡与 ARM 容器绑核失败四类（图 5）[^ascend-camem][^ascend-cfg-cls][^ascend-cpu-bind]。
 
-```text
-vllm_ascend/
-├── envs.py                     # 编译期与运行时底层环境变量解析
-├── ascend_config.py            # AscendConfig 与 EPLB/KVPP/RL/Xlite 等子配置树
-├── platform.py                 # check_and_update_config 注入 Worker 与静态图模式
-├── cpu_binding.py              # enable_cpu_binding 驱动 ARM global_slice / topo 亲和性绑定
-└── device/
-    └── hardware_profile.py     # 四代芯片语义契约校验（310P / A2 / A3 / A5）
-```
+![四行泳道并排对照四大启动冲突：expandable_segments 与休眠池和 ACLGraph 互斥、PA_NZ 跨角色或稀疏模型误开、HCCL_BUFFSIZE 与 MegaMoE 导致 OOM 或 507057、以及 ARM 容器 cpuset 不足或跨 NUMA 导致绑核失败的症状、源码校验根因与修复动作](./diagrams/02-ascend-env-conflict-checklist.drawio '图 5：昇腾启动期四大高频配置冲突与快速定位修复矩阵')
 
-如图 4 所示，昇腾配置从解析构建配置树到最终驱动工作进程的校验流水线如下：
+面对未知启动报错，按图 6 所示的四步排查分支逐级缩窄故障域：
 
-```mermaid caption="图 4：vllm-ascend 启动配置解析、硬件校验与执行器注入流程"
+```mermaid caption="图 6：昇腾启动失败与运行期异常的快速分诊流程"
 flowchart TB
-  J["--additional-config + envs.py"] --> AC["ascend_config.py: AscendConfig"]
-  AC --> PL["platform.py: check_and_update_config"]
-  HP["hardware_profile.py: 芯片语义"] --> PL
-  PL -->|"注入"| WK["cpu_binding & NPUWorker 启动"]
+    ERR["启动失败或运行期异常"] --> Q1{"是否报错 unknown key<br/>或参数校验异常？"}
+    Q1 -- "是" --> A1["核对 AscendConfig extra=forbid<br/>剔除已移除的 VLLM_ASCEND_* 旧键"]
+    Q1 -- "否" --> Q2{"是否报 207008 / 队列2<br/>或 expandable_segments？"}
+    Q2 -- "是" --> A2["设 TASK_QUEUE_ENABLE=1 与缩减图档<br/>休眠场景开 rl_config.enabled=true"]
+    Q2 -- "否" --> Q3{"是否启动 OOM<br/>或报错 507057？"}
+    Q3 -- "是" --> A3["核对 HCCL_BUFFSIZE 与 mega_moe_max_tokens<br/>统一集群各节点尺寸后重算 KV 预算"]
+    Q3 -- "否" --> A4["检查 cpuset 每卡核数 >= 5<br/>或用 ASCEND_LAUNCH_BLOCKING=1 定位算子"]
 ```
 
-服务上线后若遇到 207008、507011 或 507057 等异步报错，按[04 昇腾性能剖析与异步错误码清单](../04-ascend-profiling-and-error-codes/)开启同步定位与 `torch_npu.profiler` 剖析。vLLM 通用参数见[01 vLLM 启动配置、核心参数与调优](../01-vllm-launch-config-and-tuning/)与[《vLLM 引擎核心架构》](../../vllm/)。插件底座与静态图细节分别见[《vLLM-Ascend 插件底座》](../../vllm-ascend/)和[《推理执行图：CUDA Graph 与 ACL Graph》](../../execgraph/)。
+若服务在推理期触发 207008、507011 或 507057 等异步错误码，可开启 `ASCEND_LAUNCH_BLOCKING=1` 同步报错点。同时配合 `VLLM_LOGGING_LEVEL=DEBUG` 与 `torch_npu.profiler` 采集轨迹。完整步骤与错误码对照表见[04 昇腾性能剖析与异步错误码清单](../04-ascend-profiling-and-error-codes/)，GPU 侧对照方法见[03 GPU 性能观测与线上故障定位](../03-profiling-and-gpu-debugging/)。
 
-[^ascend-add-doc]: `vllm-ascend` 仓库 `docs/source/user_guide/configuration/additional_config.md:5-116`（PR #9064 迁移说明及全部 `--additional-config` 默认值与约束），Apache-2.0。
+[^ascend-add-doc]: `vllm-ascend` 仓库 `docs/source/user_guide/configuration/additional_config.md:5-78,147-298`（PR #9064 迁移说明、旧环境变量移除清单及 `--additional-config` 默认值），Apache-2.0。
 
-[^ascend-env-doc]: `vllm-ascend` 仓库 `docs/source/user_guide/configuration/env_vars.md:1-11`（`ASCEND_RT_VISIBLE_DEVICES` 保留及迁移公告），Apache-2.0。
+[^ascend-env-doc]: `vllm-ascend` 仓库 `docs/source/user_guide/configuration/env_vars.md:1-11` 与 `device_selection.md:13-43`（`ASCEND_RT_VISIBLE_DEVICES` 与 `--device-ids` 映射规则），Apache-2.0。
 
-[^ascend-cfg-cls]: `vllm-ascend` 仓库 `vllm_ascend/ascend_config.py:70-1180, 1626-1660`（`KVPPConfig`、`AscendCompilationConfig`、`EplbConfig`、`RlConfig`、`XliteGraphConfig` 与 `AscendConfig` 汇总校验），Apache-2.0。
+[^ascend-platform]: `vllm-ascend` 仓库 `vllm_ascend/platform.py:621-717,917-1148`（`NPUPlatform.check_and_update_config` 十步校准、`_fix_incompatible_config` 与环境写回），Apache-2.0。
 
-[^ascend-eplb-cfg]: `vllm-ascend` 仓库 `vllm_ascend/ascend_config.py:288-346`（`EplbConfig` `dynamic_eplb` 与 `eplb_policy_type` $0\text{–}3$ 校验），Apache-2.0。
+[^ascend-hw-profile]: `vllm-ascend` 仓库 `vllm_ascend/device/hardware_profile.py:40-586`（`HardwareCapability`、`WeightFormat` 与 310P/A2/A3/A5 四代 `HardwareProfile` 能力位），Apache-2.0。
 
-[^ascend-envs]: `vllm-ascend` 仓库 `vllm_ascend/envs.py:26-97`（布尔环境变量 $0$/$1$ 解析与全部构建/运行时环境变量表），Apache-2.0。
+[^ascend-envs]: `vllm-ascend` 仓库 `vllm_ascend/envs.py:26-97`（`_bool_env` $0$/$1$ 解析与全部构建及兼容环境变量定义），Apache-2.0。
 
-[^ascend-spec-align]: `vllm-ascend` 仓库 `docs/source/user_guide/feature_guide/speculative_decoding.md:64, 154-158`（`FIA` 算子 `K + 1 <= 16` 上限与捕获档位 `n * (K + 1)` 对齐要求），Apache-2.0。
+[^ascend-cfg-cls]: `vllm-ascend` 仓库 `vllm_ascend/ascend_config.py:70-1660`（`KVPPConfig`、`AscendCompilationConfig`、`EplbConfig`、`RlConfig`、`QuantizedAllReduceConfig`、`AscendConfig`、`FinegrainedTPConfig` 与 `XliteGraphConfig`），Apache-2.0。
 
-[^ascend-rtd-cfg]: 参考 [vLLM Ascend 配置参考指南](https://vllm-ascend.readthedocs.io/en/latest/user_guide/configuration/additional_config.html) 与硬件支持矩阵。
+[^ascend-cfg-strip]: `vllm-ascend` 仓库 `vllm_ascend/ascend_config.py:1963-2121`（`init_ascend_config` 剔除 `_NON_USER_INPUT_KEYS` 与 Pydantic `extra="forbid"` 校验），Apache-2.0。
+
+[^ascend-cfg-derive]: `vllm-ascend` 仓库 `vllm_ascend/ascend_config.py:828-1143`（`derive_and_validate`、`enable_force_eplb` 警告与互斥校验），Apache-2.0。
+
+[^ascend-rl-apply]: `vllm-ascend` 仓库 `vllm_ascend/ascend_config.py:392-411`（`RlConfig.apply` 覆盖 `weight_nz_mode=0` 与调用 `_disable_expandable_segments`），Apache-2.0。
+
+[^ascend-plat-comp]: `vllm-ascend` 仓库 `vllm_ascend/platform.py:1460-1617`（`_setup_compile_backend` 强置 `use_inductor=False`、`_setup_worker_and_scheduler` 激活 `custom_ops=["all"]`），Apache-2.0。
+
+[^ascend-plat-fix]: `vllm-ascend` 仓库 `vllm_ascend/platform.py:904-915,1088-1116`（`_normalize_sleep_backend` 归一化 `camem` 与 `--numa-bind` 自动转换），Apache-2.0。
+
+[^ascend-plat-timeout]: `vllm-ascend` 仓库 `vllm_ascend/platform.py:1141-1148`（`VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS < 1836` 自动上调至 $3000$ 秒），Apache-2.0。
+
+[^ascend-cg-cap]: `vllm-ascend` 仓库 `vllm_ascend/platform.py:2029-2075`（`_get_reduced_cg_cap` 按 `min(max_num_seqs * decode_query_len, 512)` 注入默认静态图上限），Apache-2.0。
+
+[^ascend-plat-alloc]: `vllm-ascend` 仓库 `vllm_ascend/platform.py:1765-1802`（`_set_pytorch_npu_alloc_env` 与 `_disable_expandable_segments`），Apache-2.0。
+
+[^torch-npu-opts]: `torch_npu` 仓库 `torch_npu/csrc/core/npu/register/OptionsManager.cpp:647-666`、`NPUGraph.cpp:247-266` 与 `NPUAllocatorConfig.cpp:399-446`（`TASK_QUEUE_ENABLE=2` 与 `pin_memory_expandable_segments` 图捕获校验），BSD-3-Clause。
+
+[^ascend-dev-cfg]: `vllm-ascend` 仓库 `vllm_ascend/device/device_config.py:45-77`（静态 `_build_info` 延迟加载与 `check_ascend_device_type` 运行期 SoC 校验），Apache-2.0。
+
+[^ascend-hw-id]: `vllm-ascend` 仓库 `vllm_ascend/device/hardware.py:16-76`（`AscendDeviceType` 及 `soc_version` 静态与运行期编号映射），Apache-2.0。
+
+[^ascend-cpu-bind]: `vllm-ascend` 仓库 `vllm_ascend/cpu_binding.py:21-22,456-620,693-783` 与 `docs/source/developer_guide/Design_Documents/cpu_binding.md:45-160`（四代绑核模式切换、每卡最小核数及 A5 宿主 UVB 轮询线程），Apache-2.0。
+
+[^ascend-sparse-offload]: `vllm-ascend` 仓库 `vllm_ascend/ascend_config.py:1875-1881`（`SparseKVOffloadConfig._validate_preconditions` 禁止 `is_950()`），Apache-2.0。
+
+[^ascend-worker-mem]: `vllm-ascend` 仓库 `vllm_ascend/worker/worker.py:611-624,728-828`（`init_snapshot` 利用率门禁与 `determine_available_memory` 预算扣减），Apache-2.0。
+
+[^cann-sqcq]: `cann-runtime` 仓库 `src/runtime/core/src/device/device_sq_cq_pool.hpp:23` 与 `device_sq_cq_pool.cc:119`（单卡物理 SQ/CQ 总池上限 `RT_DEVICE_SQCQ_RES_MAX_NUM = 1024U`），Apache-2.0。
+
+[^ascend-worker-sugg]: `vllm-ascend` 仓库 `vllm_ascend/worker/worker.py:1095-1133`（`redundancy_buffer = 150 * (1 << 20)` 与 `--kv-cache-memory` 推荐值推导），Apache-2.0。
+
+[^ascend-utils-mc2]: `vllm-ascend` 仓库 `vllm_ascend/utils.py:73-77,1302-1328`（`_DEFAULT_BUFFER_SIZE = 200` 与 `mc2` 组旁路 `pg_options` 直读 `HCCL_BUFFSIZE`），Apache-2.0。
+
+[^ascend-megamoe-buf]: `vllm-ascend` 仓库 `vllm_ascend/ops/fused_moe/moe_comm_method.py:396-456`（`MegaMoe` 对称缓冲按编译期常数推导 `max_recv_token_num` 与 507057 防护），Apache-2.0。
+
+[^ascend-minimax-spec]: `vllm-ascend` 仓库 `docs/source/tutorials/models/MiniMax-M3.md:29-31`（Atlas 800 A2 `64GB × 8`、Atlas 800I A3 `64GB × 16` 公开配置基线），Apache-2.0。
+
+[^cann-build-sqcq]: `cann-runtime` 仓库 `src/runtime/feature/aclgraph/capture_model.cc:1556-1620`（首次重放 `BuildSqCq` 校验 $1024$ 通道上限并报错 `EE1023`），Apache-2.0。
+
+[^ascend-aclgraph]: `vllm-ascend` 仓库 `vllm_ascend/compilation/acl_graph.py:39-58,241-258`（207008 与旧 HDK `Alloc sq cq fail` 异常识别与缓解提示），Apache-2.0。
+
+[^ascend-faq-207008]: `vllm-ascend` 仓库 `docs/source/faqs.md:223-243`（207008 与 `PIECEWISE` 切分导致流资源耗尽的官方排查建议），Apache-2.0。
+
+[^ascend-large-ep]: `vllm-ascend` 仓库 `docs/source/user_guide/feature_guide/large_scale_ep.md:10-180`（A2/A3 物理互联差异、HCCL/GLOO 网口环境变量与 `HCCL_BUFFSIZE` 设定），Apache-2.0。
+
+[^ascend-plat-eplb]: `vllm-ascend` 仓库 `vllm_ascend/platform.py:1163-1229`（Model Runner V2 忽略 `DYNAMIC_EPLB` 并校验异步 `hixl` / `torch_gloo` EPLB），Apache-2.0。
+
+[^ascend-spec-align]: `vllm-ascend` 仓库 `docs/source/user_guide/feature_guide/speculative_decoding.md:64,154-158`（`FIA` 算子 `K + 1 <= 16` 上限与捕获档位 $n \times (K + 1)$ 对齐要求），Apache-2.0。
+
+[^ascend-camem]: `vllm-ascend` 仓库 `vllm_ascend/device_allocator/camem.py:128-135`（`CaMemAllocator` 拒绝 `expandable_segments:True` 的断言校验），Apache-2.0。
