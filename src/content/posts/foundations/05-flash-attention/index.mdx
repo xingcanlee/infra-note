@@ -1,6 +1,6 @@
 ---
 title: '05 FlashAttention 与硬件对齐 Kernel'
-description: '标准注意力把平方级打分矩阵反复写回 HBM，而小批量解码又因查询过短让算力核闲置。本文从在线 Softmax 片上重缩放入手，对比 FA-2 到 FA-4、Split-KV、FlashMLA 与昇腾 1C2V 的硬件对齐设计。'
+description: '标准注意力反复向 HBM 读写平方级打分矩阵，而小批量解码又因查询过短让算力核闲置。本文沿在线 Softmax 推导、FA-1 到 FA-4 流水重构、昇腾 CV 双缓冲及 Split-KV 归并拆解全链路。'
 series: { id: foundations, order: 6 }
 pubDate: 2026-11-07
 tags: [DeepSeek, Attention, FlashAttention, MLA, Roofline, vLLM]
@@ -9,128 +9,171 @@ toc: true
 
 import OnlineSoftmaxExplainer from './explainers/OnlineSoftmaxExplainer';
 
-在长序列场景下，标准注意力把中间矩阵反复写回 **HBM（High Bandwidth Memory，高带宽显存）**再重新读出，这一片外访存开销直接主导了算子耗时。以序列长度 $N = 32{,}768$、128 个查询头、BF16 精度（每元素 2 字节）为例，将打分矩阵 $S = QK^\top / \sqrt{d}$ 写回 HBM 就需要 $128 \times 32{,}768^2 \times 2\text{ B} = 256\text{ GiB}$。随后算出概率矩阵 $P = \operatorname{softmax}(S)$ 再读写一遍，算子吞吐直接受限于显存带宽[^fa1-paper]。
+在长序列训练与推理中，标准注意力把中间矩阵反复写回 **HBM（High Bandwidth Memory，高带宽显存）**再重新读出，这一片外访存开销直接主导了算子耗时。以序列长度 $N = 32{,}768$、128 个查询头、BF16 精度为例，仅写出打分矩阵 $S = QK^\top / \sqrt{d}$ 就要占用 $128 \times 32{,}768^2 \times 2\text{ B} = 256\text{ GiB}$。随后计算概率矩阵 $P = \operatorname{softmax}(S)$ 再读写一遍，算子吞吐便会长期受限于显存带宽[^fa1-paper]。
 
-到了自回归解码阶段，瓶颈又反转到并行度一侧。每次只为 1 个新 token 计算查询向量（$s_q = 1$），若沿查询序列切分任务块，绝大多数算力单元会长时间闲置。此时必须改用 **Split-KV（按历史键值序列切分）**，再把各块的局部统计量无损归并。
+进入自回归解码阶段，硬件矛盾又反转到并行度一侧。每步只为 1 个新 token 计算查询向量（$s_q = 1$），若只按查询序列切分任务块，中小批量下绝大多数算力单元只能空等。如何用片上极小的快速缓存消除 $O(N^2)$ 往返，又在多代 GPU 与昇腾芯片上打满矩阵单元，构成了现代融合注意力 Kernel 的演进主线。
 
-## 在线 Softmax 与片上分块累加
+下表先统一全篇的核心符号与维度约定，具体取值和字节预算会在后文对应步骤展开：
 
-按标准定义计算注意力，必须先算出完整分数矩阵 $S$ 求行最大值与分母，再遍历一次乘以 $V$。算力核心旁的 **SRAM（Static Random-Access Memory，静态随机存取存储器）**或昇腾 **UB（Unified Buffer，片上统一缓存）**只有几百 KB。片上缓存装不下巨大的 $S$，朴素实现只能先把 $S$ 与 $P$ 写回慢速 HBM 再读入。
+| 符号                                    | 含义                                   | 典型维度 / 约束                                                               |
+| :-------------------------------------- | :------------------------------------- | :---------------------------------------------------------------------------- |
+| $N,\; d,\; M$                           | 序列长度、单头维度与片上缓存总容量     | 正整数；A100 约 `192 KB` SRAM，H100 约 `256 KB` SMEM                          |
+| $B_r,\; B_c,\; T_r,\; T_c$              | 行块大小、列块大小与对应分块总数       | $T_r = \lceil N / B_r \rceil$，$T_c = \lceil N / B_c \rceil$                  |
+| $Q_i,\; K_j,\; V_j$                     | 片上分块查询、分块键与分块值           | $Q_i \in \mathbb{R}^{B_r \times d}$，$K_j, V_j \in \mathbb{R}^{B_c \times d}$ |
+| $S_{ij},\; P_{ij},\; \tilde{P}_{ij}$    | 局部得分矩阵、归一化概率与未除概率     | 均为 $[B_r, B_c]$ 瞬态分块，计算后即丢弃                                      |
+| $m^{(j)},\; \ell^{(j)},\; \alpha^{(j)}$ | 累计行最大值、指数分母和与重缩放因子   | $\mathbb{R}^{B_r}$；$\alpha^{(j)} = \exp(m^{(j-1)} - m^{(j)})$                |
+| $\tilde{O}^{(j)},\; L_i,\; \tau$        | 未归一化累加输出、对数和指数与跳过阈值 | $L_i = m_i + \ln \ell_i$；FA-4 取 $\tau = 8.0$，昇腾取 `RESCALE_THRES = 6`    |
 
-要消除这轮片外往返，关键在于片上只保留唯一一份在线累加状态 $(m, \ell, \tilde{O})$，每当新分块刷出更大的行最大值 $m_{\text{new}}$ 时，用指数拆分恒等式就地重缩放旧累加值：
+## 为什么标准融合算子卡在 Softmax 读写墙？
+
+标准 PyTorch 注意力把计算拆成三段独立 Kernel：先算出 $S = QK^\top / \sqrt{d}$ 写入 HBM，再读出 $S$ 做逐行 Softmax 并写回概率矩阵 $P$，最后读入 $P$ 与 $V$ 算出输出 $O$。哪怕在 A100 上，片上 **SRAM（Static Random-Access Memory，静态随机存取存储器）**带宽约为 19 TB/s。片外 HBM 带宽却只有 1.5–2.0 TB/s，两者相差一个数量级[^fa1-paper]。
+
+既然 HBM 往返这么慢，为什么常规编译器自动融合没法直接消除 $S$ 和 $P$？原因卡在两条硬约束上。第一，逐行 Softmax 需要整行的全局最大值 $m(x) = \max_k x_k$ 与全局指数和 $\ell(x) = \sum_k \exp(x_k - m(x))$。没有扫完同一行全部 $N$ 个列元素之前，常规写法算不出任意一格的归一化权重。
+
+第二，片上存储容量太小。GPU 每台 **SM（Streaming Multiprocessor，流式多处理器）**的 SRAM 只有几百 KB。昇腾的 **UB（Unified Buffer，片上统一缓存）**也处于同一量级，装不下 $[N, N]$ 中间矩阵。此外在训练反向传播时，梯度计算需要用到 $S$ 和 $P$，朴素实现只能把它们先写回 HBM 留存，使总读写量保持在 $\Theta(Nd + N^2)$[^fa1-paper]。
+
+![标准 Attention 三段 Kernel 读写 N x N 矩阵与 FlashAttention 片上算完即丢通路对照](./diagrams/05-standard-vs-flash-io.drawio '图 1：标准 Attention 的 HBM 往返瓶颈与 FlashAttention 单核融合对照')
+
+图 1 对比了两条数据通路的根本差异。要想把 $S_{ij}$ 与 $P_{ij}$ 留在片上算完即丢，必须打破“看完全行才能归一化并乘以 $V$”的全局耦合。
+
+## 沿数据流推导 Online Softmax 与分块归约
+
+### 用 2×2 分块手算重缩放状态
+
+为了防止指数运算上溢，数值稳定的 Safe Softmax 先减掉整行最大值，再求指数和并归一化：
+
+$$
+m(x) = \max_{k} x_k, \qquad f(x) = \exp\bigl(x - m(x)\bigr), \qquad \ell(x) = \sum_{k} f(x)_k, \qquad \operatorname{softmax}(x) = \frac{f(x)}{\ell(x)}
+$$
+
+把一行得分拆成左右两段分块 $x = [x^{(1)},\; x^{(2)}]$ 后，整行最大值和局部指数和满足代数分解恒等式[^fa1-paper]。每当新分块把行最大值从 $m_{\text{old}}$ 推高到 $m_{\text{new}}$，旧分子都可以用一条乘法修正到新基准下：
 
 $$
 e^{x - m_{\text{new}}} = e^{x - m_{\text{old}}} \cdot e^{m_{\text{old}} - m_{\text{new}}}
 $$
 
-按这条恒等式，计算过程直接更新片上累加状态，无需回溯历史分数 $x$。无论前面累加了多少个元素，把旧指数和与输出向量同乘标量 $\alpha = \exp(m_{\text{old}} - m_{\text{new}})$ 即可换算到新基准 $m_{\text{new}}$ 下，全部分块扫完再做一次最终除法。
+这条恒等式是 Online Softmax 的数学支点。无论前面累计了多少块历史结果，只要把旧分母 $\ell_{\text{old}}$ 与旧输出同乘标量 $\alpha = \exp(m_{\text{old}} - m_{\text{new}})$，就能无损换算到新最大值基准上，完全不用回头重读任何历史打分 $x$。
 
-为了逐项核对全过程，考虑分块尺寸 $B_r = 2, B_c = 2$、序列长度 $N = 4$ 的最小示例，取前两行得分 $S = \begin{bmatrix} 1 & 3 & 5 & 2 \\ 4 & 2 & 1 & 2 \end{bmatrix}$ 与值矩阵 $V = \begin{bmatrix} 1 & 0 \\ 0 & 2 \\ 2 & 1 \\ 0 & 4 \end{bmatrix}$。图 1 步进演示了这组 2×2 分块如何在片上复用同一块输出缓冲完成就地重缩放。
+取分块尺寸 $B_r = 2$、$B_c = 2$、序列长度 $N = 4$ 与头维 $d = 2$ 作为贯穿案例，设前两行局部得分为 $S = \begin{bmatrix} 1 & 3 & 5 & 2 \\ 4 & 2 & 1 & 2 \end{bmatrix}$，对应值矩阵为 $V = \begin{bmatrix} 1 & 0 \\ 0 & 2 \\ 2 & 1 \\ 0 & 4 \end{bmatrix}$。图 2 交互演示了这组 2×2 分块如何在片上复用同一块输出缓冲完成就地重缩放。
 
 <OnlineSoftmaxExplainer
   client:visible
-  title="图 1：Online Softmax 片上单一累加器就地重缩放流程（Br=2, Bc=2）"
+  title="图 2：Online Softmax 片上单一累加器就地重缩放流程（Br=2, Bc=2）"
 />
 
-顺着图 1 核对第 0 行的数值演化（第 1 行同步推进）。在第一个分块中，载入局部得分 $S^{(1)} = [[1,3],[4,2]]$ 与值分块 $V_{0:2} = [[1,0],[0,2]]$，第 0 行当前最大值为 $m_0^{(1)} = 3.0$，局部未归一化权重 $\tilde{P}_0^{(1)} = [\exp(-2), \exp(0)] \approx [0.135335, 1.0]$。据此算出分母 $\ell_0^{(1)} = 1.135335$，乘以 $V_{0:2}$ 写入累加器得 $\tilde{o}_0^{(1)} = [0.135335, 2.000000]$（第 1 行为 $[1.000000, 0.270671]$）。
+顺着图 2 核对第 0 行的数值演化，第 1 行同步推进。在第一块 Tile 1 中，载入局部得分 $S^{(1)} = [[1, 3], [4, 2]]$ 与值分块 $V_{0:2} = [[1, 0], [0, 2]]$。第 0 行最大值为 $m_0^{(1)} = 3.0$，局部未归一化权重 $\tilde{P}_0^{(1)} = [\exp(-2), \exp(0)] \approx [0.135335, 1.0]$。据此算出分母 $\ell_0^{(1)} = 1.135335$，乘以 $V_{0:2}$ 得到片上累加器 $\tilde{o}_0^{(1)} = [0.135335, 2.000000]$（第 1 行为 $[1.000000, 0.270671]$）。
 
-接着载入第二个分块 $S^{(2)} = [[5,2],[1,2]]$ 与 $V_{2:4} = [[2,1],[0,4]]$，直接原地覆盖片上分块槽位。第 0 行最大值从 3.0 跳到 5.0，依据指数拆分恒等式算出缩放因子 $\alpha_0 = \exp(3 - 5) \approx 0.135335$；而第 1 行旧最大值 4.0 依然不小于新块最大值 2.0，因此 $\alpha_1 = \exp(4 - 4) = 1.0$ 无需缩放。把旧累加器乘以 $\alpha$ 并加上新块贡献 $\tilde{P}^{(2)} V_{2:4}$ 后，片上更新为 $\tilde{O}^{(2)} = [[2.018316, 1.469819], [1.099574, 0.861799]]$，分母更新为 $\ell^{(2)} = [1.203438, 1.320458]$。直到全部分块扫完，才在片上做唯一一次除法 $O = \tilde{O}^{(2)} / \ell^{(2)} = [[1.677125, 1.221350], [0.832722, 0.652652]]$ 并写回 HBM，与全量 Softmax 相比，双精度最大绝对误差为 $2.22 \times 10^{-16}$。
+接着载入第二块 Tile 2，用 $S^{(2)} = [[5, 2], [1, 2]]$ 与 $V_{2:4} = [[2, 1], [0, 4]]$ 原地覆盖片上分块缓冲。第 0 行最大值从 $3.0$ 跃升至 $5.0$，重缩放系数为 $\alpha_0 = \exp(3 - 5) \approx 0.135335$。第 1 行旧最大值 $4.0$ 仍不小于新块最大值 $2.0$，保持 $\alpha_1 = \exp(4 - 4) = 1.0$。将旧累加器乘以 $\alpha$ 并加上新块贡献 $\tilde{P}^{(2)} V_{2:4}$ 后，片上更新为 $\tilde{O}^{(2)} = [[2.018316, 1.469819], [1.099574, 0.861799]]$，分母更新为 $\ell^{(2)} = [1.203438, 1.320458]$。全部分块扫完后做唯一一次除法 $O = \tilde{O}^{(2)} / \ell^{(2)} = [[1.677125, 1.221350], [0.832722, 0.652652]]$ 并写回 HBM，与完整 Softmax 相比最大绝对误差仅 $2.22 \times 10^{-16}$。
 
-将这套无除法内循环写回一般分块形式：
+### 延迟归一化与一般分块递推
+
+把上述四步无除法内循环写回一般分块形式[^fa2-paper]。对于第 $j$ 块局部得分 $S^{(j)} \in \mathbb{R}^{B_r \times B_c}$ 与值分块 $V^{(j)} \in \mathbb{R}^{B_c \times d}$，片上状态按如下递推原地更新：
 
 $$
 \begin{aligned}
-m^{(j)} &= \max\bigl(m^{(j-1)},\; \operatorname{rowmax}(S^{(j)})\bigr) \\
-\alpha^{(j)} &= \exp\bigl(m^{(j-1)} - m^{(j)}\bigr) \\
+m^{(j)} &= \max\bigl(m^{(j-1)},\; \operatorname{rowmax}(S^{(j)})\bigr), \qquad \alpha^{(j)} = \exp\bigl(m^{(j-1)} - m^{(j)}\bigr) \\
 \ell^{(j)} &= \alpha^{(j)} \odot \ell^{(j-1)} + \operatorname{rowsum}\bigl(\exp(S^{(j)} - m^{(j)})\bigr) \\
 \tilde{O}^{(j)} &= \operatorname{diag}(\alpha^{(j)})\,\tilde{O}^{(j-1)} + \exp(S^{(j)} - m^{(j)})\,V^{(j)}
 \end{aligned}
 $$
 
-图 2 从存储层级还原了这条数据通路：外循环固定一块 $Q_i$ 留在片上，内循环流式读入 $K_j, V_j$ 并在片上销毁中间分数。规模为 $O(N^2)$ 的 $S$ 与 $P$ 从诞生到销毁从未写回片外显存，HBM 总读写量也从 $\Theta(Nd + N^2)$ 压降到 $\Theta(N^2 d^2 M^{-1})$（$M$ 为片上缓冲容量）[^fa1-paper]。
+待全部 $T_c$ 个键值分块遍历结束后，算子在尾声阶段再执行唯一一次行归一化除法 $O = \operatorname{diag}(\ell^{(T_c)})^{-1}\,\tilde{O}^{(T_c)}$。这一写法比 FlashAttention-1 少了一半的标量向量除法，原因在于内循环不再维护已归一化的 $O^{(j)}$，而是直接累加未除分母的 $\tilde{O}^{(j)}$[^fa2-paper]。
 
-![HBM 与 SRAM/UB 片上分块协同架构，避免 N x N 分数矩阵写回 HBM](./diagrams/05-sram-tiling-arch.drawio '图 2：FlashAttention HBM 与片上 SRAM/UB 分块计算及单一原地累加器架构')
+## FlashAttention-1/2 的循环互换与重计算
 
-## 从 FA-2 到 FA-4 的硬件对齐演进
+### 片上容量预算与选择性重计算
 
-在线 Softmax 绕开显存带宽墙之后，前向 Kernel 能否跑满芯片标称算力，取决于[第 02 章](../02-gpu-and-ascend-architecture/)揭示的硬件非对称缩放与 Occupancy 权衡。从 FlashAttention-2 到 FlashAttention-4，每次演进都在重新排布流水线，缓解当下最拥挤的片内通道瓶颈。
+有了在线递推公式，工程上需要把分块大小对齐芯片的片上缓存容量 $M$。算法执行内循环时，片上必须同时驻留四块张量：$Q_i \in \mathbb{R}^{B_r \times d}$、$K_j \in \mathbb{R}^{B_c \times d}$、$V_j \in \mathbb{R}^{B_c \times d}$ 与输出累加器 $\tilde{O}_i \in \mathbb{R}^{B_r \times d}$，另需空间暂存瞬态得分 $S_{ij} \in \mathbb{R}^{B_r \times B_c}$ 和统计向量 $(m_i, \ell_i)$。FlashAttention-1 给出片上分块尺寸预算[^fa1-paper]：
 
-### FA-2：循环重排与延迟归一化
+$$
+B_c = \left\lceil \frac{M}{4d} \right\rceil, \qquad B_r = \min\left(\left\lceil \frac{M}{4d} \right\rceil,\; d\right)
+$$
 
-在 Ampere A100 上，Tensor Core 矩阵乘峰值达到 312 TFLOPS，但执行 `exp`、乘法缩放与归约的非矩阵 FP32 算力只有 19.5 TFLOPS，两者相差 16 倍[^fa2-paper]。FlashAttention-2 针对性改写了循环结构：内循环跳过逐块除以 $\ell^{(j)}$，只对未归一化累加器 $\tilde{O}$ 乘以标量 $\alpha$，把唯一一次除法推迟到全部键值块遍历结束。
+按该预算，瞬态矩阵 $S_{ij}$ 占用 $B_r B_c \le M/4$，保证全部中间数据都能留在片上 SRAM 内。图 3 展示了这套片外 HBM 与片上 SRAM/UB 协同的数据布局。
 
-接着外循环改为切分 $Q$、内循环流式扫过 $K, V$，使单个 **CTA（CUDA Thread Block，线程块）**始终将 $\tilde{O}_i$ 留在寄存器中直至最后写回 HBM。同时按 $Q$ 行把任务分给块内不同 Warp，即 **Split-Q（按查询行切分）**。这种切分省去了每步在 **SMEM（Shared Memory，共享内存）**做跨 Warp 归约的开销，在 A100 上达到 230 TFLOPS，即 73% 算力利用率[^fa2-paper]。
+![HBM 与 SRAM/UB 片上分块协同架构，避免 N x N 分数矩阵写回 HBM](./diagrams/05-sram-tiling-arch.drawio '图 3：FlashAttention HBM 与片上 SRAM/UB 分块计算及单一原地累加器架构')
 
-### FA-3：异步拷贝与乒乓流水
+图 3 同时揭示了 IO 复杂度的跃迁。外循环每次从 HBM 加载大小为 $\Theta(M)$ 的 $(K_j, V_j)$ 分块，内循环遍历完整 $Q$ 需要 $\Theta(Nd M^{-1})$ 轮扫描，总 HBM 读写量从标准注意力的 $\Theta(Nd + N^2)$ 压降到 $\Theta(N^2 d^2 M^{-1})$[^fa1-paper]。由于典型头维 $d \in \{64, 128\}$ 满足 $d^2 \ll M$（$M \approx 100\text{–}192\text{ KB}$），片外流量直接缩水一个数量级。在 A100 上运行 GPT-2 medium（$N=1024, d=64$）前向加反向时，尽管反向重算让计算量从 `66.6 GFLOPs` 升至 `75.2 GFLOPs`，HBM 总读写量却从 `40.3 GB` 锐减到 `4.4 GB`，实际耗时从 `41.7 ms` 降至 `7.3 ms`[^fa1-paper]。
 
-到了 Hopper H100，异步拷贝引擎 **TMA（Tensor Memory Accelerator，异步张量搬运引擎）**让数据搬运脱离了线程同步等待。异步矩阵指令 **WGMMA（Warpgroup Matrix Multiply-Accumulate，线程束组异步矩阵指令）**也允许矩阵乘异步推进。但如果同一个线程组串行做完矩阵乘再算 `exp`，Tensor Core 利用率会回落到约 35%[^fa3-paper]。
+反向传播之所以不必保存 $O(N^2)$ 的 $S$ 与 $P$，靠的是**选择性重计算**[^fa1-paper][^fa2-paper]。前向阶段除了写出 $O$，只需额外把每行对数和指数标量 $L_i = m_i + \ln \ell_i \in \mathbb{R}^{B_r}$ 写回 HBM（仅占 $O(N)$ 显存）。进入反向 Kernel 后，算子将 $(Q_i, K_j, V_j, O_i, dO_i, L_i)$ 载入片上，当场重算 $S_{ij} = Q_i K_j^\top / \sqrt{d}$ 与 $P_{ij} = \exp(S_{ij} - L_i)$，就能直接驱动五次梯度矩阵乘算出 $dV, dP, dS, dQ, dK$，省下 10–20 倍激活显存并让反向提速 2–4 倍。
 
-FlashAttention-3 将线程块内的 **Warpgroup（由 4 个 Warp 共 128 线程组成的执行组）**拆为两类角色。一类是专职搬运的 Producer，另一类是交替执行 GEMM 与 Softmax 的两组 Consumer。配合 FP8 分块量化与 Hadamard 旋转抑制误差，H100 FP16 前向达到 740 TFLOPS（75% 利用率）[^fa3-paper]。不过累加器仍占用每 SM 65,536 个寄存器的大部分，限制了更大分块的双缓冲。
+### FA-2 互换外内循环与 Split-Q 分工
 
-### FA-4：TMEM 张量内存与近似优化
+FlashAttention-1 虽然消除了 $O(N^2)$ 显存墙，但在 A100 上前向只跑到理论峰值的 30%–50%，反向更只有 25%–35%[^fa2-paper]。在 Ampere A100 上，BF16/FP16 Tensor Core 峰值算力达到 312 TFLOPS。然而执行指数、标量缩放与行归约的非矩阵 FP32 算力只有 19.5 TFLOPS，每次非矩阵运算的代价是矩阵乘的 16 倍。为此，FlashAttention-2 做了三项结构性重构（图 4）。
 
-到 Blackwell B200 时，硬件算力与特殊函数单元的差距进一步拉大，BF16 矩阵算力翻倍到每 SM 每周期 8192 次运算。但 **MUFU（Multi-Function Unit，特殊函数单元）**的指数吞吐仍停在每周期 16 次，`SMEM` 读带宽也停在每周期 128 字节[^fa4-paper]。面对大分块时，计算指数的周期数甚至超过矩阵乘本身。
+第一项改动是**延迟归一化**。内循环跳过逐块除以 $\ell_i^{(j)}$，仅在遍历完所有 $K_j, V_j$ 后对 $\tilde{O}_i$ 做唯一一次除法。同时前向不再分别保存 $m_i$ 与 $\ell_i$，而是合并为单个标量 $L_i$ 写回 HBM。
 
-为此，FlashAttention-4 启用 B200 的 256 KB 专用 **TMEM（Tensor Memory，张量内存）**接管 $128 \times 128$ 第五代矩阵累加器。释放大量寄存器后，线程束组进一步细分为双 Softmax、Correction 与矩阵搬运四路协同。针对指数瓶颈，算子按 $2^x = 2^{\lfloor x\rfloor}\cdot 2^{x-\lfloor x\rfloor}$ 拆出小数部分，用 3 次 Horner 多项式近似计算。空闲的 **FMA（Fused Multiply-Add，融合乘加）**管线借此分担 10%–25% 的 `exp2` 负载，且误差低于 BF16 底噪。
+第二项改动是**外内循环互换与序列并行**。FA-1 外循环扫 $K, V$、内循环扫 $Q$，导致内循环每步都要从 HBM 读写 $O_i, m_i, \ell_i$。FA-2 将 $Q_i$ 提到外循环并沿 `(batch, heads, T_r)` 切分给不同 **CTA（CUDA Thread Block，线程块）**，让 $\tilde{O}_i$ 全程常驻寄存器直到尾声写出。
 
-此外，算子还引入条件跳过重缩放：只有当块间最大值增幅超过阈值 $\tau = \log_2(256) = 8.0$（对应 256 倍缩放）时，才触发 `TMEM` 中的 $\tilde{O}$ 重缩放。用 NVIDIA 面向张量分块的领域语言 `CuTe-DSL` 实现这套流水线后，B200 前向达到 1613 TFLOPS（约 71% 理论峰值）[^fa4-paper]。
+第三项改动是**块内 Split-Q 替代 Split-K**。FA-1 把 $K_j, V_j$ 切分给 CTA 内 4 个 Warp，每步算完后必须写入 **SMEM（Shared Memory，共享内存）**并同步累加。FA-2 改为将 $Q_i$ 切分给 4 个 Warp 并共享 $K_j, V_j$，各 Warp 独立更新互不重叠的 $\tilde{O}_i$ 行片，完全消除跨 Warp SMEM 通信。
 
-## Decode 归并与双端硬件流水
+![FA-1 外层 K/V 与块内 Split-K 同步开销对照 FA-2 外层 Q 与块内 Split-Q 无通信分工](./diagrams/05-fa1-vs-fa2-loop-warp.drawio '图 4：FlashAttention-1 与 FlashAttention-2 的循环顺序互换与块内 Warp 分工对照')
 
-回到自回归解码阶段，单条请求每步只有 $s_q = 1$ 个新查询 token。如果只按查询长度切分线程块，中小并发下大量 SM 会闲置。Split-KV（又称 Flash-Decoding）把长历史 KV 序列切分成多段交给全卡并行扫描，每段算出局部输出 $\tilde{O}_s$ 与对数和指数统计量 $\text{LSE}_s = m_s + \ln \ell_s$ 写入临时缓冲。
+遇到自回归因果掩码时，由于分块坐标完全落入上三角（列索引大于行索引）的块全为 $-\infty$，FA-2 直接整块跳过，且每行只需对对角线上的 1 个块施加掩码，获得 1.7–1.8 倍额外加速[^fa2-paper]。综合上述三项改动，FA-2 在 A100 前向达到 230 TFLOPS（73% 理论峰值），反向达到 63% 峰值[^fa2-paper]。
 
-随后轻量的归并 Kernel（如 `FlashMLA` 的 `combine.cu`）按全局权重 $\exp(\text{LSE}_s - \text{LSE}_{\text{global}})$ 无损合并[^flashmla-repo]，并用 CUDA 程序依赖启动机制将归并重叠到主扫描末尾。动态 Split-KV 会随切片数改变浮点加法顺序，产生末位微小差异；要求逐位可复现的线上服务会开启 `enable_batch_invariant`，把计算锁回单分片路径[^vllm-code][^flashmla-repo]。
+## 异步流水对比：FA-3/4 与昇腾 CV 双缓冲
 
-在[《DeepSeek 模型架构演进》第 01 篇](../../deepseek/01-mla/)介绍的 **MLA（Multi-Head Latent Attention，多头潜在注意力）**解码中，硬件约束更加具体。权重吸收把 128 个查询头折叠后，查询端面对唯一 1 个 576 维潜在 KV 头（$h_{kv} = 1$，含 512 维内容与 64 维位置编码）。此时单请求查询高度升至 $M = h_q s_q = 128$，跨过 H800 SXM5（降频峰值约 865 TFLOPS、3.35 TB/s）的算力拐点，把解码推进算力受限区[^flashmla-v3]。
+绕开显存读写墙并消除块内通信后，决定算子上限的瓶颈转移到了[第 02 章](../02-gpu-and-ascend-architecture/)揭示的硬件非对称缩放。随着每代芯片的矩阵乘算力成倍翻番，指数单元、片上读取带宽与寄存器容量却增长缓慢，迫使 NVIDIA 与华为昇腾走上两条截然不同的硬件对齐路径。
 
-但单份 $64 \times 512$ 的 FP32 输出累加器就要占用 32,768 个寄存器，H800 每 SM 的 65,536 个寄存器装不下两份完整累加器。为此，FlashMLA 把输出矩阵沿列切分为左右两半 $O_L$ 与 $O_R$（各 $64 \times 256$），交给两个 Warpgroup 交替占用 Tensor Core 与 CUDA Core。
+### FA-3 乒乓调度与寄存器天花板
 
-同时，算子用 9 路 $64 \times 64$ 的 `EVICT_FIRST` TMA 异步传输切分 576 维宽行，在 H800 上取得 660 TFLOPS 与 3 TB/s 带宽[^flashmla-v3]。而在最新的 `FlashMLA@395cb3af` 主干中，Hopper 576 维稠密 Kernel 已归档，活跃分支转向了 Blackwell（SM100）的 512 维稀疏解码 Kernel[^flashmla-repo]。
+进入 Hopper H100，**TMA（Tensor Memory Accelerator，异步张量搬运引擎）**把全局搬运从线程同步中解放出来。异步矩阵指令 **WGMMA（Warpgroup Matrix Multiply-Accumulate，线程束组异步矩阵指令）**也允许整组 128 线程异步推进乘累加。但如果同一个 **Warpgroup（由 4 个连续 Warp 共 128 线程组成的执行组）**串行跑完矩阵乘再算 `exp`，Tensor Core 利用率仍会掉回约 35%[^fa3-paper]。
 
-图 3 对比了串行无重叠基线、H800 双 Warpgroup Seesaw 交错调度、Blackwell TMEM 分流与昇腾 950 `1C2V` 的片内执行流水线。
+FlashAttention-3 引入角色分工的 **Warp Specialization（线程束组角色专职化）**。1 组 Producer 专职通过 TMA 搬运 $K_j, V_j$。另 2 组 Consumer 按乒乓调度交替占用 Tensor Core 与 CUDA Core，使 Softmax 与矩阵计算充分重叠[^fa3-paper]。叠加块内 GEMM-Softmax 交错流水以及 FP8 分块量化与 Hadamard 非相干处理，FA-3 在 H100 FP16 前向跑出 740 TFLOPS（75% 峰值）[^fa3-paper]。不过 WGMMA 仍把累加器留在寄存器里，H100 每 SM 的 65,536 个 32-bit 寄存器很快见底，限制了更大分块的双缓冲。
 
-![多代硬件 FlashMLA 与注意力流水线演化：串行基线、H800 双 WG Seesaw 交错调度、Blackwell TMEM 与 FMA exp2 分流及昇腾 950 1C2V](./diagrams/05-flashmla-hardware-pipelines.drawio '图 3：H800 Seesaw 交错调度、Blackwell TMEM 与昇腾 1C2V 流水线时序演进')
+### FA-4 用 TMEM 与 FMA 破解非对称瓶颈
 
-在华为昇腾平台上，[第 02 章](../02-gpu-and-ascend-architecture/)介绍的 `1C2V` 与 `L0C` 物理限制催生了另一套在线归并方案[^flashmla-ascend]。以 Ascend 950 为例，1 个 Cube 单元（4096 FMA/clk、256 KB `L0C`）配 2 个 Vector 单元。由于 `L0C` 只能经 `FixPipe` 迁出或做矩阵乘累加，无法就地乘以重缩放标量 $\alpha$，昇腾 Kernel 直接把在线 Softmax 的累加器 $\tilde{O}$ 放在 Vector `UB` 中维护。
+到 Blackwell B200 时，硬件非对称缩放进一步拉大。第五代 Tensor Core 的 BF16 算力翻倍到每 SM 每周期 8192 次运算（全卡 2.25 PFLOPS）。但负责算指数的 **MUFU（Multi-Function Unit，特殊函数单元）**仍停在每周期 16 次，SMEM 读带宽也停在每周期 128 B[^fa4-paper]。以 $128 \times 128 \times 128$ 分块估算前向周期数：两次 MMA 共需 $4 \times 128^3 / 8192 = 1024$ 拍，SMEM 读需 $768$ 拍，而 MUFU 计算 $128^2$ 次指数也要 $16{,}384 / 16 = 1024$ 拍，指数计算已经与矩阵乘打平甚至反超[^fa4-paper]。
 
-为了避免每扫一块都经 `FixPipe` 迁到 `UB` 重缩放，算子引入阈值 `RESCALE_THRES = 6` 按需跳过缩放。同时用每次突发搬运 2 个 token 的 `gather2` 技巧，防止超出 Vector 仅 16 槽位的 `MTE2` 队列深度。再把上一块的值乘法 $P_{i-1} V_{i-1}$ 延迟一个流水步执行，用值乘法掩蔽 Softmax 耗时。算子最终在稀疏 Prefill 与 Decode 上分别取得 410 TFLOPS（95% 峰值）与 360 TFLOPS（83% 峰值）[^flashmla-ascend]。
+FlashAttention-4 为此围绕三项软硬协同机制重构了前向流水线[^fa4-paper]。首先，B200 新增 256 KB 片上 **TMEM（Tensor Memory，张量内存）**，第五代异步 UMMA 直接把 $128 \times 128$ 累加矩阵写入 TMEM 而不再抢占寄存器。释放寄存器压力后，CTA 内细分为 2 组 Softmax、1 组独立 Correction 与 1 组 MMA/TMA 协同推进。
 
-此外，在开源稀疏解码入口 `sparse_decode.cpp` 中，昇腾分支显式关闭了多段 Split-KV（`enable_split_kv = false`）[^flashmla-repo]。而在 `vllm-ascend` 中，常规 GQA 默认调用 `npu_fused_infer_attention_score`（含可学习 Sink 时切至 v2），MLA 解码路径则调用 `npu_fused_infer_attention_score_v2` 完成硬件融合计算[^ascend-code]。
+其次，算子用空闲 **FMA（Fused Multiply-Add，融合乘加）**管线分担指数计算。它按 $2^x = 2^{\lfloor x \rfloor} \cdot 2^{x - \lfloor x \rfloor}$ 拆出整数与小数部分，整数部分移位写入 IEEE 754 指数位，小数部分用 3 次 Horner 多项式在 FMA 上模拟。B200 分流每行 10%–25% 的 `exp2` 计算后，经 BF16 舍入最大相对误差维持在 $3.90 \times 10^{-3}$，与理想精度 $3.89 \times 10^{-3}$ 一致。
 
-## NumPy 验证与双硬件源码对照
+第三，算子引入条件跳过重缩放。只有当块间最大值跃升超过阈值 $\tau = \log_2(256) = 8.0$ 时，Correction 线程束组才去重缩放 TMEM 中的 $\tilde{O}$；常规微幅波动直接跳过缩放并在尾声除以最终分母 $\ell_{\text{final}}$。
 
-下面的自包含 NumPy 脚本复现图 1 中的 $B_r=2, B_c=2$ 两块在线 Softmax 原地更新，并与标准全量 Softmax 核对精度：
+在反向阶段，FA-4 利用 B200 的 2-CTA MMA 模式进一步压低带宽开销。成对线程块通过 **DSMEM（Distributed Shared Memory，分布式共享内存）**交换半块梯度 $dS$，既减少 SMEM 读取又把全局 $dQ$ 原子加减半[^fa4-paper]。调度侧则按 **LPT（Longest-Processing-Time-First，最长处理时间优先）**重排变长与因果任务块。整套 Kernel 改用 Python `CuTe-DSL` 编写，单核编译从 FA-3 的 55 秒缩短至 2.5 秒，B200 前向取得 1613 TFLOPS（71% 理论峰值）[^fa4-paper]。
 
-```python
-import numpy as np
+### 昇腾 1C2V 分离分块与 UB 双缓冲流水
 
-S = np.array([[1.0, 3.0, 5.0, 2.0], [4.0, 2.0, 1.0, 2.0]])
-V = np.array([[1.0, 0.0], [0.0, 2.0], [2.0, 1.0], [0.0, 4.0]])
-m, l = np.full(2, -np.inf), np.zeros(2)
-o_tilde = np.zeros((2, 2))
-for j in range(0, 4, 2):
-    sj, vj = S[:, j : j + 2], V[j : j + 2]
-    m_new = np.maximum(m, np.max(sj, axis=-1))
-    alpha = np.exp(m - m_new)
-    pj = np.exp(sj - m_new[:, None])
-    l = alpha * l + np.sum(pj, axis=-1)
-    o_tilde = alpha[:, None] * o_tilde + pj @ vj
-    m = m_new
-o_fa = o_tilde / l[:, None]
-p_ref = np.exp(S - np.max(S, axis=-1, keepdims=True))
-o_ref = (p_ref / np.sum(p_ref, axis=-1, keepdims=True)) @ V
-assert o_fa.shape == (2, 2) and np.max(np.abs(o_fa - o_ref)) < 1e-15
-diff = np.max(np.abs(o_fa - o_ref))
-print("FA O:", np.round(o_fa, 6).tolist(), "max_diff:", f"{diff:.2e}")
-```
+把视角切向华为昇腾 DaVinci 架构，这里的物理限制催生了与 GPU 截然不同的分块流水[^flashmla-ascend]。以 Ascend 950 的 `1C2V` 核组为例，1 个 Cube 矩阵核（4096 FMA/clk，配 256 KB `L0C`）搭配 2 个 Vector 向量核（各自拥有片上 `UB`）。在标准稀疏注意力的前向中，如果沿用 GPU 的做法把 $\tilde{O}$ 留在矩阵累加区，就会立刻撞上 `L0C` 的物理死结。
 
-脚本运行输出与图 1 每一步计算完全吻合：
+`L0C` 只能作为 Cube 累加目的地或经 **FixPipe（矩阵后处理与直通搬运管线）**单向迁出，无法在原地直接乘以重缩放标量 $\alpha$。若强行把 `L0C` 拉回 `UB` 缩放后再通过乘单位矩阵送回 `L0C`，在关闭 HF32 时一次 $64 \times 64 \times 512$ 浮点矩阵乘就要白白消耗 8192 拍[^flashmla-ascend]。因此，昇腾 Kernel 采取 **Cube-Vector 分离分块**：Cube 专职做 $QK_i^\top$ 与 $\tilde{P}_{i-1}V_{i-1}$ 并把块结果经 `FixPipe` 迁出，在线 Softmax 统计与最终累加器 $\tilde{O}$ 则常驻 Vector `UB` 中维护。
 
-```text
-FA O: [[1.677125, 1.22135], [0.832722, 0.652652]] max_diff: 2.22e-16
-```
+同时，昇腾必须在单个 Cube 旁配满 2 个 Vector 核，即 `1C2V` 架构。原因在于单向量核配置会在三处同时触顶：单个 Vector 的搬入队列深度仅有 16 个未完成请求，反量化吞吐也追不上 Cube，且单路通道 128 B/clk 迫使分块超过 `UB` 安全上限[^flashmla-ascend]。
 
-在 vLLM 与 vLLM-Ascend 实现里，NVIDIA 与昇腾分支各自划定了明确的硬件形状与并行契约[^flashmla-repo][^vllm-code][^ascend-code]：
+在稀疏 KV 搬运上，硬件 **BIU（Bus Interface Unit，总线接口单元）**只合并“源和目的都连续”的突发事务。为此，算子先用 `gather2`（设 `burst_count=2` 合并两个 token）把离散 KV 搬入片上双缓冲，再由 Vector SIMD 原地完成 **ND2NZ（标准排布转 16×16 分形排布）**并推入双 Bank `L1`[^flashmla-ascend]。
+
+![NVIDIA Blackwell FA-4 TMEM 架构与华为昇腾 950 1C2V 分离分块及 UB 双缓冲架构对照](./diagrams/05-fa4-vs-ascend-cv-arch.drawio '图 5：NVIDIA B200 FA-4（上）与华为昇腾 950 1C2V（下）片上存储通路与计算分工对照')
+
+图 5 对照了 B200 FA-4 与昇腾 950 `1C2V` 的片上路由。昇腾 `CV Pipeline` 把上一块的值乘 $\tilde{P}_{i-1} V_{i-1}$ 延迟到下一块 $QK_i^\top$ 之后执行，留出约 1024 拍窗口让 Vector 完成搬出、Softmax、回送与累加。同时算子借助共享缓冲与跨核标志位同步 `RESCALE_THRES = 6` 的跳过缩放决策，在稀疏 Prefill 与 Decode 上分别取得 410 TFLOPS（95% 峰值）与 360 TFLOPS（83% 峰值）[^flashmla-ascend]。图 6 用统一时间轴对齐了四代方案的重叠演化。
+
+![串行基线、Hopper H800 FlashMLA Seesaw、Blackwell FA-4 与昇腾 950 1C2V 流水线时序演进](./diagrams/05-flashmla-hardware-pipelines.drawio '图 6：串行基线、H800 Seesaw 交错调度、Blackwell FA-4 与昇腾 950 1C2V 流水线时序演进')
+
+## Decode Split-KV 归并与双端源码边界
+
+### Split-KV 对数和指数无损归并
+
+到了自回归解码阶段，单条请求每步只有 $s_q = 1$ 个新查询 token。无论前向流水多紧凑，若只沿查询长度切分线程块，小批量下成百上千个 SM 都会闲置。**Split-KV（又称 Flash-Decoding，按历史键值序列切分）**把长达数万 token 的历史 KV 均分为 $S_{\text{split}}$ 段交给全卡并行扫描。每个分片独立执行小型 FlashAttention，写出局部输出 $O_s$ 与该段的对数和指数统计量 $\text{LSE}_s = m_s + \ln \ell_s$。
+
+随后由轻量的 `combine` 归并 Kernel 读取各分片的 $(O_s, \text{LSE}_s)$，先求出全局对数和指数，再按相对概率权重无损合成为最终输出 $O$[^flashmla-repo]：
+
+$$
+m_g = \max_{s} \text{LSE}_s, \qquad \text{LSE}_{\text{global}} = m_g + \ln \sum_{s=1}^{S_{\text{split}}} \exp(\text{LSE}_s - m_g), \qquad O = \sum_{s=1}^{S_{\text{split}}} \exp(\text{LSE}_s - \text{LSE}_{\text{global}})\, O_s
+$$
+
+若模型启用了可学习的 **Attention Sink（注意力汇聚偏置）**标量 $s_{\text{sink}}$，`combine` Kernel 只需在全局分母中额外并入 $\ln\bigl(1 + \exp(s_{\text{sink}} - \text{LSE}_{\text{global}})\bigr)$，即可自动压低所有真实 KV 分片的归一化权重[^flashmla-repo]。工程上还利用 CUDA 的 **PDL（Programmatic Dependent Launch，程序依赖启动）**原语 `cudaGridDependencySynchronize`，让归并 Kernel 在主扫描末尾提前预读、隐藏启动延迟。图 7 还原了这一两阶段归并流程。
+
+![Decode Split-KV 多分片扫描与 combine.cu LSE 加权归并及确定性分叉](./diagrams/05-splitkv-lse-combine.drawio '图 7：Decode Split-KV 分片扫描、LSE 无损归并（combine.cu）与确定性分叉')
+
+动态切分 Split-KV 会随请求并发度改变片数 $S_{\text{split}}$，从而改变浮点加法结合顺序，带来末位微小漂移。因此在线上要求逐位可复现的场景中，vLLM 与 FlashMLA 会通过 `enable_batch_invariant` 把计算锁回单分片路径[^vllm-code][^flashmla-repo]。
+
+### FlashMLA 跷跷板调度与双端形状契约
+
+在[《DeepSeek 模型架构演进》第 01 篇](../../deepseek/01-mla/)中，**MLA（Multi-Head Latent Attention，多头潜在注意力）**是另一种思路。解码期经权重吸收后，128 个查询头折叠为单一 576 维潜在 KV 头（$h_{kv} = 1$）。该向量包含 512 维潜在特征与 64 维位置编码，使单请求查询高度升至 $M = h_q s_q = 128$。这一高度跨过了 H800 SXM5（降频峰值约 865 TFLOPS、3.35 TB/s）的算力拐点 $\frac{1}{2} \cdot \frac{865}{3.35} \approx 128$，把解码推进算力受限区[^flashmla-v3]。
+
+但单份 $64 \times 512$ 的 FP32 输出累加器就要占用 32,768 个寄存器，H800 每 SM 的 65,536 个寄存器装不下两份完整累加器，无法直接套用 FA-3 的双缓冲乒乓调度。FlashMLA 为此把输出累加器拆成左右两半 $O_L$ 与 $O_R$（各 $64 \times 256$），交给两个 Warpgroup 以 **Seesaw（跷跷板）**调度交替占用 Tensor Core 与 CUDA Core。同时算子把 576 维宽行拆成 9 路 $64 \times 64$ 的 `EVICT_FIRST` TMA 异步搬运，在 H800 上取得 660 TFLOPS 与 3 TB/s 带宽[^flashmla-v3]。
+
+在最新 `FlashMLA@395cb3af` 主干中，稀疏解码接口不仅明确校验了 `h_kv == 1` 与 512 维头宽契约，还在昇腾分支显式关闭了 Split-KV[^flashmla-repo]：
 
 ```cpp
 // FlashMLA/csrc/api/sparse_decode.cpp:220-232 (FlashMLA@395cb3af)
@@ -140,19 +183,12 @@ FA O: [[1.677125, 1.22135], [0.832722, 0.652652]] max_diff: 2.22e-16
     bool enable_split_kv =
         !enable_batch_invariant && !(topk + extra_topk <= 640);
 #endif
-    STD_TORCH_CHECK(
-        h_kv == 1,
-        "Currently only MQA (i.e. h_kv == 1) is supported for sparse decoding"
-    );
-    STD_TORCH_CHECK(
-        d_qk == 512,
-        "Only head_size_k == 512 is supported for sparse decoding"
-    );
-    STD_TORCH_CHECK(
-        d_v == 512,
-        "Only head_size_v == 512 is supported for sparse decoding"
-    );
+    STD_TORCH_CHECK(h_kv == 1, "Currently only MQA (i.e. h_kv == 1) is supported");
+    STD_TORCH_CHECK(d_qk == 512, "Only head_size_k == 512 is supported");
+    STD_TORCH_CHECK(d_v == 512, "Only head_size_v == 512 is supported");
 ```
+
+在 `vllm-ascend` 中，常规 GQA 默认分发给 `npu_fused_infer_attention_score`（含可学习 Sink 时切至 v2），而 MLA 解码主路统一由 `npu_fused_infer_attention_score_v2` 承接[^ascend-code]。遇到跨长上下文分段前向时，昇腾端也会取回每一段的 `chunk_out` 与 `chunk_lse`，再在每批最多 16 组输入上限内调用 `merge_prefill_chunks` 完成跨块 LSE 归并[^ascend-code]。下表汇总了三条路线在生产中的硬件边界与契约：
 
 | 维度         | `vLLM` GPU（`bb23c0a8`）   | `FlashMLA@395cb3af`（SM100） | `vllm-ascend`（`3649b8ff`）       |
 | :----------- | :------------------------- | :--------------------------- | :-------------------------------- |
@@ -160,24 +196,107 @@ FA O: [[1.677125, 1.22135], [0.832722, 0.652652]] max_diff: 2.22e-16
 | 片上流水核心 | TMA 异步 + Seesaw / TMEM   | UMMA 配 256 KB 专用 TMEM     | Cube 乘与 Vector UB 归并          |
 | 分片与确定性 | 动态 Split-KV + 确定性回退 | 按请求工作量开关 Split-KV    | 关闭 Split-KV，启用原生确定性模式 |
 
-贴近硬件边界优化的 Kernel 都带着明确的形状契约。无论是页块大小还是头维度限制，只要上层张量错位就会退回通用慢路径[^vllm-code]。而动态 Split-KV 对浮点归约顺序的改写，也要求注重逐位一致性的服务显式切回 `batch_invariant` 确定性单分片模式。
+## 纯 Python 算术核验与多路径等价验证
 
-算子融合已经把 16-bit 精度下的显存搬运与片内计算压到了接近物理上限。要想把每个权重和 KV 元素占用的字节数再压低一半甚至四倍，下一章[06 模型与 KV 低比特量化](../06-quantization/)将展开低比特表示与双硬件适配路径。
+为方便在无 GPU 或无 PyTorch 环境下复现全部数值结论，下面这段自包含纯 Python `math` 脚本沿用图 2 玩具尺寸（$B_r=2, B_c=2, N=4, d=2$）。脚本同步核验标准 Online Softmax、FA-4 条件跳过重缩放（$\tau = 8.0$）以及两路 Split-KV LSE 归并三条路径与完整 Softmax 的数值等价性：
 
-[^fa1-paper]: Tri Dao 等，“FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness”，NeurIPS 2022。[arXiv:2205.14135](https://arxiv.org/abs/2205.14135)，§3.2 Theorem 2。
+```python
+import math
 
-[^fa2-paper]: Tri Dao，“FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning”，2023。[arXiv:2307.08691](https://arxiv.org/abs/2307.08691)，§2–3。
+def full_attn(S, V):
+    out = []
+    for row in S:
+        m = max(row)
+        exps = [math.exp(x - m) for x in row]
+        denom = sum(exps)
+        out.append([sum(exps[k] * V[k][d] for k in range(len(V))) / denom for d in range(len(V[0]))])
+    return out
 
-[^fa3-paper]: Jay Shah 等，“FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision”，2024。[arXiv:2407.08608](https://arxiv.org/abs/2407.08608)，§2–3。
+def online_attn(S, V, bc=2, tau=0.0):
+    R, C, D = len(S), len(S[0]), len(V[0])
+    m_s, l = [-math.inf] * R, [0.0] * R
+    o_tilde = [[0.0] * D for _ in range(R)]
+    for j in range(0, C, bc):
+        for r in range(R):
+            cur = max(S[r][j : j + bc])
+            if m_s[r] == -math.inf:
+                m_s[r], alpha = cur, 0.0
+            elif cur - m_s[r] > tau:
+                alpha = math.exp(m_s[r] - cur)
+                m_s[r] = cur
+            else:
+                alpha = 1.0
+            p = [math.exp(S[r][k] - m_s[r]) for k in range(j, j + bc)]
+            l[r] = alpha * l[r] + sum(p)
+            for d in range(D):
+                o_tilde[r][d] = alpha * o_tilde[r][d] + sum(p[k - j] * V[k][d] for k in range(j, j + bc))
+    return [[o_tilde[r][d] / l[r] for d in range(D)] for r in range(R)], m_s, l, o_tilde
 
-[^fa4-paper]: Ted Zadouri 等，“FlashAttention-4: Algorithm and Kernel Pipelining Co-Design for Asymmetric Hardware Scaling”，2026。[arXiv:2603.05451](https://arxiv.org/abs/2603.05451)，§2.2、§3.1.3–3.1.4 及 §5.1。
+def split_kv_attn(S, V, splits=2):
+    R, C, D = len(S), len(S[0]), len(V[0])
+    bc = C // splits
+    part_o, part_lse = [], []
+    for j in range(0, C, bc):
+        po, pl = [], []
+        for r in range(R):
+            m = max(S[r][j : j + bc])
+            exps = [math.exp(S[r][k] - m) for k in range(j, j + bc)]
+            s = sum(exps)
+            po.append([sum(exps[k - j] * V[k][d] for k in range(j, j + bc)) / s for d in range(D)])
+            pl.append(m + math.log(s))
+        part_o.append(po)
+        part_lse.append(pl)
+    out = []
+    for r in range(R):
+        lses = [part_lse[s][r] for s in range(splits)]
+        mg = max(lses)
+        lse_g = mg + math.log(sum(math.exp(x - mg) for x in lses))
+        ws = [math.exp(x - lse_g) for x in lses]
+        out.append([sum(ws[s] * part_o[s][r][d] for s in range(splits)) for d in range(D)])
+    return out, part_lse
 
-[^flashmla-repo]: DeepSeek FlashMLA 项目，[`csrc/api/sparse_decode.cpp`](https://github.com/deepseek-ai/FlashMLA/blob/395cb3afbb331fef7b1b21e9340861b9436b42d8/csrc/api/sparse_decode.cpp#L220-L232) 与 [`combine.cu`](https://github.com/deepseek-ai/FlashMLA/blob/395cb3afbb331fef7b1b21e9340861b9436b42d8/csrc/cuda_kernels/smxx/decode/combine/combine.cu#L88)，commit `395cb3af`（MIT）。
+if __name__ == "__main__":
+    S = [[1.0, 3.0, 5.0, 2.0], [4.0, 2.0, 1.0, 2.0]]
+    V = [[1.0, 0.0], [0.0, 2.0], [2.0, 1.0], [0.0, 4.0]]
+    o_ref = full_attn(S, V)
+    o_fa, m_fa, l_fa, _ = online_attn(S, V, bc=2, tau=0.0)
+    o_skip, _, l_skip, _ = online_attn(S, V, bc=2, tau=8.0)
+    o_split, lses = split_kv_attn(S, V, splits=2)
+    err = lambda A: max(abs(A[r][d] - o_ref[r][d]) for r in range(2) for d in range(2))
+    assert err(o_fa) < 1e-15 and err(o_skip) < 1e-15 and err(o_split) < 1e-15
+    print("O:", [[round(x, 6) for x in r] for r in o_fa])
+    print("m:", m_fa, "l:", [round(x, 6) for x in l_fa])
+    print("l_skip(tau=8):", [round(x, 6) for x in l_skip])
+    print("split_lse:", [[round(x, 6) for x in r] for r in lses])
+    print(f"max_diff: online={err(o_fa):.2e}, skip={err(o_skip):.2e}, split={err(o_split):.2e}")
+```
+
+上述脚本直接运行输出如下，三条路径相对完整 Softmax 的最大绝对误差均为 $2.22 \times 10^{-16}$；当 $\tau = 8.0$ 跳过第 0 行重缩放时，中间分母升至 8.892271 而最终输出完全还原：
+
+```text
+O: [[1.677125, 1.22135], [0.832722, 0.652652]]
+m: [5.0, 4.0] l: [1.203438, 1.320458]
+l_skip(tau=8): [8.892271, 1.320458]
+split_lse: [[3.126928, 4.126928], [5.048587, 2.313262]]
+max_diff: online=2.22e-16, skip=2.22e-16, split=2.22e-16
+```
+
+算子融合已经把 16-bit 精度下的显存往返与片内计算重叠推到接近物理上限。但只靠计算调度仍无法改变每个权重和 KV 元素占用 2 字节的容量账，下一章[06 模型与 KV 低比特量化](../06-quantization/)将把位宽压低到 8-bit 乃至 4-bit 微缩放格式，并拆解离群值治理与双端量化路径。
+
+[^fa1-paper]: Tri Dao 等，“FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness”，NeurIPS 2022。[arXiv:2205.14135](https://arxiv.org/abs/2205.14135)，§2.2、§3.1–3.2（Algorithm 1、Theorem 1–2 与 Fig. 2，arXiv 永久非排他许可）。
+
+[^fa2-paper]: Tri Dao，“FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning”，2023。[arXiv:2307.08691](https://arxiv.org/abs/2307.08691)，§2–4（Algorithm 1、Split-Q 分工及 A100 230 TFLOPS / 73% 峰值，arXiv 永久非排他许可）。
+
+[^fa3-paper]: Jay Shah 等，“FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision”，2024。[arXiv:2407.08608](https://arxiv.org/abs/2407.08608)，§2–3（Hopper TMA/WGMMA 乒乓调度、FP8 Hadamard 与 H100 740 TFLOPS / 75% 峰值）。
+
+[^fa4-paper]: Ted Zadouri 等，“FlashAttention-4: Algorithm and Kernel Pipelining Co-Design for Asymmetric Hardware Scaling”，2026。[arXiv:2603.05451](https://arxiv.org/abs/2603.05451)，§2.2、§3.1–3.3、§4 及 §5.1（CC BY-NC-SA 4.0，256 KB TMEM、3 次 Horner `exp2`、$\tau=8.0$ 条件缩放、2-CTA DSMEM 反向、LPT 调度与 B200 1613 TFLOPS）。
+
+[^flashmla-repo]: DeepSeek FlashMLA 项目，[`csrc/api/sparse_decode.cpp`](https://github.com/deepseek-ai/FlashMLA/blob/395cb3afbb331fef7b1b21e9340861b9436b42d8/csrc/api/sparse_decode.cpp#L220-L232) 与 [`combine.cu`](https://github.com/deepseek-ai/FlashMLA/blob/395cb3afbb331fef7b1b21e9340861b9436b42d8/csrc/cuda_kernels/smxx/decode/combine/combine.cu#L88-L185)，commit `395cb3af`（MIT）。
 
 [^vllm-code]: vLLM 项目，[`vllm/v1/attention/backends/flash_attn.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/v1/attention/backends/flash_attn.py#L1378-L1404) 与 [`vllm/v1/attention/backends/mla/flashmla.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/v1/attention/backends/mla/flashmla.py#L46-L351)，commit `bb23c0a8`（Apache-2.0）。
 
 [^flashmla-v3]: DeepSeek FlashMLA 文档，[`docs/20250422-new-kernel-deep-dive.md`](https://github.com/deepseek-ai/FlashMLA/blob/395cb3afbb331fef7b1b21e9340861b9436b42d8/docs/20250422-new-kernel-deep-dive.md#L1-L77)，commit `395cb3af`（MIT）。详述 $h_q s_q \ge 128$ 拐点、双 Warpgroup `O_L`/`O_R` Seesaw 交错调度及 9 路 TMA 调度。
 
-[^flashmla-ascend]: DeepSeek FlashMLA 文档，[`docs/20260930-ascend-prefill-deep-dive-zh.md`](https://github.com/deepseek-ai/FlashMLA/blob/395cb3afbb331fef7b1b21e9340861b9436b42d8/docs/20260930-ascend-prefill-deep-dive-zh.md)，commit `395cb3af`（MIT）。拆解 Ascend 950 `1C2V` 结构、Vector `UB` 累加、`RESCALE_THRES = 6` `skip-scale` 与 `gather2` 搬运。
+[^flashmla-ascend]: DeepSeek FlashMLA 文档，[`docs/20260930-ascend-prefill-deep-dive-zh.md`](https://github.com/deepseek-ai/FlashMLA/blob/395cb3afbb331fef7b1b21e9340861b9436b42d8/docs/20260930-ascend-prefill-deep-dive-zh.md)，commit `395cb3af`（MIT）。拆解 Ascend 950 `1C2V` 结构、Vector `UB` 累加、`RESCALE_THRES = 6`、`gather2` 与 `ND2NZ` 流水。
 
-[^ascend-code]: vLLM Ascend 项目，[`vllm_ascend/attention/attention_v1.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/attention/attention_v1.py#L75-L153)（`AscendAttentionBackend` 与 L937–1037 FIA 分发）及 [`mla_v1.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/attention/mla_v1.py#L2701-L2955)（`_forward_decode`），commit `3649b8ff`（Apache-2.0）。
+[^ascend-code]: vLLM Ascend 项目，[`vllm_ascend/attention/attention_v1.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/attention/attention_v1.py#L75-L153)（`AscendAttentionBackend` 与 L937–1050 FIA 分发）及 [`mla_v1.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/attention/mla_v1.py#L1714-L1742)（分段 LSE 归并与 L2990–3088 `_forward_decode`），commit `3649b8ff`（Apache-2.0）。

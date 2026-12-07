@@ -1,268 +1,280 @@
 ---
-title: '06 模型与 KV 低比特量化'
-description: '即使融合算子并用上 GQA，BF16 权重与 KV Cache 仍按每元素 2 字节搬运。本文从微型量化示例讲清 INT8、FP8 与 MXFP4 格式差异，结合 DeepSeek-V3 与双仓源码对比离群值治理、KV 量化及昇腾路线分歧。'
+title: '06 低比特量化：格式、分块缩放与双端重排'
+description: '算子融合仍需按每元素 2 字节搬运 BF16 权重与 KV Cache。本文沿字节压缩主线推导 FP8、MXFP4 与 W4A8 的比特编码与分块缩放，并对照 GPU SM89–100 与昇腾 A2/A3/A5 的重排路径。'
 series: { id: foundations, order: 7 }
 pubDate: 2026-11-08
 tags: [Quantization, ModelSlim, NVIDIA, Ascend]
 toc: true
 ---
 
-[04 KV Cache 与 MQA / GQA](../04-kv-cache-and-gqa/)压低了缓存条目数，[05 FlashAttention 与硬件对齐 Kernel](../05-flash-attention/)消除了注意力中间矩阵的 HBM 往返。但线性层权重与留存的 KV Cache 仍默认按 BF16 每次搬运 2 字节。
+[04 KV Cache 与 MQA / GQA](../04-kv-cache-and-gqa/) 压低了缓存条目数，[05 FlashAttention 与硬件对齐 Kernel](../05-flash-attention/) 又消除了注意力中间矩阵的显存往返。但在线性层权重与留存的 KV Cache 上，BF16 默认仍要按每元素 2 字节从 **HBM（High Bandwidth Memory，高带宽显存）**反复搬运。
 
-受单卡显存容量与带宽限制，现代推理框架引入 **Quantization（量化）**。它用更少比特编码张量，把读写字节数降到原来的 $1/2$ 到 $1/4$，同时启用[第 02 章](../02-gpu-and-ascend-architecture/)介绍的低精度矩阵算力单元。
+受单卡带宽与容量限制，现代推理框架引入 **Quantization（量化）**来改写这笔带宽账。权重与激活压低到 FP8 乃至 OCP **MXFP4（Microscaling FP4，4 比特微缩放浮点）**后，单参数平均显存从 2.00 B 降至 1.00024 B 或 0.53125 B。与此同时，[第 02 章](../02-gpu-and-ascend-architecture/) 介绍的低精度矩阵单元还能把长序列算力峰值翻倍。
 
-## 量化在 Roofline 上的双重收益
+对照 [01 Transformer 负载与 Roofline 瓶颈](../01-workload-and-roofline/)，低比特量化在推理两阶段面对截然不同的工程权衡。在访存受限的 Decode 阶段，生成吞吐随权重字节压缩近乎等比提升。而在极小批量（$M=1$）下动态统计激活极值会额外启动一次归约 Kernel，启动延迟可能抵消带宽收益。
 
-对照[01 Transformer 负载与 Roofline 瓶颈](../01-workload-and-roofline/)中的曲线，低比特量化在推理的两个阶段分别缓解不同瓶颈。在访存受限的 Decode 阶段，矩阵乘的主要耗时在读取权重。位宽从 BF16 降到 8-bit 或 4-bit 微缩放格式后，搬运量分别缩至 $1/2$ 与约 $1/3.76$，生成吞吐随之成比例提升。
+![低比特量化从离线校准、权重分块重排到在线激活定标与 FP32 外层累加的全流程总览](./diagrams/06-quant-e2e-pipeline.drawio '图 1：低比特量化全流程总览（离线权重重排、在线激活路由与高精度外层累加）')
 
-在算力受限的长序列 Prefill 阶段，Tensor Core 与昇腾 Cube 对 INT8 或 FP8 的峰值算力通常达到 BF16 的 2 倍，直接压低首字延迟。但动态量化激活时，每次前向都要扫一遍隐藏维求极值。在极小批量（$M=1$）下，额外的归约 Kernel 启动开销可能抵消带宽收益，因此后续路由会区分动静态方案。
+如图 1 所示，一次完整的低比特矩阵乘拆成离线权重重排、在线激活定标与高精度累加三段协同执行。下表统一全篇核心符号与张量维度：
 
-取一组 4 元素向量 $x = [0.42, -1.18, 0.05, 0.89]$ 演示对称整型量化，目标整数区间为 `[-127, 127]`：取最大绝对值 $a_{\max} = \max|x| = 1.18$，算出缩放步长 $s = a_{\max} / 127 \approx 0.009291$。接着按 $q = \operatorname{clip}(\operatorname{round}(x / s), -127, 127)$ 取整得到 $q = [45, -127, 5, 96]$。最后乘回 $s$ 反量化重建出 $\hat{x} = q \cdot s \approx [0.4181, -1.1800, 0.0465, 0.8920]$，最大绝对误差为 $0.003543 \le s/2$。
+| 符号              | 含义                       | 典型维度与取值域                                               |
+| :---------------- | :------------------------- | :------------------------------------------------------------- |
+| $X,\; W,\; Y$     | 输入激活、线性权重与输出   | $X \in \mathbb{R}^{M\times K}$，$W \in \mathbb{R}^{K\times N}$ |
+| $X_q,\; W_q$      | 量化后的低比特激活与权重   | 8-bit 整数/浮点或 4-bit 打包字节                               |
+| $s,\; s_a,\; s_w$ | 通用尺度、激活与权重尺度   | 标量、行/列向量或块级 $\text{FP32}/\text{UE8M0}$               |
+| $N_c,\; H$        | 累加晋升步长与正交旋转矩阵 | $N_c = 128$；$H^\top H = I$                                    |
+| $\text{SQNR}$     | 信号量化噪声比             | 单位 dB（每高出约 6.02 dB 等价多保住 1 bit 有效精度）          |
 
-整个张量共用一个缩放因子 $s$ 称作 **Per-Tensor（逐张量）**量化。若按权重的输出通道或激活的单个 token 分别求尺度，则称作 **Per-Channel（逐通道）**与 **Per-Token（逐 token）**量化。再沿矩阵归约维切出固定长度子块分别定标，就是 Group-wise 或 Block-wise 分组量化。
+## 比特位宽与编码解码规则
 
-## 数值格式：INT8、FP8 与 MXFP4
+衡量每种格式的表达能力，先看一个可手算的 4 元素向量 $x = [0.42, -1.18, 0.05, 0.89]$。采用对称整型量化映射到 `[-127, 127]` 时，先取最大绝对值 $a_{\max} = \max|x| = 1.18$，算出统一步长 $s = 1.18 / 127 \approx 0.009291$。
 
-同样占用 8-bit 或 4-bit，整型均匀刻度与浮点指数刻度对宽动态范围的表示能力差异很大。图 1 把推理常用的四种格式（BF16、INT8、FP8 E4M3、MXFP4）逐位切开对比。
+按 $q = \operatorname{clip}(\operatorname{round}(x / s), -127, 127)$ 取整后得到整数编码 $q = [45, -127, 5, 96]$，乘回 $s$ 重建出 $\hat{x} \approx [0.4181, -1.1800, 0.0465, 0.8920]$。整组最大绝对误差只有 $0.003543 \le s/2$，但这种均匀刻度在遇到宽动态范围时会迅速把小数截断为 0。
 
-![BF16、INT8、FP8 E4M3 与 OCP MXFP4 位宽切分结构对比](./diagrams/06-bitformats-contrast.excalidraw '图 1：BF16、INT8、FP8 E4M3 与 MXFP4（E2M1x32 + E8M0）位域结构与单元素字节对比')
+浮点编码把部分比特让渡给指数位，把线性刻度换成对数级间距。若用 1 bit 符号 $S$、$e_b$ bit 指数 $E$（偏置 $\text{bias} = 2^{e_b - 1} - 1$）与 $m_b$ bit 尾数 $M$ 编码，常规数与次正规数（$E = 0$）按以下两式解码：
 
-| 格式           | 位域（S/E/M） | 最大有限值      | 缩放粒度            | 均摊字节  | 典型硬件与角色       |
-| :------------- | :------------ | :-------------- | :------------------ | :-------- | :------------------- |
-| `INT8`（对称） | 1S + 7 幅值   | 127（整数）     | 张量 / Token / 通道 | 1.00 B    | 910B 主力与通用 W8A8 |
-| `FP8 E4M3FN`   | 1S + 4E + 3M  | 448（无 Inf）   | Tensor 或 128×128   | 1.00 B    | Ada/Hopper、V3 前向  |
-| `FP8 E5M2`     | 1S + 5E + 2M  | 57344（有 Inf） | Tensor / Block      | 1.00 B    | 训练梯度与宽动态域   |
-| `MXFP4`（OCP） | 1S + 2E + 1M  | 6（32 维共享）  | 每 32 维 1B E8M0    | 0.53125 B | SM100、昇腾 A5       |
+$$
+v_{\text{norm}} = (-1)^S \cdot 2^{E - \text{bias}} \left(1 + \frac{M}{2^{m_b}}\right), \qquad v_{\text{sub}} = (-1)^S \cdot 2^{1 - \text{bias}} \cdot \frac{M}{2^{m_b}}
+$$
 
-同为 8-bit 浮点，前向推理通常选用 `float8_e4m3fn` 而非 `E5M2`[^fp8_e4m3]。`E4M3FN` 舍弃了无穷大编码，只保留最高码点作为 `NaN`，把有限最大值推高到 448；多出的 1 bit 尾数让每个 2 的幂次区间内排满 8 个相对精度刻度，更贴合激活与权重的分布。
+同样占 8 bit，前向推理通常选用 `float8_e4m3fn` 而非 `E5M2`[^fp8_e4m3]。`E4M3FN` 舍弃了无穷大编码，只留最高码点 `0b01111111` 作为 `NaN`，把最大有限值推高到 448。多出的 1 bit 尾数让每个 2 的幂次区间排满 8 个精度刻度，更贴合权重与激活分布。
 
-在 4-bit 微缩放格式 **MXFP4（Microscaling FP4，4 比特微缩放浮点）**中，单元素 `E2M1` 去掉符号位和零值后，正半轴只剩 7 个离散幅值 $\{0.5, 1, 1.5, 2, 3, 4, 6\}$。如果整张矩阵共享同一个缩放因子，少数大数会把小数值大量截断为 0。**OCP（Open Compute Project）**MX 标准[^mx_spec]规定每 32 个连续元素共享一个 8-bit 纯指数缩放因子 `E8M0`，直接表示为 $2^e$，反量化通过硬件移位即可完成。均摊下来每元素占 4.25 bit（0.53125 B），相对 BF16 压缩 3.76 倍。
+进入 4-bit 区间后，**E2M1** 去掉符号位和 0 值，正半轴只剩 7 个离散幅值 $\{0.5, 1, 1.5, 2, 3, 4, 6\}$（无 `Inf` 与 `NaN`）。为此，**OCP（Open Compute Project，开放计算项目）**MX 标准把每 32 个元素划成一组[^mx_spec]。每组共享 1 字节无符号纯指数 `UE8M0`，直接解码为 $2^{e - 127}$（码点 255 为 `NaN`），硬件只需整数移位即可反量化。图 2 按比特宽等比切开六种核心格式，并对照微缩放块均摊后的参数字节。
 
-## 离群值陷阱与抑制策略
+![BF16、INT8、FP8 E4M3FN、FP8 E5M2、FP4 E2M1 与 UE8M0 等比例位域分配与 OCP MX/NVFP4 均摊字节对比](./diagrams/06-bitfield-anatomy.drawio '图 2：低比特格式位域分配比例（每 bit 占 24 px）与均摊参数字节对比')
 
-实际推理时，大模型隐藏层的激活张量中常有少数固定维度，其幅度比常规维度大几十倍，称作 **Outlier Channels（离群通道）**。工程上常用 **SQNR（Signal-to-Quantization-Noise Ratio，信号量化噪声比）**衡量量化后的信号保真度：
+下表汇总推理常见格式的参数位宽、最大有限值与相对 BF16 的字节压缩比：
+
+| 格式           | 位域（S/E/M） | 最大有限值           | 典型缩放粒度                | 均摊字节  | 相对 BF16 压缩比 |
+| :------------- | :------------ | :------------------- | :-------------------------- | :-------- | :--------------- |
+| `BF16`         | 1S + 8E + 7M  | $3.39\times 10^{38}$ | 无额外缩放（基线）          | 2.00000 B | 1.00×            |
+| `INT8`（对称） | 1S + 7 幅值   | 127（整数）          | 张量 / Token / 通道         | 1.00000 B | 2.00×            |
+| `FP8 E4M3FN`   | 1S + 4E + 3M  | 448（无 Inf）        | `128×128` 块（配 FP32）     | 1.00024 B | 2.00×            |
+| `FP8 E4M3FN`   | 1S + 4E + 3M  | 448（无 Inf）        | `32×32` 块（配 FP32）       | 1.00391 B | 1.99×            |
+| `MXFP8`（OCP） | 1S + 4E + 3M  | 448（32 维共享）     | 每 32 维配 1B `UE8M0`       | 1.03125 B | 1.94×            |
+| `NVFP4`        | 1S + 2E + 1M  | 6（16 维共享）       | 每 16 维配 1B `E4M3` + 全局 | 0.56250 B | 3.56×            |
+| `MXFP4`（OCP） | 1S + 2E + 1M  | 6（32 维共享）       | 每 32 维配 1B `UE8M0`       | 0.53125 B | 3.76×            |
+
+## 离群通道与缩放粒度四级演进
+
+实际大模型前向时，隐藏层激活张量常在少数固定通道出现比其余列高几十倍的尖峰，工程上称作 **Outlier Channels（离群通道）**。我们用 **SQNR（Signal-to-Quantization-Noise Ratio，信号量化噪声比）**度量重建保真度：
 
 $$
 \text{SQNR} = 10 \log_{10}\!\left(\frac{\sum X^2}{\sum (X - \hat{X})^2}\right) \quad (\text{单位：dB})
 $$
 
-每增加 1 比特有效精度，量化步长减半，均方误差降为原来的 $1/4$，对应 $10 \log_{10} 4 \approx 6.02\text{ dB}$。按此换算，**SQNR 每高出约 6 dB，相当于多保留 1 比特的有效精度**。
+每多出 1 比特有效精度，量化步长减半、均方误差降为 $1/4$，对应 $10\log_{10} 4 \approx 6.02\text{ dB}$。为了观察缩放粒度如何化解离群通道，我们构造一个 `[4, 8]` 微型激活矩阵 $X$：第 3 列 `c3` 幅值高达 $\pm 12.40$（分别取 $12.40, -11.80, 10.90, -12.40$），其余 7 个常规列分布在 $\pm 0.02$ 至 $\pm 0.49$ 之间。
 
-图 2 用一个 `[4, 8]` 激活张量（离群列 `c3` 处于 $\pm 12.4$，其余 7 个正常列集中在 $\pm 0.02$ 至 $\pm 0.49$）对比了量化失真与修复效果。直接做 Per-Tensor INT8 时，全张量被迫按 $12.4 / 127 \approx 0.0976$ 放缩，28 个正常元素里有 10 个被量化归零，正常通道 SQNR 跌至 20.25 dB。
+直接对 $X$ 做 **Per-Tensor（逐张量）**INT8 量化时，全张量被迫按 $s = 12.40 / 127 \approx 0.0976$ 定标。结果 28 个常规元素中有 10 个因为 $|x| < s/2$ 直接归零，正常通道 SQNR 跌至 20.25 dB。若直接换成单尺度 FP4，28 个常规元素全数截断归零，SQNR 直接掉到 0.00 dB（如图 3 所示）。
 
-![离群通道陷阱与 INT8、SmoothQuant+Hadamard、FP8 E4M3、单尺度 FP4 与 OCP MXFP4 方案下的量化归零数与 SQNR 对比](./diagrams/06-outlier-quant-comparison.drawio '图 2：离群通道量化归零与 SmoothQuant / Hadamard / FP8 / MXFP4 量化精度恢复')
+![离群通道 c3 陷阱、SmoothQuant 与 Hadamard H8 均匀化以及五种方案的正常通道 SQNR 对比](./diagrams/06-outlier-quant-comparison.drawio '图 3：离群通道量化归零与 SmoothQuant / H8 旋转 / FP8 / MXFP4 保真度对比')
 
-围绕这类离群值，工程界依次演化出三条抑制路径。
+围绕离群尖峰与长 $K$ 归约误差，缩放粒度按四级演进逐步收细。
 
-### SmoothQuant：迁移激活离群值
+### Per-Tensor 到正交旋转平滑
 
-SmoothQuant 基于代数恒等式 $Y = X W = (X\,\operatorname{diag}(s)^{-1})(\operatorname{diag}(s)\,W)$。离线阶段在校准集上统计各列激活峰值与各行权重峰值，按均衡指数 $\alpha$ 计算逐列缩放因子 $s_j = \max(|X_{:,j}|)^\alpha / \max(|W_{j,:}|)^{1-\alpha}$。接着把激活列除以 $s_j$，权重对应行乘以 $s_j$，将激活尖峰平滑迁移给分布更均匀的权重。在图 2 的 `[4, 8]` 示例中，取均衡指数 $\alpha = 0.5$、离群激活峰值 $\max(|X_{:,3}|) = 12.4$ 以及对应权重幅值 $\max(|W_{3,:}|) = 0.48$，即可算出迁移系数：
+第一步是把张量级尺度和通道差异解耦。**Per-Token（逐 token）**按行隔离不同样本幅度，**Per-Channel（逐通道）**按权重输出列分别定标；遇到激活列 `c3` 的稳定尖峰时，**SmoothQuant** 基于恒等式 $Y = X W = (X\operatorname{diag}(s)^{-1})(\operatorname{diag}(s)W)$ 离线迁移难度。取均衡指数 $\alpha = 0.5$ 与对应权重列峰值 $0.48$，迁移系数 $s_3 = \sqrt{12.40 / 0.48} \approx 5.083$。
 
-$$
-s_3 = \frac{12.4^{0.5}}{0.48^{0.5}} = \sqrt{\frac{12.4}{0.48}} \approx 5.083
-$$
+单靠列均衡还难以压平同一行内突发的多列尖峰，工程上继续叠加正交矩阵 $H$（满足 $H^\top H = I$）做等价旋转 $Y = (XH)(H^\top W)$。把 $H^\top$ 离线融进权重后，图 3 中的 8 维 Sylvester Hadamard 矩阵将 `[4, 8]` 激活峰值从 $12.40$ 压到 $1.354$，正常列归零数从 $10/28$ 降到 $0/28$，SQNR 跃升至 39.69 dB。
 
-这样离线就能把 `c3` 列的激活幅值压低 5.083 倍。离线平滑和后文的静态 KV 缩放都高度依赖校准集分布：如果线上出现校准集未覆盖的代码片段或长 JSON，引发新的离群尖峰，静态阈值就会因硬截断而损失精度。
+在代码落地上，上游 `vLLM` 通过 `InputHadamardLinearMethod` 提供的分块正交旋转即可在线摊平输入方差[^vllm_hadamard]。`vllm-ascend` 则利用 Kronecker 乘积分解，调用 `npu_kronecker_quant` 完成旋转量化[^vllm_hadamard]。
 
-### Hadamard 与正交旋转
+### DeepSeek-V3 分块与双精度防漂移
 
-单靠逐列缩放仍无法平抑同一行内动态出现的突发尖峰，因此引入正交矩阵 $H$（满足 $H H^\top = I$）做等价变换：$Y = (X H)(H^\top W)$。把 $H^\top$ 离线融进权重后，在线只对激活乘一次正交矩阵，就能把离群能量均匀摊平到全部特征维上。
+离线平滑高度依赖校准集分布，线上遇到罕见长 JSON 或代码片段仍可能冒出新尖峰。FP8 E4M3FN 自带 4 bit 指数，即便不做离线旋转，仅靠按行 `1×8` 分组在图 3 玩具矩阵上也能直接守住 32.11 dB 的保真度。
 
-如图 2 所示，在 SmoothQuant 上叠加 8 维 Sylvester Hadamard 旋转后，激活峰值从 12.4 降至 1.354。28 个正常元素里的量化归零数从 10 个降为 0 个，正常通道 SQNR 从 20.25 dB 跃升至 39.69 dB，等价多保留超过 3 比特精度。
+DeepSeek-V3 在大规模 FP8 训练与推理中确立了混合分块策略[^ds_v3]：激活按 `1×128` 切片在线计算 `amax / 448.0`，权重按 `128×128` 方块离线配一个 FP32 `weight_scale_inv`（均摊字节仅 1.00024 B）。然而分块缩放之外，团队在 Hopper H800 上暴露出另一项隐蔽的硬件精度缺陷。FP8 **WGMMA（Warpgroup-level Matrix Multiply-Accumulate，线程组矩阵乘累加）**内部累加器只有约 14 bit 有效精度。
 
-上游 `vLLM` 通过 `InputHadamardLinearMethod` 提供归一化块 Hadamard 旋转[^vllm_hadamard]。`vllm-ascend` 则基于 Kronecker 分解，调用 `npu_kronecker_quant` 完成正交旋转量化[^ascend_flatquant]。
+用一组 2048 项累加即可复现这种“大数吃小数”漂移：若前序项出现 $1000.0$，后续紧跟 2047 个 $0.05$，理论精确和为 $1102.35$。但在约 13 bit 尾数分辨率下，$1000.0$ 附近的最小量化步长已达 $1024 \times 2^{-13} = 0.125 > 0.05$，后续小数全部在舍入中丢失，累加器直接死锁在 $1000.00$。
 
-### 细粒度分块与 FP32 累加
+为此，`DeepSeek-V3` 沿归约维 $K$ 每执行 $N_c = 128$ 次乘加（恰好对应 4 条 WGMMA 指令），就把局部和晋升到 CUDA Cores 的 FP32 寄存器里，乘回激活尺度 $a_s$ 与权重尺度 $b_s$ 再叠加[^ds_v3]。前面 2048 项拆成每 128 项一组独立累加再晋升后，结果恢复到 $1095.76$，绝对误差缩小 15.5 倍。
 
-FP8 E4M3 自带 4-bit 指数，配合细粒度块缩放后，不做离线旋转也能同时容纳 $\pm 12.4$ 与 $\pm 0.02$，图 2 中的 FP8 方案凭此恢复到 32.11 dB。`DeepSeek-V3` 提供了代表性的原生块缩放实现[^ds_kernel]：激活按 1×128 切片动态求 `amax / 448.0`，权重配 128×128 块缩放。沿着 K 维分块循环时，Kernel 在 FP32 累加器里将分块点积结果乘回双侧缩放因子，避免低精度截断。
+### OCP 微缩放与 NVFP4
 
-在 4-bit 精度下，单尺度 FP4 会将正常通道大量置零，SQNR 降至 0.00 dB。结合 OCP `MXFP4` 的 32 元素 `E8M0` 微缩放块与平滑旋转后，`[4, 8]` 正常通道 SQNR 恢复到 8.60 dB。`[64, 128]` 矩阵乘输出也从 15.10 dB 升至 25.24 dB。
+当位宽继续下探到 4-bit，必须由硬件直接接管更细粒度的缩放因子。如图 4 所示，OCP `MXFP8` 与 `MXFP4` 将缩放组缩到沿归约维连续的 32 个元素，每组仅配 1 字节 `UE8M0` 纯指数尺度，使矩阵乘单元能在取数瞬间通过指数相加或移位完成反量化。
 
-词嵌入层、末层 **LM Head（词表输出头）**与 **MoE（Mixture-of-Experts，混合专家）Router** 对 `Logits` 细微变化敏感。生产配置通常把这几层保留在 BF16 或 FP32。
+![Per-Token 与 Per-Channel 粗粒度、DeepSeek-V3 1×128 与 128×128 分块配 FP32 晋升累加，以及 OCP MX 32 元素微缩放几何对照](./diagrams/06-scaling-granularity-geometry.drawio '图 4：缩放粒度四级演进与 DeepSeek-V3 FP32 晋升累加几何机制')
 
-## KV Cache 量化与写读精度不对称
+NVIDIA Blackwell 架构在此基础上补充了专属格式 **NVFP4**[^mx_spec]。它把分组缩小到每 16 个 E2M1 元素配 1 字节更高精度的 `E4M3` 局部尺度，并叠加张量级 FP32 全局尺度，借此压低 2 的幂次取整带来的量化冗余（均摊 0.5625 B/param）。
 
-长文本场景下 KV Cache 逼近显存上限，两条硬件路线各自封装了 8-bit 缓存方案。在 vLLM NVIDIA 路径上，`Fp8KVCacheMethod` 维护 `k_scale` 与 `v_scale`。写入物理页时由 `reshape_and_cache_flash` 把键值压成 FP8，读取时则向 FlashAttention 传入 `k_descale` 与 `v_descale` 即时反量化[^vllm_kv]。
+无论采用哪一类低比特格式，词嵌入层、末层 **LM Head（词表输出头）**以及 **MoE（Mixture-of-Experts，混合专家）**Router 对 `Logits` 微小扰动都极度敏感。生产配置通常把这几层保留在 BF16 或 FP32。
 
-在 `vllm-ascend` 路径上，910B 使用基于 INT8 五维分形的 `AscendC8KVCacheAttentionMethod`。支持微缩放的新架构则通过 `--kv-cache-dtype mxfp8` 启用 `AscendC8MXFPKVCacheAttentionMethod`[^ascend_kv]。其中 Key 在写入时动态计算每组 `E8M0` 缩放因子，Value 采用静态按通道缩放并预先缓存倒数表供读时还原。
+## 内存打包、端序与硬件重排
 
-KV Cache 量化中，**Key 的量化误差比 Value 更危险**。Key 直接参与 Softmax 前的点积打分，轻微截断误差经指数函数放大后，可能翻转长上下文里的注意力排序。Value 只在归一化后参与线性加权平均，对轻微截断噪声的容忍度高出不少。
+把权重压缩成 4-bit 或 8-bit 只是第一步，若直接按行主序连续摆放进显存，Tensor Core 与昇腾 Cube 单元根本无法按寄存器分片全速吞吐。我们取一组 8 个连续 E2M1 数值 `[0.5, -1.5, 6.0, -0.5, 2.0, -4.0, 1.0, 0.0]`（编码依次为 `0x1, 0xb, 0x7, 0x9, 0x4, 0xe, 0x2, 0x0`），观察双端硬件如何打包与重排。
 
-## 双端量化路由与昇腾适配逻辑
+按小端半字节打包约定，相邻两个元素塞进同一个 `uint8` 字节，偶数下标占低 4 位、奇数下标占高 4 位，得到 4 个字节 `['0xb1', '0x97', '0xe4', '0x2']`。昇腾标准 **W4A8（4-bit 权重配 8-bit 激活）**算子 `npu_grouped_matmul` 在加载期将这 4 个字节视图重排为小端 `int32` 数值 `0x02e497b1`[^ascend_w4a8]，并离线预算 `scale_bias` 补偿激活偏移。
 
-图 3 汇总了 NVIDIA GPU（`vLLM`）与华为昇腾 NPU（`vllm-ascend`）从量化配置入口到底层计算 Kernel 的分发路径。
+> [!IMPORTANT]
+> 昇腾 `CANN MegaMoe` 算子与标准 `npu_grouped_matmul` 存在一处关键布局分歧：MegaMoe 内的 `CheckWeight2Input` 校验会把 `weight1.storageShape.lastDim` 按 `int8` 元素个数乘以 2 反推维度 `N`[^ascend_megamoe]。若直接传入 `int32` 打包权重，算子读出的维度会缩小 4 倍而报错，因此 `vllm-ascend` 为 MegaMoe 单独保留了 `int8`（每字节两个 `int4`）加 `FRACTAL_NZ` 权重列表。
 
-```mermaid caption="图 3：vLLM GPU 与 vllm-ascend 量化配置分发路线"
-flowchart LR
-    CFG["量化模型入口"] --> F8["Fp8Config"]
-    CFG --> MX["Mxfp4Config"]
-    CFG --> MS["AscendModelSlim"]
-    CFG --> AF8["AscendFp8 (仅 A5)"]
-    F8 -->|"SM89/90"| DG["DeepGEMM 1x128"]
-    F8 -->|"旧卡解包"| ML["Marlin 解包 Kernel"]
-    MX -->|"SM100"| FI4["FlashInfer / DeepGEMM FP4"]
-    MX -->|"旧卡解包"| ML
-    MS -->|"910B PD 分离混合量化"| W8["W8A8_DYNAMIC / MIX"]
-    AF8 -->|"A5 微缩放"| MXN["MXFP8 / MXFP4"]
+NVIDIA 在缺乏原生 FP8 或 FP4 Tensor Core 的旧卡上走另一条重排路径。`vLLM` 的 **Marlin** 内嵌重排器按 16×64 线程块切分矩阵[^marlin_repack]，在打包进 `uint32` 时把 8 个 4-bit 元素按 `{0, 2, 4, 6, 1, 3, 5, 7}` 顺序交错重排。
+
+前面那组编码重排后变成 `0x0e9b2471`，把偶数下标聚在低半字、奇数下标聚在高半字。前向执行时，CUDA Kernel 只需两条 `lop3` 指令配合掩码 `0x000f000f` 与 `0x00f000f0`，就能把这 32 bit 原地拆成 Tensor Core 所需的两对 `half2` 寄存器片段，彻底省掉跨线程洗牌开销[^marlin_repack]。到 SM100 原生阶段，虽然不需要软件拆包，缩放张量仍需重排为 `128×4` 交错块以对齐块缩放 MMA 指令[^mx_spec]。
+
+![4-bit 序列打包为 uint8 与 int32、Marlin 16×64 交错掩码解包，以及昇腾 FRACTAL_NZ 四维分形排布对照](./diagrams/06-packing-marlin-fractal-nz.drawio '图 5：4-bit 字节打包端序、NVIDIA Marlin 16×64 交错重排与昇腾 FRACTAL_NZ 分形排布')
+
+昇腾侧的 `FRACTAL_NZ` 格式则把二维行主序 $[K, N]$ 矩阵按硬件分形粒度折叠成四维 $(N_1, K_1, K_0, N_0)$ 内存块（如图 5 下区所示）[^ascend_w4a8]。其中 `C0` 块宽随类型切换：BF16 取 16，INT8 与 MXFP8 取 32，W4A8 INT4 要求对齐 $K \bmod 16 = 0$ 与 $N \bmod 64 = 0$。
+
+到 A5 架构，MXFP4 权重通过 `fp4_packed_nz` 重排，并把尺度张量重整为 `(n, k // 2, 2).transpose(-3, -2)`[^ascend_w4a8]。
+
+### KV Cache 量化与缩放方向陷阱
+
+在注意力 KV Cache 压缩上，**Key 的量化误差比 Value 更敏感**。Key 直接参与 Softmax 前的点积打分，微小的截断偏差经指数函数放大后可能翻转长序列注意力排序；Value 仅参与归一化后的线性加权，对轻微量化噪声容忍度更高。
+
+实现上，NVIDIA 路径由 `Fp8KVCacheMethod` 维护键尺度与值尺度，写入物理页时通过 `reshape_and_cache_flash` 压缩，读取时传入 FlashAttention 即时反量化[^vllm_kv]。`vllm-ascend` 在 910B 上用基于 INT8 五维分形的 `AscendC8KVCacheAttentionMethod`（最后维对齐 32）。到 A5 新架构，昇腾才启用支持动态 Key `E8M0` 缩放的 `AscendC8MXFPKVCacheAttentionMethod`[^vllm_kv]。
+
+此外，昇腾算子在 `div_mode` 缩放方向上留有一处极易静默出错的接口差异[^ascend_mx]：独立算子 `npu_quantize`（`div_mode=False`）内部做乘法 $x \times \text{scale}$，必须传入倒数 $1/s$；而融合算子 `npu_add_rms_norm_quant`（`div_mode=True`）内部做除法 $x / \text{scale}$，必须传入正向 $s$。若方向传反，输出会被错误缩放 $s^2$ 倍且不会触发任何形状异常。
+
+## 双端代际支持与路由决策
+
+硬件矩阵单元的指令代差，直接决定了 `vLLM` 与 `vLLM-Ascend` 加载量化检查点后的分发策略。图 6 对比了两套芯片路线跨越四个代际的低比特算力底座与典型回退方案。
+
+![NVIDIA GPU SM80 至 SM100 与华为昇腾 310P 至 A5 的低比特原生矩阵算力、内存格式与算子路径代际矩阵](./diagrams/06-gpu-vs-ascend-quant-matrix.drawio '图 6：NVIDIA GPU（SM80–100）与华为昇腾（310P–A5）低比特硬件能力矩阵')
+
+在 NVIDIA 端，SM80 架构只有 BF16 与 INT8 Tensor Core，加载 FP8 或 FP4 模型会回退到 Marlin 权重量化解包，只省显存拿不到双倍算力。SM89 补齐了原生 FP8 Tensor Core 但缺少 TMA 异步张量引擎。SM90 借助 WGMMA 与 TMA 跑出 `DeepGEMM` `1×128` 峰值，直到 SM100 才在硬件 MMA 中原生接入 `MXFP8` 与 `NVFP4` 块缩放乘法[^fp8_e4m3][^mx_spec]。
+
+在华为昇腾端，310P 仅支持 INT8 兼容路径，而主力卡 A2（910B）与超节点 A3 均没有原生 FP8 Cube 指令。`vllm-ascend` 因此在 `AscendFp8Config` 与 `fp8_block.py` 中直接拒绝把分块 FP8 权重静默反量化成 BF16[^ascend_mx]，强制走 `ModelSlim` 整型路线。
+
+在 **PD（Prefill-Decode Disaggregation，预填充-解码分离）**集群中，线性方案依据 `layer.is_kv_consumer` 切换策略[^ascend_mx]。Prefill 端按 token 动态量化抑制波动，Decode 端切回静态缩放消除归约启动延迟。
+
+直到新一代 A5（Ascend 950）搭载原生 FP8 与微缩放计算单元，`fp8_block.py` 才放行通用 FP8 分块检查点[^ascend_mx]。加载期把 `128×128` 块重定标为 32 维一组的 `MXFP8`，前向调用 `npu_dynamic_mx_quant` 实时量化激活，并把 MoE 通信计算融合切到 `CANN_MEGAMOE_MXFP`（要求 `x_active_mask=None`）[^ascend_megamoe]。图 7 汇总了双端面对不同格式检查点时的运行时选路逻辑。
+
+```mermaid caption="图 7：vLLM GPU 与 vLLM-Ascend 量化格式与算子路由决策"
+flowchart TB
+  CFG["检查点量化格式入口"] --> GPU{"NVIDIA GPU 能力"}
+  CFG --> NPU{"昇腾 NPU 代际"}
+  GPU -->|"SM80 / 旧卡"| ML["Marlin 16×64 仅省显存"]
+  GPU -->|"SM89 / SM90 FP8"| DG["DeepGEMM 1×128 晋升 FP32"]
+  GPU -->|"SM100 MXFP4/NVFP4"| FI["FlashInfer / TRT-LLM 原生 FP4"]
+  NPU -->|"A2 / A3 拒收 FP8"| MS["ModelSlim W8A8_MIX / W4A8 NZ"]
+  NPU -->|"A5 原生微缩放"| A5["npu_dynamic_mx_quant + QMM / MXFP"]
 ```
 
-| 对比维度     | `vLLM` GPU（`bb23c0a8`）   | 昇腾 910B（`3649b8ff`）  | 昇腾 A5（`3649b8ff`）     |
-| :----------- | :------------------------- | :----------------------- | :------------------------ |
-| 配置入口     | `Fp8Config`、`Mxfp4Config` | `AscendModelSlimConfig`  | 兼容 ModelSlim 与原生 FP8 |
-| 原生算力格式 | SM89/90 FP8；SM100 MXFP4   | INT8（W8A8/W4A8/W4A4）   | FP8、HIF8、MXFP8、MXFP4   |
-| 回退路径     | 旧卡退回 Marlin 软件解包   | 拒收块 FP8，依赖离线校准 | `npu_dynamic_mx_quant`    |
-| 权重排布     | 标准行/列主序 ND 布局      | 线性权重转 `FRACTAL_NZ`  | 细粒度 C0 定制分形排布    |
+| 硬件平台            | 原生低比特算力格式            | 权重与缩放重排契约             | 典型执行 Kernel 与局限                      |
+| :------------------ | :---------------------------- | :----------------------------- | :------------------------------------------ |
+| `SM80` (A100)       | `INT8`（无原生 FP8/FP4）      | Marlin `16×64` + 交错 `uint32` | `marlin_gemm` 解包；仅省显存无双倍算力      |
+| `SM90` (H100/H800)  | `FP8 E4M3 / E5M2`             | 激活 `1×128` + 权重 `128×128`  | `DeepGEMM` 每 128 项晋升 CUDA Cores 累加    |
+| `SM100` (Blackwell) | `FP8 / MXFP8 / MXFP4 / NVFP4` | 块缩放尺度 `128×4` 交错排布    | FlashInfer / DeepGEMM 原生块缩放 MMA        |
+| 昇腾 `A2 / A3`      | `INT8 / W4A8`（拒收 FP8）     | `int32` 或 MegaMoe `int8` NZ   | `npu_grouped_matmul`；A3 支持 `W8A8_MIX`    |
+| 昇腾 `A5` (950)     | `FP8 / HIF8 / MXFP8 / MXFP4`  | `fp4_packed_nz` + 2D NZ 输入   | `npu_dynamic_mx_quant` + `npu_quant_matmul` |
 
-硬件指令代差主导了双端的路由逻辑。缺乏原生 FP8 或 FP4 Tensor Core 的较老 NVIDIA GPU 会退回 Marlin 权重量化解包 Kernel，只省显存，拿不到双倍算力。昇腾 910B 同样没有原生 FP8 Cube 指令，因此 `vllm-ascend` 默认走 `ModelSlim` 整型配置，并在校验阶段直接拒绝把分块 FP8 静默反量化回 BF16[^ascend_mx]。
+## Python 算术验算与误差对照
 
-直到新一代 A5 具备原生微缩放单元后，`AscendFp8Config` 才放行块量化 FP8 检查点。前向时它通过 `npu_dynamic_mx_quant` 把激活实时转为分组大小 32 的 `MXFP8`，再送入原生 `npu_quant_matmul` 计算[^ascend_mx]。
-
-在 **PD（Prefill-Decode Disaggregation，预填充-解码分离）**架构下，`vllm-ascend` 引入了 `W8A8_MIX` 动静态混合量化[^ascend_pdmix]。Prefill 节点处理长提示词批处理时，激活分布波动明显，需要按 token 动态求缩放因子以抑制离群值。而作为 KV 消费者的 Decode 节点（即源码中 `layer.is_kv_consumer` 为 `True`）批大小较小且对 Kernel 启动延迟敏感，在线归约求 `amax` 反而会拖慢生成。
-
-为此 `AscendW8A8PDMixLinearMethod` 在 Prefill 走动态量化执行器，而在 Decode 自动切换为静态校准尺度路径。同时，权重向 `FRACTAL_NZ` 分形格式的转换统一留在加载期完成[^ascend_nz]。
-
-昇腾算子在 **`div_mode` 缩放因子方向**上也有一项容易引发静默精度异常的约定[^ascend_divmode]。独立量化算子 `npu_quantize`（`div_mode=False`）在硬件内部执行乘法 $x \times \text{scale}$，调用方必须传入倒数 $1/s$。融合算子 `npu_add_rms_norm_quant`（`div_mode=True`）在内部执行除法 $x / \text{scale}$，则必须传入正向 $s$；若方向传反，输出激活会被错误缩放 $s^2$ 倍且无任何形状报错。
-
-```python
-# vllm/model_executor/layers/quantization/fp8.py:256-272 (vllm@bb23c0a8)
-self.use_deep_gemm = (
-    self.quant_config.use_deep_gemm
-    if self.quant_config.use_deep_gemm is not None
-    else is_deep_gemm_supported()
-)
-if self.block_quant:
-    self.activation_quant_key = create_fp8_quant_key(
-        static=self.act_q_static, group_shape=GroupShape(1, self.weight_block_size[0])
-    )
-
-# vllm_ascend/quantization/methods/w8a8/w8a8_pdmix.py:85-88 (vllm-ascend@3649b8ff)
-if layer.is_kv_consumer:
-    return self._static_method.apply(layer, x, bias, tp_rank)
-else:
-    return self._dynamic_method.apply(layer, x, bias, tp_rank)
-```
-
-## NumPy 数值仿真与格式对照
-
-下面的自包含 NumPy 脚本完整复现图 2 中 `[4, 8]` 离群激活矩阵的仿真对比。脚本依次核对 Per-Tensor INT8、`SmoothQuant + Hadamard`、FP8 E4M3 与每 4 元素共享 `E8M0` 的 MXFP4，统计正常通道 SQNR：
+下方的 77 行纯 Python `math` 脚本不依赖第三方数值库，用来复现前文所有定量结论。它依次核验五种格式的均摊字节与压缩比、`[4, 8]` 离群矩阵在多种方案下的 SQNR、13 bit 尾数累加漂移与 $N_c = 128$ 晋升对比，以及 E2M1 打包端序。
 
 ```python
 import math
-import numpy as np
 
-X = np.array([
+def dec_fp8(c, eb, mb, has_inf):
+    s = -1.0 if (c >> 7) & 1 else 1.0
+    e, m, bias = (c >> mb) & ((1 << eb) - 1), c & ((1 << mb) - 1), (1 << (eb - 1)) - 1
+    if e == (1 << eb) - 1 and ((not has_inf and m == (1 << mb) - 1) or has_inf):
+        return s * float("inf") if (has_inf and m == 0) else float("nan")
+    return s * (2.0 ** (1 - bias) * (m / (1 << mb)) if e == 0 else 2.0 ** (e - bias) * (1.0 + m / (1 << mb)))
+
+def dec_fp4(c):
+    s, e, m = (-1.0 if (c >> 3) & 1 else 1.0), (c >> 1) & 3, c & 1
+    return s * (0.5 * m if e == 0 else (2.0 ** (e - 1)) * (1.0 + 0.5 * m))
+
+def sqnr(A, B, cols):
+    sig = sum(A[r][c] ** 2 for r in range(len(A)) for c in cols)
+    err = sum((A[r][c] - B[r][c]) ** 2 for r in range(len(A)) for c in cols)
+    return max(0.0, 10.0 * math.log10(sig / (err + 1e-12)))
+
+def q_sig(val, sig_bits):
+    if val == 0.0:
+        return 0.0
+    m, e = math.frexp(abs(val))
+    step = 2.0 ** (-sig_bits)
+    return math.copysign(math.ldexp(round(m / step) * step, e), val)
+
+E4M3 = sorted(v for v in {dec_fp8(c, 4, 3, False) for c in range(256)} if not math.isnan(v))
+E2M1 = [dec_fp4(c) for c in range(16)]
+E2M1_U = sorted(set(E2M1))
+snap = lambda v, g: min(g, key=lambda x: abs(v - x))
+X = [
     [0.42, -0.04, 0.31, 12.40, -0.45, 0.03, 0.19, -0.28],
     [-0.03, 0.37, -0.02, -11.80, 0.22, -0.48, -0.04, 0.35],
     [0.25, -0.39, 0.04, 10.90, -0.03, 0.41, 0.46, -0.02],
     [-0.44, 0.02, -0.29, -12.40, 0.33, -0.04, -0.36, 0.49],
-])
-nc = [0, 1, 2, 4, 5, 6, 7]
-sqnr = lambda a, b: float(
-    10.0 * np.log10(np.sum(a**2) / (np.sum((a - b) ** 2) + 1e-12))
-)
-
-def snap(v, g):
-    i = np.searchsorted(g, v)
-    lo, hi = np.clip(i - 1, 0, len(g) - 1), np.clip(i, 0, len(g) - 1)
-    return np.where(np.abs(v - g[lo]) <= np.abs(g[hi] - v), g[lo], g[hi])
-
-e4m3_p = [m / 512.0 for m in range(1, 8)] + [
-    (2.0 ** (e - 7)) * (1.0 + m / 8.0)
-    for e in range(1, 16)
-    for m in range(8)
-    if not (e == 15 and m == 7)
 ]
-E4M3 = np.array(sorted([-v for v in e4m3_p] + [0.0] + e4m3_p))
-E2M1 = np.array(
-    [-6, -4, -3, -2, -1.5, -1, -0.5, 0, 0.5, 1, 1.5, 2, 3, 4, 6],
-    dtype=float,
-)
+nc = [0, 1, 2, 4, 5, 6, 7]
+s_pt = max(abs(v) for r in X for v in r) / 127.0
+q_pt = [[max(-127, min(127, round(v / s_pt))) for v in r] for r in X]
+x_pt = [[q * s_pt for q in r] for r in q_pt]
 
-def q_mx4(a):
-    amax = np.maximum(np.max(np.abs(a), axis=-1, keepdims=True), 1e-12)
-    s = np.exp2(np.ceil(np.log2(amax / 6.0)))
-    return snap(a / s, E2M1) * s
+H8 = [[1.0]]
+while len(H8) < 8:
+    H8 = [r + r for r in H8] + [r + [-v for v in r] for r in H8]
+H8 = [[v / math.sqrt(8.0) for v in r] for r in H8]
+sm = [1.0, 1.0, 1.0, math.sqrt(12.4 / 0.48), 1.0, 1.0, 1.0, 1.0]
+mm = lambda A, B: [[sum(A[i][k] * B[k][j] for k in range(len(B))) for j in range(len(B[0]))] for i in range(len(A))]
+x_sh = mm([[r[j] / sm[j] for j in range(8)] for r in X], H8)
+s_sh = max(abs(v) for r in x_sh for v in r) / 127.0
+x_sh_rec = [[r[j] * sm[j] for j in range(8)] for r in mm([[max(-127, min(127, round(v / s_sh))) * s_sh for v in r] for r in x_sh], H8)]
 
-s_pt = np.max(np.abs(X)) / 127.0
-q_pt = np.clip(np.round(X / s_pt), -127, 127)
-x_pt = q_pt * s_pt
-assert int(np.sum(q_pt[:, nc] == 0)) == 10
+x_fp8 = [[snap(v / (max(abs(x) for x in r) / 448.0), E4M3) * (max(abs(x) for x in r) / 448.0) for v in r] for r in X]
+q_mx = lambda r, g: [v for i in range(0, len(r), g) for s in [2.0 ** math.ceil(math.log2(max(max(abs(x) for x in r[i:i+g]), 1e-12) / 6.0))] for v in [snap(x / s, E2M1_U) * s for x in r[i:i+g]]]
+x_fp4 = [q_mx([v for r in X for v in r], 32)[i*8:(i+1)*8] for i in range(4)]
+x_mx, x_mx_sh = [q_mx(r, 4) for r in X], [[r[j] * sm[j] for j in range(8)] for r in mm([q_mx(r, 4) for r in x_sh], H8)]
 
-H8 = np.array([[1.0]])
-while H8.shape[0] < 8:
-    H8 = np.block([[H8, H8], [H8, -H8]])
-H8 = H8 / math.sqrt(8)
-sm = np.ones(8); sm[3] = math.sqrt(12.4 / 0.48)
-x_sh = (X / sm) @ H8
-s_sh = np.max(np.abs(x_sh)) / 127.0
-x_sh_rec = (np.clip(np.round(x_sh / s_sh), -127, 127) * s_sh @ H8.T) * sm
+terms = [1000.0] + [0.05] * 2047
+acc_14b, acc_p = 0.0, 0.0
+for t in terms:
+    acc_14b = q_sig(acc_14b + t, 13)
+for i in range(0, len(terms), 128):
+    sub = 0.0
+    for t in terms[i:i+128]:
+        sub = q_sig(sub + t, 13)
+    acc_p += sub
 
-s_fp8 = np.max(np.abs(X), axis=1, keepdims=True) / 448.0
-x_fp8 = snap(X / s_fp8, E4M3) * s_fp8
-x_mx_raw = q_mx4(X.reshape(8, 4)).reshape(4, 8)
-x_mx_sh = (q_mx4(x_sh.reshape(8, 4)).reshape(4, 8) @ H8.T) * sm
+nib = [E2M1.index(v) for v in [0.5, -1.5, 6.0, -0.5, 2.0, -4.0, 1.0, 0.0]]
+u8 = [(nib[2*i] & 0xF) | ((nib[2*i+1] & 0xF) << 4) for i in range(4)]
+marlin_u32 = sum((nib[idx] & 0xF) << (4 * pos) for pos, idx in enumerate((0, 2, 4, 6, 1, 3, 5, 7)))
 
-z_pt = int(np.sum(q_pt[:, nc] == 0))
-s_raw = sqnr(X[:, nc], x_mx_raw[:, nc])
-s_msh = sqnr(X[:, nc], x_mx_sh[:, nc])
-print(
-    f"Per-Tensor INT8 : zero_bins={z_pt:2d}/28, "
-    f"Norm_SQNR={sqnr(X[:, nc], x_pt[:, nc]):5.2f} dB"
-)
-print(
-    f"Smooth+Hadamard : zero_bins= 0/28, "
-    f"Norm_SQNR={sqnr(X[:, nc], x_sh_rec[:, nc]):5.2f} dB"
-)
-print(
-    f"FP8 E4M3 (1x8)  : zero_bins= 0/28, "
-    f"Norm_SQNR={sqnr(X[:, nc], x_fp8[:, nc]):5.2f} dB"
-)
-print(
-    f"MXFP4 E8M0 (raw): Norm_SQNR={s_raw:5.2f} dB "
-    f"-> +Smooth+Had={s_msh:5.2f} dB"
-)
+for name, b in [("BF16", 2.0), ("FP8(128x128)", 1+4/16384), ("FP8(32x32)", 1+4/1024), ("MXFP8", 1+1/32), ("MXFP4", 0.5+1/32)]:
+    print(f"{name:12s}: {b:.5f} B/param ({2.0/b:.2f}x)")
+print(f"INT8_PT : zero={sum(q_pt[r][c]==0 for r in range(4) for c in nc):2d}/28, SQNR={sqnr(X, x_pt, nc):5.2f} dB")
+print(f"Sm+Had8 : zero= 0/28, SQNR={sqnr(X, x_sh_rec, nc):5.2f} dB, peak={max(abs(v) for r in x_sh for v in r):.3f}")
+print(f"FP8_1x8 : zero= 0/28, SQNR={sqnr(X, x_fp8, nc):5.2f} dB")
+print(f"FP4_all : SQNR={sqnr(X, x_fp4, nc):5.2f} dB -> MXFP4(g4)={sqnr(X, x_mx, nc):5.2f} dB -> +Sm+H8={sqnr(X, x_mx_sh, nc):5.2f} dB")
+print(f"Accum   : exact={sum(terms):.2f}, raw_14b={acc_14b:.2f}, Nc128_fp32={acc_p:.2f}")
+print(f"Pack    : u8={[hex(x) for x in u8]}, marlin_u32=0x{marlin_u32:08x}")
 ```
 
-脚本运行输出如下：
+本环境未安装 torch，各项数值已通过等价 Python 算术脚本核验：
 
 ```text
-Per-Tensor INT8 : zero_bins=10/28, Norm_SQNR=20.25 dB
-Smooth+Hadamard : zero_bins= 0/28, Norm_SQNR=39.69 dB
-FP8 E4M3 (1x8)  : zero_bins= 0/28, Norm_SQNR=32.11 dB
-MXFP4 E8M0 (raw): Norm_SQNR= 4.32 dB -> +Smooth+Had= 8.60 dB
+BF16        : 2.00000 B/param (1.00x)
+FP8(128x128): 1.00024 B/param (2.00x)
+FP8(32x32)  : 1.00391 B/param (1.99x)
+MXFP8       : 1.03125 B/param (1.94x)
+MXFP4       : 0.53125 B/param (3.76x)
+INT8_PT : zero=10/28, SQNR=20.25 dB
+Sm+Had8 : zero= 0/28, SQNR=39.69 dB, peak=1.354
+FP8_1x8 : zero= 0/28, SQNR=32.11 dB
+FP4_all : SQNR= 0.00 dB -> MXFP4(g4)= 4.32 dB -> +Sm+H8= 8.60 dB
+Accum   : exact=1102.35, raw_14b=1000.00, Nc128_fp32=1095.76
+Pack    : u8=['0xb1', '0x97', '0xe4', '0x2'], marlin_u32=0x0e9b2471
 ```
 
-下表将 `[4, 8]` 脚本算出的正常通道信噪比，与 `[64, 128]` 矩阵乘扩展评测并排对照，两者的测试口径不同。`[4, 8]` 列只统计激活张量 7 个正常列的重建保真度。`[64, 128]` 列则评测含离群激活 `[64, 128]` 乘以常规权重 `[128, 128]` 后整张输出矩阵 $Y = XW$ 的全局 SQNR。
+低比特量化把单卡权重与 KV Cache 压缩到了 8-bit 乃至 4-bit 级别。不过，当超大模型的参数总量或百万级上下文缓存仍越过单张加速卡的显存上限时，推理系统必须把计算与张量拆到多卡集群上协同运行。下一章 [07 多卡互连、集合通信与 NVIDIA / 昇腾通信栈](../07-interconnects-and-collectives/) 将拆解跨卡通信延迟带宽模型与物理互连边界。
 
-在 `[64, 128]` 扩展评测中，FP8 按 1×128 激活与 128×128 权重分块，MXFP4 按 32 元素 `E8M0` 微缩放。因为输出 $Y$ 包含大离群内积项并叠加权重噪声，`Per-Tensor INT8` 在整张输出上呈现 34.34 dB 的高位，掩盖了正常通道的量化归零。而 FP8 叠加激活（`X_SQNR = 34.39 dB`）与权重噪声后稳定在 29.38 dB：
+[^fp8_e4m3]: NVIDIA / ARM / Intel，《FP8 Formats for Deep Learning》规范；`vLLM` 项目，[`vllm/model_executor/layers/quantization/fp8.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/model_executor/layers/quantization/fp8.py#L240-L289)，commit `bb23c0a8`（Apache-2.0）。
 
-| 数值仿真配置                  | `[4, 8]` 正常 SQNR  | `[64, 128]` 输出 SQNR  | vs BF16 | 工程结论               |
-| :---------------------------- | :------------------ | :--------------------- | :------ | :--------------------- |
-| `Per-Tensor INT8`             | 20.25 dB（10 归零） | 34.34 dB（离群主导）   | 2.00 倍 | 离群通道挤压正常分辨率 |
-| `SmoothQuant + Hadamard INT8` | 39.69 dB（0 归零）  | 49.24 dB               | 2.00 倍 | 正交摊平后近无损恢复   |
-| `FP8 E4M3`（1×8 / 1×128）     | 32.11 dB            | 29.38 dB（X 34.39 dB） | 2.00 倍 | 对数指数免校准抗离群   |
-| `MXFP4 E8M0`（原始 / 加平滑） | 4.32 / 8.60 dB      | 15.10 / 25.24 dB       | 3.76 倍 | 依赖微缩放与平滑保底   |
+[^mx_spec]: OCP Microscaling Formats (MX) v1.0 规范；`vLLM` 项目，[`ocp_mx_utils.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/model_executor/layers/quantization/utils/ocp_mx_utils.py#L21-L97)、[`mxfp8_utils.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/model_executor/layers/quantization/utils/mxfp8_utils.py#L10-L88) 与 [`nvfp4_utils.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/model_executor/layers/quantization/utils/nvfp4_utils.py#L20-L57)，commit `bb23c0a8`（Apache-2.0）。
 
-低比特量化把单卡上的权重和 KV Cache 体积压缩到了 8-bit 乃至 4-bit 级别。不过，当模型参数总量或长上下文缓存继续越过单卡显存上限时，推理就必须拆到多张卡上协同执行。下一章[07 多卡互连、集合通信与 NVIDIA / 昇腾通信栈](../07-interconnects-and-collectives/)将从多卡物理互连与集合通信代价拆起。
+[^vllm_hadamard]: `vLLM` 项目，[`input_hadamard.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/model_executor/layers/quantization/input_hadamard.py)，commit `bb23c0a8`（Apache-2.0）；`vLLM Ascend` 项目，[`w4a4_flatquant.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/quantization/methods/w4a4/w4a4_flatquant.py)，commit `3649b8ff`（Apache-2.0）。
 
-[^fp8_e4m3]: NVIDIA / ARM / Intel，《FP8 Formats for Deep Learning》规范；`vLLM` 项目，[`vllm/model_executor/layers/quantization/fp8.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/model_executor/layers/quantization/fp8.py#L245-L310)，commit `bb23c0a8`（Apache-2.0）。
+[^ds_v3]: DeepSeek-AI，《DeepSeek-V3 Technical Report》，[arXiv:2412.19437](https://arxiv.org/abs/2412.19437) §3.3.1–§3.3.2；`DeepSeek-V3` 项目，[`inference/kernel.py`](https://github.com/deepseek-ai/DeepSeek-V3/blob/9b4e9788e4a3a731f7567338ed15d3ec549ce03b/inference/kernel.py#L9-L173)，commit `9b4e9788`（MIT）。
 
-[^mx_spec]: OCP Microscaling Formats (MX) v1.0 规范；`vLLM` 项目，[`vllm/model_executor/layers/quantization/mxfp4.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/model_executor/layers/quantization/mxfp4.py)，commit `bb23c0a8`（Apache-2.0）。
+[^ascend_w4a8]: `vLLM Ascend` 项目，[`w4a8.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/quantization/methods/w4a8/w4a8.py#L44-L119)（`_pack_to_int32` L283–289、NZ 对齐 L695–706）、[`nz.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/quantization/nz.py#L29-L88)（`ACL_FORMAT_FRACTAL_NZ = 29`）与 [`w4a8_mxfp4.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/quantization/methods/w4a8/w4a8_mxfp4.py#L54-L152)，commit `3649b8ff`（Apache-2.0）。
 
-[^vllm_hadamard]: vLLM 项目，[`vllm/model_executor/layers/quantization/input_hadamard.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/model_executor/layers/quantization/input_hadamard.py)，commit `bb23c0a8`（Apache-2.0）。
+[^ascend_megamoe]: `vLLM Ascend` 项目，[`moe_comm_method.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/ops/fused_moe/moe_comm_method.py#L503-L573) 与 [`hardware_profile.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/device/hardware_profile.py#L363-L565)，commit `3649b8ff`（Apache-2.0）。
 
-[^ascend_flatquant]: vLLM Ascend 项目，[`vllm_ascend/quantization/methods/w4a4/w4a4_flatquant.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/quantization/methods/w4a4/w4a4_flatquant.py)，commit `3649b8ff`（Apache-2.0）。调用 `npu_kronecker_quant`，受常量 `KRONECKER_QUANT_MAX_BATCH_SIZE = 32768` 上限约束且暂不支持权重 NZ 重排。
+[^marlin_repack]: `vLLM` 项目，[`gptq_marlin_repack.cu`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/csrc/quantization/marlin/gptq_marlin_repack.cu#L131-L206)、[`dequant.h`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/csrc/quantization/marlin/dequant.h#L107-L142) 与 [`marlin_utils.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/model_executor/layers/quantization/utils/marlin_utils.py#L26-L32)，commit `bb23c0a8`（Apache-2.0）。
 
-[^ds_kernel]: DeepSeek-AI 项目，[`inference/kernel.py`](https://github.com/deepseek-ai/DeepSeek-V3/blob/9b4e9788e4a3a731f7567338ed15d3ec549ce03b/inference/kernel.py#L9-L140)，commit `9b4e9788`（MIT）。包含 `act_quant_kernel`、`weight_dequant_kernel` 与外层 FP32 缩放累加 `fp8_gemm_kernel`。
+[^vllm_kv]: `vLLM` 项目，[`fp8.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/model_executor/layers/quantization/fp8.py#L862) 与 [`flash_attn.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/v1/attention/backends/flash_attn.py#L1406-L1440)，commit `bb23c0a8`（Apache-2.0）；`vLLM Ascend` 项目，[`kv_c8.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/quantization/methods/kv_cache/kv_c8.py#L108) 与 [`mxfp_c8.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/quantization/methods/kv_cache/mxfp_c8.py#L51-L100)，commit `3649b8ff`（Apache-2.0）。
 
-[^vllm_kv]: vLLM 项目，[`vllm/model_executor/layers/quantization/fp8.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/model_executor/layers/quantization/fp8.py#L862) 与 [`flash_attn.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/v1/attention/backends/flash_attn.py#L1395-L1440)，commit `bb23c0a8`（Apache-2.0）。
-
-[^ascend_kv]: vLLM Ascend 项目，[`kv_c8.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/quantization/methods/kv_cache/kv_c8.py#L108)（INT8 5D 分形取常量 `NZ_FMT_LAST_DIM = 32`）与 [`mxfp_c8.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/quantization/methods/kv_cache/mxfp_c8.py#L51-L100)，commit `3649b8ff`（Apache-2.0）。
-
-[^ascend_mx]: vLLM Ascend 项目，[`modelslim_config.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/quantization/configs/modelslim_config.py#L478-L525)（`get_min_capability()` 显式抛出 `NotImplementedError`）、[`fp8_config.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/quantization/configs/fp8_config.py#L27-L60) 与 [`fp8_block.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/quantization/methods/w8a8/fp8_block.py#L17-L38)，commit `3649b8ff`（Apache-2.0）。
-
-[^ascend_pdmix]: vLLM Ascend 项目，[`vllm_ascend/quantization/methods/w8a8/w8a8_pdmix.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/quantization/methods/w8a8/w8a8_pdmix.py#L36-L93)，commit `3649b8ff`（Apache-2.0）。依据 `layer.is_kv_consumer` 切换静态与动态 W8A8。
-
-[^ascend_nz]: vLLM Ascend 项目，[`vllm_ascend/quantization/nz.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/quantization/nz.py#L29-L88) 与 [`utils.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/utils.py#L62-L63)，commit `3649b8ff`（Apache-2.0）。通过 `NzCastSpec` 区分 `mxfp8_nz`、`fp4_packed_nz` 与 `fp4_semantic_nz` 的 `C0 = 16 / 32` 跨度，对应格式枚举常量 `ACL_FORMAT_FRACTAL_NZ = 29`。
-
-[^ascend_divmode]: vLLM Ascend 项目，[`vllm_ascend/ops/register_custom_ops.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/ops/register_custom_ops.py#L208-L224)，commit `3649b8ff`（Apache-2.0）。注释写明 `npu_quantize(..., div_mode=False)` 需传 `input_scale_reciprocal`，而 `npu_add_rms_norm_quant(..., div_mode=True)` 需传正向 `input_scale`。
+[^ascend_mx]: `vLLM Ascend` 项目，[`fp8_config.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/quantization/configs/fp8_config.py#L36-L55)、[`fp8_block.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/quantization/methods/w8a8/fp8_block.py#L17-L100)、[`w8a8_pdmix.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/quantization/methods/w8a8/w8a8_pdmix.py#L36-L93) 与 [`register_custom_ops.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/ops/register_custom_ops.py#L208-L224)，commit `3649b8ff`（Apache-2.0）。

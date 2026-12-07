@@ -1,6 +1,6 @@
 ---
-title: '03 自注意力与 RoPE 旋转位置编码'
-description: '逐元素算子无法在前后词之间交换语义，而长序列又会打破固定位置外推。本文从检索直觉推导因果自注意力与 RoPE 旋转不变性，并对照 vLLM 与昇腾实现，拆解通道置换等价性与 YaRN 分频外推。'
+title: '03 因果注意力与 RoPE 位置编码'
+description: '逐位置算子无法跨词交换语义，而长度外推又会破坏旋转相位。本文顺着单步前向拆解因果自注意力、RoPE 极坐标不变性、交织权重置换坑与 YaRN 分频外推，并对照双端实现。'
 series: { id: foundations, order: 4 }
 pubDate: 2026-11-05
 tags: [DeepSeek, Transformer, Attention, RoPE, vLLM, Ascend]
@@ -10,257 +10,272 @@ toc: true
 import CausalAttentionExplainer from './explainers/CausalAttentionExplainer';
 import RopeRotationExplainer from './explainers/RopeRotationExplainer';
 
-RMSNorm 与 SwiGLU 都在单个 token 内部独立完成。把“猫 坐在 垫 上”打乱成“上 垫 坐在 猫”，第 3 号向量穿过前馈网络后的输出依然不变。只靠逐位置运算，语言模型无法在前后词之间交换语义。
+在[第 02 章](../02-gpu-and-ascend-architecture/)讨论的 `RMSNorm` 与 `SwiGLU` 都只在单个 `token` 内部完成逐元素运算。把“猫 坐在 垫 上”打乱成“上 垫 坐在 猫”，第 3 号向量穿过前馈网络后的激活值依然分毫不差。缺少跨位置信息聚合，模型无法分辨谁坐在垫上。
 
-**Self-Attention（自注意力）**让当前 token 按内容相关性加权聚合历史信息，建立起序列内部的横向关联。**RoPE（Rotary Position Embedding，旋转位置编码）**通过二维正交旋转，把绝对位置编入点积的相对距离里。**YaRN（Yet another RoPE extensioN，长上下文分频外推）**则在拉长上下文窗口时按频段分层缩放旋转角，防止注意力打分失真。
+现代自回归骨干依赖 **Self-Attention（自注意力）**按内容相关性聚合历史上下文。同时，模型借助 **RoPE（Rotary Position Embedding，旋转位置编码）**把相对位置距离编入二维正交旋转的相位差里[^vaswani2017][^su2021]。在长上下文推理中，还需要 **YaRN（Yet another RoPE extensioN，长上下文分频外推）**分层缩放低频旋转角，防止上下文扩窗后注意力打分失真[^peng2023]。
 
-## 因果自注意力的计算流程
+下文围绕同一组 $S = 4$ 的短句样本 `["猫", "坐在", "垫", "上"]` 展开，取 $d_h = 8$ 旋转向量与 $d_k = 4$ 手算切片，并对照真实模型 $n_h = 32,\; d_h = 128$ 尺寸。全篇沿着“投影 $Q/K/V$ $\to$ RoPE 旋转相位差 $\to$ 因果掩码与 Softmax $\to$ 加权求和”的前向主线逐层拆解。
 
-可以把自注意力看作一次向量检索，每个 token 同时投影出三个向量。其中 **Query（查询，$Q$）**代表当前寻找的目标，**Key（键，$K$）**用于标识自身特征供其他 token 匹配，**Value（值，$V$）**则是匹配后被加权读取的内容。
+![图 1 展示了从词向量线性投影到 RoPE 相位旋转，再到因果掩码点积、Softmax 与加权输出的完整前向链路](./diagrams/03-attn-rope-forward.drawio '图 1：因果注意力与 RoPE 单步前向数据流（含 S=4, d_h=8 样本与生产尺度对照）')
 
-考虑由 4 个 token 组成的短句 `["猫", "坐在", "垫", "上"]`（位置索引 $t = 0, 1, 2, 3$），设单头特征维度 $d_k = 4$（缩放因子 $\sqrt{d_k} = 2$）。为便于直观验证缩放点积，我们构造键矩阵 $K = 2 I_4$（四行依次为单位阵乘 2），取查询行 $q_2 = [0.5, 1.0, 0.5, 1.0]$、$q_3 = [1.0, 0.5, 0.5, 1.0]$。同时设值矩阵四行为 $v_0 = [1.0, 0, 0.5, 0]$、$v_1 = [0, 1.0, 0, 0.5]$、$v_2 = [0.5, 0.5, 1.0, 0]$、$v_3 = [0, 0, 0.5, 1.0]$，图 1 步进演示了这组张量的打分、掩码、归一化与输出聚合过程。
+下表统一全篇核心符号与张量维度约定，具体数值会在对应环节展开：
 
-<CausalAttentionExplainer
-  client:visible
-  title="图 1：4 个 token 因果自注意力缩放、上三角掩码与加权聚合数值演进"
-/>
+| 符号                         | 含义                           | 典型维度 / 取值域                                                                 |
+| :--------------------------- | :----------------------------- | :-------------------------------------------------------------------------------- |
+| $S,\; n_h,\; d_h$            | 序列长度、注意力头数、单头维度 | 玩具取 $S=4,\; d_h=8$；生产常取 $n_h=32,\; d_h=128$                               |
+| $Q,\; K,\; V$                | 查询、键、值投影张量           | 形状 $[S, n_h, d_h]$（单头切片为 $[S, d_h]$）                                     |
+| $\Delta m,\; \theta_i$       | 相对位置差 $m - n$ 与角频率    | $\theta_i = \text{base}^{-2i/d_h}$，共 $d_h/2$ 对二维平面                         |
+| $R_{\theta, m},\; \Pi$       | 位置 $m$ 旋转矩阵与通道置换阵  | 正交矩阵，$R_{\theta,m}^\top R_{\theta,n} = R_{\theta,n-m}$                       |
+| $M_{\text{triu}},\; P,\; O$  | 因果上三角掩码、权重与输出矩阵 | $M_{\text{triu}}, P \in \mathbb{R}^{S\times S}$；$O \in \mathbb{R}^{S\times d_h}$ |
+| $\lambda_i,\; \text{mscale}$ | 第 $i$ 频段波长与温度补偿系数  | $\lambda_i = 2\pi / \theta_i$；$\text{mscale} = 0.1\ln(s)+1$                      |
 
-由于选取了 $K = 2 I_4$，除以 $\sqrt{4} = 2$ 后恰好有 $Q K^\top / 2 = Q$，于是第 $t=2$ 行（“垫”）对四个位置的缩放打分无需计算内积就能直接读出为 $q_2 = [0.5, 1.0, 0.5, 1.0]$。其中末位得分 1.0 来自尚未生成的未来位置 $t=3$（“上”）；若直接做归一化，生成模型就会读取到未来的 token。
+## 从词向量投影到位置编码困局
 
-为了保证单向因果性，送入 Softmax 前必须在主对角线上方加上因果掩码矩阵 $M_{\text{triu}}$。该矩阵把行号小于列号的未来位置设为 $-\infty$，其余设为 0，使 $t=2$ 行的分数变为 $[0.5, 1.0, 0.5, -\infty]$。随后逐行做 Softmax 归一化，由于 $e^{-\infty} = 0$，未来权重归零。
+进入注意力层后，归一化隐状态 $X \in \mathbb{R}^{S \times d}$ 首先通过三组线性投影矩阵 $W_Q, W_K, W_V$ 拆分为多个并行的注意力头。以主干隐藏维 $d = 4096$、头数 $n_h = 32$、单头维度 $d_h = 128$ 为例，每个 `token` 同时生成 32 组独立的查询向量 $q_m$、键向量 $k_n$ 与值向量 $v_n$。
 
-此时 $t=2$ 行权重为 $[0.2741, 0.4519, 0.2741, 0.0000]$（重点落在 $t=1$“坐在”上），而位于句尾的 $t=3$ 行可以关注全部 4 个词，权重为 $[0.3112, 0.1888, 0.1888, 0.3112]$，同时锚定句首主语“猫”和自身“上”。
+三者各自承担不同角色。**Query（查询，$Q$）**代表当前位置想检索的语义模式，**Key（键，$K$）**用于标识历史位置的匹配标签，**Value（值，$V$）**则保存匹配命中后真正向外传递的内容特征。
 
-最后按 $O = P V$ 对四行值向量加权求和，得到 $O_2 = [0.4111, 0.5889, 0.4111, 0.2259]$ 与 $O_3 = [0.4056, 0.2832, 0.5000, 0.4056]$。经过这一层聚合，末尾位置的表征已经融合了句首主语的上下文信息。
+但在引入位置信息前，纯点积注意力存在**置换等变性**。只要同步打乱输入序列 `["猫", "坐在", "垫", "上"]` 的行顺序，任意两词之间的内积 $q_m^\top k_n$ 保持不变，输出向量也只是跟着调换位置。模型虽然能看到所有词，却分不清“猫坐在垫上”和“垫坐在猫上”的语序差别。
 
-## 因果多头自注意力与缩放因子
+早期 Transformer 将正弦位置向量直接加到词嵌入上（$x_m + p_m$），展开点积 $(x_m + p_m)^\top (x_n + p_n)$ 后会产生 $x_m^\top p_n$、$p_m^\top x_n$ 等四项混合交叉项。这种加法会把词义与绝对位置耦合进同一个向量，难以直接隔离出纯粹的相对距离。
 
-将上述 4 个 token 的运算写成一般张量形式，先确定符号定义与形状：
+## RoPE：极坐标旋转与相位差不变量
 
-| 符号              | 含义                                           | 张量形状   | 所在角色                                  |
-| :---------------- | :--------------------------------------------- | :--------- | :---------------------------------------- |
-| $T$               | 序列长度（上例中 $T = 4$）                     | 标量       | 输入 token 数                             |
-| $H,\,d_k$         | 注意力头数与单头维度                           | 标量       | 多头划分 $d_{\text{model}} = H \cdot d_k$ |
-| $Q,\,K,\,V$       | 查询、键、值矩阵（单头切片）                   | `[T, d_k]` | 线性投影输出                              |
-| $M_{\text{triu}}$ | 因果掩码（上三角未来位为 $-\infty$，其余为 0） | `[T, T]`   | 阻断未来信息泄露[^ds_causal]              |
+为了在不污染值向量 $V$ 的前提下把相对距离编码进注意力打分，RoPE 只对 $Q$ 与 $K$ 施加正交旋转[^su2021]。以 $d_h = 8$ 的缩小样本为例，这 8 个通道被拆成 4 对独立二维平面，真实 $d_h = 128$ 模型则对应 64 对二维平面。
 
-单头缩放点积因果自注意力的计算公式为[^vaswani2017]：
-
-$$
-\operatorname{Attention}(Q, K, V) = \operatorname{softmax}\!\left(\frac{Q K^\top}{\sqrt{d_k}} + M_{\text{triu}}\right) V
-$$
-
-分母上的 $\sqrt{d_k}$ 用于抵消点积方差随特征维度 $d_k$ 的线性放大。假定 $q$ 和 $k$ 的各分量彼此独立，且均值为 0、方差为 1，则单维乘积 $q_j k_j$ 的方差为 $\operatorname{Var}(q_j k_j) = \mathbb{E}[q_j^2]\mathbb{E}[k_j^2] = 1$；把 $d_k$ 个独立项相加后，未缩放点积的方差膨胀为 $d_k$：
-
-$$
-\begin{aligned}
-\operatorname{Var}(q \cdot k) &= \sum_{j=1}^{d_k} \operatorname{Var}(q_j k_j) = d_k \\
-\Longrightarrow\quad \operatorname{Var}\!\left(\frac{q \cdot k}{\sqrt{d_k}}\right) &= \frac{d_k}{(\sqrt{d_k})^2} = 1
-\end{aligned}
-$$
-
-在主流大模型中，$d_k$ 往往取 64 或 128。若不除以 $\sqrt{d_k}$，原始内积的典型波动幅度会扩至 $\pm\sqrt{64} = \pm 8$ 甚至更大；指数函数会把得分略高的位置压成接近 `[1.0, 0.0, 0.0, ...]` 的尖峰分布，导致其余位置的梯度接近于零而难以训练。乘以 $1/\sqrt{d_k}$ 可把 Softmax 输入方差拉回 1.0，这一缩放系数在 vLLM 的注意力实现中对应 `self.scaling = self.head_dim**-0.5`[^vllm_dsv2_attn]。
-
-如果整句话只用一套 $Q/K$ 打分，就像图书检索只允许按单一指标排序，很难同时兼顾主谓搭配、代词指代和标点边界。**MHA（Multi-Head Attention，多头注意力）**将总维度 $d_{\text{model}}$ 拆成 $H$ 组独立的 `[T, d_k]` 子空间，并行计算注意力与加权求和。随后沿最后一维拼回 `[T, H * d_k]` 并乘以输出投影矩阵 $W_O$，让不同头各自捕捉不同粒度的语义关联。
-
-## 旋转位置编码与通道布局等价性
-
-仅靠点积和加权求和，自注意力依然有**置换等变性**：同时打乱输入行的顺序，输出也跟着换位置，模型分不清词的先后顺序。RoPE[^su2021] 按位置 $m$ 对 $Q$ 和 $K$ 施加二维正交旋转，取代了将位置向量加到输入嵌入的做法，把相对位置编入注意力内积的相位差里。
-
-在二维平面上取一对通道 $(x_0, x_1)$，让位置 $m$ 的向量转过角度 $m\theta_i$，旋转矩阵 $R_{\theta_i, m}$ 与随维度索引 $i$ 指数衰减的角频率 $\theta_i$ 定义如下：
+把第 $i$ 对通道 $(x_{2i}, x_{2i+1})$ 看作平面极坐标向量，幅值为 $r$、初始相位角为 $\phi$。位置 $m$ 处的旋转矩阵 $R_{\theta_i, m}$ 将该向量逆时针转过角度 $m\theta_i$，旋转角频率 $\theta_i$ 随通道对索引 $i$ 呈指数衰减：
 
 $$
 \begin{aligned}
 R_{\theta_i, m} &= \begin{pmatrix} \cos m\theta_i & -\sin m\theta_i \\ \sin m\theta_i & \cos m\theta_i \end{pmatrix} \\
-\theta_i &= \text{base}^{-2i/d},\quad i \in \left\{0, 1, \dots, \frac{d}{2}-1\right\}
+\theta_i &= \text{base}^{-2i/d_h},\quad i \in \left\{0, 1, \dots, \frac{d_h}{2}-1\right\}
 \end{aligned}
 $$
 
-二维旋转矩阵是正交矩阵，满足转置即逆角 $R_{\theta_i, m}^\top = R_{\theta_i, -m}$ 且旋转角可加 $R_{\theta_i, a} R_{\theta_i, b} = R_{\theta_i, a+b}$。因此位置 $m$ 的查询与位置 $n$ 的键算内积时，绝对位置坐标在正交乘法中直接消去，点积仅取决于两者的相对距离 $n - m$：
+二维旋转矩阵满足转置即逆角（$R_{\theta_i, m}^\top = R_{\theta_i, -m}$）与角度可加性（$R_{\theta_i, a} R_{\theta_i, b} = R_{\theta_i, a+b}$）。将查询 $q_m$ 转到角度 $\phi_q + m\theta_i$、键 $k_n$ 转到角度 $\phi_k + n\theta_i$ 后，两者内积只依赖内容夹角差与位置相位差 $\Delta m = m - n$：
 
 $$
-(R_{\theta, m} q)^\top (R_{\theta, n} k) = q^\top R_{\theta, m}^\top R_{\theta, n} k = q^\top R_{\theta, n - m} k
+(R_{\theta_i, m} q_m)^\top (R_{\theta_i, n} k_n) = q_m^\top R_{\theta_i, n - m} k_n = r_q r_k \cos\bigl((\phi_q - \phi_k) - \Delta m\,\theta_i\bigr)
 $$
 
-图 2 从几何圆周和频谱相位两方面演示了这一相对不变性。当词对从 $(m=2, n=5)$ 平移至 $(m=19, n=22)$ 时，两个向量在圆周上同步转过 $17\;\text{rad}$（约 $2.71$ 圈），夹角与全 8 维点积（$0.668685$）保持相等。高频通道 $\theta_0 = 1.0\;\text{rad/token}$ 捕捉近邻词序，低频通道 $\theta_3 = 0.001\;\text{rad/token}$ 则跨越上千位置缓慢旋转以承载远距离依赖。
+绝对位置坐标在正交矩阵相乘中直接消去，向量模长也保持严格不变。图 2 用 $d_h = 8$ 的具体数值样本对比了词对从 $(m=2, n=5)$ 平移到 $(m=19, n=22)$ 的几何变化：两个向量同步转过 $17\;\text{rad}$，第 0 对子空间内积恒为 0.9336，全 8 维总点积恒为 0.668685。
 
-<RopeRotationExplainer client:visible title="图 2：RoPE 二维旋转相对不变性与多通道角频率衰减机制" />
+![图 2 对比 RoPE 在第 0 对子空间上同步旋转 17 弧度后的坐标变化，展示单对点积 0.9336 与全 8 维点积 0.668685 严格不变](./diagrams/03-rope-2d-polar.drawio '图 2：RoPE 二维子空间极坐标旋转不变量与四频段角速度分工')
 
-工程落地时，公式之外最容易出岔子的是**哪两个通道配成一对二维平面**，以及**只旋转部分维度时切片落在哪一段**。
+随着通道对索引 $i$ 增大，角频率呈几何级数下降。图 2 下区显示了 $d_h = 8$ 样本的 4 个频段：高频 $\theta_0 = 1.0\;\text{rad/tok}$ 每 6.28 个词就转满一圈，敏感捕捉相邻词序；低频 $\theta_3 = 0.001\;\text{rad/tok}$ 周期长达 6283 个词，负责跨越长段落保持稳定的远距相关性。
 
-开源框架在通道配对上常见两种内存布局。`vLLM` 默认采用 NeoX 风格（`rotate_neox`），把前半段第 $i$ 维与后半段第 $i + d/2$ 维配对，按 `[-x_{d/2:}, x_{:d/2}]` 向量化计算即可保持半段连续访存[^vllm_rope_common]。GPT-J 风格则采用交错配对（`rotate_gptj`），把相邻偶奇维 $(x_{2i}, x_{2i+1})$ 当作复数实部和虚部旋转[^vllm_rope_common][^ds_rope]。
+图 3 交互展示了这组 8 维向量的单位圆几何旋转与四频段角度累加关系，可观察整体平移 $\Delta$ 改变而相对距离 $d = n - m$ 固定时的夹角守恒现象。
 
-这两种布局在数学上只是对 $d$ 个特征通道做了一次固定置换。只要在权重加载阶段同步重排投影矩阵的输出行顺序，NeoX 与 GPT-J 算出的旋转内积在数学上完全等价。
+<RopeRotationExplainer
+  client:visible
+  title="图 3：RoPE 二维旋转相对不变性、频谱速度衰减与通道配对模式"
+/>
 
-在 **Partial RoPE（部分维度旋转，即 $d_{\text{rotary}} < d_{\text{head}}$）**场景下，头内只有部分通道参与旋转，其余保留纯内容特征。标准实现通常旋转前部切片 `:rotary_dim`[^vllm_rope_base]，也有架构只旋转末尾 `-rotary_dim:` 区间（向 Kernel 传入偏移量 `head_size - rotary_dim`）[^vllm_dsv4_rope]。无论选哪一段，权重切分与运行时 RoPE 算子的切片都必须对齐，否则注意力分数就会计算错误。
+## 交织与半切排布及权重置换陷阱
 
-## 长上下文外推与 YaRN 分频缩放
+公式里的“第 $i$ 对通道”在物理内存中有两种截然不同的排布约定，工程落地时最容易在这里出现隐蔽精度故障。
 
-如果模型预训练窗口只有 $L = 4096$，推理直接送入 32K 或 128K 序列时，低频通道会遇到未见过的相位角，导致注意力打分失真。为了把窗口扩到 $s$ 倍（如 DeepSeek-V3 从 4K 延展到 128K 时取 $s = 40$[^ds2412_yarn]），早期出现了两种平滑缩放方案。
+第一种是 **半切（Half-Split / Rotate-Half）布局**，在 `vLLM` 中对应 `is_neox_style=True` 与 `rotate_neox` 函数[^vllm_rope_common]。它把通道 $x_i$ 与相隔半个头宽的 $x_{i + d_h/2}$ 配成一对旋转平面，实现时只需把后半段取负再拼接成 `cat(-x2, x1)`，连续访存友好，LLaMA 与 Qwen3 等模型默认采用这种布局[^vllm_llama][^vllm_qwen3]。
 
-**PI（Position Interpolation，线性位置插值）**把所有位置同除以 $s$，连高频近邻通道也跟着缩小 40 倍，导致相邻位置旋转角过于接近，损害局部语序分辨。**NTK-Aware（Neural Tangent Kernel 感知）**通过抬高底数 $\text{base}$ 减缓高频压缩，但所有频率仍受单调曲线耦合，中低频边界往往补偿不足。
+第二种是 **交织（Interleaved）布局**，在 `vLLM` 中对应 `is_neox_style=False` 与 `rotate_gptj` 函数[^vllm_rope_common]。它把物理相邻的偶奇通道 $(x_{2i}, x_{2i+1})$ 直接看作复数实部和虚部进行旋转，DeepSeek-V3 官方参考实现就用 `view_as_complex` 按此格式执行[^ds_rope]。
 
-**YaRN（Yet another RoPE extensioN）**[^peng2023] 改按“原始训练窗口 $L$ 内转过的圈数”来划分频段。第 $i$ 对通道的波长为 $\lambda_i = 2\pi / \theta_i = 2\pi \cdot \text{base}^{2i/d}$，它在原训练窗口 $L$ 内转过的圈数为 $r_i = L / \lambda_i$。设定高频整圈阈值 $\beta_{\text{fast}} = 32$ 与低频整圈阈值 $\beta_{\text{slow}} = 1$，把两道阈值映射回通道对索引下界 $\text{low}$ 与上界 $\text{high}$（在 $d_{\text{rotary}} = 64$、$L = 4096$、$\text{base} = 10000$ 时算出 $\text{low} = 10$、$\text{high} = 23$），即可定义分段斜坡函数 $\text{ramp}_i$ 与外推保留系数 $\text{extrap}_i$[^vllm_rope_yarn]：
+在数学上，两种布局只差一次固定的通道置换矩阵 $\Pi$。只要把半切布局下的通道按 `view(2, d_h // 2).T` 重排成相邻偶奇对，就有如下严格等价关系：
+
+$$
+\Pi \bigl(R_{\text{half}} x\bigr) = R_{\text{interleave}} \bigl(\Pi x\bigr)
+$$
+
+等价性成立的前提是**权重与算子必须匹配同一套置换**。转换模型权重格式时，若把半切布局训出的权重重排为交织格式，却忘记按 $\Pi$ 同步重排 $W_Q$ 与 $W_K$ 的输出行顺序，高频 $\theta_0$ 就会错误旋转 $(x_0, x_1)$ 而非原本配对的 $(x_0, x_4)$。
+
+用前述 8 维向量实测这一故障：在正确置换下，`rotate_gptj` 对 $(2, 5)$ 算出的点积依然是 0.668685。若未做权重置换就将半切向量直接喂给交织算子，点积立即错乱跌至 0.479802，单步就带来超过 28% 的打分偏差。
+
+在 **DeepSeek MLA（Multi-Head Latent Attention，多头潜在注意力）**架构中，查询与键被显式拆分为无位置编码的 `qk_nope_head_dim = 128` 与只承载位置的解耦头 `qk_rope_head_dim = 64`[^vllm_dsv2_attn]。`vLLM` 在构造该层时显式传入 `is_neox_style=False` 锁定交织布局，只对最后 64 维解耦切片执行旋转[^vllm_dsv2_attn]。
+
+面对更广泛的 **Partial RoPE（部分维度旋转）**场景，还需核对旋转切片位置。常规实现旋转前段 `:rotary_dim` 通道[^vllm_rope_base]，而 DeepSeek-V4 系列实现则旋转末尾 `-rotary_dim:` 通道，向算子传入偏移量 `rope_dim_offset = head_size - rotary_dim`[^vllm_dsv4_rope]。
+
+针对交织布局，华为昇腾 `vllm-ascend` 分裂出两条硬件适配路径。当硬件支持原生融合算子时，`AscendApplyRotaryEmb` 与 DeepSeek-V4 路径直接调用 `torch_npu.npu_rotary_mul` 并开启 `interleave` 旋转模式[^ascend_rope][^ascend_dsv4_rope]。
+
+而在旧版或受限后端上，`AscendDeepseekScalingRotaryEmbedding` 先调用 `transpose` 将 `(d//2, 2)` 切片重排为半切连续布局，再送入 `npu_rotary_embedding`[^ascend_rope]。
+
+由于 $Q$ 与 $K$ 同步执行了相同的正交通道置换，且两者只做点积不混入 $V$，内积结果在转置后保持不变，无需再逆转置还原。如图 4 所示，Triton 路径下转回半切连续布局还能将 **UB（Unified Buffer，片上统一缓存）**内峰值常驻 `float32` 张量从 10 个全宽压到 8 个半宽，单次批处理头数上限翻倍[^ascend_triton_rope]。
+
+![图 4 对照 Rotate-Half 与 Interleaved 的通道配对方式、置换矩阵转换公式，以及未置换权重的点积错乱与 MLA 昇腾适配双路径](./diagrams/03-rope-layout-permutation.drawio '图 4：半切与交织布局等价置换、错配故障对照及 MLA / 昇腾适配路径')
+
+## 因果掩码、缩放点积与两阶段访存
+
+经过 RoPE 旋转后的 $\tilde{Q}$ 与 $\tilde{K}$ 进入缩放点积模块。为得到可直接手算的精确概率与输出，下面从 $S = 4$ 序列 `["猫", "坐在", "垫", "上"]` 取 $d_k = 4$ 切片，令 $K = 2 I_4$ 并固定 $q_2 = [0.5, 1.0, 0.5, 1.0]$、$q_3 = [1.0, 0.5, 0.5, 1.0]$。
+
+标准因果自注意力公式为[^vaswani2017][^ds_causal]：
+
+$$
+\operatorname{Attention}(\tilde{Q}, \tilde{K}, V) = \operatorname{softmax}\!\left(\frac{\tilde{Q} \tilde{K}^\top}{\sqrt{d_h}} + M_{\text{triu}}\right) V
+$$
+
+分母上的 $\sqrt{d_h}$ 用来把点积方差稳定在 1.0。假设 $q$ 和 $k$ 各分量独立且满足零均值、单位方差，则单维乘积方差为 $\operatorname{Var}(q_j k_j) = 1$；累加 $d_h$ 维后未缩放点积方差膨胀到 $d_h$，除以 $\sqrt{d_h}$ 刚好抵消方差放大：
+
+$$
+\operatorname{Var}\!\left(\frac{q \cdot k}{\sqrt{d_h}}\right) = \frac{1}{d_h} \sum_{j=1}^{d_h} \operatorname{Var}(q_j k_j) = 1
+$$
+
+在 $d_h = 128$ 的生产模型中，不除 $\sqrt{128} \approx 11.31$ 会让点积 logits 波动扩至 $\pm 11$ 以上。送入指数函数后，得分最高的单个 `token` 会迅速吸走接近 1.0 的全部权重，其余位置梯度几乎清零。在 `vLLM` 实现中，这一系数写为 `self.scaling = self.head_dim**-0.5`[^vllm_dsv2_attn]。
+
+在手算样本中，除以 $\sqrt{4} = 2$ 后 $t=2$ 行（“垫”）的原始缩放打分为 $[0.5, 1.0, 0.5, 1.0]$。其中末位 1.0 指向尚未生成的未来词“上”。为此，主对角线上方（$j > i$）的 6 个未来单元必须叠加因果掩码 $M_{\text{triu}}$ 置为 $-\infty$，经 Softmax 后未来权重归零（$e^{-\infty} = 0$）。
+
+归一化后，$t=2$ 行权重为 $[0.2741, 0.4519, 0.2741, 0.0000]$，重点聚焦动词“坐在”；句尾 $t=3$ 行可见全部历史，权重为 $[0.3112, 0.1888, 0.1888, 0.3112]$。最终加权聚合 $O = P V$ 输出 $O_2 = [0.4111, 0.5889, 0.4111, 0.2259]$ 与 $O_3 = [0.4056, 0.2832, 0.5000, 0.4056]$。图 5 交互演示了这四个阶段的数值演进。
+
+<CausalAttentionExplainer
+  client:visible
+  title="图 5：4 个 token 因果自注意力计算全链路（$QK^\\top / \\sqrt{d_k} \\to \\text{Mask} \\to \\text{Softmax} \\to PV$）"
+/>
+
+同一个因果公式在推理的两个阶段呈现出截然不同的计算与访存形态（图 6）。
+
+在 **Prefill（预填充）**阶段，整段提示词并行进入。查询、键、值矩阵均含 $S$ 行，需要完整算出下三角注意力矩阵，计算复杂度为 $O(S^2 d_h)$，瓶颈主要在矩阵乘算力。
+
+在 **Decode（自回归解码）**阶段，每步只生成 1 个新 `token`（如图 6 右侧的 $t = 4$），历史 $K_{0..3}$ 与 $V_{0..3}$ 保持不变。查询向量 $q_4$ 只需与全部历史做 $1 \times (S + 1)$ 向量乘加，无需上三角掩码，复杂度降至 $O(S d_h)$，瓶颈转为读取历史 KV 缓存的 **HBM（High Bandwidth Memory，高带宽显存）**带宽。
+
+![图 6 左右对比 Prefill 阶段全下三角 4x4 矩阵并行算力密集模式与 Decode 阶段 t=4 读取历史缓存单行向量的带宽受限模式](./diagrams/03-causal-mask-prefill-decode.drawio '图 6：因果下三角掩码与 Prefill（O(S²)）vs Decode（O(S)）访存矩阵对照')
+
+## 长上下文外推：从 PI、NTK 到 YaRN
+
+预训练窗口长度为 $L = 4096$ 的模型直接推理 128K 文本时，低频旋转通道会遇到从未经历过的大相位角，导致位置分布越界。把窗口放大 $s$ 倍（如 DeepSeek-V3 从 4K 延展到 128K 时取 $s = 40$[^ds2412_yarn]），需要同步改造频率谱。
+
+早期 **PI（Position Interpolation，线性位置插值）**将所有频率统一除以 $s$，把高频近邻通道也跟着压缩 40 倍，损害局部词序分辨力[^peng2023]。**NTK-Aware（Neural Tangent Kernel 感知）**改用放大底数 $b' = b \cdot s^{d_r / (d_r - 2)}$ 来保护高频，但单一幂律曲线在中频段缺乏独立调节自由度[^peng2023]。
+
+YaRN 改按“原始训练窗 $L$ 内转过的整圈数”显式切分频段[^peng2023]。第 $i$ 对通道的波长为 $\lambda_i = 2\pi / \theta_i$，在长度 $L$ 内转过的圈数为 $r_i = L / \lambda_i$。设定圈数阈值 $\beta_{\text{fast}} = 32$ 与 $\beta_{\text{slow}} = 1$ 并反解出通道边界 $\text{low}$ 与 $\text{high}$（当 $d_{\text{rotary}} = 64,\; L = 4096,\; \text{base} = 10000$ 时算出 $\text{low} = 10,\; \text{high} = 23$），即可定义线性斜坡与混合频率[^vllm_rope_yarn]：
 
 $$
 \begin{aligned}
-\text{ramp}_i &= \operatorname{clip}\!\left(\frac{i - \text{low}}{\text{high} - \text{low}},\ 0,\ 1\right) \\
-\text{extrap}_i &= 1 - \text{ramp}_i
+\text{extrap}_i &= 1 - \operatorname{clip}\!\left(\frac{i - \text{low}}{\text{high} - \text{low}},\ 0,\ 1\right) \\
+\theta'_i &= (1 - \text{extrap}_i)\frac{\theta_i}{s} + \text{extrap}_i\,\theta_i
 \end{aligned}
 $$
 
-用这组分段系数，把需要插值的低频项 $\theta_i / s$ 与保持原速的高频项 $\theta_i$ 平滑混合，并配合对数温度补偿系数 $\text{mscale}$[^peng2023][^vllm_rope_yarn]：
+图 7 上区展示了这 32 对通道的频段分工。索引 $i \le 10$ 在 4K 窗内已转过超过 32 圈，取 $\text{extrap}_i = 1.0$ 保持原速；索引 $i \ge 23$ 在 4K 内转不满一圈，缩放到 $\theta_i / 40$ 避免外推越界。中间 $11 \dots 22$ 沿斜坡线性过渡。
+
+改写低频谱并拉长序列后，注意力分布的熵会轻微抬升。YaRN 为此引入对数温度补偿 $\text{mscale} = 0.1\ln(s) + 1.0$[^peng2023]。在 $s = 40$ 时算得 $\text{mscale} = 1.3689$，将 $\cos$ 与 $\sin$ 缓存同乘 $\text{mscale}$ 等价于把缩放系数乘以 $\text{mscale}^2 \approx 1.8739$：
 
 $$
-\begin{aligned}
-\theta'_i &= (1 - \text{extrap}_i) \cdot \frac{\theta_i}{s} + \text{extrap}_i \cdot \theta_i \\
-\text{mscale} &= 0.1 \ln(s) + 1.0
-\end{aligned}
+\frac{(\text{mscale} \cdot \tilde{q}_m)^\top (\text{mscale} \cdot \tilde{k}_n)}{\sqrt{d_h}} = \left(\frac{\text{mscale}^2}{\sqrt{d_h}}\right) \tilde{q}_m^\top \tilde{k}_n
 $$
 
-拉长序列并改写频谱后，点积方差和注意力熵往往会轻微发散。如果在生成旋转表时把 $\cos$ 与 $\sin$ 同乘 $\text{mscale}$，等价于同时把旋转后的 $Q$ 与 $K$ 各自放大 $\text{mscale}$ 倍；展开点积即可看出，这与保持 $Q, K$ 幅值不变、只把注意力的缩放系数乘以 $\text{mscale}^2$ 完全等价：
+在 `DeepSeek-V3` 中，工程实现选择将 $\text{mscale}^2$ 直接合入 `self.scaling` 标量[^ds_mla_scale]；普通 YaRN 层则在预建三角函数缓存时预乘 $\text{mscale}$[^vllm_rope_yarn]。图 7 下区对照了 `vLLM` GPU 对半拼接 `[cos | sin]` 缓存与 `vllm-ascend` 偶奇交错展平缓冲的物理排布[^ascend_rope]。
 
-$$
-\frac{(\text{mscale} \cdot q)^\top (\text{mscale} \cdot k)}{\sqrt{d_k}} = \left(\frac{\text{mscale}^2}{\sqrt{d_k}}\right) q^\top k
-$$
+![图 7 展示 YaRN 在 low=10 到 high=23 的三频段斜坡曲线、mscale 温度补偿公式，以及 GPU 对半与昇腾偶奇交错缓存物理排布](./diagrams/03-yarn-spectrum.drawio '图 7：YaRN 三频段斜坡（low=10, high=23）、mscale 温度补偿与双端频率缓存布局')
 
-在 $s = 40$ 时算得 $\text{mscale} = 1.3689$，因此 `DeepSeek-V3` 参考实现选择把 $\text{mscale}^2 \approx 1.8739$ 直接合入注意力的 `softmax_scale` 标量里[^ds_mla_scale]。图 3 展示了 32 对旋转通道在 4K 原生窗、PI 均匀插值与 YaRN 三频段斜坡之间的频谱差异，以及 GPU 与昇腾侧频率表的排布方式。
+## 双端算子派发与参考实现核验
 
-![YaRN 分频斜坡外推对比 4K 原生与 PI 均匀插值，展示高频、斜坡与低频分段，以及 vLLM GPU 与 vllm-ascend 的频率 Cache 排布差异](./diagrams/03-yarn-spectrum.drawio '图 3：YaRN 分频斜坡外推（low=10, high=23）、mscale 修正与 GPU/昇腾缓存排布')
+把前述算法规则映射到生产推理引擎中，`vLLM` GPU 与 `vllm-ascend` 围绕布局转换、图捕获指针稳定性与片上缓冲容量采取了不同执行路径（图 8）。
 
-对照图 3 的 32 对通道可以看到三个频段的划分。索引 $i \le 10$ 的高频短波段在 4K 训练窗内已转过超过 32 圈，相位训练充分，因此取 $\text{extrap}_i = 1.0$ 保留原频率，保持近邻语序分辨力。索引 $i \ge 23$ 的低频长波段在原窗内不足一圈，需取 $\text{extrap}_i = 0.0$ 缩放到 $\theta_i / s$，拉开长距离位置表征。
+```mermaid caption="图 8：vLLM GPU 与 vllm-ascend RoPE 算子派发与缓存适配流程"
+flowchart TB
+  In["旋转请求：位置索引 + Q / K 张量"] --> Check{"布局模式 is_neox_style"}
+  Check -- "True（LLaMA / Qwen3 半切）" --> GPUHalf["GPU：FlashInfer / CUDA 半切 Kernel"]
+  Check -- "True（昇腾 NPU 半切）" --> NPUHalf["NPU：npu_rotary_mul mode='half'"]
+  Check -- "False（DeepSeek MLA 交织）" --> GPUGptj["GPU：rotate_gptj / interleaved=True"]
+  Check -- "False（昇腾原生交织）" --> NPUInter["NPU：npu_rotary_mul mode='interleave'"]
+  Check -- "False（昇腾回退 / 省 UB）" --> NPUTrans["NPU：view(d//2,2).T 转半切 + 固定缓冲"]
+```
 
-中间 $10 < i < 23$ 的过渡区沿斜坡函数线性衔接，避免频谱在边界发生突变。若未经长序列继续预训练就把 $s$ 零样本拉高几十倍，YaRN 在中频检索上仍会出现衰减；而只看局部近邻的滑动窗口注意力层会锁定 `factor = 1.0`，保持原生频率不外推。
+下表汇总了两个仓在当前提交基线上的核心工程实现对照：
 
-## NumPy 验证与双硬件源码对照
+| 维度     | `vLLM` GPU（`bb23c0a8`）             | `vllm-ascend`（`3649b8ff`）             | 工程取舍与约束                 |
+| :------- | :----------------------------------- | :-------------------------------------- | :----------------------------- |
+| 交织支持 | 传 `interleaved = not is_neox_style` | 支持平台直走 `rotary_mode="interleave"` | 旧平台转半切并省出 2.5 倍 `UB` |
+| 缓存排布 | `[cos \| sin]` 拼入 `cos_sin_cache`  | 构造扁平交错与固定地址缓冲              | 避免 ACLGraph 重放地址失效     |
+| 切片偏移 | 默认 `:rotary_dim`，V4 支持尾切片    | `partial_slice=[start, end]` 原地修改   | 消除冗余 `split + cat` 拷贝    |
+| 片上分块 | 依赖 SM 寄存器与 Shared Memory       | Triton 按 192 KB `UB` 50% 余量定头块    | 防止 `float32` 中间态溢出      |
 
-下面的自包含 NumPy 脚本同时验证图 1 的 4-token 因果注意力权重与输出、图 2 的 RoPE 相对距离不变性，以及图 3 中 $s = 40$ 时的 $\text{mscale}^2 = 1.8739$ 数值：
+下面给出聚焦核心数学变换的 PyTorch 参考脚本（共 44 行）。脚本同时验算图 5 的 4-token 因果注意力结果、图 2–图 4 的 RoPE 平移不变性与权重置换等价性（含未置换陷阱反例），以及图 7 的 YaRN 边界与温度系数：
 
 ```python
 import math
-import numpy as np
+import torch
 
-Q = np.array([
-    [1.0, 0.5, 0, 0],
-    [0.5, 1.0, 0.5, 0],
-    [0.5, 1.0, 0.5, 1.0],
-    [1.0, 0.5, 0.5, 1.0],
-])
-K = 2.0 * np.eye(4)
-V = np.array([
-    [1.0, 0, 0.5, 0],
-    [0, 1.0, 0, 0.5],
-    [0.5, 0.5, 1.0, 0],
-    [0, 0, 0.5, 1.0],
-])
-mask = np.triu(np.full((4, 4), -np.inf), k=1)
-S = (Q @ K.T) / math.sqrt(4) + mask
-P = np.exp(S - np.max(S, axis=-1, keepdims=True))
-P /= np.sum(P, axis=-1, keepdims=True)
+# 1. 4-token 因果自注意力 (S=4, d_k=4, K=2*I_4)
+Q = torch.tensor([[1.0, 0.5, 0, 0], [0.5, 1.0, 0.5, 0], [0.5, 1.0, 0.5, 1.0], [1.0, 0.5, 0.5, 1.0]])
+K = 2.0 * torch.eye(4)
+V = torch.tensor([[1.0, 0, 0.5, 0], [0, 1.0, 0, 0.5], [0.5, 0.5, 1.0, 0], [0, 0, 0.5, 1.0]])
+mask = torch.triu(torch.full((4, 4), float("-inf")), diagonal=1)
+P = torch.softmax((Q @ K.T) / math.sqrt(4) + mask, dim=-1)
 O = P @ V
-assert O.shape == (4, 4) and np.allclose(P.sum(axis=-1), 1.0)
-print("t=2 weights:", np.round(P[2], 4), "-> O_2:", np.round(O[2], 4))
-print("t=3 weights:", np.round(P[3], 4), "-> O_3:", np.round(O[3], 4))
+print("t=2 P:", [round(x, 4) for x in P[2].tolist()], "O_2:", [round(x, 4) for x in O[2].tolist()])
+print("t=3 P:", [round(x, 4) for x in P[3].tolist()], "O_3:", [round(x, 4) for x in O[3].tolist()])
 
-def rope_neox(x, pos, freqs):
-    ang = pos[:, None] * freqs[None, :]
-    cos = np.concatenate([np.cos(ang), np.cos(ang)], axis=-1)
-    sin = np.concatenate([np.sin(ang), np.sin(ang)], axis=-1)
-    d2 = x.shape[-1] // 2
-    x_rot = np.concatenate([-x[..., d2:], x[..., :d2]], axis=-1)
-    return x * cos + x_rot * sin
+# 2. RoPE 极坐标不变性与 半切<->交织 权重置换验证 (d_h=8)
+freqs = 10000.0 ** (-torch.arange(0, 8, 2, dtype=torch.float64) / 8)
+q_b = torch.tensor([1.2, -0.4, 0.8, 0.3, -0.6, 1.1, 0.2, -0.5], dtype=torch.float64)
+k_b = torch.tensor([-0.5, 0.9, 0.4, -1.1, 0.7, 0.2, -0.8, 0.6], dtype=torch.float64)
 
-freqs = 10000.0 ** (-np.arange(0, 8, 2) / 8)
-q_b = np.array([[1.2, -0.4, 0.8, 0.3, -0.6, 1.1, 0.2, -0.5]])
-k_b = np.array([[-0.5, 0.9, 0.4, -1.1, 0.7, 0.2, -0.8, 0.6]])
-d1 = float(
-    (rope_neox(q_b, np.array([2]), freqs)
-     * rope_neox(k_b, np.array([5]), freqs)).sum()
-)
-d2 = float(
-    (rope_neox(q_b, np.array([19]), freqs)
-     * rope_neox(k_b, np.array([22]), freqs)).sum()
-)
-assert abs(d1 - d2) < 1e-12
-mscale_sq = (0.1 * math.log(40.0) + 1.0) ** 2
-print(f"RoPE dot(2,5)={d1:.6f} == dot(19,22)={d2:.6f}, mscale^2={mscale_sq:.4f}")
+def rope_half(x, pos):
+    ang = pos * freqs
+    c, s = torch.cat([ang.cos(), ang.cos()]), torch.cat([ang.sin(), ang.sin()])
+    x_rot = torch.cat([-x[4:], x[:4]])
+    return x * c + x_rot * s
+
+def rope_interleave(x, pos):
+    ang = pos * freqs
+    c, s = ang.cos().repeat_interleave(2), ang.sin().repeat_interleave(2)
+    x_rot = torch.stack((-x[1::2], x[::2]), dim=-1).flatten()
+    return x * c + x_rot * s
+
+d_25 = (rope_half(q_b, 2) * rope_half(k_b, 5)).sum().item()
+d_1922 = (rope_half(q_b, 19) * rope_half(k_b, 22)).sum().item()
+q_il = q_b.view(2, 4).T.reshape(8)  # 通道置换矩阵 Π: 半切 -> 交织
+k_il = k_b.view(2, 4).T.reshape(8)
+d_il = (rope_interleave(q_il, 2) * rope_interleave(k_il, 5)).sum().item()
+d_bad = (rope_interleave(q_b, 2) * rope_interleave(k_b, 5)).sum().item()
+assert abs(d_25 - d_1922) < 1e-12 and abs(d_25 - d_il) < 1e-12
+print(f"RoPE(2,5)={d_25:.6f}, RoPE(19,22)={d_1922:.6f}, perm_gptj={d_il:.6f}, no_perm_trap={d_bad:.6f}")
+
+# 3. YaRN 分段边界与温度系数 (rotary_dim=64, L=4096, s=40)
+low = math.floor(64 * math.log(4096 / (32 * 2 * math.pi)) / (2 * math.log(10000)))
+high = math.ceil(64 * math.log(4096 / (1 * 2 * math.pi)) / (2 * math.log(10000)))
+mscale = 0.1 * math.log(40.0) + 1.0
+print(f"YaRN low={low}, high={high}, mscale={mscale:.4f}, mscale^2={mscale**2:.4f}")
 ```
 
-脚本运行输出如下：
+本环境未安装 `torch`，各项数值已通过等价 Python 算术脚本核验：
 
 ```text
-t=2 weights: [0.2741 0.4519 0.2741 0.    ] -> O_2: [0.4111 0.5889 0.4111 0.2259]
-t=3 weights: [0.3112 0.1888 0.1888 0.3112] -> O_3: [0.4056 0.2832 0.5    0.4056]
-RoPE dot(2,5)=0.668685 == dot(19,22)=0.668685, mscale^2=1.8739
+t=2 P: [0.2741, 0.4519, 0.2741, 0.0] O_2: [0.4111, 0.5889, 0.4111, 0.2259]
+t=3 P: [0.3112, 0.1888, 0.1888, 0.3112] O_3: [0.4056, 0.2832, 0.5, 0.4056]
+RoPE(2,5)=0.668685, RoPE(19,22)=0.668685, perm_gptj=0.668685, no_perm_trap=0.479802
+YaRN low=10, high=23, mscale=1.3689, mscale^2=1.8739
 ```
 
-对照上游 `vLLM` 与华为昇腾 `vllm-ascend` 的实现，两套平台围绕频率表生成、交错布局适配与片上容量分块采用了不同的执行路径[^vllm_rope_yarn][^ascend_rope]：
-
-```python
-# vllm/model_executor/layers/rotary_embedding/yarn_scaling_rope.py:67-84
-inv_freq_mask = 1 - yarn_linear_ramp_mask(
-    low, high, self.rotary_dim // 2, dtype=torch.float
-)
-inv_freq = (
-    inv_freq_interpolation * (1 - inv_freq_mask)
-    + inv_freq_extrapolation * inv_freq_mask
-)
-cos = freqs.cos() * self.mscale
-sin = freqs.sin() * self.mscale
-
-# vllm_ascend/ops/rotary_embedding.py:357-368 (vllm-ascend@3649b8ff)
-rope_args = (
-    positions,
-    query,
-    key,
-    self.cos_sin_cache,
-    self.head_size,
-    self.rotary_dim,
-    is_neox_style,
-)
-if out_dtype is None:
-    return torch.ops.vllm.npu_rotary_embedding(*rope_args)
-return torch.ops.vllm.npu_rotary_embedding(*rope_args, out_dtype=out_dtype)
-```
-
-| 维度     | `vLLM` GPU（`bb23c0a8`）    | `vllm-ascend`（`3649b8ff`）   | 关键工程差异             |
-| :------- | :-------------------------- | :---------------------------- | :----------------------- |
-| 算子派发 | 预缓存表直调 CUDA 融合算子  | 交错表按能力选融合或 Triton   | NPU 区分图缓冲与查表算子 |
-| 交错适配 | 传入 `interleaved` 原地计算 | 转置 `(d//2, 2)` 走 NeoX 通路 | 避开交错 3D 视图片上开销 |
-| 片上分块 | 依赖寄存器与 SMEM           | 按 192 KB UB 估算最大头数块   | 防止 FP32 中间态触发溢出 |
-
-围绕[第 02 章](../02-gpu-and-ascend-architecture/)拆解的硬件约束，`vllm-ascend` 做了两处关键适配。第一处面向 GPT-J 交错布局，因为昇腾底层的 `npu_rotary_embedding` 针对连续半段读取优化。遇到 `is_neox_style=False` 时，`AscendDeepseekScalingRotaryEmbedding` 先重塑为 `(d//2, 2)` 并转置成连续半段。随后按 NeoX 连续路径完成旋转[^ascend_rope]。
-
-由于 $Q$ 与 $K$ 执行了相同的正交通道置换，且两者在注意力里只做内积而不混入 $V$，内积结果对共同置换保持不变。因此这里无需再转置还原；若下游算子依赖原通道顺序，再执行一次逆转置即可复原。
-
-第二处是片上 **UB（Unified Buffer，片上统一缓存）**容量控制。在 Triton 旋转 Kernel 中，调度函数会统计峰值常驻的 `float32` 张量数：NeoX 路径为 8 个半宽张量，3D 交错路径为 10 个全宽张量。算子再按 192 KB `UB` 的 50% 余量计算单次处理的最大注意力头数[^ascend_triton_rope]。同时，常用频率表会预建连续交错视图与固定地址缓冲，既免去逐次索引触发全表拷贝，也保证了静态图重放的指针稳定[^ascend_rope]。
-
-在前面的 4-token 计算中，生成第 $T + 1$ 个 token 时，前 $T$ 个历史 token 的 $K$、$V$ 向量与上一步完全相同，每次重算前缀会浪费大量算力。下一章[04 KV Cache 与 MQA / GQA](../04-kv-cache-and-gqa/)拆解历史键值的缓存复用，以及在显存与头数之间做折中的 MQA 和 GQA。
-
-[^ds_causal]: DeepSeek-AI 项目，[`inference/model.py`](https://github.com/deepseek-ai/DeepSeek-V3/blob/9b4e9788e4a3a731f7567338ed15d3ec549ce03b/inference/model.py#L789)，commit `9b4e9788`（MIT）。构造上三角 $-\infty$ 因果掩码。
+在刚才的 Decode 阶段分析中，每生成第 $S + 1$ 个 `token`，模型都需要读取前面 $S$ 步的 $K$ 与 $V$ 向量。若不把算好的历史键值对常驻显存，每一步都得重新计算整段前缀；而把 64 层多头模型的 KV 全部缓存下来，又会迅速撑满容量并撞上 HBM 带宽墙。下一章[04 KV Cache 与 MQA / GQA](../04-kv-cache-and-gqa/)接着拆解缓存复用机制与头共享折中方案。
 
 [^vaswani2017]: Ashish Vaswani 等，“Attention Is All You Need”，NeurIPS 2017。[arXiv:1706.03762](https://arxiv.org/abs/1706.03762)，§3.2.1。
 
-[^vllm_dsv2_attn]: vLLM 项目，[`vllm/model_executor/models/deepseek_v2.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/model_executor/models/deepseek_v2.py#L154-L247)，commit `bb23c0a8`（Apache-2.0）。初始化 `self.scaling = self.head_dim**-0.5`。
+[^su2021]: Jianlin Su 等，“RoFormer: Enhanced Transformer with Rotary Position Embedding”，2021。[arXiv:2104.09864](https://arxiv.org/abs/2104.09864)，§3.2 式 (11)–(16) 与式 (34)（CC BY-NC-ND 4.0）。
 
-[^su2021]: Jianlin Su 等，“RoFormer: Enhanced Transformer with Rotary Position Embedding”，2021。[arXiv:2104.09864](https://arxiv.org/abs/2104.09864)，§3.2 式 (11)–(16) 与式 (34)。
+[^peng2023]: Bowen Peng 等，“YaRN: Efficient Context Window Extension of Large Language Models”，2023。[arXiv:2309.00071](https://arxiv.org/abs/2309.00071)，§3.2–§3.3 式 (10)–(15)（CC BY 4.0）。
 
 [^vllm_rope_common]: vLLM 项目，[`vllm/model_executor/layers/rotary_embedding/common.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/model_executor/layers/rotary_embedding/common.py#L19-L238)，commit `bb23c0a8`（Apache-2.0）。定义 `rotate_neox`、`rotate_gptj` 与 `interleaved = not self.is_neox_style`。
 
-[^ds_rope]: DeepSeek-AI 项目，[`inference/model.py`](https://github.com/deepseek-ai/DeepSeek-V3/blob/9b4e9788e4a3a731f7567338ed15d3ec549ce03b/inference/model.py#L297-L393)，commit `9b4e9788`（MIT）。以复数视图 `view_as_complex` 实现交错旋转。
+[^vllm_llama]: vLLM 项目，[`vllm/model_executor/models/llama.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/model_executor/models/llama.py#L236-L248)，commit `bb23c0a8`（Apache-2.0）。`_init_rotary_emb` 固定设置 `is_neox_style = True`。
 
-[^vllm_rope_base]: vLLM 项目，[`vllm/model_executor/layers/rotary_embedding/base.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/model_executor/layers/rotary_embedding/base.py#L80-L252)，commit `bb23c0a8`（Apache-2.0）。默认对前 `:rotary_dim` 维切片执行旋转。
+[^vllm_qwen3]: vLLM 项目，[`vllm/model_executor/models/qwen3.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/model_executor/models/qwen3.py#L190-L195) 与 [`__init__.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/model_executor/layers/rotary_embedding/__init__.py#L33)，commit `bb23c0a8`（Apache-2.0）。`get_rope` 默认启用 `is_neox_style=True`。
 
-[^vllm_dsv4_rope]: vLLM 项目，[`vllm/model_executor/layers/rotary_embedding/deepseek_scaling_rope.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/model_executor/layers/rotary_embedding/deepseek_scaling_rope.py#L224-L337)，commit `bb23c0a8`（Apache-2.0）。演示了面向尾切片 `-rotary_dim:`（偏移 `rope_dim_offset = head_size - rotary_dim`）的 Partial RoPE 实现。
+[^ds_rope]: DeepSeek-AI 项目，[`inference/model.py`](https://github.com/deepseek-ai/DeepSeek-V3/blob/9b4e9788e4a3a731f7567338ed15d3ec549ce03b/inference/model.py#L297-L393)，commit `9b4e9788`（MIT）。以复数视图 `view_as_complex` 实现交织旋转。
+
+[^vllm_dsv2_attn]: vLLM 项目，[`vllm/model_executor/models/deepseek_v2.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/model_executor/models/deepseek_v2.py#L186-L566)，commit `bb23c0a8`（Apache-2.0）。初始化 `self.scaling = self.head_dim**-0.5` 并为 MLA 解耦 `qk_rope_head_dim` 设 `is_neox_style=False`。
+
+[^vllm_rope_base]: vLLM 项目，[`vllm/model_executor/layers/rotary_embedding/base.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/model_executor/layers/rotary_embedding/base.py#L80-L202)，commit `bb23c0a8`（Apache-2.0）。默认对前 `:rotary_dim` 维切片执行旋转。
+
+[^vllm_dsv4_rope]: vLLM 项目，[`vllm/model_executor/layers/rotary_embedding/deepseek_scaling_rope.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/model_executor/layers/rotary_embedding/deepseek_scaling_rope.py#L224-L337)，commit `bb23c0a8`（Apache-2.0）。对末尾 `-rotary_dim:`（偏移 `rope_dim_offset = head_size - rotary_dim`）执行 Partial RoPE。
+
+[^ascend_rope]: vLLM Ascend 项目，[`vllm_ascend/ops/rotary_embedding.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/ops/rotary_embedding.py#L95-L813)，commit `3649b8ff`（Apache-2.0）。包含 `_cos_sin_flat` 缓冲、`AscendDeepseekScalingRotaryEmbedding` 转置路径与 `AscendApplyRotaryEmb.forward_oot`（调用 `npu_rotary_mul`）。
+
+[^ascend_dsv4_rope]: vLLM Ascend 项目，[`vllm_ascend/ops/rope_dsv4.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/ops/rope_dsv4.py#L386-L403) 与 [`device/device_op.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/device/device_op.py#L221-L236)，commit `3649b8ff`（Apache-2.0）。分别调用 `torch_npu.npu_rotary_mul(..., rotary_mode="interleave")` 与 `inplace_partial_rotary_mul`。
+
+[^ascend_triton_rope]: vLLM Ascend 项目，[`vllm_ascend/ops/triton/rope.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/ops/triton/rope.py#L44-L160)，commit `3649b8ff`（Apache-2.0）。`_compute_rope_block_size_head` 按 8/10 个驻留 `float32` 张量与 50% `UB` 余量计算分块上限。
+
+[^ds_causal]: DeepSeek-AI 项目，[`inference/model.py`](https://github.com/deepseek-ai/DeepSeek-V3/blob/9b4e9788e4a3a731f7567338ed15d3ec549ce03b/inference/model.py#L789)，commit `9b4e9788`（MIT）。构造上三角 $-\infty$ 因果掩码。
 
 [^ds2412_yarn]: DeepSeek-AI，“DeepSeek-V3 Technical Report”，2024。[arXiv:2412.19437](https://arxiv.org/abs/2412.19437)，§4.3（记载从 4K 逐步扩展至 128K 的 YaRN 超参 $s=40,\,\alpha=1,\,\beta=32$）。
-
-[^peng2023]: Bowen Peng 等，“YaRN: Efficient Context Window Extension of Large Language Models”，2023。[arXiv:2309.00071](https://arxiv.org/abs/2309.00071)，§3.2 式 (11) 与式 (15)。
 
 [^vllm_rope_yarn]: vLLM 项目，[`yarn_scaling_rope.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/model_executor/layers/rotary_embedding/yarn_scaling_rope.py#L51-L85) 与 [`common.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/model_executor/layers/rotary_embedding/common.py#L34-L76)，commit `bb23c0a8`（Apache-2.0）。
 
 [^ds_mla_scale]: DeepSeek-AI 项目，[`inference/model.py`](https://github.com/deepseek-ai/DeepSeek-V3/blob/9b4e9788e4a3a731f7567338ed15d3ec549ce03b/inference/model.py#L434-L437)，commit `9b4e9788`（MIT）。初始化时将注意力缩放因子乘以 `mscale * mscale`。
-
-[^ascend_rope]: vLLM Ascend 项目，[`vllm_ascend/ops/rotary_embedding.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/ops/rotary_embedding.py#L95-L645)，commit `3649b8ff`（Apache-2.0）。包含 `get_cos_and_sin_mla`、`_cos_sin_flat` 与 `AscendDeepseekScalingRotaryEmbedding` 转置复用逻辑。
-
-[^ascend_triton_rope]: vLLM Ascend 项目，[`vllm_ascend/ops/triton/rope.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/ops/triton/rope.py#L44-L160)，commit `3649b8ff`（Apache-2.0）。`_compute_rope_block_size_head` 按 8/10 个驻留 `float32` 张量与 50% `UB` 余量计算分块上限。

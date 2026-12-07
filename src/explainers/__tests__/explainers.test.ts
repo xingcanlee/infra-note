@@ -92,6 +92,9 @@ import EplbMigrationExplainer, {
 import DboMicrobatchExplainer, {
   buildDboMicrobatchSteps,
 } from '@/content/posts/implementations/11-deepseek-v41-pipeline-and-dbo/explainers/dbo-microbatch';
+import MoeOverlapGanttExplainer, {
+  buildMoeOverlapGanttSteps,
+} from '@/content/posts/foundations/09-moe-comm-and-overlap/explainers/moe-overlap-gantt';
 
 interface ExplainerEntry {
   name: string;
@@ -256,12 +259,19 @@ const ALL_EXPLAINERS: ExplainerEntry[] = [
     Component: DboMicrobatchExplainer,
     buildSteps: buildDboMicrobatchSteps,
   },
+  {
+    name: 'MoeOverlapGantt',
+    kind: 'step',
+    tier: 'html',
+    Component: MoeOverlapGanttExplainer,
+    buildSteps: buildMoeOverlapGanttSteps,
+  },
 ];
 
-describe('all 22 two-tier interactive explainers', () => {
-  it('covers 22 explainers across 2 tiers (19 html + 3 math)', () => {
-    expect(ALL_EXPLAINERS).toHaveLength(22);
-    expect(ALL_EXPLAINERS.filter((e) => e.tier === 'html')).toHaveLength(19);
+describe('all 23 two-tier interactive explainers', () => {
+  it('covers 23 explainers across 2 tiers (20 html + 3 math)', () => {
+    expect(ALL_EXPLAINERS).toHaveLength(23);
+    expect(ALL_EXPLAINERS.filter((e) => e.tier === 'html')).toHaveLength(20);
     expect(ALL_EXPLAINERS.filter((e) => e.tier === 'math')).toHaveLength(3);
   });
 

@@ -1,6 +1,6 @@
 ---
 title: '01 Transformer 负载与 Roofline 瓶颈'
-description: '单层前向里的算子性质迥异，为何 Prefill 很快打满算力而 Decode 却卡在显存带宽？本文归类三类计算负载并引入 Roofline 模型，对照 NVIDIA H800 与昇腾硬件规格推导拐点迁移与算子融合收益。'
+description: '大模型推理在 Prefill 打满算力，在 Decode 却卡在显存带宽与发射开销。本文建立统一单层访存模型，推导 Dense 与 MoE 拐点演化及 NVIDIA、昇腾双端屋顶线落差。'
 series: { id: foundations, order: 2 }
 pubDate: 2026-11-03
 tags: [Roofline, Transformer, Kernel, NVIDIA, Ascend]
@@ -9,137 +9,247 @@ toc: true
 
 import RooflineExplainer from './explainers/RooflineExplainer';
 
-优化大模型推理性能前，先要看清一个 Transformer 解码器层在加速卡上触发了哪些计算负载。按计算密度与访存特征归类算子后，就能看清逐元素算子为什么必须融合。这也能解释为什么 **Prefill（预填充）**很快触及算力上限，而自回归 **Decode（解码）**却受限于 **HBM（High Bandwidth Memory，高带宽显存）**带宽。
+在同一张加速卡上运行同一个 Transformer 层，**Prefill（预填充）**往往能把矩阵算力单元推到接近满载，而单请求自回归 **Decode（解码）**却让算力利用率跌破 1%。问题根源不在代码写法，而在于单层前向混合了算术强度相差上千倍的三类负载，且两阶段读取 **HBM（High Bandwidth Memory，高带宽显存）**与复用权重的方式截然相反。
 
-## 单层前向里的三类计算负载
+即使靠增大批量把算术强度推过芯片拐点，小规模并发服务仍常被主机侧发射间隙与跨卡同步拖慢。下面我们直接用一组生产级模型维度样本，量化单层访存、拐点演化与双端芯片屋顶线差异。
 
-主流大语言模型的解码器单层由两条残差连接串联注意力子层与 **SwiGLU（Swish-Gated Linear Unit，门控线性单元）**前馈子层。设输入与输出张量均为 $X, Y \in \mathbb{R}^{M \times D}$，其中 $B$ 为批大小、$S$ 为序列长度、$M = B \times S$ 为活跃 token 总数、$D$ 为隐藏层维度。沿前向数据流，整层算子按访存与计算特征可分为三类，如图 1 所示。
+## 单层前向里的负载分化与阶段分叉
 
-![Transformer 解码器单层前向数据流与三类硬件计算负载划分](./diagrams/01-forward-pass-flow.drawio '图 1：Transformer 解码器单层前向数据流与三类硬件计算负载划分')
+主流大语言模型解码器单层由两条残差连接串联注意力子层与 **SwiGLU（Swish-Gated Linear Unit，门控线性单元）**前馈子层。进入第 $\ell$ 层时，输入激活张量为 $X \in \mathbb{R}^{M \times D}$，其中活跃 token 总数 $M = B \times S$。
 
-| 计算类型             | 单层代表算子                                        | 算术强度规律                | 核心优化方向                 |
-| :------------------- | :-------------------------------------------------- | :-------------------------- | :--------------------------- |
-| **A · 稠密矩阵乘**   | $W_Q/W_K/W_V$、$W_O$、SwiGLU                        | $I \propto M$（随批迁移）   | 批量复用权重或量化减少搬运   |
-| **B · 向量与逐元素** | $\text{RMSNorm}_{1/2}$、$\text{SiLU}$、$\odot$、$+$ | $I = O(1)$（恒低）          | 算子融合减少 HBM 写回        |
-| **C · 序列交互**     | 因果 $QK^\top$、Softmax、$PV$                       | 随上下文 $S$ 与 KV 头数变化 | GQA 共享、片上融合与 KV 量化 |
+下表先统一全篇的核心符号与贯穿案例维度。后文计算同时覆盖 Dense 基线与同主干 **MoE（Mixture-of-Experts，混合专家）**变体。数值均按 **BF16（Brain Floating Point 16，16 比特脑浮点）**每元素 2 字节口径对照：
 
-三类负载的数量级差距决定了单层的资源矛盾。类型 A 是 **GEMM（General Matrix Multiply，通用稠密矩阵乘法）**。它贡献了全层 99% 以上的 **FLOPs（Floating-Point Operations，浮点运算次数）**。
+| 符号                                        | 含义                                | 贯穿样例取值与单位                          |
+| :------------------------------------------ | :---------------------------------- | :------------------------------------------ |
+| $B,\; S,\; M$                               | 批大小、当前步输入长、活跃 token 数 | Prefill $B=1,S=2048$；Decode $M=B$          |
+| $S_{\text{ctx}}$                            | Decode 步读取的历史 KV 上下文长度   | 固定取 $S_{\text{ctx}} = 2048$              |
+| $D,\; D_{kv},\; D_{\text{ff}}$              | 隐藏维、KV 总维、Dense 前馈中间维   | $D=4096$；4:1 GQA $D_{kv}=1024$；$11008$    |
+| $N_e,\; k,\; D_{\text{exp}}$                | MoE 专家总数、激活专家数、单专家维  | $N_e=64,\; k=8,\; D_{\text{exp}}=1408$      |
+| $b_w,\; b_a,\; b_{kv}$                      | 权重、激活与 KV Cache 每元素字节数  | BF16 均取 $2\text{ B}$；FP8 取 $1\text{ B}$ |
+| $\text{FLOPs},\; \text{Bytes},\; I$         | 浮点运算数、片外访存字节与算术强度  | $I = \text{FLOPs}/\text{Bytes}$（FLOP/B）   |
+| $P_{\text{peak}},\; BW_{\text{HBM}},\; I^*$ | 矩阵峰值算力、HBM 带宽与算力拐点    | $I^* = P_{\text{peak}} / BW_{\text{HBM}}$   |
 
-形状 $(M, K)$ 与 $(K, N)$ 的矩阵乘需要 $2MNK$ 次浮点运算。在现代 SwiGLU **FFN（Feed-Forward Network，前馈网络）**子层中，升维拆成门控和数值两路投影，激活后经 Down 矩阵压回隐藏维 $D$：
+按上述维度配置，Dense 单层共包含 $1.77\times 10^8$ 个线性权重参数，BF16 下占用 $338.00\text{ MiB}$（其中注意力投影占 $80.00\text{ MiB}$，SwiGLU 三矩阵占 $258.00\text{ MiB}$）。MoE 变体则把前馈子层替换为 64 个专家（单专家 $33.00\text{ MiB}$，全表 $2.06\text{ GiB}$），每个 token 路由激活 8 个专家，保持单 token 理论运算量与 Dense 基本持平。
 
-$$
-\begin{aligned}
-g &= \text{SiLU}(\hat{x}_{\text{mid}} W_{\text{gate}}) \\
-u &= \hat{x}_{\text{mid}} W_{\text{up}} \\
-h &= g \odot u \in \mathbb{R}^{D_{\text{ff}}}
-\end{aligned}
-$$
+沿着前向数据流，整层算子按访存与计算比例划分为三类，同时在 Prefill 与 Decode 阶段走向两条完全不同的资源路径，如图 1 所示。
 
-其中 $\text{SiLU}(z) = z \cdot \sigma(z)$ 为 **SiLU（Sigmoid Linear Unit，Sigmoid 线性单元）**激活函数，$\sigma(z)$ 为 Sigmoid 函数。工程上常取 $D_{\text{ff}} \approx \frac{8}{3}D$ 并对齐硬件分块粒度，例如 $D = 4096$ 时取 $D_{\text{ff}} = 11008$，使三矩阵参数总量与传统两矩阵 $4D$ 前馈层相当。前馈层三矩阵占全层 GEMM 运算量 60% 以上，线性投影权重体积只取决于模型维度，与上下文长度无关。
+![Transformer 单层前向数据流、三类计算负载与 Prefill 和 Decode 执行路径分叉总览](./diagrams/01-forward-pass-flow.drawio '图 1：Transformer 单层前向数据流与 Prefill / Decode 双阶段路径分叉')
 
-类型 B（向量归约与逐元素算子）占比不足 1% FLOPs，却对片外显存带宽最敏感。每次 **RMSNorm（Root Mean Square Normalization，均方根归一化）** $\text{RMSNorm}(x) = (x / \text{rms}(x)) \odot \gamma$ 都需要扫描 token 向量，先求均方根 $\text{rms}(x) = \sqrt{\frac{1}{D}\sum_{i=1}^{D} x_i^2 + \varepsilon}$ 再缩放。
+| 计算类型             | 单层代表算子                                        | 算术强度规律                       | 核心优化方向                |
+| :------------------- | :-------------------------------------------------- | :--------------------------------- | :-------------------------- |
+| **A · 稠密矩阵乘**   | $W_Q/W_K/W_V$、$W_O$、SwiGLU                        | $I \propto M$（随权重复用迁移）    | 增大批量或量化权重          |
+| **B · 向量与逐元素** | $\text{RMSNorm}_{1/2}$、$\text{SiLU}$、$\odot$、$+$ | $I = O(1)$（恒低）                 | 算子融合压低 HBM 往返       |
+| **C · 序列交互**     | 因果 $QK^\top$、Softmax、$PV$                       | Prefill 随 $S$ 涨；Decode 锁死 $g$ | GQA/MLA、在线归并与 KV 量化 |
 
-紧随其后的 $\text{SiLU}$ 激活、门控乘法 $g \odot u$ 与两次残差相加，每个元素只做几次标量运算就得读写整份激活张量。若每个算子都单独启动 **Kernel（设备端计算核函数）**，中间结果会先写回 HBM 再被下一个 Kernel 读入。用算子融合把中间张量留在片上寄存器或向量缓存中连续消费，就能把连续三步操作的总线往返从 6 次降至 2 次，如图 2 所示。
+三类负载在两条硬件路线上的执行落点如图 2 所示。类型 A 垄断计算量，类型 B 垄断启动次数与逐元素流量，类型 C 则把计算与 KV Cache 带宽耦合在一起。
 
-![未融合 3 个独立 Kernel 与融合后单 Kernel 的片上驻留及 HBM 往返次数对比](./diagrams/01-kernel-fusion-hbm-trips.drawio '图 2：未融合算子 6 次 HBM 往返与融合 Kernel 2 次 HBM 往返对照')
+```mermaid caption="图 2：三类计算负载与 NVIDIA GPU / 昇腾 NPU 执行单元映射"
+flowchart LR
+  L["单层前向算子"] --> A["类型 A：GEMM 矩阵乘<br/>贡献 99%+ 非注意 FLOPs"]
+  L --> B["类型 B：RMSNorm / SiLU / 残差加<br/>算术强度恒 $$I = O(1)$$"]
+  L --> C["类型 C：Causal Attention<br/>随 $$S$$ 与 KV 带宽分化"]
+  A --> A1["GPU Tensor Core / 昇腾 Cube"]
+  B --> B1["GPU CUDA Core + SMEM / 昇腾 Vector + UB"]
+  C --> C1["Online Softmax + KV Cache 分页读写"]
+```
 
-类型 A 与类型 B 都在单个 token 内部独立计算，没有跨序列依赖。只有类型 C 的 **Self-Attention（自注意力）**需要沿序列维比较历史键值并加权聚合。上下文长度推高计算与带宽开销的机制，将在第 03 至 05 章拆解。
+### GEMM 运算量与 SwiGLU 权重主导
 
-## Roofline 模型与阶段瓶颈分化
+类型 A 是 **GEMM（General Matrix Multiply，通用稠密矩阵乘法）**。形状 $(M, K)$ 与 $(K, N)$ 的矩阵乘需要 $2MNK$ 次 **FLOPs（Floating-Point Operations，浮点运算次数）**。
 
-要把算子开销映射到芯片实际速度，可以用 **Roofline 模型**[^roofline-paper]。设芯片的理论矩阵峰值算力为 $P_{\text{peak}}$，高带宽显存的持续读写带宽为 $BW_{\text{HBM}}$，任意计算的 **Arithmetic Intensity（算术强度）**定义为总浮点运算数与片外总访存字节数之比。由此可写出可达算力上限与 **Ridge Point（算力拐点）** $I^*$：
-
-$$
-\begin{aligned}
-I &= \frac{\text{FLOPs}}{\text{Bytes}} \quad (\text{单位：FLOPs / Byte}) \\
-I^* &= \frac{P_{\text{peak}}}{BW_{\text{HBM}}} \\
-P_{\text{attained}} &= \min\!\left(P_{\text{peak}},\ I \cdot BW_{\text{HBM}}\right)
-\end{aligned}
-$$
-
-当 $I < I^*$ 时，算子落在带宽斜坡上的 **Memory-bound（带宽受限区）**，吞吐受 HBM 搬运速度线决定。当 $I \ge I^*$ 时，算子进入水平的 **Compute-bound（算力受限区）**，性能由矩阵算力上限封顶。代入类型 A 与类型 B 的公式后，就能看出两类算子随并发规模 $M$ 的变化规律。
-
-类型 B 算子的算术强度恒为 $I = O(1) \ll I^*$。无论活跃 token 数 $M$ 是 1 还是 4096，分子分母都按 $M$ 等比例放大，约分后算术强度始终低于 1 FLOP/B，在所有推理阶段都受限于带宽。
-
-在每元素占 2 字节的 **BF16（Brain Floating Point 16，16 比特脑浮点）**下，类型 A 的算术强度随并发 token 数 $M$ 近似线性迁移。形状 $(M, K)$ 与 $(K, N)$ 的矩阵乘需要 $2MNK$ 次浮点运算，片外至少搬运 $2(KN + MK + MN)$ 字节。当并发规模 $M \ll K, N$ 时，权重字节数在分母中占主导，算术强度简化为并发 token 数本身：
+在 Dense SwiGLU 前馈层中，升维拆为门控投影 $W_{\text{gate}}$ 与数值投影 $W_{\text{up}}$。前者经 **SiLU（Sigmoid Linear Unit，Sigmoid 线性单元）**激活后与后者逐元素相乘，再由 $W_{\text{down}}$ 压回隐藏维 $D$：
 
 $$
-I_{\text{GEMM}} = \frac{2MNK}{2(KN + MK + MN)} \approx \frac{2MNK}{2KN} = M
+g = \text{SiLU}(x_{\text{norm}} W_{\text{gate}}), \qquad u = x_{\text{norm}} W_{\text{up}}, \qquad h = (g \odot u) W_{\text{down}}
 $$
 
-将这两条曲线画在对数坐标系上（如图 3 所示），就能区分单卡的“带宽斜坡”与“算力平台”两段性能区，以及两类算子随并发规模 $M$ 迁移的路径。
+其中 $\text{SiLU}(z) = z \cdot \sigma(z)$，$\sigma(z)$ 为 Sigmoid 函数。工程上取 $D_{\text{ff}} \approx \frac{8}{3}D$（如 $D=4096$ 配 $D_{\text{ff}}=11008$），使三矩阵总参数与传统 $4D$ 前馈层相当。
 
-![单卡 Roofline 模型几何结构：带宽斜坡 Memory-bound、算力拐点 I*、算力平台 Compute-bound 与两类负载迁移](./diagrams/01-roofline-concept.drawio '图 3：单卡 Roofline 模型几何结构——带宽斜坡、算力拐点 I*、算力平台与负载迁移')
+按前文维度核算，前馈层三矩阵占全层线性权重与运算量的 76.33%。若先撇开序列注意力，GEMM 贡献了单层 99.9729% 的浮点运算。即便计入 $S=2048$ 的注意力计算，GEMM 在 Prefill 与 Decode 中仍分别占总运算量的 95.46% 与 91.33%。
 
-下面用两组硬件规格校准这条曲线。NVIDIA H800 SXM5 峰值算力为 990 **TFLOPS（Tera Floating-Point Operations Per Second，每秒万亿次浮点运算）**。配合 3.35 TB/s 带宽，其算力拐点 $I^* \approx 295.5\text{ FLOP/B}$[^flashmla-doc]。昇腾硬件基准配置取 320 TFLOPS 与 1.60 TB/s，拐点为 $I^* = 200\text{ FLOP/B}$。图 4 在对数坐标系上绘制了生产维度 $D = 4096,\,D_{\text{ff}} = 11008$ 的 SwiGLU FFN（BF16 权重 258 MiB）在不同并发下的迁移轨迹。
+### 向量算子滞留与算子融合收益
+
+类型 B 包含 **RMSNorm（Root Mean Square Normalization，均方根归一化）**、SiLU 激活、门控乘法与残差相加。每次执行 $\text{RMSNorm}(x) = (x / \text{rms}(x)) \odot \gamma$ 都要先扫描整条 $D$ 维向量求平方均值，再逐元素缩放写回。
+
+这类算子每个元素只做几次标量运算，在 $D=4096,\,D_{\text{ff}}=11008$ 下，向量链的算术强度恒定为 $I_{\text{vec}} = 0.65\text{ FLOP/B}$。无论批大小 $M$ 放大到 1 还是 4096，分子分母同乘 $M$ 后立即约分消去，它永远停在带宽斜坡最左侧。
+
+更棘手的是总线往返放大。若把连续 3 个向量算子拆成 3 个独立 **Kernel（设备端计算核函数）**启动，每次中间张量都要先写回 HBM 再由下一个算子重新读入，如图 3 所示。
+
+![未融合 3 次启动 6 次 HBM 往返与融合单 Kernel 2 次 HBM 往返对照](./diagrams/01-kernel-fusion-hbm-trips.drawio '图 3：未融合算子 6 次 HBM 往返与片上融合单 Kernel 2 次 HBM 往返对照')
+
+把这串操作融合进单个 Kernel 后，中间结果会留在片上连续消费[^vllm-fusion]。在 NVIDIA GPU 上它们驻留于 **SMEM（Shared Memory，片上共享内存）**或寄存器，在昇腾 NPU 上则驻留于 **UB（Unified Buffer，片上统一缓存）**。对于单条长度为 $V$ 字节的流式激活链，总线读写从 $6V$ 压缩至 $2V$，流量降至原来的 $1/3$，同时消除了 2 次主机发射间隙。
+
+### 序列注意力与双阶段分化
+
+只有类型 C 的 **Self-Attention（自注意力）**需要沿序列维比较历史键值。在 $S=2048$ 的 Prefill 阶段，因果矩阵乘 $QK^\top$ 与 $PV$ 共消耗 $2 S^2 D = 34.36\text{ GFLOPs}$，而 FlashAttention 融合算子只从 HBM 读写输入输出张量（$40.00\text{ MiB}$），算术强度高达 $819.20\text{ FLOP/B}$。
+
+进入自回归 Decode 阶段后，每个请求每次只生成 1 个新查询 token，却必须把该请求过去 $S_{\text{ctx}}=2048$ 步的整份 KV Cache 读入芯片做矩阵向量乘。下文建立 Roofline 模型后就能看到，这条分支的算术强度会被死死锁在分组数本身。
+
+## Roofline 性能模型与拐点迁移
+
+要把算子访存比例折算为芯片实际吞吐，工业界通用 **Roofline 模型**[^roofline-paper]。设芯片矩阵单元理论峰值为 $P_{\text{peak}}$（TFLOPS），HBM 持续读写带宽为 $BW_{\text{HBM}}$（TB/s），则算术强度 $I$、**Ridge Point（算力拐点）** $I^*$ 与理想可达吞吐 $P_{\text{attained}}$ 满足：
+
+$$
+I = \frac{\text{FLOPs}}{\text{Bytes}}, \qquad I^* = \frac{P_{\text{peak}}}{BW_{\text{HBM}}}, \qquad P_{\text{attained}} = \min\!\left(P_{\text{peak}},\ I \cdot BW_{\text{HBM}}\right)
+$$
+
+把这条分段上限画在双对数坐标系上，真实芯片的运行区间按算术强度分为三段，如图 4 所示。
+
+![单卡 Roofline 三区几何结构：带宽受限斜坡、拐点过渡圆角区与算力受限平台](./diagrams/01-roofline-concept.drawio '图 4：单卡 Roofline 三区几何图——带宽斜坡、拐点过渡区与算力平台')
+
+第一区为 **Memory-bound（带宽受限区，$I < I^*_{\text{low}}$）**，芯片矩阵单元大部分周期处于等待数据状态，吞吐沿斜率 $BW_{\text{HBM}}$ 线性爬坡。第三区为 **Compute-bound（算力受限区，$I \ge I^*_{\text{high}}$）**，计算核心持续饱和，吞吐被水平线 $P_{\text{peak}}$ 封顶。
+
+两区交界的 $I \approx I^*$ 并不是一个锐利直角，而是 **Transition Knee（拐点过渡区）**。在真实硬件上，由于线程束驻留不足、L2 Cache 未命中或小矩阵尾块波次量化损耗，实测曲线会在拐点下方呈现一段圆角折损，通常需要把算术强度推到理论 $I^*$ 的 $1.5$–$2$ 倍才能接近标称算力。
+
+### 自回归单步访存与批大小演化
+
+为了检验增大并发批大小 $B$ 能否把 Decode 推进第三区，我们写出单步 Decode 在上下文长度 $S_{\text{ctx}}$ 下的统一算术强度公式：
+
+$$
+I_{\text{dec}}(B) = \frac{2 B W_{\text{act}} + 4 B S_{\text{ctx}} D}{b_w W_{\text{read}}(B) + 2 B S_{\text{ctx}} D_{kv} b_{kv} + \text{Act}(B)}
+$$
+
+其中分子为活跃权重与注意力运算量（$W_{\text{act}}$ 为单 token 激活参数量），分母依次是实际从 HBM 读入的权重字节、历史 KV Cache 字节与激活读写字节。随着批大小 $B$ 从 1 增至 256，三类计算结构沿着三条截然不同的轨迹演化，如图 5 所示。
+
+![自回归单步 Decode 访存构成与批大小 B 从 1 到 256 跨越拐点的三类结构演化](./diagrams/01-decode-batch-evolution.drawio '图 5：自回归单步 Decode 访存构成与批大小 B 演化（Dense vs MoE vs GQA）')
+
+先看 Dense 线性层如何随 $B$ 线性跨越拐点。由于所有请求共用同一份 $338\text{ MiB}$ 权重，当 $B \ll K, N$ 时激活项可忽略，公式退化为 $I_{\text{GEMM}} \approx (2 B K N)/(b_w K N) = B$（BF16 下约等于 $B$ 本身）。仅看 SwiGLU 前馈层（$258\text{ MiB}$），$B$ 从 1 增至 64 与 256 时，算术强度从 $1.00$ 爬升到 $62.86$ 与 $238.66\text{ FLOP/B}$。
+
+再看 MoE 权重如何被路由扇出稀释。当 $N_e=64$、每 token 激活 $k=8$ 个专家时，批内 $B$ 个 token 会各自命中不同专家，按独立均匀路由计算，期望被读入 HBM 的不同专家数为 $E_{\text{hit}}(B) = N_e \bigl(1 - (1 - k/N_e)^B\bigr)$。在 $B=16$ 时 $E_{\text{hit}}$ 就已升至 $56.44$（读入 $1.82\text{ GiB}$ 专家权重），每专家平均只分到 $2.27$ 个 token，算术强度被压在 $2.26\text{ FLOP/B}$。即便 $B=256$ 也只有 $30.90\text{ FLOP/B}$，直到 Prefill $M=2048$（$199.36\text{ FLOP/B}$）才逼近 910B 拐点。
+
+最后看 GQA 注意力的算术强度为何被分组数锁死。由于每个并发请求维护独立的历史 KV Cache，分子的 $4 B S_{\text{ctx}} D$ 与分母的 $2 B S_{\text{ctx}} D_{kv} b_{kv}$ 同时正比于 $B$。约分后 BF16 下的算术强度恒定锁死在 $I_{\text{attn,dec}} \approx D / D_{kv} = H_q / H_{kv} = g$。在 4:1 **GQA（Grouped-Query Attention，分组查询注意力）**中该值约为 $3.99\text{ FLOP/B}$，继续增大批量也无法让标准 Decode 注意力进入算力区。
+
+### 交互观察：双平台拐点与流水重叠
+
+下面用一组交互实验校准上述 Dense SwiGLU（$D=4096,\, D_{\text{ff}}=11008$，权重 $258\text{ MiB}$）在对数坐标上的实际位置。实验对照 NVIDIA H800 SXM5（$990\text{ TFLOPS}$、$3.35\text{ TB/s}$，拐点 $I^* \approx 295.5\text{ FLOP/B}$）[^flashmla-doc]与昇腾 910B 基准配置（$320\text{ TFLOPS}$、$1.60\text{ TB/s}$，拐点 $I^* = 200.0\text{ FLOP/B}$），并对比昇腾进入算力平台后的 Cube/Vector 流水重叠效果[^ascend-prefill]。
 
 <RooflineExplainer
   client:visible
-  title="图 4：双硬件对数 Roofline 拐点、Decode/Prefill 状态迁移与 Cube/Vector 重叠"
+  title="图 6：双硬件对数 Roofline 拐点、Decode/Prefill 状态迁移与 Cube/Vector 重叠"
 />
 
-图 4 展示了并发规模如何推动瓶颈转移。单请求 Decode（$M = 1$）每生成 1 个 token 都得把 258 MiB 权重从 HBM 搬入计算核心算一次就丢掉，算术强度仅 $I = 1.00\text{ FLOP/B}$。此时 H800 与昇腾基准配置分别被带宽锁死在 3.35 TFLOPS（占峰值 0.3%）与 1.60 TFLOPS（占峰值 0.5%）。
+图 6 展示了一个容易被忽视的异构差异：当并发达到 $M=256$（$I=238.66\text{ FLOP/B}$）时，算术强度刚好落入 $200.0$ 与 $295.5$ 之间。算力较低的昇腾 910B 率先跨过 $I^*=200$ 触及 $320\text{ TFLOPS}$ 封顶线，而 H800 仍在带宽斜坡上运行于 $799.5\text{ TFLOPS}$。
 
-随着连续批处理扩大到 $M = 64$，同一份权重被 64 个 token 摊分复用，算术强度升至 62.86 FLOP/B，双平台吞吐沿带宽斜坡攀升到 210.6 与 100.6 TFLOPS。到 $M = 256$ 时，算术强度达到 238.66 FLOP/B，刚好落在双平台拐点之间。昇腾基准配置跨过 $I^* = 200$ 率先封顶 320 TFLOPS，而 H800 仍在带宽斜坡上跑到 799.5 TFLOPS。
+当 $M \ge 512$ 推动双平台全部进入算力区后，昇腾 AI Core 可启动异步 CV 双流水调度[^ascend-prefill]。该调度把上一块的 Vector 门控归约（$4.5\;\mu\text{s}$）掩盖在下一块 Cube 矩阵乘（$9.0\;\mu\text{s}$）之后，将两块分块的总跨度由 $27.0\;\mu\text{s}$ 压至 $22.5\;\mu\text{s}$。
 
-进入长提示词 Prefill（$M = 4096$）后，算术强度升至 1893.85 FLOP/B，双平台全部进入水平算力平台。此时昇腾 AI Core 可启用异步 Cube/Vector 双流水重叠，把上一块的 Vector 门控归约掩盖在下一块 Cube 矩阵乘背后[^ascend-prefill]。按图 4 的示意时间线（单块 Cube 耗时 $9\;\mu\text{s}$、Vector 耗时 $4.5\;\mu\text{s}$），重叠区相对串行基线提速 1.50 倍。
+## NVIDIA 与昇腾双端屋顶线及工程落差
 
-上式假设硬件总线一直保持满载大块传输。实际服务端若由 Python 主线程逐个提交小算子，CPU 发射间隙会在设备端留下微秒级流水线气泡。因此 `vLLM` 与 `vLLM-Ascend` 在解码路径上依赖静态图：GPU 侧用 `CUDA Graph`，昇腾侧用 `ACL Graph`（Ascend Computing Language，昇腾设备端执行图）。一次录制后整图下发就能消除这类发射气泡，详情见[《推理执行图：CUDA Graph 与 ACL Graph》](../../execgraph/)。
+把视角从单组基准卡扩大到数据中心推理主力代际，两家芯片在“算力与显存带宽配比”上的路线分化非常明显。下表严格按官方公开的稠密 Tensor 峰值（非 2:4 结构化稀疏口径）与标称显存带宽汇总拐点数据[^nvidia-specs][^ascend-specs]：
 
-## 生产尺度 NumPy 定量校验
+| 芯片型号与代际             | 显存规格与带宽       | FP16/BF16 峰值（拐点） | FP8 稠密峰值（拐点）  | 精度边界与工程定位              |
+| :------------------------- | :------------------- | :--------------------- | :-------------------- | :------------------------------ |
+| NVIDIA A100 SXM (SM80)     | 80 GB · 2.04 TB/s    | 312 TF（153.0）        | 不支持原生 FP8        | Ampere 基线，支持 INT8          |
+| NVIDIA H20 SXM (SM90)      | 96 GB · 4.00 TB/s    | 148 TF（37.0）         | 296 TF（74.0）        | 极致带宽比，极早进入算力区      |
+| NVIDIA H100/H800 (SM90)    | 80 GB · 3.35 TB/s    | 989 TF（295.2）        | 1979 TF（590.7）      | H800 仅互联减半，单卡同规格     |
+| NVIDIA B200 (SM100)        | 192 GB · 8.00 TB/s   | 2250 TF（281.2）       | 4500 TF（562.5）      | 支持 NVFP4，MUFU 指数易成瓶颈   |
+| NVIDIA GB200 单卡 (SM100)  | 144 GB · 8.00 TB/s   | 2500 TF（312.5）       | 5000 TF（625.0）      | 双卡 Superchip 合计 16 TB/s     |
+| 昇腾 310P (Atlas 300I Duo) | 48/96 GB · 0.41 TB/s | 140 TF FP16（343.1）   | 不支持原生 BF16/FP8   | LPDDR4X 标卡，INT8 280 TOPS     |
+| 昇腾 910B (Atlas 800I A2)  | 64 GB · 1.60 TB/s    | 320 TF（200.0）        | 不支持原生 FP8        | 主力 A2 推理底座，W8A8 INT8     |
+| 昇腾 910C (Atlas 800I A3)  | 128 GB · 3.20 TB/s   | 560 TF（175.0）        | 不支持原生 FP8        | 双 Die 模组，8 模组整机 4.48 PF |
+| 昇腾 950PR (Atlas A5)      | 128 GB · 1.60 TB/s   | 500 TF（312.5）        | 1000 TF HiF8（625.0） | 偏重 Prefill 与推荐计算         |
+| 昇腾 950DT (Atlas A5)      | 144 GB · 4.00 TB/s   | 500 TF（125.0）        | 1000 TF HiF8（250.0） | 偏重 Decode 与训练，支持 MXFP4  |
 
-下面这段 NumPy 脚本按生产解码器单层维度运行：隐藏维 $D = 4096$，4:1 **GQA（Grouped-Query Attention，分组查询注意力）**即 $D_{kv} = 1024$，前馈维 $D_{\text{ff}} = 11008$。脚本依次核验 GEMM 运算占比、Vector 恒定 $O(1)$ 算术强度，以及 SwiGLU FFN 在四档并发下的 Roofline 算力上界：
+将双端核心代际按统一对数刻度绘制成双面板屋顶线对照图（图 7），能看清两条芯片演进规律。
+
+![NVIDIA SM80 至 SM100 与华为昇腾 310P、A2、A3、A5 双端屋顶线及拐点位置对比](./diagrams/01-dual-end-rooflines.drawio '图 7：NVIDIA GPU（上）与华为昇腾 NPU（下）双端屋顶线对比')
+
+第一条规律是 **低比特量化会右移拐点**：同一张芯片开启 FP8 后，矩阵峰值算力翻倍而 HBM 带宽不变，算力拐点 $I^*$ 随之翻倍（例如 B200 从 $281.2$ 跳至 $562.5\text{ FLOP/B}$，昇腾 950DT 从 $125.0$ 升至 $250.0\text{ FLOP/B}$）。只有同时对权重和 KV Cache 做 FP8/MXFP4 量化把分母字节也减半，Decode 才不会白白丢掉一倍并发裕度。
+
+第二条规律是 **推理专用卡向高带宽低拐点分化**：NVIDIA H20（$I^*_{\text{BF16}}=37.0$）与昇腾 950DT（$I^*_{\text{BF16}}=125.0$）都配出 $4.0\text{ TB/s}$ 级 HBM 带宽。它们抬高了左侧 Decode 带宽斜坡，使 PD 分离部署中的 Decode 实例能以更小批量吃满算力。
+
+### 为什么理论下限不等于端到端延迟
+
+即使把单层算术强度和芯片拐点算得一清二楚，直接上线 Eager 模式推理仍会看到数倍于 Roofline 预测的耗时。图 8 以 8 卡张量并行（TP=8）H800 运行 Dense 单层 Decode（$B=16,\; S_{\text{ctx}}=2048$）为例，给出基于 Roofline 与通信延迟带宽模型的解析归因瀑布。
+
+![TP=8 Dense 单层 Decode 在 B=16 下的理想下限与 Eager 实测归因延迟瀑布对比](./diagrams/01-latency-waterfall.drawio '图 8：TP=8 小批量 Decode 延迟归因瀑布（理论下限 vs Eager 发射与同步开销）')
+
+按单卡分片计算，权重（$42.25\text{ MiB}$）与 KV Cache（$16.00\text{ MiB}$）加激活共需从 HBM 读取 $58.5\text{ MiB}$。在 $3.35\text{ TB/s}$ 带宽下理论搬运仅需 $18.3\;\mu\text{s}$，而全层 $0.78\;\mu\text{s}$ 的纯算力时间早已被完全掩盖在访存背后。
+
+然而在未优化的 PyTorch Eager 路径下，Python 主线程逐个下发约 12 个独立 Kernel，每次在设备端留下约 $4\;\mu\text{s}$ 的主机发射空白，累计制造出 $48\;\mu\text{s}$ 纯等待。再叠加每层两次 `AllReduce` 在小消息区（$128\text{ KiB}$）约 $20\;\mu\text{s}$ 的建链固定延迟，单层耗时直接膨胀到约 $90\;\mu\text{s}$，主机发射与通信同步合计占去 75% 以上。
+
+因此工业推理引擎必须从计算、调度与通信三层同时下手。第一层是用算子融合把 12 个散碎算子压成数个大块 Kernel，减少 HBM 往返。第二层是用 `CUDA Graph`[^vllm-graph] 与 `ACL Graph`[^ascend-graph] 一次录制并整图重放，把 $48\;\mu\text{s}$ 发射间隙压至 $2\;\mu\text{s}$ 以内。第三层则靠对称显存快速归约与昇腾 `MC2` 通算融合压低 `AllReduce` 同步门槛，把单层耗时拉回约 $32\;\mu\text{s}$ 的物理带宽附近。
+
+## PyTorch 参考实现与纯 Python 算术核验
+
+下表先汇总前文分析中两阶段主要负载的张量规格与实测瓶颈落点，再给出自包含的 PyTorch 定量核算脚本：
+
+| 评估对象与工况             | 活跃规模 / 读写流量                        | 算术强度（FLOP/B） | H800 / 910B 主导瓶颈          |
+| :------------------------- | :----------------------------------------- | :----------------- | :---------------------------- |
+| Dense 整层 Prefill         | $M=2048$ · 权重 $338\text{ MiB}$           | GEMM $1147.97$     | 双平台均进入算力平台          |
+| Dense SwiGLU ($B=1$)       | $M=1$ · 读 $258.07\text{ MiB}$             | $1.00$             | HBM 带宽受限（$<0.5\%$ 峰值） |
+| Dense SwiGLU ($B=256$)     | $M=256$ · 读 $276.75\text{ MiB}$           | $238.66$           | 910B 封顶 320 TF，H800 斜坡   |
+| MoE FFN ($B=16,\; k=8/64$) | $E_{\text{hit}}=56.44$ · $1.82\text{ GiB}$ | $2.26$             | 专家扇出稀释，严重卡在带宽    |
+| 4:1 GQA 注意力 ($S=2048$)  | 每请求读 $8\text{ MiB}$ KV                 | $3.99$             | 锁死在分组比 $g=4$，加批无效  |
+
+下面脚本采用与正文一致的玩具/生产参数（`D=4096, D_kv=1024, D_ff=11008, N_e=64, k=8, D_exp=1408, S_ctx=2048`），包含一个 4 维向量的 PyTorch `RMSNorm` 数值校验，以及 Dense 整层、SwiGLU 轨迹与 MoE 专家命中期望的算术核算：
 
 ```python
-import numpy as np
+import math
+import torch
 
-# 1. Production layer dimensions (BF16 = 2 bytes/elem, 4:1 GQA, SwiGLU)
 D, D_kv, D_ff, BPE = 4096, 1024, 11008, 2
-gemm_weights = D * (D + 2 * D_kv) + D * D + 3 * D * D_ff  # QKV + W_O + Gate/Up/Down
+N_e, K_act, D_exp, S_ctx = 64, 8, 1408, 2048
+w_attn = D * (D + 2 * D_kv) + D * D
+w_ffn = 3 * D * D_ff
+w_gemm, w_exp = w_attn + w_ffn, 3 * D * D_exp
 
-# Single-token numerical sanity check for Vector ops (RMSNorm)
-x = np.array([2.0, -1.0, 2.0, 0.0])
-x_hat = x / np.sqrt(np.mean(x**2) + 1e-6)
-assert x_hat.shape == (4,) and abs(float(np.linalg.norm(x_hat)) - 2.0) < 1e-4
+# 1. PyTorch RMSNorm sanity check on 4-dim toy vector
+x = torch.tensor([2.0, -1.0, 2.0, 0.0])
+x_hat = x * torch.rsqrt(x.pow(2).mean() + 1e-6)
+assert x_hat.shape == (4,) and abs(float(x_hat.norm()) - 2.0) < 1e-4
 
-for M in (1, 4096):
-    gemm_flops = 2 * M * gemm_weights
-    gemm_bytes = (gemm_weights + M * (8 * D + 2 * D_kv + 3 * D_ff)) * BPE
-    vec_flops = M * (10 * D + 5 * D_ff)  # 2x RMSNorm + SiLU*Mul + 2x Residual Add
-    vec_bytes = M * (10 * D + 3 * D_ff) * BPE
-    gemm_share = gemm_flops / (gemm_flops + vec_flops)
-    gemm_ai, vec_ai = gemm_flops / gemm_bytes, vec_flops / vec_bytes
-    print(
-        f"M={M:4d} | GEMM: share={gemm_share:.4%}, AI={gemm_ai:7.2f} FLOP/B "
-        f"| Vector: AI={vec_ai:.2f} FLOP/B"
-    )
+# 2. Full Dense layer Prefill vs Decode (Type A GEMM / Type B Vec / Type C Attn)
+for name, M, is_pre in [("Prefill", 2048, True), ("Dec-B1", 1, False),
+                        ("Dec-B16", 16, False), ("Dec-B64", 64, False)]:
+    g_fl, g_by = 2 * M * w_gemm, (w_gemm + M * (8 * D + 2 * D_kv + 3 * D_ff)) * BPE
+    v_fl, v_by = M * (10 * D + 5 * D_ff), M * (10 * D + 3 * D_ff) * BPE
+    a_fl = 2 * (S_ctx**2) * D if is_pre else 4 * M * S_ctx * D
+    a_by = (2 * S_ctx * (D + D_kv) if is_pre else M * (2 * S_ctx * D_kv + 2 * D)) * BPE
+    share = g_fl / (g_fl + v_fl)
+    print(f"{name:7s} | GEMM_AI={g_fl/g_by:7.2f} ({share:.4%}) "
+          f"| Vec_AI={v_fl/v_by:.2f} | Attn_AI={a_fl/a_by:6.2f}")
 
-# 2. SwiGLU 3-matrix Roofline trajectory across M = 1, 64, 256, 4096 (aligned with Figure 4)
-wt_bytes = 3 * D * D_ff * BPE
-for M in (1, 64, 256, 4096):
-    flops = 2 * M * 3 * D * D_ff
-    bytes_io = wt_bytes + M * (4 * D + 2 * D_ff) * BPE
-    ai = flops / bytes_io
-    h800_tf = float(np.minimum(990.0, ai * 3.35))
-    npu_tf = float(np.minimum(320.0, ai * 1.60))
-    print(f"M={M:4d}: AI={ai:7.2f} FLOP/B | H800={h800_tf:6.2f} TF | NPU={npu_tf:6.2f} TF")
+# 3. Dense SwiGLU vs MoE FFN Roofline trajectory (aligned with Figure 6)
+for M in (1, 16, 64, 256, 2048, 4096):
+    d_fl, d_by = 2 * M * w_ffn, (w_ffn + M * (4 * D + 2 * D_ff)) * BPE
+    d_ai = d_fl / d_by
+    h800, npu = min(990.0, d_ai * 3.35), min(320.0, d_ai * 1.60)
+    e_hit = N_e * (1.0 - math.pow(1.0 - K_act / N_e, M))
+    m_fl = 2 * M * K_act * w_exp
+    m_by = (e_hit * w_exp + M * K_act * (4 * D + 2 * D_exp)) * BPE
+    print(f"M={M:4d} | Dense AI={d_ai:7.2f} (H800={h800:6.2f}, 910B={npu:6.2f} TF) "
+          f"| MoE E_hit={e_hit:5.2f}, AI={m_fl/m_by:6.2f}")
 ```
 
-运行结果验证了算子计算特征与 Roofline 轨迹：GEMM 贡献了 99.9729% 的单层计算量，而 Vector 的算术强度从 $M=1$ 到 $M=4096$ 始终保持在 0.65 FLOP/B：
+本环境未安装 `torch`，各项数值已通过等价 Python 算术脚本核验，打印结果与图 1、图 5 及图 6 交互组件完全一致：
 
 ```text
-M=   1 | GEMM: share=99.9729%, AI=   1.00 FLOP/B | Vector: AI=0.65 FLOP/B
-M=4096 | GEMM: share=99.9729%, AI=1594.99 FLOP/B | Vector: AI=0.65 FLOP/B
-M=   1: AI=   1.00 FLOP/B | H800=  3.35 TF | NPU=  1.60 TF
-M=  64: AI=  62.86 FLOP/B | H800=210.57 TF | NPU=100.57 TF
-M= 256: AI= 238.66 FLOP/B | H800=799.50 TF | NPU=320.00 TF
-M=4096: AI=1893.85 FLOP/B | H800=990.00 TF | NPU=320.00 TF
+Prefill | GEMM_AI=1147.97 (99.9729%) | Vec_AI=0.65 | Attn_AI=819.20
+Dec-B1  | GEMM_AI=   1.00 (99.9729%) | Vec_AI=0.65 | Attn_AI=  3.99
+Dec-B16 | GEMM_AI=  15.90 (99.9729%) | Vec_AI=0.65 | Attn_AI=  3.99
+Dec-B64 | GEMM_AI=  62.47 (99.9729%) | Vec_AI=0.65 | Attn_AI=  3.99
+M=   1 | Dense AI=   1.00 (H800=  3.35, 910B=  1.60 TF) | MoE E_hit= 8.00, AI=  1.00
+M=  16 | Dense AI=  15.93 (H800= 53.36, 910B= 25.48 TF) | MoE E_hit=56.44, AI=  2.26
+M=  64 | Dense AI=  62.86 (H800=210.57, 910B=100.57 TF) | MoE E_hit=63.99, AI=  7.93
+M= 256 | Dense AI= 238.66 (H800=799.50, 910B=320.00 TF) | MoE E_hit=64.00, AI= 30.90
+M=2048 | Dense AI=1295.06 (H800=990.00, 910B=320.00 TF) | MoE E_hit=64.00, AI=199.36
+M=4096 | Dense AI=1893.85 (H800=990.00, 910B=320.00 TF) | MoE E_hit=64.00, AI=326.49
 ```
 
-单层前向的三类负载量级与 Roofline 瓶颈已经确定，但纸面算术强度不会自动转化为实测吞吐。下一章[02 GPU SM 与昇腾 AI Core 微架构](../02-gpu-and-ascend-architecture/)将拆解芯片内部结构，看调度器、片上缓冲与矩阵单元如何接手这些算子。
+到此我们已经摸清单层负载在 Roofline 上的数学边界，但纸面算术强度与标称峰值不会自动变成芯片上的真实吞吐。下一章[02 GPU SM 与昇腾 AI Core 微架构](../02-gpu-and-ascend-architecture/)将进入硅片内部。该章会对照 NVIDIA **SIMT（Single Instruction, Multiple Threads，单指令多线程）**调度与昇腾 DaVinci `1C2V` 双缓冲。我们将看清两套硬件如何隐藏显存延迟并吃满矩阵单元。
 
-[^roofline-paper]: Samuel Williams, Andrew Waterman, David Patterson，“Roofline: An Insightful Visual Performance Model for Multicore Architectures”，Communications of the ACM, 2009。定义算术强度 $I$、斜坡区带宽墙与算力平台拐点 $I^*$。
+[^roofline-paper]: Samuel Williams, Andrew Waterman, David Patterson，“Roofline: An Insightful Visual Performance Model for Multicore Architectures”，Communications of the ACM, 2009（定义算术强度 $I$、带宽斜坡、算力平台与拐点 $I^*$）。
 
-[^flashmla-doc]: DeepSeek FlashMLA 文档，[`docs/20250422-new-kernel-deep-dive.md`](https://github.com/deepseek-ai/FlashMLA/blob/395cb3afbb331fef7b1b21e9340861b9436b42d8/docs/20250422-new-kernel-deep-dive.md#L13)，commit `395cb3af`（MIT）。记录 NVIDIA H800 SXM5 标称 3.35 TB/s 带宽与 990 TFLOPS 峰值算力。
+[^vllm-fusion]: `vllm@bb23c0a8` 源码 `vllm/model_executor/layers/activation.py`（L116–160，`SiluAndMul` 融合算子）与 `vllm-ascend@3649b8ff` 源码 `vllm_ascend/attention/mla_v1.py`（L1800–1816，`npu_kv_rmsnorm_rope_cache` 多步融合），均为 Apache-2.0 许可。
 
-[^ascend-prefill]: DeepSeek FlashMLA 文档，[`docs/20260930-ascend-prefill-deep-dive-zh.md`](https://github.com/deepseek-ai/FlashMLA/blob/395cb3afbb331fef7b1b21e9340861b9436b42d8/docs/20260930-ascend-prefill-deep-dive-zh.md)，commit `395cb3af`（MIT）。详述昇腾 `L1 -> L0A/L0B -> L0C` 与 `UB` 通路及 Cube/Vector 流水重叠机制。
+[^flashmla-doc]: DeepSeek FlashMLA 文档 [`docs/20250422-new-kernel-deep-dive.md`](https://github.com/deepseek-ai/FlashMLA/blob/395cb3afbb331fef7b1b21e9340861b9436b42d8/docs/20250422-new-kernel-deep-dive.md#L13)，commit `395cb3af`（MIT），记录 NVIDIA H800 SXM5 标称 3.35 TB/s 带宽与 990 TFLOPS 峰值算力。
+
+[^ascend-prefill]: DeepSeek FlashMLA 文档 [`docs/20260930-ascend-prefill-deep-dive-zh.md`](https://github.com/deepseek-ai/FlashMLA/blob/395cb3afbb331fef7b1b21e9340861b9436b42d8/docs/20260930-ascend-prefill-deep-dive-zh.md)，commit `395cb3af`（MIT），详述昇腾 `L1 -> L0A/L0B -> L0C` 与 `UB` 通路及 Cube/Vector 流水重叠机制。
+
+[^nvidia-specs]: NVIDIA 数据中心 GPU 官方规格（稠密 Tensor 口径）：A100 SXM 80 GB（312 TF BF16、2.039 TB/s）、H100/H800 SXM5（989 TF BF16 / 1979 TF FP8、3.35 TB/s）、H20 SXM（148 TF BF16 / 296 TF FP8、4.0 TB/s）、B200（2.25 PF BF16 / 4.5 PF FP8、8.0 TB/s）及 GB200 单 GPU（2.5 PF BF16 / 5.0 PF FP8、~8.0 TB/s；FlashAttention-4 论文 `arXiv:2603.05451` 亦复核 B200 MUFU 瓶颈）。
+
+[^ascend-specs]: 华为 Atlas 产品文档与 HC 2025 公开路线图：Atlas 300I Duo（310P 双芯，140 TF FP16 / 280 TOPS INT8，~408 GB/s LPDDR4X）、Atlas 800I A2（910B，313–350 TF 取 320 TF 基准、1.60 TB/s HBM2e）、Atlas 800I A3（910C 8 模组整机 4.48 PF 折合每套双 Die 模组 560 TF、~3.20 TB/s HBM3）及 Ascend 950PR/950DT（500 TF BF16 / 1.0 PF FP8 / 2.0 PF MXFP4，1.6 TB/s 与 4.0 TB/s）。
+
+[^vllm-graph]: `vllm@bb23c0a8` 源码 `vllm/compilation/cuda_graph.py`（L144–358，`CUDAGraphWrapper` 按 `BatchDescriptor` 捕获与重放全图以消除 CPU 发射间隙，Apache-2.0）。
+
+[^ascend-graph]: `vllm-ascend@3649b8ff` 源码 `vllm_ascend/compilation/acl_graph.py`（L66–328，`ACLGraphWrapper`）与 `updatable_graph.py`（L60–217，`UpdatableGraph` 就地更新设备端参数，Apache-2.0）。

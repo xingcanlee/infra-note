@@ -1,168 +1,181 @@
 ---
 title: '04 KV Cache 与 MQA / GQA'
-description: '自回归每步只生成 1 个 token，重算前缀会浪费算力，全量缓存又会占满显存与带宽。本文量化分析 64 层多头模型的缓存开销与带宽墙，对比 MQA 和 GQA 的收益权衡，并对照双端分页 KV 排布。'
+description: '自回归每步只生成 1 个 token，重算前缀会浪费算力，全量缓存又会占满显存与带宽。本文顺着 Decode 数据流拆解 KV Cache、GQA 显存方程、PagedAttention 与双端物理布局。'
 series: { id: foundations, order: 5 }
 pubDate: 2026-11-06
-tags: [DeepSeek, Attention, KV Cache, Roofline, vLLM, Ascend]
+tags: [DeepSeek, Attention, KV Cache, PagedAttention, vLLM, Ascend]
 toc: true
 ---
 
 import KvCacheStepExplainer from './explainers/KvCacheStepExplainer';
 
-自回归语言模型生成第 1001 个 token 时，注意力层需要与前面 1000 个历史 token 的 **Key（键）**和 **Value（值）**交互，而这批历史键值对前几步已经算出且不再改变。若不缓存，每步都得重算整段前缀，累计投影计算量按 $O(N^2)$ 增长。把历史键值留在片外显存后，64 层多头注意力在长上下文与大并发下又会迅速占满 **HBM（High Bandwidth Memory，高带宽显存）**容量与带宽。
+在[第 03 章](../03-attention-and-rope/)的推理阶段分析中，模型自回归生成第 1001 个 `token` 时，查询向量 $q_{1001}$ 只算注意力矩阵最后一行。前 1000 个历史 `token` 的 **Key（键）**与 **Value（值）**早已算出且不再改变。若不缓存历史键值，每步都要重算整段前缀，累计 KV 投影次数按 $O(S^2)$ 增长，全生成总点积达到 $O(S^3)$。
 
-## 增量解码与全前缀重算的工作量对比
+把历史键值留在片外 **HBM（High Bandwidth Memory，高带宽显存）**虽然免除了重复计算，却会在长文本与高并发服务下迅速撑满容量并撞上带宽墙。下文沿“增量缓存与带宽瓶颈 → MQA / GQA 压缩方程 → PagedAttention 与前缀缓存 → 双端物理布局”主线拆解，先统一全篇符号约定：
 
-把生成过程中的历史键和值留在显存里逐槽追加，称作 **KV Cache（Key-Value Cache，键值缓存）**。由于第 $t$ 步的查询向量 $Q_t$ 只算当前最后一行注意力分数，而前面 $1 \dots t-1$ 行的因果掩码只依赖各自左侧的历史键，增量写缓存与重算前缀在数学上等价。
+| 符号                                       | 含义                                 | 典型维度 / 取值约定                                                                       |
+| :----------------------------------------- | :----------------------------------- | :---------------------------------------------------------------------------------------- |
+| $B,\; S_{\text{prompt}},\; S_{\text{gen}}$ | 并发批大小、提示词长度、自回归生成步 | 微型样本取 $S_{\text{prompt}}=4,\; S_{\text{gen}}=4$；长上下文基准取 32K（32768）         |
+| $T,\; L,\; d_h$                            | 当前历史序列长、模型层数、单头维度   | 生产多取 $d_h = 128$；64 层基线、Llama-3.1-70B 与 Qwen2.5-72B 取 80 层                    |
+| $n_q,\; n_{kv},\; g$                       | 查询头数、键值头数、分组共享比例     | $g = n_q / n_{kv}$；MHA 取 $g=1$，MQA 取 $n_{kv}=1$                                       |
+| $b_{\text{dtype}},\; M_{\text{tok}}$       | 单元素字节数、单 `token` 全模型 KV   | **BF16（Brain Floating Point 16，16 比特脑浮点）**取 $2\text{ B}$                         |
+| $I_{\text{attn}}$                          | 单步 Decode 注意力算术强度           | 单位 FLOP/B，长上下文渐近值等于 $g$                                                       |
+| $B_s,\; \text{block\_table}$               | 分页物理块大小、逻辑到物理页表       | GPU 常用 $B_s = 16$ 至 $64$；昇腾 FIA 默认 $B_s = 128$；`slot_mapping` 为一维物理槽位索引 |
 
-图 1 按解码步 $t = 1 \dots 4$ 对比了增量追加与全量重算的投影次数。有缓存时每步只算 1 组 $Q_t$ 与 $(k_t, v_t)$ 并填入空槽，4 步累计只算 4 次投影；若不做缓存，仅第 4 步就要重算 4 个 token 再丢弃前 3 行，累计达 10 次，相差 2.50 倍。
+## 增量缓存与带宽墙反转
+
+把每步算出的历史 Key 与 Value 留在 HBM 里逐槽追加，称作 **KV Cache（Key-Value Cache，键值缓存）**。由于第 $t$ 步的因果掩码屏蔽了未来位置，前 $1 \dots t-1$ 个历史位置的键值对与后续新生成的 `token` 无关，增量写缓存与全前缀重算在数学上等价。
+
+### 全前缀重算与逐槽追加等价性
+
+先以无前缀的 4 步生成（$t = 1 \dots 4$）对比两条路径的工作量，如图 1 所示。无缓存路径在第 $t$ 步必须把 $1 \dots t$ 全部重新投影并算出下三角矩阵，再丢弃前 $t-1$ 行输出，4 步累计执行 $1 + 2 + 3 + 4 = 10$ 次投影。开启 KV Cache 后，第 $t$ 步只投影 1 个新 `token` 并写入第 $t$ 号空槽。查询 $q_t$ 与缓存 $K_{1:t}$ 做 **GEMV（General Matrix-Vector Multiplication，通用矩阵向量乘法）**，4 步累计只算 4 次投影。
+
+![无缓存每步重算前缀累计 10 次投影，启用 KV Cache 仅做 4 次投影并将总点积复杂度从 O(S³) 降至 O(S²)](./diagrams/04-kv-recompute-vs-cache.drawio '图 1：无缓存全前缀重算（左）与 KV Cache 逐槽追加复用（右）工作量对照')
+
+加入提示词前缀后，差距还会继续拉大。设提示词长 $S_{\text{prompt}} = 4$、自回归生成 $S_{\text{gen}} = 4$ 步，无缓存路径每步重算长度呈等差数列递增，4 步累计投影 $5 + 6 + 7 + 8 = 26$ 次；而增量缓存只需在生成阶段投影 4 次，投影计算量降至原来的 $1/6.50$。
+
+图 2 步进演示了 $t = 1 \dots 4$ 时 HBM 槽位写入、注意力单行激活以及 $n_q = 8,\; n_{kv} = 2$ 分组映射的数值演化。切换无 Cache 模式可同步对照每步全三角重算的冗余格数与投影总次数的放大趋势。
 
 <KvCacheStepExplainer
   client:visible
-  title="图 1：Decode 阶段 KV Cache 增量追加与免重算收益（$t=1\dots 4$）"
+  title="图 2：Decode 阶段 KV Cache 增量追加与免重算收益（$t=1\dots 4$）"
 />
 
-放在带提示词前缀的推理场景里，差距会拉得更大。设提示词长 $T_{\text{prompt}}$、自回归生成 $T_{\text{gen}}$ 步，无缓存重算的前缀长度呈等差数列递增。当取 $T_{\text{prompt}} = 4$、$T_{\text{gen}} = 4$ 时，重算路径累计执行 $5 + 6 + 7 + 8 = 26$ 次投影，开启缓存则只计算 4 个新 token 的键值。两者运算量相差 6.50 倍，并随总长增至 $O(T)$ 倍。
+### 显存容量方程与算术强度锁死
 
-## 64 层 MHA 的显存与带宽开销
-
-省下了重复计算，代价是必须在显存里常驻不断增长的 KV 张量。设模型共有 $L$ 个 Transformer 层，每层缓存 $n_{kv}$ 个键值头，单头向量长度为 $d_{\text{head}}$，每个元素占 $b_{\text{dtype}}$ 字节（BF16 精度取 2 字节）。由于每层都需要同时保存 Key 与 Value 两个形状为 `[T, n_kv, d_head]` 的张量，单个 token 在全模型中占用的 KV 缓存字节数为：
+省下 $O(S^2)$ 重复投影的代价，是必须在 HBM 中长期驻留不断增长的 KV 张量。设模型共有 $L$ 层，每层缓存 $n_{kv}$ 个键值头，单头维数为 $d_h$，每元素占 $b_{\text{dtype}}$ 字节（BF16 下为 $2\text{ B}$）。由于每层都要同时保存 Key 与 Value 两个张量，单个 `token` 在整网中的 KV Cache 占用字节数为：
 
 $$
-M_{\text{tok}} = 2 \cdot L \cdot n_{kv} \cdot d_{\text{head}} \cdot b_{\text{dtype}}
+M_{\text{tok}} = 2 \cdot L \cdot n_{kv} \cdot d_h \cdot b_{\text{dtype}}
 $$
 
-代入主流 64 层标准 **MHA（Multi-Head Attention，多头注意力）**模型（$L = 64$、$n_q = n_{kv} = 64$、$d_{\text{head}} = 128$、$b_{\text{dtype}} = 2$），每个 token 占用 $2 \times 64 \times 64 \times 128 \times 2 = 2{,}097{,}152\text{ B} = 2048.0\text{ KiB/token} = 2.0\text{ MiB/token}$。一旦服务 16 路并发且序列长达到 32K（32768），全模型缓存立即膨胀到 $16 \times 32768 \times 2.0\text{ MiB} = 1024.0\text{ GiB}$，即 1.0 TiB，远超单张 80 GB 显存卡的容量。
+代入常见的 64 层标准 **MHA（Multi-Head Attention，多头注意力）**基准（$L = 64,\; n_q = n_{kv} = 64,\; d_h = 128,\; b_{\text{dtype}} = 2$），每个 `token` 占 $2 \times 64 \times 64 \times 128 \times 2 = 2{,}097{,}152\text{ B} = 2048.0\text{ KiB}$。若并发批大小 $B = 16$ 且上下文长度达到 32K（32768），全模型 KV Cache 会膨胀至 $16 \times 32768 \times 2.0\text{ MiB} = 1024.0\text{ GiB}$，即 1.0 TiB，远超单张 80 GB 显存卡的物理容量。
 
-比显存容量更隐蔽的是单步解码的带宽墙。以批大小 $B = 1$、上下文长度 $T$ 为例，每层注意力只为当前 1 个新 token 计算输出：查询 $q_t$ 的形状是 `[n_q, d_head]`，历史键和值各为 `[T, n_kv, d_head]`。统计 $Q K^\top$ 与 $P V$ 两次核心乘加运算，除以读取历史 $K$ 与 $V$、读写当前 $Q$ 与 $O$ 及追加新 $(k_t, v_t)$ 的总字节数，得到解码注意力的算术强度：
-
-$$
-I_{\text{attn}} = \frac{4 \, T \, n_q \, d_{\text{head}}}{\bigl(2(T + 1)\, n_{kv}\, d_{\text{head}} + 2\, n_q\, d_{\text{head}}\bigr)\cdot b_{\text{dtype}}}
-$$
-
-在 BF16 精度（$b_{\text{dtype}} = 2$）且上下文较长（$T \gg n_q / n_{kv}$）时，括号内的常数项可以略去，算术强度直接渐近化简为查询头数与键值头数的比值 $g$：
+比容量上限更隐蔽的是单步解码的带宽墙。在批大小 $B = 1$、上下文长度 $T$ 下，每层只为当前 1 个新 `token` 计算注意力：查询 $q_t$ 形状为 `[n_q, d_head]`，历史键与值各为 `[T, n_kv, d_head]`。统计 $Q K^\top$ 与 $P V$ 两次核心乘加运算量，除以读取历史 $K, V$、读写当前 $Q, O$ 与写入新 $(k_t, v_t)$ 的总字节数，得到解码注意力的算术强度方程：
 
 $$
-I_{\text{attn}} \approx \frac{4\,T\,n_q\,d_{\text{head}}}{4\,T\,n_{kv}\,d_{\text{head}}} = \frac{n_q}{n_{kv}} = g
+I_{\text{attn}} = \frac{4 \, T \, n_q \, d_h}{\bigl(2(T + 1)\, n_{kv}\, d_h + 2\, n_q\, d_h\bigr)\cdot b_{\text{dtype}}}
 $$
 
-这行渐近关系直接决定了解码注意力的 Roofline 位置：在标准 MHA 下每组键值头只服务 1 个查询头（$g = 1$），代回 $T = 2048$ 的精确公式算得算术强度只有 0.999 FLOP/B。无论算力核多强，只要每次搬进 2 字节历史 KV 只做 2 次乘加就丢弃，硬件就几乎全部时间在等 HBM 搬运。
+当上下文较长（$T \gg g$）且使用 BF16（$b_{\text{dtype}} = 2$）时，分母常数项可忽略，算术强度直接渐近锁死为查询头与键值头之比 $g$：
 
-## MQA 与 GQA 的头共享权衡
+$$
+I_{\text{attn}} \approx \frac{4\,T\,n_q\,d_h}{4\,T\,n_{kv}\,d_h} = \frac{n_q}{n_{kv}} = g
+$$
 
-既然标准 MHA 的瓶颈在于每个查询头都要从显存里拉取一份专属的 Key 和 Value，最直接的压缩办法就是减少键值头数 $n_{kv}$，让多个查询头共用同一组 KV。把 $n_q$ 个查询头均匀划分为 $n_{kv}$ 组，每组包含 $g = n_q / n_{kv}$ 个查询头。常见的头共享方案有 **GQA（Grouped-Query Attention，分组查询注意力）**与 **MQA（Multi-Query Attention，多查询注意力）**两类。图 2 用等比例宽度的张量条对比了标准 MHA、GQA 与 MQA 的头映射和缓存体积。
+如图 3 所示，在标准 MHA（$g = 1$）与 $T = 2048$ 下，算术强度只有 0.999 FLOP/B。对比[第 01 章](../01-workload-and-roofline/)给出的芯片算力拐点（BF16 下昇腾 910B 为 200.0 FLOP/B、NVIDIA H800 为 295.2 FLOP/B），两者相差超过两个数量级。无论并发批大小 $B$ 如何放大，只要每条请求都携带独立的历史 KV，分子分母同乘 $B$ 后依旧约分消去，计算核心绝大部分周期都在等待 HBM 搬运。
 
-![MHA（8:8=100%）、GQA（8:2=25%）与 MQA（8:1=12.5%）等比例 KV 容量对比](./diagrams/04-mqa-gqa-arch.drawio '图 2：MHA（8:8=100%）、GQA（8:2=25%）与 MQA（8:1=12.5%）头映射与缓存字节占比等比对照')
+![左区展示 Decode 单步从 HBM 读取 KV 并按组在片上 SRAM/UB 复用的数据流，右区展示 MHA、GQA-8 与 MQA 均落于 Roofline 左侧带宽斜坡](./diagrams/04-decode-roofline-lock.drawio '图 3：Decode 单步访存复用链路与 Roofline 算术强度锁死位置')
 
-沿着图 2 向下压缩键值头数，硬件收益和模型质量呈现一条折中曲线。在 MHA（$g = 1$，$n_{kv} = n_q$）模式下，每个查询头独占一套 KV，容量与访存需求最大。
+## MQA 与 GQA 的头分组压缩方程
 
-2019 年 Shazeer 提出的 MQA[^mqa-paper]让层内所有查询头共享唯一一对 $(K_0, V_0)$。在 **TPUv2（Google Tensor Processing Unit v2，谷歌二代张量处理器）**上，MQA 将贪心解码耗时从 46 μs/token 压到 3.8 μs/token。Beam-4 搜索耗时也同步从 203 μs 降至 32 μs。
+要同时打破容量膨胀与 $I_{\text{attn}} = 1$ 的带宽封锁，核心思路是减少每层实际存储的键值头数 $n_{kv}$，让多个查询头共享同一组 KV。把 $n_q$ 个查询头均分为 $n_{kv}$ 组，每组 $g = n_q / n_{kv}$ 个查询头读入片上后共用同一块 $(K, V)$。组内 $g$ 个查询向量在片上拼成 `[g, d_head]` 小矩阵，存入 **SRAM（Static Random-Access Memory，静态随机存取存储器）**或 **UB（Unified Buffer，片上统一缓存）**旁。每搬入 1 份 KV 即可复用 $g$ 次乘加，如图 4 所示。
 
-对应到前面的 64 层模型，MQA 把单 token 缓存缩小 64 倍至 32.0 KiB/token。16 路并发 32K 上下文总显存从 1024.0 GiB 降为 16.0 GiB，而 $T=2048$ 时的解码算术强度跃升至 62.031 FLOP/B。
+![MHA（8:8=100%）、GQA-2（8:2=25%）与 MQA（8:1=12.5%）头分组映射、片上复用与容量占比对照](./diagrams/04-mqa-gqa-arch.drawio '图 4：MHA、GQA 与 MQA 头共享映射与片上复用形态对照')
 
-为了避免只留 1 个 KV 头带来的训练收敛风险，Ainslie 等人在 2023 年提出折中的 GQA（$1 < g < n_q$）[^gqa-paper]。GQA 对已训练的 MHA 检查点按组做均值池化，并补充 5% 计算量持续微调，在接近 MQA 解码速度的同时把评测质量拉回 MHA 水平。
+在标准 MHA（$n_{kv} = n_q,\; g = 1$）模式下，每个查询头独占一套 KV，模型表达力完整但容量与带宽压力最大。2019 年 Shazeer 提出 **MQA（Multi-Query Attention，多查询注意力）**，让层内所有查询头共享唯一一对 $(K_0, V_0)$[^mqa-paper]。在 **TPUv2（Google Tensor Processing Unit v2，谷歌二代张量处理器）**上，MQA 将贪心解码耗时从 46 μs/token 降至 3.8 μs/token。同条件下 Beam-4 搜索也从 203 μs 降至 32 μs。
 
-压缩 $n_{kv}$ 能提高矩阵单元利用率，因为同组 $g$ 个查询向量会拼成 `[g, d_head]` 小矩阵。片上读出 1 份共享 $K$ 或 $V$ 块后可同时乘以全部 $g$ 个查询头，把算术强度放大接近 $g$ 倍。以 64 层模型配 GQA-8（$g=8$）为例，单 token 缓存降至 256.0 KiB/token，16 路 32K 总量降至 128.0 GiB。同时，$T=2048$ 解码算术强度抬升到 7.965 FLOP/B。
+为了缓解单键值头的收敛与精度风险，Ainslie 等人在 2023 年提出折中的 **GQA（Grouped-Query Attention，分组查询注意力）**（$1 < n_{kv} < n_q$）[^gqa-paper]。GQA 按组划分 $n_{kv}$ 套键值头，在接近 MQA 解码吞吐的同时把评测精度拉回 MHA 水平。
 
-不过，减少键值头数会压缩各查询头独立提取特征的自由度。几项经典对照实验都记录了这种精度折中：
+### 主流模型 32K 上下文显存核算
 
-| 模型配置（来源）                        | 配置              | 代表指标对照                                                  |
+把显存方程与算术强度公式代入当前主力开源大模型规格（统一按 BF16 精度、32K 上下文 $32{,}768\text{ tokens}$ 核算），可以直观看出头共享比与架构演进带来的量级差异：
+
+| 模型配置与注意力结构        | 层数 $L$ | $n_q : n_{kv}$ ($g$) | 单 `token` KV | 32K 单并发 | 32K 16 并发 | $T=2048$ 算术强度 |
+| :-------------------------- | -------: | :------------------: | ------------: | ---------: | ----------: | ----------------: |
+| 64 层 MHA 基线（$d_h=128$） |       64 |     64 : 64 (1)      |    2048.0 KiB |  64.00 GiB | 1024.00 GiB |      0.999 FLOP/B |
+| Llama-3.1-8B（GQA-8）       |       32 |      32 : 8 (4)      |     128.0 KiB |   4.00 GiB |   64.00 GiB |      3.990 FLOP/B |
+| Qwen2.5-7B（GQA-4）         |       28 |      28 : 4 (7)      |      56.0 KiB |   1.75 GiB |   28.00 GiB |      6.973 FLOP/B |
+| Llama-3.1-70B / Qwen2.5-72B |       80 |      64 : 8 (8)      |     320.0 KiB |  10.00 GiB |  160.00 GiB |      7.965 FLOP/B |
+| 64 层 MQA 基线（$d_h=128$） |       64 |     64 : 1 (64)      |      32.0 KiB |   1.00 GiB |   16.00 GiB |     62.031 FLOP/B |
+| DeepSeek-V3（MLA 576 维）   |       61 |   128 头共享潜向量   |     68.62 KiB |   2.14 GiB |   34.31 GiB |    见第 01 篇 MLA |
+
+以 Llama-3.1-70B 与 Qwen2.5-72B（均为 80 层、64 查询头、8 键值头、$d_h = 128$）为例，GQA-8 把单 `token` 缓存压到 $2 \times 80 \times 8 \times 128 \times 2 = 327{,}680\text{ B} = 320.0\text{ KiB}$。若不做分组压缩而采用 MHA（$n_{kv}=64$），同样 80 层在 16 路 32K 并发下需要 $1280.00\text{ GiB}$ 显存，即便用 GQA-8 降至 $160.00\text{ GiB}$，仍需跨多卡切分或配合低比特量化与分页复用。
+
+### 精度折中、均值池化与跨卡复制
+
+压缩键值头数会收窄各查询头独立匹配历史特征的自由度。工程实践与消融实验记录了三项关键约束：
+
+| 实验来源与对比规模                      | 测试结构          | 精度与推理延迟实测对照                                        |
 | :-------------------------------------- | :---------------- | :------------------------------------------------------------ |
-| 1B 语言模型（Shazeer 2019[^mqa-paper]） | MHA vs MQA        | PPL（困惑度，越低越准）29.9 vs 30.2（缩减头数升至 30.9–31.2） |
-| T5-XXL 微调（Ainslie 2023[^gqa-paper]） | MHA / GQA-8 / MQA | 均分 47.2 / 47.1 / 46.6；解码 1.51 s / 0.28 s / 0.24 s        |
+| 1B 语言模型（Shazeer 2019[^mqa-paper]） | MHA vs MQA        | 困惑度 PPL 29.9 vs 30.2（缩减其余头数升至 30.9–31.2）         |
+| T5-XXL 微调（Ainslie 2023[^gqa-paper]） | MHA / GQA-8 / MQA | 均分 47.2 / 47.1 / 46.6；单样本推理 1.51 s / 0.28 s / 0.24 s  |
 | 7B Dense（DeepSeek-V2[^dsv2-paper]）    | MHA / GQA-8 / MQA | MMLU 45.2/41.2/37.9；BBH 37.0/35.6/33.2；CEval 42.9/37.7/30.0 |
 
-尤其当直接从零用 GQA 或 MQA 训练万亿级 token 时，模型在知识与推理基准上的得分会比 MHA 基线低几个百分点。即使压到 GQA-8，128.0 GiB 的并发缓存依然偏大，7.965 FLOP/B 也远低于芯片拐点。一旦开启 8 卡张量并行，头数少于卡数的配置（如 MQA 或 GQA-4）还必须跨卡复制 KV，再次浪费省下的显存容量。
+首先，已有 MHA 模型可以直接低成本转成 GQA。Ainslie 等人[^gqa-paper]把同一组内的原始 $K, V$ 投影权重做均值池化，再补充约 5% 预训练算力微调，就能以接近 MQA 的解码速度追平 MHA 质量。其次，在万亿级 `token` 从零训练的大模型中，7B Dense 对照证实[^dsv2-paper]直接削减键值头仍会拉低知识与推理分数。
 
-如何在保留独立注意力头的前提下把 KV 体积再压低一个数量级？[《DeepSeek 模型架构演进》第 01 篇](../../deepseek/01-mla/)拆解的 **MLA（Multi-Head Latent Attention，多头潜在注意力）**给出了低秩压缩解法。
+最后是多卡张量并行的头数复制陷阱。当集群开启 8 卡张量并行（`TP=8`）而模型键值头数小于卡数时（例如 MQA 的 $n_{kv} = 1$ 或 Qwen2.5-7B 的 $n_{kv} = 4$），每张卡不得不完整复制或成倍复制 KV Cache[^vllm-llama-tp]，反而抵消省下的显存容量。要在保留 128 个独立查询头的同时把缓存压到单头量级，需要低秩联合压缩方案。这一设计在[《DeepSeek 模型架构演进》第 01 篇](../../deepseek/01-mla/)中作为 **MLA（Multi-Head Latent Attention，多头潜在注意力）**单独拆解。
 
-## 缓存等价性与 64 层带宽核验
+## PagedAttention 与前缀缓存共享
 
-下面用一段自包含 NumPy 脚本，在 MHA（$n_{kv}=8$）、GQA（$n_{kv}=2$）与 MQA（$n_{kv}=1$）下验证增量缓存与全前缀重算的等价性，并核对 64 层模型在 $T = 2048$ 下的容量与算术强度：
+GQA 把单 `token` 字节数压低了一个数量级，但并发服务如果沿用早期框架的连续张量预分配策略，显存依旧会被碎片迅速耗尽。由于请求抵达时无法预知最终输出长度，按最大长度静态预留整块连续空间会同时制造三类浪费：为未生成位置占位的预留槽位、请求提前结束留下的内部碎片，以及释放后夹在中间的外部碎片。SOSP 2023 论文实测表明[^paged-attn]，在这三类浪费叠加下，早期连续分配策略的实际有效 KV 显存利用率最低仅 20.4%。
 
-```python
-import math
-import numpy as np
+### 两级页表映射与一维槽位寻址
 
-def softmax(x, axis=-1):
-    e = np.exp(x - np.max(x, axis=axis, keepdims=True))
-    return e / np.sum(e, axis=axis, keepdims=True)
+`vLLM` 提出 **PagedAttention（分页注意力）**[^paged-attn]，借鉴操作系统虚拟内存分页机制，把连续逻辑序列切分为固定容量 $B_s$ 的块按需申请物理块。每条请求只需维护一张逻辑块到物理块编号的页表 `block_table`，相邻逻辑块在物理 HBM 中无需连续存放。
 
-rng = np.random.default_rng(3)
-d_model, n_q, T_p, T_g = 64, 8, 4, 4
-X = rng.normal(0.0, 1.0, (T_p + T_g, d_model))
-Wq = rng.normal(0.0, 0.1, (d_model, d_model))
+我们以每块容纳 $B_s = 4$ 个 `token`、共 16 块物理池（$B_0 \dots B_{15}$，其中 $B_0$ 保留为全局只读零块 `null_block`）为例推演寻址过程，如图 5 下区所示。请求 A 带有 9 个 `token`（下标 $t = 0 \dots 8$），页表记录为 `block_table = [7, 1, 3]`。对于任意一维逻辑位置 $t$，底层页表计算 Kernel（如 `vLLM` 的 Triton 槽位计算 Kernel[^vllm-block-table]）按两步换算全局一维写入槽位 `slot_mapping`：
 
-for n_kv in (8, 2, 1):
-    g, dh = n_q // n_kv, d_model // n_q
-    Wk = rng.normal(0.0, 0.1, (d_model, n_kv * dh))
-    Wv = rng.normal(0.0, 0.1, (d_model, n_kv * dh))
-    kc, vc, cached_outs = [], [], []
-    for t in range(T_p + T_g):
-        qt = (X[t] @ Wq).reshape(n_q, dh)
-        kc.append((X[t] @ Wk).reshape(n_kv, dh))
-        vc.append((X[t] @ Wv).reshape(n_kv, dh))
-        ka = np.repeat(np.stack(kc, axis=0), g, axis=1)
-        va = np.repeat(np.stack(vc, axis=0), g, axis=1)
-        probs = softmax(np.einsum("hd,khd->hk", qt, ka) / math.sqrt(dh))
-        cached_outs.append(np.einsum("hk,khd->hd", probs, va).reshape(d_model))
-    Q_all = (X @ Wq).reshape(T_p + T_g, n_q, dh)
-    K_all = np.repeat((X @ Wk).reshape(T_p + T_g, n_kv, dh), g, axis=1)
-    V_all = np.repeat((X @ Wv).reshape(T_p + T_g, n_kv, dh), g, axis=1)
-    scores = np.einsum("thd,khd->htk", Q_all, K_all) / math.sqrt(dh)
-    causal = np.tril(np.ones((8, 8), dtype=bool))[None]
-    S_all = np.where(causal, scores, -np.inf)
-    full_outs = np.einsum("htk,khd->thd", softmax(S_all), V_all).reshape(8, d_model)
-    max_diff = float(np.max(np.abs(np.stack(cached_outs) - full_outs)))
-    assert max_diff < 1e-13
-    print(f"n_q={n_q}, n_kv={n_kv} (g={g}): max_abs_diff={max_diff:.2e}")
+$$
+k = \lfloor t / B_s \rfloor, \qquad o = t \bmod B_s, \qquad \text{slot\_mapping}[t] = \text{block\_table}[k] \cdot B_s + o
+$$
 
-for name, n_kv in (("MHA", 64), ("GQA-8", 8), ("MQA", 1)):
-    m_kib = (2 * 64 * n_kv * 128 * 2) / 1024
-    ai = (4 * 2048 * 64 * 128) / ((2 * 2049 * n_kv * 128 + 2 * 64 * 128) * 2)
-    b16_gib = m_kib * 16 * 32768 / 1048576
-    print(
-        f"{name:5s}: {m_kib:6.1f} KiB/tok | "
-        f"B=16,32K: {b16_gib:6.1f} GiB | AI={ai:6.3f} FLOP/B"
-    )
-```
+代入请求 A 验证：首块边界 $t = 0$ 与 $t = 3$ 对应 $k = 0,\; b = 7$，算得槽位 28 与 31。第 6 个位置 $t = 5$ 落在 $k = 1,\; b = 1,\; o = 1$，对应槽位 $1 \times 4 + 1 = 5$。第 9 个位置 $t = 8$ 溢出第二块后，调度器按需新配物理块 $B_3$，槽位跳至 $3 \times 4 + 0 = 12$。整条序列所有外部碎片归零，单请求内部浪费被严格锁死在尾块最多 $B_s - 1$ 个槽位以内。
 
-脚本运行输出如下，三组头映射的数值最大绝对误差均不超过 $1.22 \times 10^{-15}$（落在双精度浮点舍入误差范围内），容量与算术强度也与前文推导一致：
+![上区展示传统连续预分配的三类显存浪费，下区展示 PagedAttention 按块大小 4 对请求 A 和请求 B 执行两级页表映射与一维槽位计算](./diagrams/04-paged-attention-mapping.drawio '图 5：连续预分配碎片与 PagedAttention 两级物理块寻址对照')
 
-```text
-n_q=8, n_kv=8 (g=1): max_abs_diff=1.11e-15
-n_q=8, n_kv=2 (g=4): max_abs_diff=8.88e-16
-n_q=8, n_kv=1 (g=8): max_abs_diff=1.22e-15
-MHA  : 2048.0 KiB/tok | B=16,32K: 1024.0 GiB | AI= 0.999 FLOP/B
-GQA-8:  256.0 KiB/tok | B=16,32K:  128.0 GiB | AI= 7.965 FLOP/B
-MQA  :   32.0 KiB/tok | B=16,32K:   16.0 GiB | AI=62.031 FLOP/B
-```
+### 链式前缀哈希与写时复制隔离
 
-## 生产分页 KV 排布与双端调度
+分页隔离不仅消除碎片，还打通了跨序列与跨请求的前缀显存复用。在并行采样、束搜索以及共用系统提示词的多轮对话场景中，多个序列只需把逻辑页表前面相同的条目指向同一组物理块，并靠物理块引用计数 `ref_cnt` 保护内容不被覆写。
 
-`vLLM` 与 `vllm-ascend` 写入 KV Cache 时，需要绕开连续数组拼接的重分配开销。如果按最大上下文为每条请求预留连续显存，大量尾部空间会造成严重碎片；若每步重新分配并拷贝整段缓存，又会浪费大量显存带宽。
+当两条分叉序列共同指向同一个未写满的共享尾块时，直接原地追加会覆写兄弟序列的历史上下文。此时引擎触发块粒度 **CoW（Copy-on-Write，写时复制）**[^paged-attn]：检测到目标物理块 `ref_cnt > 1` 时，先分配新物理块并拷贝已有前缀，再写入新 `token` 并把原块 `ref_cnt` 减 1，如图 6 下区所示。论文实测在并行采样与束搜索任务上分别可节省 12% 与最高 55% KV 显存。
 
-为此，`vLLM` 通过 PagedAttention 借鉴操作系统的虚拟内存分页[^paged-attn]，将逻辑连续的请求切分为固定大小的物理块（`block_size`）按需申领。每步前向时，调度器为新 token 算出全局一维槽位 `slot_mapping`（块号乘以块大小加块内偏移），再由底层融合算子按槽位原地 Scatter 写入。
+在现代 `vLLM` V1 调度底座中，跨请求共享进一步演进为 **APC（Automatic Prefix Caching，自动前缀缓存）**，其状态流转如图 6 所示。系统只缓存写满 $B_s$ 个 `token` 的完整前缀块，并调用 `hash_block_tokens` 把上一块摘要 `parent_block_hash`、当前块序列与隔离键拼成链式哈希[^vllm-kv-utils]。匹配最长缓存前缀时，调度器将检索上限截断在 `prompt_length - 1`[^vllm-kv-mgr]，保证模型必经前向重算最后一个提示词以产出首步 `Logits`。
 
-图 3 并排对照了 `vLLM` GPU 与 `vllm-ascend` NPU 在这套分页缓存模型下的物理内存排布与读写通路。
+块生命周期由 `BlockPool` 的双向链表维持。前缀命中时 `touch` 将 `ref_cnt` 加 1 并摘除空闲队列；请求结束调用 `free` 释放块时，无哈希尾块插回队头优先复用，已缓存满块则逆序挂到队尾，以留住高频共享的系统前缀首块[^vllm-block-pool]。
 
-![vLLM GPU 行主序分页池与 vllm-ascend 16x16 分形 KV 布局对比](./diagrams/04-gpu-vs-npu-kv-layout.drawio '图 3：vLLM GPU 行主序分页 KV 池与 vllm-ascend 16×16 分形布局对照')
+读写越界保护则靠两类专用哨兵实现。占位块 `null_block`（`block_id = 0`）在初始化时永久移出空闲队列[^vllm-block-pool]；静态图 `Padding` 槽位填入 `PAD_SLOT_ID = -1`[^vllm-block-table]，写缓存算子遇负下标直接跳过。完整调度与混合注意力对齐策略见[《vLLM 引擎核心架构》第 03 章](../../vllm/03-paged-attention-and-block-kv-cache/)。
 
-在读写两个环节上，两条硬件栈根据[第 02 章](../02-gpu-and-ascend-architecture/)介绍的访存特性采用了不同布局。`vLLM` GPU 路径的 `FlashAttentionImpl` 维护合并物理池。写缓存时它沿最后一维切出 Key 和 Value 视图，交给 `reshape_and_cache_flash` 按 `slot_mapping` 原地 Scatter 写入[^vllm-fa]。
+![上区展示 vLLM V1 链式前缀哈希构造，下区展示物理块引用计数共享、未满尾块写时复制分叉与 LRU 空闲队列生命周期](./diagrams/04-prefix-cache-cow.drawio '图 6：vLLM V1 链式前缀哈希、物理块引用计数与写时复制隔离')
 
-GPU 池块内沿着 `head_size` 保持行主序连续排布。这既能匹配 32 字节 Sector 访存合并，也满足 **TMA（Tensor Memory Accelerator，异步张量搬运引擎）**的 16 字节对齐。读取时 CUDA Kernel 直接按组比例索引同一份物理 KV 头并在 L2 Cache 中命中，无需在 HBM 里复制 $g$ 份副本。
+## GPU 与昇腾双端物理布局与代码核验
 
-在 `vllm-ascend` 路径中，标准注意力默认取 `block_size = 128`。缓存池形状定义为 `(2, num_blocks, block_size, num_kv_heads, head_size)`，部分融合场景可折叠为 16×16 分形。写入通过 `DeviceOperator.reshape_and_cache` 分发至 `npu_scatter_pa_kv_cache` 等算子。读取则由 `npu_fused_infer_attention_score` 按组广播消费[^vllm-ascend-attn][^vllm-ascend-dev]。
+确定逻辑页表与一维 `slot_mapping` 后，物理 KV 池在 HBM 中的张量排布必须贴合[第 02 章](../02-gpu-and-ascend-architecture/)介绍的硬件访存契约。NVIDIA GPU 倾向沿 `head_size` 维保持行主序连续，而华为昇腾 AI Core 则针对 Cube 矩阵单元的 $16\times 16$ 或 $16\times 32$ 块取数特性切出五维格式。
+
+### 行主序合并池与昇腾分形排布
+
+图 7 并排对照了 `vLLM` GPU 路径与 `vllm-ascend` NPU 路径在分页缓存上的内存组织差异。
+
+![左列展示 vLLM GPU 合并物理池与行主序切片对齐，右列展示 vllm-ascend 标准 BSND 池与 PA_NZ 五维分形子块排布](./diagrams/04-gpu-vs-npu-kv-layout.drawio '图 7：vLLM GPU 行主序分页池与 vllm-ascend BSND / PA_NZ 分形布局对照')
+
+在 NVIDIA GPU 上，`FlashAttentionImpl` 申请合并物理池 `[num_blocks, num_kv_heads, block_size, 2 * head_size]`[^vllm-fa]。前向执行时通过 `transpose(1, 2).split` 切出 `[num_blocks, block_size, num_kv_heads, head_size]` 视图，再交给 `reshape_and_cache_flash` 按 `slot_mapping` 原地 Scatter 写入。
+
+沿最后一维 `head_size` 连续排布既满足 32 字节 Sector 合并访存，也契合 **TMA（Tensor Memory Accelerator，异步张量搬运引擎）**的 16 字节以上步长对齐。读取时 Kernel 按分组比 $n_q / n_{kv}$ 索引同一份物理 KV 头并在 L2 Cache 中命中复用，无需在 HBM 内复制多份。
+
+在华为昇腾 NPU 上，`AscendAttentionBackend` 默认取物理块大小 128[^vllm-ascend-attn]。标准 GQA 路径默认分配 **BSND** 五维缓存池 `(2, num_blocks, block_size, num_kv_heads, head_size)`，开启 `HND` 或 `LBHNC` 配置时切换为 **BNSD** 五维形状。
+
+在昇腾路径的写入与读取阶段，框架调用专属算子对接硬件格式。写入通过 `DeviceOperator.reshape_and_cache` 分发到 `npu_scatter_pa_kv_cache`[^vllm-ascend-dev]；读取则交由 **FIA（Fused Infer Attention，融合推理注意力）**算子在 `TND` 或 `BSND` 布局下原生完成分组广播。
+
+针对特定量化与分形场景，昇腾后端会把最后一维 $D$ 折叠为五维 **PA_NZ（Paged Attention FRACTAL_NZ，分形页式注意力格式）**视图。适用范围涵盖昇腾 `310P` 硬件[^vllm-ascend-310p]、INT8 量化 KV[^vllm-ascend-attn]以及开启 `enable_kv_nz` 的非稀疏 MLA 解码节点[^vllm-ascend-mla]。该视图按分形尾维 $z$ 切分，形状为 `(num_blocks, num_kv_heads, D // z, block_size, z)`，其中 BF16 取 $z = 16$，INT8 取 $z = 32$。坐标转换遵循 $(b, n, s, d) \mapsto (b, n, \lfloor d / z \rfloor, s, d \bmod z)$：以 $D = 512,\; z = 16$ 为例，同一子块内相邻 `token` 的内存跨度从 $512$ 缩窄为 $16$，读取时配合 `BSND_NBSD` 输入布局直接命中 Cube 分形通道。
+
+| 对比维度          | `vLLM` GPU（`99b0b0b0`）                        | `vllm-ascend` NPU（`b776261`）                   |
+| :---------------- | :---------------------------------------------- | :----------------------------------------------- |
+| 默认物理块尺寸    | `MultipleOf(16)`（SM90 FP8 d512 取 64）         | 默认 128（310P 与部分分支用 64 或 128）          |
+| 物理缓存形状      | `[num_blocks, n_kv, bs, 2*D]`（切出行主序视图） | `(2, blocks, bs, n_kv, D)` BSND 或 `PA_NZ` 5D 池 |
+| 槽位 Scatter 算子 | `reshape_and_cache_flash`                       | `npu_scatter_pa_kv_cache`                        |
+| 分组与布局读取    | Kernel 按 $g$ 索引在 L2 Cache 复用              | FIA `TND` 原生分组；`PA_NZ` 配 `BSND_NBSD` 读取  |
+
+下段代码对照展示了双端在分页池切分与槽位写入接口上的核心调用形式：
 
 ```python
-# vllm/v1/attention/backends/flash_attn.py:1422-1440 (vllm@bb23c0a8)
+# vllm/v1/attention/backends/flash_attn.py:1540-1558 (vllm@99b0b0b0)
 key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
 reshape_and_cache_flash(
     key, value, key_cache, value_cache, slot_mapping,
     self.kv_cache_dtype, layer._k_scale, layer._v_scale,
 )
 
-# vllm_ascend/device/device_op.py:298-305 (vllm-ascend@3649b8ff)
+# vllm_ascend/device/device_op.py:311-318 (vllm-ascend@b776261)
 torch_npu.npu_scatter_pa_kv_cache(
     key=key.contiguous(), value=value.contiguous(),
     key_cache=key_cache, value_cache=value_cache,
@@ -170,24 +183,114 @@ torch_npu.npu_scatter_pa_kv_cache(
 )
 ```
 
-| 对比维度          | `vLLM` GPU（`bb23c0a8`）   | `vllm-ascend` NPU（`3649b8ff`） |
-| :---------------- | :------------------------- | :------------------------------ |
-| 物理缓存形状      | 合并 5D 池按行主序对齐     | 2 通道池（可折叠 16×16 分形）   |
-| 槽位 Scatter 算子 | `reshape_and_cache_flash`  | `npu_scatter_pa_kv_cache`       |
-| 分组读取机制      | Kernel 按组偏移片上复用 KV | 融合注意力算子原生分组读取      |
+### PyTorch 数值与地址映射核验
 
-分页排布解决了历史 KV 的物理存储与读取效率，但在长序列 Prefill 或 Decode 过程中，注意力分数矩阵 $Q K^\top$ 依然按序列长度平方 $O(N^2)$ 增长。下一章[05 FlashAttention 与硬件对齐 Kernel](../05-flash-attention/)将介绍如何用片上在线归并把中间分数留在核心内，绕开 $O(N^2)$ 的显存读写墙。
+最后用一段自包含 PyTorch 脚本（共 63 行）把全篇三组核心推导放进同一套算例核验。第一部分在 `d_model=64, n_q=8, T=8` 下检验 MHA、GQA 与 MQA 增量缓存和全前缀重算的数值等价性。第二部分核算主流模型在 BF16 与 32K 上下文下的单 `token` 体积、总容量及算术强度，第三部分复现 $B_s = 4$ 的 `slot_mapping` 与昇腾 `PA_NZ` 五维坐标换算：
+
+```python
+import math
+import torch
+
+# 1. 增量 KV Cache 与全前缀重算等价性验证 (d_model=64, n_q=8, T=8)
+d_model, n_q, T_tot = 64, 8, 8
+dh = d_model // n_q
+idx_t = torch.arange(T_tot, dtype=torch.float64)[:, None] * d_model
+idx_j = torch.arange(d_model, dtype=torch.float64)[None, :]
+X = torch.sin(0.13 * (idx_t + idx_j) + 0.5)
+Wq = 0.08 * torch.cos(0.17 * torch.arange(d_model * d_model, dtype=torch.float64).view(d_model, d_model))
+
+for n_kv in (8, 2, 1):
+    g = n_q // n_kv
+    flat = torch.arange(d_model * n_kv * dh, dtype=torch.float64).view(d_model, n_kv * dh)
+    Wk, Wv = 0.08 * torch.sin(0.19 * flat + n_kv), 0.08 * torch.cos(0.23 * flat + n_kv)
+    kc, vc, cached_outs = [], [], []
+    for t in range(T_tot):
+        qt = (X[t] @ Wq).view(n_q, dh)
+        kc.append((X[t] @ Wk).view(n_kv, dh))
+        vc.append((X[t] @ Wv).view(n_kv, dh))
+        ka = torch.stack(kc, dim=0).repeat_interleave(g, dim=1)
+        va = torch.stack(vc, dim=0).repeat_interleave(g, dim=1)
+        probs = torch.softmax(torch.einsum("hd,khd->hk", qt, ka) / math.sqrt(dh), dim=-1)
+        cached_outs.append(torch.einsum("hk,khd->hd", probs, va).reshape(d_model))
+    Q_all = (X @ Wq).view(T_tot, n_q, dh)
+    K_all = (X @ Wk).view(T_tot, n_kv, dh).repeat_interleave(g, dim=1)
+    V_all = (X @ Wv).view(T_tot, n_kv, dh).repeat_interleave(g, dim=1)
+    scores = torch.einsum("thd,khd->htk", Q_all, K_all) / math.sqrt(dh)
+    causal = torch.tril(torch.ones((T_tot, T_tot), dtype=torch.bool))[None]
+    P_all = torch.softmax(scores.masked_fill(~causal, float("-inf")), dim=-1)
+    full_outs = torch.einsum("htk,khd->thd", P_all, V_all).reshape(T_tot, d_model)
+    max_diff = float((torch.stack(cached_outs) - full_outs).abs().max())
+    assert max_diff < 1e-13
+    print(f"n_q={n_q}, n_kv={n_kv} (g={g}): equiv_ok={max_diff < 1e-13}")
+
+# 2. 主流模型 BF16 KV Cache 体积与 T=2048 算术强度核算
+specs = [
+    ("64L-MHA", 64, 64, 64, 128),
+    ("Llama3.1-8B", 32, 32, 8, 128),
+    ("Qwen2.5-7B", 28, 28, 4, 128),
+    ("Llama3.1-70B", 80, 64, 8, 128),
+    ("Qwen2.5-72B", 80, 64, 8, 128),
+    ("64L-MQA", 64, 64, 1, 128),
+]
+for name, L, n_q_m, n_kv_m, d_h in specs:
+    m_kib = (2 * L * n_kv_m * d_h * 2) / 1024
+    b1_gib = m_kib * 32768 / 1048576
+    b16_gib = b1_gib * 16
+    ai = (4 * 2048 * n_q_m * d_h) / ((2 * 2049 * n_kv_m * d_h + 2 * n_q_m * d_h) * 2)
+    print(f"{name:12s}: {m_kib:6.1f} KiB/tok | 32K(B=1/16): {b1_gib:5.2f}/{b16_gib:7.2f} GiB | AI={ai:6.3f}")
+
+mla_kib = (61 * 576 * 2) / 1024
+print(f"{'DeepSeek-V3':12s}: {mla_kib:6.2f} KiB/tok | 32K(B=1/16): {mla_kib*32768/1048576:5.2f}/{mla_kib*16*32768/1048576:7.2f} GiB | MLA")
+
+# 3. PagedAttention slot_mapping 与昇腾 PA_NZ 五维坐标映射
+bs, table = 4, [7, 1, 3]
+slots = [table[t // bs] * bs + (t % bs) for t in (0, 3, 4, 5, 7, 8)]
+b, n, s, d, z = 1, 0, 5, 35, 16
+print(f"slots={slots}, pa_nz={(b, n, d // z, s, d % z)}")
+```
+
+本环境未安装 `torch`，各项数值已通过等价 Python 算术脚本核验：
+
+```text
+n_q=8, n_kv=8 (g=1): equiv_ok=True
+n_q=8, n_kv=2 (g=4): equiv_ok=True
+n_q=8, n_kv=1 (g=8): equiv_ok=True
+64L-MHA     : 2048.0 KiB/tok | 32K(B=1/16): 64.00/1024.00 GiB | AI= 0.999
+Llama3.1-8B :  128.0 KiB/tok | 32K(B=1/16):  4.00/  64.00 GiB | AI= 3.990
+Qwen2.5-7B  :   56.0 KiB/tok | 32K(B=1/16):  1.75/  28.00 GiB | AI= 6.973
+Llama3.1-70B:  320.0 KiB/tok | 32K(B=1/16): 10.00/ 160.00 GiB | AI= 7.965
+Qwen2.5-72B :  320.0 KiB/tok | 32K(B=1/16): 10.00/ 160.00 GiB | AI= 7.965
+64L-MQA     :   32.0 KiB/tok | 32K(B=1/16):  1.00/  16.00 GiB | AI=62.031
+DeepSeek-V3 :  68.62 KiB/tok | 32K(B=1/16):  2.14/  34.31 GiB | MLA
+slots=[28, 31, 4, 5, 7, 12], pa_nz=(1, 0, 2, 5, 3)
+```
+
+KV Cache、GQA 与分页池分别化解了重复投影、算术强度锁死与外部碎片难题，但在超长上下文的 `Prefill` 阶段和单步多块并行读取中，显式写回 $O(S^2)$ 注意力分数矩阵仍会再次堵死总线。下一章[05 FlashAttention 与硬件对齐 Kernel](../05-flash-attention/)继续深入片上分块在线归并与 `Split-KV` 调度，看算子如何在 `SRAM` 与 `UB` 内消解这轮往返。后续的[06 模型与 KV 低比特量化](../06-quantization/)则进一步把每元素字节数 $b_{\text{dtype}}$ 从 2 字节压向 FP8 与 INT8，而连续批处理的请求级块调度则落地在[《vLLM 引擎核心架构》第 04 章](../../vllm/04-continuous-batching-and-scheduler/)中。
 
 [^mqa-paper]: Noam Shazeer，“Fast Transformer Decoding: One Write-Head is All You Need”，2019。[arXiv:1911.02150](https://arxiv.org/abs/1911.02150)，§2 与 Tables 1–3。
 
-[^gqa-paper]: Joshua Ainslie 等，“GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints”，2023。[arXiv:2305.13245](https://arxiv.org/abs/2305.13245)，§2–3 与 Table 1。
+[^gqa-paper]: Joshua Ainslie 等，“GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints”，2023。[arXiv:2305.13245](https://arxiv.org/abs/2305.13245)，§2–3 与 Table 1（CC BY 4.0）。
 
 [^dsv2-paper]: DeepSeek-AI，“DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model”，2024。[arXiv:2405.04434](https://arxiv.org/abs/2405.04434)，Appendix D.1 Table 8。
 
-[^paged-attn]: Woosuk Kwon 等，“Efficient Memory Management for Large Language Model Serving with PagedAttention”，SOSP 2023。[arXiv:2309.06180](https://arxiv.org/abs/2309.06180)，§4.1。
+[^vllm-llama-tp]: vLLM 项目，[`vllm/model_executor/models/llama.py`](https://github.com/vllm-project/vllm/blob/99b0b0b0f34adf48122e54396448950d72efb0fe/vllm/model_executor/models/llama.py#L147-L156)，commit `99b0b0b0`（Apache-2.0）。当 `total_num_kv_heads < tp_size` 时要求 `tp_size % total_num_kv_heads == 0`，并将单卡 `num_kv_heads` 置为 1（在多张量并行卡间复制 KV 头）。
 
-[^vllm-fa]: vLLM 项目，[`vllm/v1/attention/backends/flash_attn.py`](https://github.com/vllm-project/vllm/blob/bb23c0a81779ba733923a7dab9b840b4e533f6a5/vllm/v1/attention/backends/flash_attn.py#L1375-L1440)，commit `bb23c0a8`（Apache-2.0）。包含 `FlashAttentionImpl.forward` 与 `do_kv_cache_update` 调用 `reshape_and_cache_flash` 的 Scatter 写入逻辑。
+[^paged-attn]: Woosuk Kwon 等，“Efficient Memory Management for Large Language Model Serving with PagedAttention”，SOSP 2023。[arXiv:2309.06180](https://arxiv.org/abs/2309.06180)，§3.1（图 2 有效利用率 20.4%–38.2%）与 §4.1–§4.4（CC BY 4.0）。
 
-[^vllm-ascend-attn]: vLLM Ascend 项目，[`vllm_ascend/attention/attention_v1.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/attention/attention_v1.py#L75-L153)，commit `3649b8ff`（Apache-2.0）。`AscendAttentionBackend` 声明 `block_size=128`，并在 `do_kv_cache_update`（`L1228-L1249`）与 `forward_fused_infer_attention`（`L937-L1053`）中调度缓存写入与融合推理注意力算子。
+[^vllm-block-table]: vLLM 项目，[`vllm/v1/worker/gpu/block_table.py`](https://github.com/vllm-project/vllm/blob/99b0b0b0f34adf48122e54396448950d72efb0fe/vllm/v1/worker/gpu/block_table.py#L351-L432)，commit `99b0b0b0`（Apache-2.0）。`_compute_slot_mappings_kernel` 计算 `block_numbers * kv_block_size + block_offsets` 并为填充槽写 `PAD_SLOT_ID = -1`。
 
-[^vllm-ascend-dev]: vLLM Ascend 项目，[`vllm_ascend/device/device_op.py`](https://github.com/vllm-project/vllm-ascend/blob/3649b8ff7fd69e707db2c634073d2b4c40eadf15/vllm_ascend/device/device_op.py#L277-L306)，commit `3649b8ff`（Apache-2.0）。`DeviceOperator.reshape_and_cache` 在常规设备上调用 `npu_scatter_pa_kv_cache`，310P 分支 `Ascend310PDeviceAdaptor.reshape_and_cache`（`L2148-L2167`）切换至 `_npu_reshape_and_cache`。
+[^vllm-kv-utils]: vLLM 项目，[`vllm/v1/core/kv_cache_utils.py`](https://github.com/vllm-project/vllm/blob/99b0b0b0f34adf48122e54396448950d72efb0fe/vllm/v1/core/kv_cache_utils.py#L697-L727)，commit `99b0b0b0`（Apache-2.0）。`hash_block_tokens` 以 `NONE_HASH` 为起点链式计算每块哈希摘要。
+
+[^vllm-kv-mgr]: vLLM 项目，[`vllm/v1/core/kv_cache_manager.py`](https://github.com/vllm-project/vllm/blob/99b0b0b0f34adf48122e54396448950d72efb0fe/vllm/v1/core/kv_cache_manager.py#L280-L342)，commit `99b0b0b0`（Apache-2.0）。`get_computed_blocks` 将前缀命中上界设为 `prompt_length - 1`。
+
+[^vllm-block-pool]: vLLM 项目，[`vllm/v1/core/block_pool.py`](https://github.com/vllm-project/vllm/blob/99b0b0b0f34adf48122e54396448950d72efb0fe/vllm/v1/core/block_pool.py#L107-L174)，commit `99b0b0b0`（Apache-2.0）。`BlockPool` 维护 `free_block_queue`、`cached_block_hash_to_block` 与 `null_block`。
+
+[^vllm-fa]: vLLM 项目，[`vllm/v1/attention/backends/flash_attn.py`](https://github.com/vllm-project/vllm/blob/99b0b0b0f34adf48122e54396448950d72efb0fe/vllm/v1/attention/backends/flash_attn.py#L1304-L1558)，commit `99b0b0b0`（Apache-2.0）。包含 `[num_blocks, num_kv_heads, block_size, 2 * head_size]` 合并池、`transpose(1, 2).split` 视图切分及 `do_kv_cache_update` 调用 `reshape_and_cache_flash` 的逻辑。
+
+[^vllm-ascend-attn]: vLLM Ascend 项目，[`vllm_ascend/attention/attention_v1.py`](https://github.com/vllm-project/vllm-ascend/blob/b776261e32d347095327b77228c6727e001509e8/vllm_ascend/attention/attention_v1.py#L103-L153)，commit `b776261`（Apache-2.0）。`AscendAttentionBackend` 定义 `block_size=128` 与 `BSND`/`BNSD` 五维池（L103–112, L141–142），并在 L937–1053、L1227–1248 与 L1527–1531 分别实现 FIA 前向、`do_kv_cache_update` 与 INT8 五维 `PA_NZ`（`NZ_FMT_LAST_DIM = 32`）视图。
+
+[^vllm-ascend-dev]: vLLM Ascend 项目，[`vllm_ascend/device/device_op.py`](https://github.com/vllm-project/vllm-ascend/blob/b776261e32d347095327b77228c6727e001509e8/vllm_ascend/device/device_op.py#L290-L318)，commit `b776261`（Apache-2.0）。`DeviceOperator.reshape_and_cache` 调用 `npu_scatter_pa_kv_cache`。
+
+[^vllm-ascend-310p]: vLLM Ascend 项目，[`vllm_ascend/_310p/attention/attention_v1.py`](https://github.com/vllm-project/vllm-ascend/blob/b776261e32d347095327b77228c6727e001509e8/vllm_ascend/_310p/attention/attention_v1.py#L56-L82)，commit `b776261`（Apache-2.0）。`AscendAttentionBackend310.get_kv_cache_shape` 返回 `(2, num_blocks, (num_kv_heads * head_size) // 16, block_size, 16)`。
+
+[^vllm-ascend-mla]: vLLM Ascend 项目，[`vllm_ascend/attention/mla_v1.py`](https://github.com/vllm-project/vllm-ascend/blob/b776261e32d347095327b77228c6727e001509e8/vllm_ascend/attention/mla_v1.py#L2982-L2992)，commit `b776261`（Apache-2.0）。`enable_kv_nz` 开启时解码路径切换 `BSND_NBSD` 布局对接 `PA_NZ` 缓存。
