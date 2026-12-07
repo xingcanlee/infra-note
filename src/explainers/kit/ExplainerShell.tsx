@@ -368,7 +368,11 @@ export function LabExplainer({
               expanded: isExpanded,
             }}
           >
-            <div className="wisp-explainer__stage" style={stageStyle}>
+            <div
+              className="wisp-explainer__stage"
+              style={stageStyle}
+              data-wisp-vscroll={isExpanded ? '' : undefined}
+            >
               <div className="wisp-step-body">{body}</div>
             </div>
           </ExplainerReplayContext.Provider>
