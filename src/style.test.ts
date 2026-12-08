@@ -6,7 +6,7 @@ const ROOT = resolve(import.meta.dirname, '..');
 const SRC = join(ROOT, 'src');
 const POSTS = join(SRC, 'content', 'posts');
 const ABOUT = join(SRC, 'content', 'pages', 'about.md');
-const EXPLAINERS = join(SRC, 'explainers');
+const INTERACTIVE_DIR = join(SRC, 'interactive');
 
 const BANNED_STYLE_RE =
   /(的轴|条轴|稀疏轴|扩展轴|演化轴|正交轴|账本|配方|物化|全景|全解|解剖|机理|暴涨|暴降|闭环|收口|收束|走查|合拢|各司其职|抓手|关编|分段编(?!译)|动态注(?!意)|混批段|源栈|检拓扑|绑通道|均一批(?!量)|禁同进程|(?<!结)尾发(?!射)|懒绑|写串|读脏|(?<!首)选核(?!查)|融通信|拆界|防踩踏|打孔热更|划槽|(?:单|双)模(?![式块型态])|捕图|抓图|断图|重编(?!码)|切界|(?<!轻)微偏(?!差)|(?<![结末])尾调(?!用)|(?<!末)尾填(?!充)|尾态|构环|跳负槽|零改流|分立四核|释缓存|(?<!其)他线程|线增|逆旋(?!转)|总参(?!数)|减参|抑噪|(?<!搜)寻素(?!数)|复指(?!数)|重攒|写穿|单侧除和|热覆写|热刷新|(?<![大极])小批(?!量)|(?<!极)大批(?!量)|极小批(?!量)|懒分配|规约|撞车|预取|因果左补零|左补零|补零区|零填充|带符号开方|空洞对齐|短卷积|落桶|极大池化|哑批次|哑前向|哑跑|劈分|防崩|防重排|防同步|装配壳|并行骨架|词元|令牌|集体通信|草稿|同撞|闪电索引|套接字|发射墙|词头|抄近路|扯出|焊死|硬焊|抢跑|(?<!主)干等|撑爆|踩内存|堵墙|稳压器|轨迹指纹|采样失真|回表|组限(?!制)|单遍|两遍|空跑|全归约|全收集|全交换|(?<![（(分块，-])预填充|(?<![（(])锁页)/g;
@@ -96,7 +96,7 @@ function extractMermaidText(rawBody: string): string {
 
 function extractJsxAttrs(rawBody: string): string {
   const parts: string[] = [];
-  for (const m of rawBody.matchAll(/<(?:Figure|[A-Z]\w*Explainer)\b[\s\S]*?\/>/g)) {
+  for (const m of rawBody.matchAll(/<(?:Figure|[A-Z]\w*Interactive)\b[\s\S]*?\/>/g)) {
     for (const attr of m[0].matchAll(/\b(?:alt|caption|title)\s*=\s*"([^"]*)"/g)) {
       parts.push(attr[1]);
     }
@@ -110,7 +110,7 @@ function cleanBodyForScan(rawBody: string): string {
   let s = rawBody;
   s = s.replace(/^```[\s\S]*?^```/gm, '');
   s = s.replace(/^import\s+[\s\S]*?;\s*$/gm, '');
-  s = s.replace(/<(?:Figure|[A-Z]\w*Explainer)\b[\s\S]*?\/>/g, '');
+  s = s.replace(/<(?:Figure|[A-Z]\w*Interactive)\b[\s\S]*?\/>/g, '');
   s = s.replace(/\$\$[\s\S]*?\$\$/g, '');
   s = s.replace(INLINE_MATH_RE, '');
   s = s.replace(/!\[/g, '[');
@@ -124,7 +124,7 @@ function splitParagraphBlocks(rawBody: string): string[] {
   s = s.replace(/\$\$[\s\S]*?\$\$/g, '');
   s = s.replace(/^import\s+[\s\S]*?;\s*$/gm, '');
   s = s.replace(/^export\s+[\s\S]*?;\s*$/gm, '');
-  s = s.replace(/<(?:Figure|[A-Z]\w*Explainer)\b[\s\S]*?\/>/g, '');
+  s = s.replace(/<(?:Figure|[A-Z]\w*Interactive)\b[\s\S]*?\/>/g, '');
   return s.split(/\r?\n\s*\r?\n/);
 }
 
@@ -333,22 +333,22 @@ describe('infra-note writing style gate', () => {
     expect(violations, violations.join('\n')).toEqual([]);
   });
 
-  it('keeps diagrams and interactive explainers free of corner quotes and banned calques', () => {
+  it('keeps diagrams and interactive components free of corner quotes and banned calques', () => {
     const violations: string[] = [];
     const diagramFiles = listFiles(
       POSTS,
       (f) => f.endsWith('.drawio') || f.endsWith('.excalidraw'),
     );
-    const sharedExplainerFiles = listFiles(
-      EXPLAINERS,
+    const sharedInteractiveFiles = listFiles(
+      INTERACTIVE_DIR,
       (f) => /\.(ts|tsx)$/.test(f) && !f.includes('__tests__'),
     );
-    const postExplainerFiles = listFiles(
+    const postInteractiveFiles = listFiles(
       POSTS,
-      (f) => /[\\/]explainers[\\/]/.test(f) && /\.(ts|tsx)$/.test(f) && !f.endsWith('.test.ts'),
+      (f) => /[\\/]interactive[\\/]/.test(f) && /\.(ts|tsx)$/.test(f) && !f.endsWith('.test.ts'),
     );
 
-    for (const file of [...diagramFiles, ...sharedExplainerFiles, ...postExplainerFiles]) {
+    for (const file of [...diagramFiles, ...sharedInteractiveFiles, ...postInteractiveFiles]) {
       const raw = readFileSync(file, 'utf8');
       const rel = relative(ROOT, file).replace(/\\/g, '/');
       if (/[「」『』]/.test(raw)) {

@@ -3,7 +3,7 @@ import react from '@astrojs/react';
 import wisp from 'astro-wisp';
 import { getVisualCounts } from './src/lib/visual-count';
 
-const { svgDiagramCount, mermaidCount, explainerCount } = getVisualCounts();
+const { svgDiagramCount, mermaidCount, interactiveCount } = getVisualCounts();
 
 export default defineConfig({
   site: 'https://xingcanlee.github.io/infra-note/',
@@ -29,7 +29,7 @@ export default defineConfig({
         pageSize: 10,
         colophonExtra: [
           { value: String(svgDiagramCount + mermaidCount), label: ' 幅图解' },
-          { value: String(explainerCount), label: ' 个交互讲解' },
+          { value: String(interactiveCount), label: ' 个交互图解' },
         ],
       },
       features: {

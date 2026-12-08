@@ -1,6 +1,6 @@
 # 图表选型与制作工作流（infra-note）
 
-新增或修改全站图表前先读本文。全站统一采用 **Pele（Mermaid）+ 单源 `.drawio` / `.excalidraw` + 交互 `<Explainer>`**，不维护任何 Python 绘图生成框架；每张新增或修改的静态图必须导出真实 PNG 目视确认无重叠。
+新增或修改全站图表前先读本文。全站统一采用 **Pele（Mermaid）+ 单源 `.drawio` / `.excalidraw` + 交互图解 `<InteractiveFigure>`**，不维护任何 Python 绘图生成框架；每张新增或修改的静态图必须导出真实 PNG 目视确认无重叠。
 
 ---
 
@@ -13,7 +13,7 @@
 | 流程、分层栈、双端对照、状态转换、模块调用、排障决策树                | **Pele（Mermaid）**    | `.mdx` 内联 ` ```mermaid ` 代码块 | 自动布局、零坐标心算；构建期转主题化 SVG                                                                                                                                     |
 | LLM 论文级结构图、硬件泳道、矩阵/掩码网格、等比时间线、频谱图、坐标系 | **单源 `.drawio`**     | `.drawio` + `.wisp.svg`           | 直接写未压缩 XML 或在 Draw.io 桌面端配合 `wisp-drawio-library.xml` 拖拽编辑，再跑 `pnpm diagram lint --fix` 吸附配色与网格；重复格子可用一次性临时脚本算坐标，用完即删不入库 |
 | 局部直觉对照、`<= 3` 跳指针映射、比特位宽对照                         | **单源 `.excalidraw`** | `.excalidraw` + `.wisp.svg`       | 通过 `wisp_diagram.py new` 由骨架生成一次后以 `.excalidraw` 为准                                                                                                             |
-| 矩阵演化、连续参数探索、内存网格布局、有状态时序微实验                | **交互 `<Explainer>`** | 文章私有 `explainers/*.tsx`       | **宁缺毋滥**：纯静态流程/拓扑一律用 `.drawio` 或 Mermaid；交互分三层（固定舞台语义 `<SvgStage>` / HTML Grid + `motion/react` / `mafs` + `@observablehq/plot`）               |
+| 矩阵演化、连续参数探索、内存网格布局、有状态时序微实验                | **交互图解**           | 文章私有 `interactive/*.tsx`      | **宁缺毋滥**：纯静态流程/拓扑一律用 `.drawio` 或 Mermaid；交互图统一以 `InteractiveFigure` + `<SvgStage>` 画布优先实现                                                       |
 
 ---
 
@@ -89,9 +89,9 @@ flowchart TB
 
 ---
 
-## 5. 交互图解 `<Explainer>` 画布优先指南
+## 5. 交互图解画布优先指南
 
-全站交互图统一基于 `src/explainers/kit/`，通过 `--wisp-*` 语义令牌兼顾物理直觉与明暗双主题适配。严禁在组件内硬编码 `#hex` 色值，纯静态架构总览交给 `.drawio` 或 Mermaid，交互图遵循以下原则而非单一写死模板：
+全站交互图统一基于 `src/interactive/kit/`（同步抽离自 `astro-wisp/interactive`），通过 `--wisp-*` 语义令牌兼顾物理直觉与明暗双主题适配。严禁在组件内硬编码 `#hex` 色值，纯静态架构总览交给 `.drawio` 或 Mermaid，交互图遵循以下原则而非单一写死模板：
 
 1. **画布优先，留白与真 LaTeX**：
    - 使用 `InteractiveFigure` + `SvgStage`（默认 `viewBox="0 0 700 H"`，紧凑高度 `280–420`）为主舞台，用空间对齐、连线流动（`FlowPath`）、斜线纹理（`hatch`）与等比尺（`VisualBar`）直接表达内存搬运、矩阵切分、环状通信或流水线空泡；保持 `>= 40%` 留白，拒绝在画布内画装饰大灰框、详情卡片或底部 `StatStrip` 复读机。

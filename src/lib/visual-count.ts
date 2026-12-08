@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 export interface VisualCounts {
   svgDiagramCount: number;
   mermaidCount: number;
-  explainerCount: number;
+  interactiveCount: number;
 }
 
 function walkFiles(dir: string, pred: (file: string) => boolean): string[] {
@@ -24,7 +24,7 @@ function walkFiles(dir: string, pred: (file: string) => boolean): string[] {
 let cached: VisualCounts | undefined;
 
 /**
- * 同步统计文章目录下的自制静态图解（.wisp.svg）、Mermaid 图与交互讲解器数量。
+ * 同步统计文章目录下的自制静态图解（.wisp.svg）、Mermaid 图与交互图解数量。
  */
 export function getVisualCounts(root = process.cwd()): VisualCounts {
   const isProd = process.env.NODE_ENV === 'production';
@@ -34,14 +34,14 @@ export function getVisualCounts(root = process.cwd()): VisualCounts {
   const svgDiagramCount = walkFiles(postsDir, (f) => f.endsWith('.wisp.svg')).length;
 
   let mermaidCount = 0;
-  let explainerCount = 0;
+  let interactiveCount = 0;
   for (const file of mdxFiles) {
     const raw = readFileSync(file, 'utf8');
     mermaidCount += (raw.match(/^```mermaid\b/gm) ?? []).length;
-    explainerCount += (raw.match(/<[A-Z]\w*Explainer\b/g) ?? []).length;
+    interactiveCount += (raw.match(/<[A-Z]\w*Interactive\b/g) ?? []).length;
   }
 
-  const counts = { svgDiagramCount, mermaidCount, explainerCount };
+  const counts = { svgDiagramCount, mermaidCount, interactiveCount };
   if (isProd) cached = counts;
   return counts;
 }

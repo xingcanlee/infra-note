@@ -8,7 +8,7 @@ export interface SiteStats {
   chapterCount: number;
   svgDiagramCount: number;
   mermaidCount: number;
-  explainerCount: number;
+  interactiveCount: number;
   visualCount: number;
 }
 
@@ -19,7 +19,7 @@ async function computeSiteStats(): Promise<SiteStats> {
   const series = summarizeSeries(posts);
   const guideCount = posts.filter((p) => p.data.series?.order === 1).length;
   const chapterCount = posts.length - guideCount;
-  const { svgDiagramCount, mermaidCount, explainerCount } = getVisualCounts();
+  const { svgDiagramCount, mermaidCount, interactiveCount } = getVisualCounts();
 
   return {
     seriesCount: series.length,
@@ -28,8 +28,8 @@ async function computeSiteStats(): Promise<SiteStats> {
     chapterCount,
     svgDiagramCount,
     mermaidCount,
-    explainerCount,
-    visualCount: svgDiagramCount + mermaidCount + explainerCount,
+    interactiveCount,
+    visualCount: svgDiagramCount + mermaidCount + interactiveCount,
   };
 }
 

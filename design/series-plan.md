@@ -8,27 +8,27 @@
 
 首页 `summarizeSeries` 按系列内最新 `pubDate` 降序排列，时间锚定使首页按学习顺序精确呈现 **`foundations`（1）→ `deepseek`（2）→ `vllm`（3）→ `vllm-ascend`（4）→ `execgraph`（5）→ `implementations`（6）→ `ops`（7）**。
 
-## 可复用组件与单源图表（文章就近 `explainers/` + `astro-wisp` + 单源 `.drawio`/`.excalidraw`）
+## 可复用组件与单源图表（文章就近 `interactive/` + `astro-wisp` + 单源 `.drawio`/`.excalidraw`）
 
-- **交互式讲解架构**：`32` 枚文章专属 `<Explainer>` 组件（`6` 枚固定舞台语义 SVG + `22` 枚 HTML 步进/交互组件 + `4` 枚 Mafs/Plot 数学交互组件）随文章就近存放在各自 `src/content/posts/<series>/<slug>/explainers/` 下，复用 `src/explainers/kit/` 三层原语与 `astro-wisp/explainers` 外壳（新增覆盖 `deepseek/04`、`foundations/09`、`vllm/03`、`vllm/06`、`execgraph/06`、`implementations/07`、`implementations/11` 与 `implementations/12`）。
+- **交互式讲解架构**：`32` 枚文章专属 `<InteractiveFigure>` 组件（`6` 枚固定舞台语义 SVG + `22` 枚 HTML 步进/交互组件 + `4` 枚 Mafs/Plot 数学交互组件）随文章就近存放在各自 `src/content/posts/<series>/<slug>/interactive/` 下，复用 `src/interactive/kit/` 三层原语与 `astro-wisp/interactive` 外壳（新增覆盖 `deepseek/04`、`foundations/09`、`vllm/03`、`vllm/06`、`execgraph/06`、`implementations/07`、`implementations/11` 与 `implementations/12`）。
 - **静态图表工作流（`design/diagram-workflow.md`）**：流程、分层、双端对照与状态转换优先采用 Pele（Mermaid）；LLM 论文结构图、矩阵网格与等比时间线直接以未压缩 `.drawio` / `.excalidraw` 为唯一真相源，配合 `wisp diagram lint --fix`、`pnpm diagram build` 与明暗 PNG 目视验收交付。
 
 ---
 
 ## 系列一：硬件、算子与分布式基础（`series.id = foundations`，`order: 1..10`，`pubDate: 2026-11-15`）
 
-| `order` | 目录 / 篇目                         | 可视化工具组合                | 核心讲解与硬件对照                                                 |
-| :-----: | :---------------------------------- | :---------------------------- | :----------------------------------------------------------------- |
-|   `1`   | `foundations/index.mdx`             | Mermaid                       | 单卡算力访存与多卡通信九章路线导览                                 |
-|   `2`   | `01-workload-and-roofline`          | Explainer + Draw.io (×2)      | 单层前向算子分类、算子融合减 HBM 往返与 H800 vs 910B Roofline 曲线 |
-|   `3`   | `02-gpu-and-ascend-architecture`    | Explainer (×3) + Draw.io (×2) | 全幅芯片嵌套地图、单核 SM/AI Core 硅片分布、延迟隐藏与矩阵几何重排 |
-|   `4`   | `03-attention-and-rope`             | Explainer (×2) + Draw.io      | Causal $QK^\top$ 热力步进、RoPE 复平面旋转与 YaRN 频谱缩放         |
-|   `5`   | `04-kv-cache-and-gqa`               | Explainer + Draw.io (×2)      | Decode KV Cache 增量步进、等宽比例 MHA/GQA/MQA 与 GPU vs `PA_NZ`   |
-|   `6`   | `05-flash-attention`                | Explainer + Draw.io (×2)      | 单槽 Online Softmax Tiling、FlashMLA/FA4 与昇腾 Cube-Vector 乒乓   |
-|   `7`   | `06-quantization`                   | Draw.io + Excalidraw + Merm   | 离群值与 Hadamard 旋转 SQNR、位宽比例图与 GPU/ModelSlim 量化路由   |
-|   `8`   | `07-interconnects-and-collectives`  | Explainer + Draw.io+Merm      | 4-Rank Ring ReduceScatter+AllGather、Scale-Up/Out 层级与 NCCL/HCCL |
-|   `9`   | `08-parallelism-and-disaggregation` | Explainer + Draw.io           | Attention DP + MoE EP 动态路由、TP/SP/CP 张量切分与 PD 分离跨机 KV |
-|  `10`   | `09-moe-comm-and-overlap`           | Explainer + Draw.io           | 严格毫秒比例 DBO 双微批重叠泳道与 DeepEP vs 昇腾 MC2 硬件对比      |
+| `order` | 目录 / 篇目                         | 可视化工具组合                  | 核心讲解与硬件对照                                                 |
+| :-----: | :---------------------------------- | :------------------------------ | :----------------------------------------------------------------- |
+|   `1`   | `foundations/index.mdx`             | Mermaid                         | 单卡算力访存与多卡通信九章路线导览                                 |
+|   `2`   | `01-workload-and-roofline`          | Interactive + Draw.io (×2)      | 单层前向算子分类、算子融合减 HBM 往返与 H800 vs 910B Roofline 曲线 |
+|   `3`   | `02-gpu-and-ascend-architecture`    | Interactive (×3) + Draw.io (×2) | 全幅芯片嵌套地图、单核 SM/AI Core 硅片分布、延迟隐藏与矩阵几何重排 |
+|   `4`   | `03-attention-and-rope`             | Interactive (×2) + Draw.io      | Causal $QK^\top$ 热力步进、RoPE 复平面旋转与 YaRN 频谱缩放         |
+|   `5`   | `04-kv-cache-and-gqa`               | Interactive + Draw.io (×2)      | Decode KV Cache 增量步进、等宽比例 MHA/GQA/MQA 与 GPU vs `PA_NZ`   |
+|   `6`   | `05-flash-attention`                | Interactive + Draw.io (×2)      | 单槽 Online Softmax Tiling、FlashMLA/FA4 与昇腾 Cube-Vector 乒乓   |
+|   `7`   | `06-quantization`                   | Draw.io + Excalidraw + Merm     | 离群值与 Hadamard 旋转 SQNR、位宽比例图与 GPU/ModelSlim 量化路由   |
+|   `8`   | `07-interconnects-and-collectives`  | Interactive + Draw.io+Merm      | 4-Rank Ring ReduceScatter+AllGather、Scale-Up/Out 层级与 NCCL/HCCL |
+|   `9`   | `08-parallelism-and-disaggregation` | Interactive + Draw.io           | Attention DP + MoE EP 动态路由、TP/SP/CP 张量切分与 PD 分离跨机 KV |
+|  `10`   | `09-moe-comm-and-overlap`           | Interactive + Draw.io           | 严格毫秒比例 DBO 双微批重叠泳道与 DeepEP vs 昇腾 MC2 硬件对比      |
 
 ---
 
@@ -132,8 +132,8 @@
 
 ---
 
-## 系列质量门与站点校验（`content.test.ts`、`style.test.ts` 与 `explainers.test.ts`）
+## 系列质量门与站点校验（`content.test.ts`、`style.test.ts` 与 `interactive.test.ts`）
 
-- **四选一可视化与零遗留**：全站 `64` 篇文章按需组合 `Mermaid`、`Draw.io`、`Excalidraw` 与交互式 `<Explainer>` 组件，所有 `diagrams/` 目录零孤立未引用文件，`pnpm diagram lint --strict` 与 `pnpm diagram build` 零告警通过。
-- **交互组件与风格门禁测试**：`src/explainers/__tests__/explainers.test.ts` 验证全部交互组件的步骤边界、公式配对与零硬编码 `#hex` SSR 渲染；`src/style.test.ts` 校验全站标题、小标题、句段长度、单段符号密度、直译黑名单与弯引号一致性。
+- **四选一可视化与零遗留**：全站 `64` 篇文章按需组合 `Mermaid`、`Draw.io`、`Excalidraw` 与交互式 `<InteractiveFigure>` 组件，所有 `diagrams/` 目录零孤立未引用文件，`pnpm diagram lint --strict` 与 `pnpm diagram build` 零告警通过。
+- **交互组件与风格门禁测试**：`src/interactive/__tests__/interactive.test.ts` 验证全部交互组件的步骤边界、公式配对与零硬编码 `#hex` SSR 渲染；`src/style.test.ts` 校验全站标题、小标题、句段长度、单段符号密度、直译黑名单与弯引号一致性。
 - **写作与构建门禁**：`check_post.py --all --strict` 返回 `0 error / 0 warning`；`pnpm format:check`、`pnpm check` 与 `pnpm build` 全部通过。

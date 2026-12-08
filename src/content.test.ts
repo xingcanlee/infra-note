@@ -163,19 +163,20 @@ describe('infra-note content integrity', () => {
     ]);
   });
 
-  it('keeps explainers and shared kit free of hardcoded hex, gradients, or shadows', () => {
-    const explainersDir = join(SRC, 'explainers');
-    expect(existsSync(join(explainersDir, 'kit', 'index.ts'))).toBe(true);
+  it('keeps interactive components and shared kit free of hardcoded hex, gradients, or shadows', () => {
+    const interactiveDir = join(SRC, 'interactive');
+    expect(existsSync(join(interactiveDir, 'kit', 'index.ts'))).toBe(true);
     expect(existsSync(join(ROOT, 'scripts', 'verify_toys.py'))).toBe(false);
 
-    const postExplainerFiles = listAllFiles(POSTS).filter(
-      (f) => /[\\/]explainers[\\/]/.test(f) && !f.endsWith('.test.ts') && /\.(ts|tsx|css)$/.test(f),
+    const postInteractiveFiles = listAllFiles(POSTS).filter(
+      (f) =>
+        /[\\/]interactive[\\/]/.test(f) && !f.endsWith('.test.ts') && /\.(ts|tsx|css)$/.test(f),
     );
-    const sharedExplainerFiles = listAllFiles(explainersDir).filter(
+    const sharedInteractiveFiles = listAllFiles(interactiveDir).filter(
       (f) => !f.includes('__tests__') && /\.(ts|tsx|css)$/.test(f),
     );
 
-    for (const file of [...sharedExplainerFiles, ...postExplainerFiles]) {
+    for (const file of [...sharedInteractiveFiles, ...postInteractiveFiles]) {
       const text = readFileSync(file, 'utf8');
       expect(text, `Hardcoded hex color found in ${file}`).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
       expect(text, `SVG gradient found in ${file}`).not.toMatch(/<linearGradient|<radialGradient/);
@@ -207,14 +208,14 @@ describe('infra-note content integrity', () => {
           /^图\s*\d+：/,
         );
       }
-      const explainerCount = (post.raw.match(/<[A-Z]\w*Explainer\b/g) ?? []).length;
-      for (const expMatch of post.raw.matchAll(/<[A-Z]\w*Explainer\b[^>]*\/>/g)) {
+      const interactiveCount = (post.raw.match(/<[A-Z]\w*Interactive\b/g) ?? []).length;
+      for (const intMatch of post.raw.matchAll(/<[A-Z]\w*Interactive\b[^>]*\/>/g)) {
         expect(
-          expMatch[0],
-          `Explainer missing client: hydration directive in ${post.slug}`,
+          intMatch[0],
+          `Interactive component missing client: hydration directive in ${post.slug}`,
         ).toMatch(/\bclient:/);
       }
-      const visualCount = mermaidCount + staticDiagramMatches.length + explainerCount;
+      const visualCount = mermaidCount + staticDiagramMatches.length + interactiveCount;
 
       expect(visualCount, `Expected >= 1 visual in ${post.slug}`).toBeGreaterThanOrEqual(1);
       if (!isIndex) {
