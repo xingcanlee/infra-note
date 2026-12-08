@@ -1,8 +1,8 @@
 ---
-title: '02 硬件抽象、CPU 绑核与显存管理'
-description: '四代昇腾芯片指令、多路 ARM 跨节点调度与 MC2 缓冲预留常引发性能抖动与显存溢出。本文沿部署与运行时周期，拆解 HardwareProfile 抽象、ARM 绑核、torch_npu 分配器分流及 CaMem 休眠唤醒实现。'
+title: '02 硬件抽象、ARM 绑核与显存管理'
+description: '四代昇腾芯片指令、多路 ARM 跨节点调度与 MC2 缓冲预留常引发性能抖动与显存溢出。本文沿硬件画像抽象、ARM 绑核、torch_npu 分配器分流及 CaMem 休眠唤醒主线，对照拆解底座实现。'
 series: { id: vllm-ascend, order: 3 }
-pubDate: 2026-10-07
+pubDate: 2026-10-23
 draft: false
 tags: [vLLM-Ascend, Ascend, Deployment, ModelLoader]
 toc: true
@@ -10,19 +10,21 @@ toc: true
 
 import NumaCpuBindInteractive from './interactive/NumaCpuBindInteractive';
 
-> 源码基准：`vllm-ascend@b776261` ｜ `torch_npu@d09e29e` ｜ `cann-runtime@1954820`
+> 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261`
 
-通过 **OOT（Out-of-Tree，独立硬件插件）** 接口接入调度与执行流后（插件架构见[01 OOT 插件机制](../01-oot-plugin-and-patch-architecture/)），把 vLLM 部署到物理昇腾节点还要跨越三道硬件隔离层。
+通过 **OOT（Out-of-Tree，独立硬件插件）** 接入主干后（机制见[01 OOT 插件机制、模型挂载与双进程补丁](../01-oot-plugin-and-patch-architecture/)），部署到物理昇腾节点还要跨越三道硬件隔离层。节点端不仅要面对四代芯片指令差异与多路 ARM 跨 **NUMA（Non-Uniform Memory Access，非统一内存访问）** 抖动。显存侧还要解决通信窗漏测与缓存池不还页导致的 **OOM（Out of Memory，显存溢出）**。
 
-服务器可能搭载指令集与显存层级各异的四代昇腾芯片。多路 ARM 处理器上的进程迁移会放大 **NUMA（Non-Uniform Memory Access，非统一内存访问）** 跨节点延迟。同时，MoE 通信缓冲预留与 **RL（Reinforcement Learning，强化学习）** 共卡休眠又直接受限于底层显存分配器。图 1 按启动发现、冷启动建池与运行期休眠唤醒三阶段，串联全章的核心执行链路。
+在相同的启动与显存生命周期阶段上，上游默认行为与昇腾底座适配分别按三条路径分叉：
 
-![顶部阶段一完成 SOC_VERSION 静态锁定与运行期 SoC 校验并路由到 HardwareProfile 与 DeviceOperator，中部阶段二先后完成 weights 池加载、MC2 预热、kv_cache 建池与 ARM 四角色绑核，底部阶段三通过 sleep 解绑物理页保留虚拟地址并在 wake_up 时分阶段重映射与图重捕获](./diagrams/02-hardware-e2e-overview.drawio '图 1：昇腾硬件抽象、ARM 绑核与显存生命周期三阶段总览')
+- **硬件探测与设备抽象**：上游通过 `get_device_capability()` 直接查询 CUDA 算力代际；`vllm-ascend` 在构建期锁定 `_build_info.py` 实现零探测导入，运行期绑卡后校验 `torch_npu.npu.get_soc_version()` 并路由到 `HardwareProfile` 与三族 `DeviceOperator`。
+- **主机侧绑核与内存迁移**：上游 `--numa-bind` 面向通用 CPU 拓扑；`vllm-ascend` 在配置校验期归一化为 `enable_cpu_binding`，并在编译热身末尾才按代际切分主线程、中断核与异步释放核池。
+- **设备显存探测与休眠**：上游 `GPUWorker` 默认走 CUDA `cumem` 后端与常规 `profile_run`；`vllm-ascend` 在探测前插入 `mc2_tokens_capacity` 预热锁定驱动通信窗，并通过 `CaMemAllocator` 绕开 `torch_npu` 可扩展段冲突，二级休眠时保留虚拟地址并分阶段恢复图与通信组。
+
+后序 `NPUWorker` 常驻状态与 `PA_NZ` 分形缓存排布见[03 NPUWorker、MRV2 与 KV 物理格式](../03-npu-worker-runner-and-kv-layout/)。
 
 ## 启动发现：四代芯片规格与硬件画像抽象
 
-### 配置项、环境变量与核心类体系
-
-现网运行的昇腾加速卡跨越四代微架构，覆盖 PCIe 推理标卡、单机八卡服务器到大规模超节点[^hiascend-hw][^hc2025-roadmap]。表 1 汇总了四代芯片的公开硬件规格与推理精度边界，这也是插件层建立统一能力抽象的物理依据：
+现网运行的昇腾加速卡跨越四代微架构，覆盖 PCIe 推理标卡、单机八卡服务器到超节点[^hiascend-hw][^hc2025-roadmap]。表 1 汇总了四代芯片的公开硬件规格与推理精度边界，这也是插件层建立统一能力抽象的物理依据：
 
 | 代表产品与芯片               | 芯片与内存规格                                                                  | 理论峰值算力                                      | 互联与精度边界                                                                                      |
 | :--------------------------- | :------------------------------------------------------------------------------ | :------------------------------------------------ | :-------------------------------------------------------------------------------------------------- |
@@ -31,7 +33,7 @@ import NumaCpuBindInteractive from './interactive/NumaCpuBindInteractive';
 | Atlas A3（910C，如 800I A3） | 双 Die 模组 **HBM** $128\text{ GB}$ / 约 $3.2\text{ TB/s}$                      | 8 模组整机 $4.48\text{ PFLOPS}$ FP16              | 双向 D2D $784\text{ GB/s}$，最大 384 卡超节点；$8 \times 400\text{GE}$ RoCE[^hiascend-800i-a3]      |
 | Atlas A5（950PR / 950DT）    | PR $128\text{ GB}$ ($1.6\text{ TB/s}$) · DT $144\text{ GB}$ ($4.0\text{ TB/s}$) | $1\text{ PFLOPS}$ FP8 · $2\text{ PFLOPS}$ MXFP4   | Scale-up $2.0\text{ TB/s}$；支持 `HiF8` / `MXFP8` / `MXFP4`；最高 $8192$ 卡[^hc2025-roadmap]        |
 
-围绕芯片识别、ARM 绑核与显存生命周期，`vllm-ascend` 通过 `SOC_VERSION`、`PYTORCH_NPU_ALLOC_CONF`、`enable_cpu_binding` 与 `sleep_mode_backend` 等 9 项参数控制运行行为[^ascend-envs][^ascend-cfg]，完整映射可按需展开查阅：
+围绕芯片识别、ARM 绑核与显存生命周期，`vllm-ascend` 通过 `SOC_VERSION`、`PYTORCH_NPU_ALLOC_CONF`、`enable_cpu_binding` 与 `sleep_mode_backend` 等参数控制运行行为[^ascend-envs][^ascend-cfg]：
 
 <details>
 <summary>展开芯片识别、绑核与显存配置参数表（9 项）</summary>
@@ -42,7 +44,7 @@ import NumaCpuBindInteractive from './interactive/NumaCpuBindInteractive';
 | `ASCEND_RT_VISIBLE_DEVICES`          | 运行期环境变量（全卡可见）     | 过滤当前进程可见的逻辑 NPU 编号，影响绑核候选集合      |
 | `PYTORCH_NPU_ALLOC_CONF`             | `torch_npu` 环境变量（默认空） | 开启 `expandable_segments:True` 时与休眠内存池互斥     |
 | `HCCL_BUFFSIZE`                      | **HCCL** 环境变量（驱动默认）  | 决定对称通信窗大小，约束 **MC2** 可用 token 上限       |
-| `enable_cpu_binding`                 | `AscendConfig`（`True`）       | 从 `v0.18.0rc1` 起在 ARM 宿主机默认开启核池绑定        |
+| `enable_cpu_binding`                 | `AscendConfig`（`True`）       | 控制是否在 ARM 宿主机执行核池绑定                      |
 | `weight_nz_mode`                     | `AscendConfig`（1）            | 控制 `FRACTAL_NZ` 重排；开启 RL 休眠时强制覆盖为 0     |
 | `rl_config.sleep_mode_extra_cleanup` | `AscendConfig`（`False`）      | 休眠时额外清理 ACL Graph 工作区并重建 **HCCL** 通信组  |
 | `sleep_mode_backend`                 | `ModelConfig`（`"cumem"`）     | 平台校验期将默认 `"cumem"` 自动归一化为 `"camem"`      |
@@ -50,13 +52,11 @@ import NumaCpuBindInteractive from './interactive/NumaCpuBindInteractive';
 
 </details>
 
-在平台配置校准阶段，`NPUPlatform.check_and_update_config()` 会拦截两类不兼容参数[^ascend-platform-cfg]。开启休眠模式时，配置校准器把默认的 `"cumem"` 归一化为 `"camem"`，同时拒绝第三方后端。
+在平台配置校准阶段，`NPUPlatform.check_and_update_config()` 会拦截两类不兼容参数[^ascend-platform-cfg]。开启休眠模式时，配置校准器把默认的 `"cumem"` 归一化为 `"camem"`，同时拒绝第三方后端。若用户传入上游 GPU 的 `--numa-bind`，平台自动将其转换为 `enable_cpu_binding=True`，并将 `--numa-bind-nodes` 与 `--numa-bind-cpus` 置空交由昇腾原生绑核接管。
 
-若用户传入上游 GPU 的 `--numa-bind`，平台自动将其转换为 `enable_cpu_binding=True`。同时，平台会将 `--numa-bind-nodes` 与 `--numa-bind-cpus` 重置为空值，交由昇腾原生绑核接管。
+为了避免业务代码直接用芯片型号字符串硬编码分支，插件层将硬件识别、能力契约与算子分发解耦为图 1 所示的类体系[^ascend-hw-profile][^ascend-dev-op]：
 
-为了避免业务代码直接用芯片型号字符串硬编码分支，插件层将硬件识别、能力契约与算子分发解耦为图 2 所示的类体系[^ascend-hw-profile][^ascend-dev-op]。
-
-```mermaid caption="图 2：vllm-ascend 硬件识别、能力画像与设备算子适配类体系"
+```mermaid caption="图 1：vllm-ascend 硬件识别、能力画像与设备算子适配类体系"
 classDiagram
   direction TB
   class AscendDeviceType {
@@ -93,6 +93,7 @@ classDiagram
   class NPUWorker310 {
     +determine_available_memory()
   }
+
   AscendDeviceType <-- DeviceConfig : 构建期锁定
   DeviceConfig --> HardwareProfile : get_hardware_profile()
   HardwareProfile --> BaseDeviceAdaptor : DeviceOperator 路由
@@ -111,12 +112,26 @@ classDiagram
 | A3（$250\text{–}256$）   | `BF16`、`FP16`、`INT8`、`INT4`            | `GLOBAL_SLICE` / `DUAL_CHIP_CARD` | `STANDARD` 适配族；增 `MC2_FULLMESH_V2_COMM` 与 `ENGRAM_*` 能力位   |
 | A5（$260$）              | 增 `FP8`、`HIF8`、`MXFP8`、`MXFP4`        | `TOPO_AFFINITY` + 集群核簇拓扑    | `FP8_OPTIMIZED` 适配族；支持 `FP8_ATTENTION` 与 `CANN_MEGAMOE_MXFP` |
 
-硬件发现拆为构建期锁定与运行期校验两步，原因在于 Python 导入安全与多进程隔离。如果在导入 `vllm_ascend` 时就调用 `torch_npu.npu.get_soc_version()`，会提前拉起 **NPU（Neural Processing Unit，神经网络处理器）** 运行时上下文，破坏主进程之后拉起 Worker 子进程时的设备隔离。为此，插件只在安装期通过 `setup.py` 生成静态 `vllm_ascend/_build_info.py`，并在 Worker 绑定卡号后再做运行期真卡校对（图 3）[^ascend-hw-id][^ascend-dev-cfg]。
+### 构建期锁定、SoC 校验与尾部绑核时序
 
-![构建期通过 setup.py 生成仅含设备类型枚举的 _build_info.py 实现零探测导入，运行期在绑定物理卡后读取 torch_npu.npu.get_soc_version 比对真实芯片代际并路由到三族 DeviceOperator 与兼容目录](./diagrams/02-device-discovery-and-profile.drawio '图 3：构建期静态锁定与运行期 SoC 校验路由流程')
+如果在导入 `vllm_ascend` 时就调用 `torch_npu.npu.get_soc_version()`，会提前拉起 **NPU（Neural Processing Unit，神经网络处理器）** 运行时上下文，破坏主进程拉起 Worker 子进程时的设备隔离。为此，硬件发现拆为构建期静态生成与运行期真卡校验两步（图 2）[^ascend-hw-id][^ascend-dev-cfg]：
+
+```mermaid caption="图 2：构建期静态锁定与运行期 SoC 校验路由流程"
+flowchart LR
+  B1["安装构建期<br/>setup.py 读 SOC_VERSION / npu-smi"] --> B2["生成静态 _build_info.py<br/>导入时零 torch_npu 探测"]
+  B2 --> R1["Worker 绑定物理卡后<br/>check_ascend_device_type()"]
+  R1 --> R2{"built == runtime SoC?"}
+  R2 -->|不匹配| ERR["抛 RuntimeError 中止"]
+  R2 -->|匹配| R3["get_current_hardware_profile()"]
+  R3 -->|STANDARD| D1["BaseDeviceAdaptor / NPUWorker"]
+  R3 -->|FP8_OPTIMIZED| D2["A5DeviceAdaptor / NPUWorker"]
+  R3 -->|COMPATIBILITY| D3["Ascend310PDeviceAdaptor / NPUWorker310"]
+```
+
+核心校验与设备算子族导出源码如下（`vllm_ascend/device/device_config.py:65-77`、`device_op.py:2266-2275`）[^ascend-dev-cfg][^ascend-dev-op]：
 
 ```python
-# vllm_ascend/device/device_config.py:65-77 (运行期校验安装包与真卡是否匹配)
+# vllm_ascend/device/device_config.py:65-77（运行期校验安装包与真卡是否匹配）
 def check_ascend_device_type() -> None:
     import torch_npu
     built_device_type = get_device_config()._device_type
@@ -127,7 +142,7 @@ def check_ascend_device_type() -> None:
             f"{built_device_type}, please check your installation package."
         )
 
-# vllm_ascend/device/device_op.py:2266-2275 (按 HardwareProfile 导出全局 DeviceOperator)
+# vllm_ascend/device/device_op.py:2266-2275（按 HardwareProfile 导出全局 DeviceOperator）
 def get_device_adaptor() -> type["BaseDeviceAdaptor"]:
     adaptor_by_family = {
         DeviceAdaptorFamily.STANDARD: BaseDeviceAdaptor,
@@ -135,114 +150,145 @@ def get_device_adaptor() -> type["BaseDeviceAdaptor"]:
         DeviceAdaptorFamily.COMPATIBILITY: Ascend310PDeviceAdaptor,
     }
     return adaptor_by_family[get_current_hardware_profile().device_adaptor_family]
-
-DeviceOperator: type["BaseDeviceAdaptor"] = get_device_adaptor()
 ```
 
-### 初始化探测与绑核启动时序
+完成平台配置校准后，每个 Worker 进程按图 3 时序完成设备初始化、权重入池、MC2 显存探测、图热身与尾部绑核（`worker.py:1019-1151`）[^ascend-worker-init][^ascend-cpu-migrate]：
 
-完成平台配置校准后，每个 Worker 进程进入设备初始化、权重加载、显存探测与绑核启动序列（图 4）[^ascend-worker-init][^ascend-worker-profile]。
-
-```mermaid caption="图 4：从配置校准到权重入池、MC2 显存探测与尾部绑核的初始化调用时序"
+```mermaid caption="图 3：从配置校准到权重入池、MC2 显存探测与尾部绑核的初始化调用时序"
 sequenceDiagram
+  autonumber
   participant PLT as NPUPlatform
   participant WRK as NPUWorker
   participant CAM as CaMemAllocator
   participant MR as NPUModelRunner
   participant CPU as CpuAlloc
-  PLT->>PLT: check_and_update_config() 归一化 camem 与 numa_bind
-  PLT->>WRK: _init_device() 设卡并记录 MemorySnapshot
+
+  PLT->>WRK: check_and_update_config() 归一化 camem 与 numa_bind
+  Note over WRK: _init_device() 绑定物理卡并记录 MemorySnapshot
   WRK->>CAM: load_model() 开启 use_memory_pool(tag="weights")
   Note over WRK,CAM: 临时屏蔽 torch.npu.empty_cache 防池异常
   WRK->>MR: determine_available_memory() -> profile_run()
-  MR->>MR: 先跑 mc2_tokens_capacity 预热再测真实激活峰值
+  Note over MR: 先按 mc2_tokens_capacity 预热再测真实激活峰值
   WRK->>CAM: initialize_from_config() 开启 tag="kv_cache" 池
-  WRK->>WRK: compile_or_warm_up_model() -> ATB_WARMUP
+  Note over WRK: compile_or_warm_up_model() 完成图捕获与 ATB 热身
   WRK->>CPU: bind_cpus(local_rank, npu_id, migrate_memory)
-  Note over WRK,CPU: 排在最后以涵盖已创建的 acl_thread 与 UVA 表
+  Note over WRK,CPU: 排在最后以覆盖 acl_thread、release_thread 与 UVA 表
 ```
 
-注意图 4 尾部的时序依赖：`bind_cpus()` 放在模型编译与热身函数的末尾，而非设备初始化开头[^ascend-cpu-migrate]。这是因为只有等到模型加载、图捕获与热身算子执行完毕，运行时线程与释放线程才全部拉起。
+注意图 3 尾部的时序依赖：`bind_cpus()` 放在 `compile_or_warm_up_model()` 末尾（`worker.py:1141-1150`），而非设备初始化开头[^ascend-cpu-migrate]。这是因为只有等到模型加载、图捕获与热身算子执行完毕，`acl_thread` 与异步释放线程才全部拉起。若开启 Engram 主机卸载，由于主机内存映射表已完成设备地址注册，Worker 会显式关闭页迁移开关（`migrate_memory=False`），避免把跨 NUMA 共享的固定页随进程搬迁。
 
-此外，若模型开启了 Engram 主机卸载，此时主机内存映射表已完成设备地址注册。Worker 会显式关闭页迁移开关，避免把跨 NUMA 共享的固定页随进程强行搬迁[^ascend-cpu-migrate]。
+## ARM 绑核：拓扑切分、核池角色与页迁移
 
-## ARM 绑核：贯穿样本拓扑切分与核池隔离
-
-### A3 全局切片与 A2 拓扑防重叠
-
-在多路鲲鹏 ARM 服务器上，如果任由操作系统调度器把 Worker 线程与硬件中断队列放到远端 NUMA 节点，跨节点内存访问与核心抢占会推高推理尾延迟。为此，`vllm_ascend/cpu_binding.py` 在 ARM 宿主上接管了线程绑核、页迁移与中断亲和配置，在 x86 宿主机则直接跳过[^ascend-cpu-bind]。
+在多路鲲鹏 ARM 服务器上，操作系统调度器把 Worker 线程与硬件中断放到远端 NUMA 节点会推高推理尾延迟。为此，`vllm_ascend/cpu_binding.py` 在 ARM 宿主上接管线程绑核、页迁移与中断亲和配置，在 x86 宿主机则直接跳过[^ascend-cpu-bind]。
 
 > [!NOTE] 贯穿样本基线：8 卡单机集群
 >
-> - **宿主机拓扑**：4 路 ARM 服务器共 $192$ 个逻辑 CPU（`[0..191]`，每 NUMA 节点 $48$ 核），配备 8 张单卡 $64\text{ GiB}$ HBM 的昇腾卡，其中 `NUMA 2` 含 `144–167`、`NUMA 3` 含 `168–191`。
+> - **宿主机拓扑**：4 路 ARM 服务器共 $192$ 个逻辑 CPU（`0–191`，每 NUMA 节点 $48$ 核），配 8 张单卡 $64\text{ GiB}$ HBM 的昇腾卡，其中 `NUMA 2` 含 `144–167`、`NUMA 3` 含 `168–191`。
 > - **显存与缓冲预算**：按 `gpu_memory_utilization = 0.90` 计，单卡可用 HBM 上限为 $64 \times 0.90 = 57.6\text{ GiB}$；MoE 权重占 $32.0\text{ GiB}$，触发 **MC2** 另申 $1.5\text{ GiB}$ 通信缓冲，激活峰值 $4.2\text{ GiB}$，图捕获池 $0.9\text{ GiB}$。
 
-在 `HardwareProfile` 中，A3（910C）与 A2（910B）选择了截然不同的核池切分模式[^ascend-cpu-bind][^ascend-cpu-doc]。A3 采用高速 **HCCS** 互联，各卡到所有 NUMA 节点距离相近，`build_global_slice_cpu_pool()` 按全机逻辑卡数把可用核心连续均分，样本中 $192 / 8 = 24$ 核/卡（NPU 0 得 `0–23`）。
+### A3 全局切片与 A2 拓扑防重叠
 
-拿到单卡切片后，带中断保留的代际要求每卡至少 `MIN_CPUS_PER_NPU = 5` 核[^ascend-cpu-roles]，将 NPU 0 的 24 核拆为三段角色：
+在 `HardwareProfile` 中，A3（910C）与 A2（910B）选择了不同的核池切分策略（图 4）[^ascend-cpu-bind][^ascend-cpu-doc]：
 
-- 0–1 核：保留给 **SQ/CQ（Submission / Completion Queue，提交与完成队列）** 中断。
-- 2–21 核：分配给 Worker 主线程执行推理调度与算子下发。
-- 22 与 23 核：分别留给 `acl_thread` 与 `release_thread` 异步释放线程。
+```mermaid caption="图 4：A3 global_slice 四角色切分与 A2 topo_affinity 跨进程防重叠流程"
+flowchart TB
+  subgraph A3["A3 GLOBAL_SLICE 模式（8 卡均分 192 核 → 每卡 24 核）"]
+    direction LR
+    S0["NPU 0 总池: CPU 0–23"] --> R1["IRQ 保留: CPU 0–1<br/>SQ / CQ 硬件中断"]
+    S0 --> R2["主线程: CPU 2–21<br/>Worker 调度与下发"]
+    S0 --> R3["辅助核: CPU 22 / 23<br/>acl_thread 与 release_thread"]
+  end
 
-A2 节点则依赖 `topo_affinity` 防重叠切分。假设 NPU 0 与 NPU 2 同挂在 NUMA 2 的 `144–167` 核上，两个独立单卡进程共享 `[144..191]`。分配器会把重叠核心池的隐藏 NPU 一并纳入候选，扩至 48 核并均分后剔除隐藏卡，使两进程分别独占 `144–167` 与 `168–191`[^ascend-cpu-topo]。
+  subgraph A2["A2 TOPO_AFFINITY 模式（两进程共享 NUMA 2/3 的 144–191）"]
+    direction LR
+    T1["扫描 all_logic_npus<br/>纳入落入 cpuset 的隐藏 NPU"] --> T2["extend_numa 扩至 48 核共享池<br/>按同池 NPU 数 average_distribute"]
+    T2 --> T3["剔除隐藏卡后独占输出<br/>进程 A: 144–167 ｜ 进程 B: 168–191"]
+  end
+```
 
-图 5 对比了上述 8 卡样本下的 `global_slice` 四角色切片与 A2 跨进程防重叠分配过程。
+A3 采用高速 **HCCS** 互联，各卡到所有 NUMA 节点距离相近，`build_global_slice_cpu_pool()` 按全机逻辑卡数把可用核心连续均分，样本中每卡得 $192 / 8 = 24$ 核（NPU 0 得 `0–23`）。带中断保留的代际要求每卡至少 `MIN_CPUS_PER_NPU = 5` 核（`cpu_binding.py:603-620`）[^ascend-cpu-roles]。它把 24 核拆为 2 核 **SQ/CQ（Submission / Completion Queue，提交与完成队列）** 中断、20 核主线程，以及各 1 核 `acl_thread` 和 `release_thread`。
 
-![上半部分展示 8 卡 192 核按全局切片分配 24 核并将 NPU 0 拆为 2 核 SQ/CQ 中断、20 核主线程与各 1 核 acl 与 release 线程；下半部分展示 A2 进程 A 与 B 将隐藏同亲和卡纳入 extend_numa 48 核共享池并均分为互不重叠的 144–167 与 168–191](./diagrams/02-arm-cpu-binding.drawio '图 5：global_slice 四角色切分与 A2 topo_affinity 跨进程防重叠流程')
+A2 节点则依赖 `topo_affinity` 防重叠切分。假设 NPU 0 与 NPU 2 同挂在 `144–167` 核上，两个独立进程共享 `144–191`；分配器把重叠核心池的隐藏 NPU 一并纳入候选，扩展并均分后再剔除隐藏卡，使两进程各自独占 `144–167` 与 `168–191`[^ascend-cpu-topo]。核心切分代码见 `vllm_ascend/cpu_binding.py:503-516, 560-590`：
 
 ```python
-# vllm_ascend/cpu_binding.py:503-516, 560-590 (A3 全局确定性切片与 A2 纳入隐藏卡防重叠)
+# vllm_ascend/cpu_binding.py:503-516, 560-590（A3 全局切片与 A2 纳入隐藏卡防重叠）
 def _slice_for_npu(global_npu_id: int) -> list[int]:
     start = global_npu_id * base_cpu_count + min(global_npu_id, extra_cpu_count)
     take = base_cpu_count + (1 if global_npu_id < extra_cpu_count else 0)
     return allowed_cpus[start : start + take]
 
-# topo_affinity：只要隐藏 NPU 的亲和核落在本进程 cpuset 内，就纳入候选参与均分
+# topo_affinity：将亲和核落在本进程 cpuset 内的隐藏 NPU 纳入均分，最后仅保留可见卡
 candidate_npus = [
     npu for npu in self.device_info.all_logic_npus
     if npu in self.device_info.running_npu_list
     or any(cpu in allowed_cpu_set for cpu in self.device_info.npu_affinity.get(npu, []))
 ]
-# ... extend_numa 后按共享核心池分组调用 average_distribute，最后仅保留 running_npu_list
+# ... extend_numa 后按共享池调用 average_distribute
 self.npu_cpu_pool = {npu: final[npu] for npu in self.device_info.running_npu_list}
 ```
 
 ### A5 核簇分配、双芯中断与内存页迁移
 
-从 A2 与 A3 扩展到 A5（Ascend 950）和双芯模组时，主机侧绑核还有三处硬件差异必须对齐[^ascend-cpu-950][^ascend-cpu-irq]。
+从 A2 与 A3 扩展到 A5 和双芯模组时，主机侧绑核还有三处硬件差异必须对齐[^ascend-cpu-950][^ascend-cpu-irq]：
 
-A5 启用了 `CLUSTER_CPU_TOPOLOGY` 且关闭了中断保留能力位。它跳过中断绑定与独立辅助核切分，按 8 乘以每核线程数（即 8 或 16 核）从目标 NUMA 节点整簇分配工作核心。同时，A5 会把宿主机 `uvb_poll_window_thread` 固定到 NUMA 0 非零核（容器需配 `--pid=host` 方可在 `ps -Te` 可见）。
+- **A5 核簇直配与 UVB 线程绑定**：A5 启用 `CLUSTER_CPU_TOPOLOGY` 且关闭中断保留位，按 $8$ 乘每核线程数整簇直配工作核心，并把 `uvb_poll_window_thread` 固定到 NUMA 0 非零核（容器需配 `--pid=host` 方可在 `ps -Te` 可见）。
+- **A3 双芯中断坐标换算**：A3 的寻址模式为 `DUAL_CHIP_CARD`，写 `smp_affinity` 前将逻辑卡号换算为板卡号 `npu // 2` 与芯片号 `npu % 2` 查询 PCIe 地址，停用 `irqbalance` 后绑定触发与完成队列中断。
+- **NUMA 页迁移收尾**：若宿主机存在 `migratepages` 且未因 Engram 卸载禁用迁移，`bind_memory()`（`cpu_binding.py:639-671`）把进程已分配主机页统一迁往本卡核心池所在的 NUMA 节点[^ascend-cpu-migrate]。
 
-A3 的寻址模式为 `DUAL_CHIP_CARD`。写 `smp_affinity` 前，绑核器将逻辑卡号换算为板卡号 `npu // 2` 与芯片号 `npu % 2` 去查询板卡 PCIe 地址。随后代码从设备中断目录匹配触发中断与完成队列中断，并停掉干扰亲和性的 `irqbalance` 服务。
+在图 5 中切换未绑定与 NUMA 亲和绑核模式并点击各张 NPU 卡，可直观追踪 Worker 核池、`2 MiB` 大页迁移及 `ACL_OP_COMPILER_CACHE` 通路的跨路惩罚变化：
 
-> [!TIP] 代际绑核策略的关键分叉
->
-> A3 必须先将逻辑卡号换算为双芯板卡坐标再绑定硬件中断，而 A5 关闭了中断保留并改用整簇直配，同时将 `uvb_poll_window_thread` 固定到 NUMA 0 非零核。
+<NumaCpuBindInteractive client:visible title="图 5：NUMA 跨 Socket 访问惩罚与亲和核绑核拓扑追踪" />
 
-绑核收尾时，若宿主机存在 `migratepages` 且未因 Engram 卸载禁用迁移，`bind_memory()` 会把当前进程已分配的主机页统一迁往本卡核心池所在的 NUMA 节点，消除远端访存抖动[^ascend-cpu-migrate]。
+## 显存管理：分配器分流、MC2 预热与休眠唤醒
 
-在图 6 中切换未绑定与 NUMA 亲和核绑核模式并点击各张 NPU 卡，可直观追踪 Worker 核池、`2 MiB` 大页迁移及 `ACL_OP_COMPILER_CACHE` 通路的跨路惩罚变化。
+### `NPUCachingAllocator` 内存池分流与冲突
 
-<NumaCpuBindInteractive client:visible title="图 6：NUMA 跨 Socket 访问惩罚与亲和核绑核拓扑追踪" />
+锁定主机侧线程与 NUMA 页后，推理进程在 NPU 设备端面临两大难题：启动期准确预留驱动通信区，以及强化学习交替训练时秒级归还显存。在 `torch_npu` 内部，默认缓存分配器按小块池（`2 MB`）与大块池（`20 MB`）向 CANN 申请物理块，释放张量时缓存块留在池内而不归还驱动[^torch-npu-alloc]。
 
-## 显存管理：分配器协同、MC2 预留与休眠唤醒
+PyTorch 的 `MemPool` 与 `use_mem_pool` 允许把指定作用域的分配路由到 `PrivatePool` 挂载的自定义分配器[^torch-npu-mem]。`vllm-ascend` 的 `CaMemAllocator` 正是基于 `NPUPluggableAllocator` 加载动态库中的 `my_malloc` 与 `my_free`[^ascend-camem][^ascend-camem-cpp]。但一旦设置 `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`，两者就会在 `alloc_block()` 入口正面冲突（图 6）[^torch-npu-alloc]：
 
-### NPUCachingAllocator 内存池分流与冲突
+```mermaid caption="图 6：torch_npu NPUCachingAllocator.alloc_block() 内存池分流与可扩展段冲突路径"
+flowchart TB
+  REQ["alloc_block(params) 显存分配请求"] --> CHK{"NPUAllocatorConfig::<br/>expandable_segments()?"}
+  CHK -->|True| EXP["try_allocate_expandable_block()<br/>预留 1.125x VA 后直接 return"]
+  EXP -.->|完全绕过| BYP["PrivatePool 自定义回调失效<br/>CaMemAllocator 无法追踪句柄"]
+  CHK -->|False| PRV{"owner_PrivatePool 且<br/>allocator() 非空?"}
+  PRV -->|是| MY["调用 my_malloc (CaMemAllocator)<br/>aclrtMallocPhysical + aclrtMapMem + 按 tag 记账"]
+  PRV -->|否| DEF["AclrtMallocAlign32<br/>进入默认 2 MB / 20 MB 缓存池"]
+```
 
-锁定主机侧线程与 NUMA 页后，推理进程在 NPU 设备端面临启动期留出驱动通信区与强化学习交替训练秒级回收显存两大难题。理清这两件事，必须先看清 `torch_npu` 分配器、**CANN（Compute Architecture for Neural Networks，异构计算架构）** 虚拟内存接口与 `vllm-ascend` 插件层之间的三层协作边界。
+对照 `torch_npu` 与 `CaMemAllocator` 源码可以看到冲突根因：`expandable_segments` 分支排在 `PrivatePool` 回调之前，因此 `CaMemAllocator` 在构造时直接断言禁用该参数（`NPUCachingAllocator.cpp:3063-3081`、`camem.py:128-135`）[^torch-npu-alloc][^ascend-camem]：
 
-在 `torch_npu` 内部，默认缓存分配器按小块池（`2 MB` 段）与大块池（`20 MB` 段）向 CANN 申请物理块，释放张量时缓存块留在池内而不归还驱动[^torch-npu-alloc]。为支持训练态与推理态交错，PyTorch 提供了 `MemPool` 与 `use_mem_pool` 上下文，让指定代码块内的分配改走 `PrivatePool` 挂载的自定义分配器[^torch-npu-mem]。
+```cpp
+// torch_npu/csrc/core/npu/NPUCachingAllocator.cpp:3063-3081（可扩展段截断 PrivatePool 分流）
+if (NPUAllocatorConfig::expandable_segments()) {
+  p.block = try_allocate_expandable_block(p.device(), p.stream(), p.pool, p.size(), ctx);
+  // ... 直接赋 err 并 return，完全绕过下方的 PrivatePool 回调
+  return bool(p.block);
+} else {
+  if (p.pool->owner_PrivatePool && p.pool->owner_PrivatePool->allocator()) {
+    ptr = p.pool->owner_PrivatePool->allocator()->raw_alloc(size);
+    p.err = ptr ? ACL_ERROR_NONE : ACL_ERROR_RT_MEMORY_ALLOCATION;
+  } else {
+    // 默认池走 AclrtMallocAlign32
+```
 
-`vllm-ascend` 的 `CaMemAllocator` 正是基于 `NPUPluggableAllocator` 加载底层动态库内的 `my_malloc` 与 `my_free`[^ascend-camem][^ascend-camem-cpp]。一旦设置 `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`，两者就会在分配入口正面冲突（图 7）。
+```python
+# vllm_ascend/device_allocator/camem.py:128-135（构造期拦截冲突配置）
+def __init__(self):
+    conf = os.environ.get("PYTORCH_NPU_ALLOC_CONF", "")
+    assert "expandable_segments:True" not in conf, (
+        "Expandable segments are not compatible with memory pool. "
+        "Please track https://github.com/pytorch/pytorch/issues/147851 "
+        "for the latest updates."
+    )
+    super().__init__()
+    self.current_tag: str = CaMemAllocator.default_tag
+```
 
-![左侧显示开启 expandable_segments 后 alloc_block 优先走 try_allocate_expandable_block 并直接返回，完全绕过 PrivatePool 的 raw_alloc 回调；右侧显示关闭时分配请求进入 my_malloc，依次调用 aclrtReserveMemAddress、aclrtMallocPhysical 与 aclrtMapMem 并按 tag 记账](./diagrams/02-torch-npu-allocator-routing.drawio '图 7：torch_npu 内存池分流路径与可拓展分段冲突机制')
+此外，开启休眠模式加载模型时，`NPUWorker.load_model()` 会把 `torch.npu.empty_cache` 临时替换为无操作函数（`worker.py:1032-1039`）[^ascend-worker-sleep]。这是因为 `MemPool` 仅持有分配器的非所有权指针，在内存池活跃期清缓存或退出时析构顺序错乱会导致异常崩溃；`CaMemAllocator` 在内部保留强引用并在退出时经 `_shutdown_singleton()` 先清池后释放包装对象[^vllm-cumem][^ascend-camem]。
 
-对照 `NPUCachingAllocator.cpp` 可以看到根因：分配主函数先判断可扩展段开关，只要为 `True` 就直接调用 `try_allocate_expandable_block()` 并返回[^torch-npu-alloc]。该段逻辑预先保留 $1.125\times$ 设备虚拟地址并按需映射。因为该分支排在 `PrivatePool` 回调之前，自定义分配器会被完全绕过，所以 `CaMemAllocator` 构造时直接断言禁止开启 `expandable_segments:True`[^ascend-camem]。
-
-此外，模型加载期间若开启休眠模式，`NPUWorker` 还会把 `torch.npu.empty_cache` 临时替换为无操作函数[^ascend-worker-sleep]。因为 `MemPool` 仅持有分配器的非所有权指针，在内存池活跃期清缓存或退出时析构顺序错乱，会触发异常或纯虚函数崩溃[^vllm-cumem]。为此，`CaMemAllocator` 在内部字典保留强引用，进程退出时再分两阶段先清 `MemPool`、后释放包装对象[^ascend-camem]。
-
-在我们的 **8 卡 `57.6 GiB` 贯穿样本**中，NPU 侧四类核心显存与通信资源由不同层分配，在休眠与唤醒中的状态转换见表 3[^ascend-worker-sleep][^ascend-sleep-mgr][^ascend-worker-profile]：
+在 8 卡 `57.6 GiB` 贯穿样本中，四类核心显存与通信资源由不同分配器管理，在休眠与唤醒中的状态转换见表 3[^ascend-worker-sleep][^ascend-sleep-mgr][^ascend-worker-profile]：
 
 | 资源类别           | 样本占用   | 分配与管理方                         | 一级休眠（`level=1`）状态       | 二级休眠（`level=2`）与唤醒恢复        |
 | :----------------- | :--------- | :----------------------------------- | :------------------------------ | :------------------------------------- |
@@ -253,22 +299,22 @@ A3 的寻址模式为 `DUAL_CHIP_CARD`。写 `smp_affinity` 前，绑核器将�
 
 ### MC2 预热探测与 HBM 显存预算核算
 
-明确分配器边界后，我们沿 8 卡样本追踪冷启动阶段如何把 `57.6 GiB` HBM 预算切给上述资源而不发生溢出。
+当模型包含 **MoE（Mixture of Experts，混合专家）** 层时，**MC2（Matmul-Communication Fusion，矩阵乘通信融合）** 算子首次执行会申请驱动通信窗。其大小受 `HCCL_BUFFSIZE` 控制（样本中占 `1.5 GiB`），并计入 `non_torch_increase`[^ascend-worker-profile]。
 
-当模型包含 **MoE（Mixture of Experts，混合专家）** 层时，**MC2（Matmul-Communication Fusion，矩阵乘通信融合）** 算子首次执行会申请内部 **HCCL** 缓冲。其容量受 `HCCL_BUFFSIZE` 控制（样本中占 `1.5 GiB`）。这部分显存由驱动直接分配，不走 `NPUCachingAllocator`，在探测上下文里计入 `non_torch_increase`[^ascend-worker-profile]。
+问题在于，MC2 通信窗只在单步 token 数不超过 `mc2_tokens_capacity` 时才触发，超限时退回 `AlltoAll` 或 `AllGather`[^ascend-mc2-cap]。默认 `profile_run()` 按远大于容量上限的 `max_num_tokens` 执行探测，导致探测期绕开 MC2、漏测 `1.5 GiB` 缓冲，运行期遇到 Decode 触发 MC2 时直接越线溢出：
 
-问题在于，MC2 通信窗有严格的工作阈值 `mc2_tokens_capacity`：只有当单步输入 token 数不超过该容量上限时才触发 MC2，超限时算子会自动退回 `AlltoAll` 或 `AllGather`[^ascend-mc2-cap]。而在默认冷启动探测 `profile_run()` 中，框架会按最大调度批量 `max_num_tokens` 执行峰值探测，这个数值通常远大于 `mc2_tokens_capacity`。
+$$
+M_{\text{kv}}^{\text{miss}} = 57.6 - (32.0 + 4.2 + 0.9) = 20.5\text{ GiB} \;\Longrightarrow\; 57.6 + 1.5 = 59.1\text{ GiB (OOM)}
+$$
 
-$$M_{\text{kv}}^{\text{miss}} = 57.6 - (32.0 + 4.2 + 0.9) = 20.5\text{ GiB} \;\Longrightarrow\; 57.6 + 1.5 = 59.1\text{ GiB (OOM)}$$
+图 7 对比了无 MC2 预热时的 OOM 盲区，以及插入预热后在 `57.6 GiB` 单卡预算内安全切分出 `19.0 GiB` KV 缓存池的完整过程：
 
-这就引发了一个隐蔽的探测盲区（图 8 上半部分）：大批量探测路径绕开了 MC2，`non_torch_increase` 漏掉了 `1.5 GiB` 缓冲，使得 `determine_available_memory()` 误把 $20.5\text{ GiB}$ 全部分配给 KV Cache。上线服务后，只要遇到中小批量 Decode 请求触发 MC2，驱动临时申领 `1.5 GiB` 缓冲，总占用就会瞬间推高到 `59.1 GiB`，直接触发显存溢出[^ascend-mr-profile]。
+![上半部分对比无 MC2 预热时将 20.5 GiB 划给 KV 池，运行期小批量触发 MC2 补申 1.5 GiB 后冲破 57.6 GiB 上限导致 OOM；下半部分展示先关闭图编译并按 mc2_tokens_capacity 预热锁定 1.5 GiB，再测 4.2 GiB 激活峰值，最终安全切分出 19.0 GiB KV 缓存池](./diagrams/02-mc2-hbm-budget.drawio '图 7：MC2 缓冲预留对 57.6 GiB 单卡 HBM 预算切分的影响')
 
-![上半部分对比无 MC2 预热时将 20.5 GiB 划给 KV 池，运行期小批量触发 MC2 补申 1.5 GiB 后冲破 57.6 GiB 上限导致 OOM；下半部分展示先关闭图编译并按 mc2_tokens_capacity 预热锁定 1.5 GiB，再测 4.2 GiB 激活峰值，最终安全切分出 19.0 GiB KV 缓存池](./diagrams/02-mc2-hbm-budget.drawio '图 8：MC2 缓冲预留对 57.6 GiB 单卡 HBM 预算切分的影响')
-
-为此，`NPUModelRunner.profile_run()` 在正式探测前插入一次 `Dummy Run` 预热[^ascend-mr-profile]：
+为此，`NPUModelRunner.profile_run()` 在标准峰值探测前插入禁用图编译的 `Dummy Run` 预热（`vllm_ascend/worker/v2/model_runner.py:869-893`）[^ascend-mr-profile]：
 
 ```python
-# vllm_ascend/worker/v2/model_runner.py:869-893 (先关闭图编译并按 mc2_tokens_capacity 预热锁定通信缓冲)
+# vllm_ascend/worker/v2/model_runner.py:869-893（关闭图编译并按 mc2_tokens_capacity 预热锁定通信缓冲）
 mc2_tokens_capacity = get_mc2_tokens_capacity()
 global_tokens = self.max_num_tokens
 profile_tokens = get_pcp_profile_num_tokens(self.vllm_config, self.max_num_tokens, self.max_num_reqs)
@@ -287,91 +333,78 @@ with override_mrv2_in_profile_run(True):
         self.max_num_tokens = global_tokens
 ```
 
-这段实现还有两处精密的工程保障[^ascend-worker-profile]。
-
-在退出 `memory_profiling` 上下文前，`determine_available_memory()` 主动读取 `allocated_bytes.all.peak` 统计量。这样可避免随后的 ACL Graph 捕获池重复挤占激活峰值统计。
-
-后续 `compile_or_warm_up_model()` 还会额外扣留 $150\text{ MiB}$ 安全余量，并输出建议的 `--kv-cache-memory`。开启多组逐层缓存时会按多组总字节缩放；而在 310P 上，`NPUWorker310` 会将可用预算减半留给算子工作区（`RC` 模式还扣除系统已用内存）[^ascend-310p]。
+退出 `memory_profiling` 上下文前，`determine_available_memory()` 会主动读取 `allocated_bytes.all.peak`，避免后续 ACL Graph 捕获池重复扣减激活峰值；`compile_or_warm_up_model()` 还会额外扣留 $150\text{ MiB}$ 安全余量并输出 `--kv-cache-memory` 建议值（`worker.py:1095-1133`）[^ascend-worker-profile]。在 310P 上，`NPUWorker310` 会将可用 KV 预算减半留给算子工作区（`RC` 模式再扣除系统已用内存）[^ascend-310p]。
 
 ### 虚拟显存休眠回收与分阶段唤醒
 
-在 PPO 或 GRPO 等强化学习后训练场景中，同一张 8 卡节点需要交替运行推理采样与模型训练。由于 PyTorch 默认缓存分配器只保留不还页，直接退出或清空缓存无法把 `51.0 GiB` 的权重与 KV 池腾给训练框架。`vllm-ascend` 通过 `CaMemBackend` 对接上游 `SleepModeBackend` 接口，把物理显存的分配与映射拆解开来[^ascend-sleep-backend][^ascend-camem-cpp]。
+在强化学习后训练中，同一节点需要交替执行推理采样与训练。`vllm-ascend` 通过 `CaMemBackend` 对接上游 `SleepModeBackend` 接口，借助 **CANN Runtime** 的虚拟内存原语把地址预留与物理页分配拆解为三步[^ascend-sleep-backend][^cann-mem]：
 
-从 **CANN Runtime** 的虚拟内存管理原语来看，一套设备内存被拆成三个独立动作[^cann-mem]：
-
-1. `aclrtReserveMemAddress` 预留连续虚拟地址空间（地址在休眠期保持不变）。
-2. `aclrtMallocPhysical` 按设备粒度对齐申请物理显存句柄。
+1. `aclrtReserveMemAddress` 预留连续虚拟地址空间（休眠期保持 `VA` 不变）。
+2. `aclrtMallocPhysical` 按设备粒度申请物理显存句柄。
 3. `aclrtMapMem` 与 `aclrtUnmapMem` 绑定或解绑映射，最后由 `aclrtFreePhysical` 归还物理页。
 
-图 9 展示了开启 `rl_config.sleep_mode_extra_cleanup=True` 时，一次二级休眠与两阶段唤醒的完整代码调用时序[^ascend-worker-sleep][^ascend-sleep-mgr]：
+图 8 展示了开启 `rl_config.sleep_mode_extra_cleanup=True` 时，二级休眠与分阶段唤醒的完整调用时序（`worker.py:412-479`、`sleep_mem_optimized.py:48-71`）[^ascend-worker-sleep][^ascend-sleep-mgr]：
 
-```mermaid caption="图 9：二级休眠与分阶段唤醒在 Worker、SleepWakeupManager 与 CANN VMM 间的调用时序"
+```mermaid caption="图 8：二级休眠与分阶段唤醒在 Worker、SleepWakeupManager 与 CANN VMM 间的调用时序"
 sequenceDiagram
+  autonumber
   participant RL as RL 调度器
   participant WRK as NPUWorker
   participant MGR as SleepWakeupManager
   participant CAM as CaMemAllocator
   participant CANN as CANN VMM
+
   RL->>WRK: sleep(level=2)
-  WRK->>WRK: 保存保留参数快照与 named_buffers()
+  Note over WRK: 保存保留参数快照与 named_buffers()
   WRK->>MGR: sleep() 清空 ACL 图工作区
-  MGR->>MGR: 建 1B 锚点组并销毁业务 HCCL 组
+  Note over MGR: 建 1 B 锚点组并销毁业务 HCCL 组
   WRK->>CAM: CaMemBackend.suspend(2) -> sleep(())
   CAM->>CANN: aclrtUnmapMem + aclrtFreePhysical (VA 保留)
   Note over RL,CANN: 释放 51.0 GiB HBM 与通信缓冲给训练阶段
   RL->>WRK: wake_up(tags=["weights"])
-  WRK->>WRK: 校验 weight_nz_mode == 0
+  Note over WRK: 校验 weight_nz_mode == 0
   WRK->>CAM: CaMemBackend.resume(["weights"])
   CAM->>CANN: aclrtMallocPhysical + aclrtMapMem 重绑 VA_weights
-  WRK->>WRK: 恢复参数/buffers 并接收外部权重更新
+  Note over WRK: 恢复参数/buffers 并接收外部权重更新
   RL->>WRK: wake_up(tags=["kv_cache"])
   CAM->>CANN: 重映射 VA_kv 空物理页
-  WRK->>MGR: 恢复业务 HCCL 组 -> capture_model() -> 释放锚点组
+  WRK->>MGR: 恢复业务 HCCL 组、重捕获 ACL Graph 并释放锚点组
 ```
 
-对比一级休眠与二级休眠可以看到清晰的内存权衡（图 10）。一级休眠保留模型权重：allocator 调用 `acl.rt.memcpy` 把 $32.0\text{ GiB}$ 权重拷入主机 `Pinned Memory` 备份，再解绑释放全部 $51.0\text{ GiB}$ 物理页。
+对比一级与二级休眠的内存切分（图 9），一级休眠通过 `acl.rt.memcpy` 把 $32.0\text{ GiB}$ 权重拷入主机 `Pinned Memory` 后解绑全部 $51.0\text{ GiB}$ 物理页；二级休眠直接丢弃权重与 KV 物理页，仅在主机备份 `named_buffers()` 与匹配保留规则的参数：
 
-二级休眠则直接丢弃权重与 KV 物理页。Worker 仅在主机内存备份 `named_buffers()` 与匹配保留规则的小参数，从而为训练阶段让出最大内存空间。
+![三列对照展示运行态、休眠态与分阶段唤醒态下 VA_weights、VA_kv 与 HCCL 通信组的映射变化，突出虚拟地址区间全程保留而物理句柄与通信组按需解绑和分两阶段重映射重捕获的过程](./diagrams/02-camem-sleep-lifecycle.drawio '图 9：CaMemAllocator 虚拟地址保留与物理页两级解绑重映射周期')
 
-![三列对照展示运行态、休眠态与分阶段唤醒态下 VA_weights、VA_kv 与 HCCL 通信组的映射变化，突出虚拟地址区间全程保留而物理句柄与通信组按需解绑和分两阶段重映射重捕获的过程](./diagrams/02-camem-sleep-lifecycle.drawio '图 10：CaMemAllocator 虚拟地址保留与物理页两级解绑重映射周期')
+唤醒阶段必须守住两项硬约束[^ascend-worker-sleep][^ascend-sleep-mgr]。第一，`weight_nz_mode` 必须为 0，否则外部框架按 ND 写入更新权重会与分形错位，`wake_up()` 直接抛 `ValueError`。第二，`HcclSleepWakeupManager` 会先建 $1\text{ B}$ `sleep_lifecycle_anchor` 锚点组维持控制面连通，直到 `kv_cache` 唤醒并重捕获 ACL Graph 后才释放。
 
-实际落地中有两处关键约束直接决定唤醒后能否正常推理[^ascend-worker-sleep][^ascend-sleep-mgr]。
-
-其一，必须关闭 `FRACTAL_NZ` 权重重排。如果 `weight_nz_mode` 非 0，外部训练框架在唤醒第一阶段按常规 `ND` 排布写入权重后会与分形权重错位。因此唤醒入口直接拦截报错，而开启 `rl_config.enabled` 会自动将 `weight_nz_mode` 覆写为 0。
-
-其二，启用 `sleep_mode_extra_cleanup` 销毁业务 HCCL 组时，控制面不能断连。`HcclSleepWakeupManager` 先创建仅 $1\text{ B}$ 缓冲的 `sleep_lifecycle_anchor` 锚点组并执行全局同步，直到 `kv_cache` 唤醒并重捕获 ACL Graph 后才将其释放。
+C++ 扩展层的物理页映射与解绑实现如下（`vllm-ascend/csrc/camem_allocator.cpp:49-98`）[^ascend-camem-cpp]：
 
 ```cpp
-// vllm-ascend/csrc/camem_allocator.cpp:49-98 (C++ 扩展封装物理页分配、映射与解绑释放)
+// vllm-ascend/csrc/camem_allocator.cpp:49-98（物理页分配、映射与解绑释放）
 void create_and_map(unsigned long long device, ssize_t size, void* d_mem, aclrtDrvMemHandle* p_memHandle) {
   ensure_context(device);
-  aclrtPhysicalMemProp prop = {ACL_MEM_HANDLE_TYPE_NONE, ACL_MEM_ALLOCATION_TYPE_PINNED, ACL_HBM_MEM_HUGE, ...};
+  aclrtPhysicalMemProp prop = {};
+  prop.handleType = ACL_MEM_HANDLE_TYPE_NONE;
+  prop.allocationType = ACL_MEM_ALLOCATION_TYPE_PINNED;
+  prop.memAttr = ACL_HBM_MEM_HUGE;
+  prop.location.id = device;
+  prop.location.type = ACL_MEM_LOCATION_TYPE_DEVICE;
   aclError error_code = aclrtMallocPhysical(p_memHandle, size, &prop, 0);
-  // ... OOM 检查后将物理句柄映射到预留的虚拟地址 d_mem
+  // ... 错误检查后将物理句柄映射到保留虚拟地址 d_mem
   error_code = aclrtMapMem(d_mem, size, 0, *p_memHandle, 0);
 }
 
 void unmap_and_release(unsigned long long device, ssize_t size, void* d_mem, aclrtDrvMemHandle* p_memHandle) {
   ensure_context(device);
   aclError error_code = aclrtUnmapMem(d_mem);
-  // ... 解绑后调用 aclrtFreePhysical 将物理页归还 CANN 驱动，但保留 d_mem 虚拟地址
+  // ... 解绑后调用 aclrtFreePhysical 将物理页归还 CANN 驱动，保留 d_mem 虚址
   error_code = aclrtFreePhysical(*p_memHandle);
 }
 ```
 
-## 附录：四代实现总览与源码导航
+## 源码对照与验证命令
 
-把硬件发现、ARM 绑核、显存预算探测与虚拟显存休眠串联起来，图 11 汇总了 `vllm-ascend` 在硬件底座层的四阶段主干流程与芯片代际分叉：
-
-```mermaid caption="图 11：vllm-ascend 硬件抽象、ARM 绑核与显存管理的四阶段执行总览"
-flowchart TB
-  DEV["构建期 _build_info 锁定 + 运行期 SoC 校验<br/>HardwareProfile 与 DeviceOperator 三族分流"] --> MEM["torch_npu MemPool 隔离 weights/kv_cache<br/>禁用 expandable_segments 与 weight_nz_mode"]
-  MEM --> PROF["profile_run 插入 MC2 Dummy Run 预热<br/>按 mc2_tokens_capacity 锁定 HCCL 缓冲"]
-  PROF --> BIND["ARM 尾部执行 bind_cpus 与页迁移<br/>A3 全局切片 / A2 防重叠 / A5 核簇直配"]
-  BIND --> SLP["RL sleep(1/2) 解绑物理页并保留 VA<br/>wake_up 按 weights 与 kv_cache 两阶段恢复"]
-```
-
-下表从 5 个维度汇总了昇腾四代芯片及与 `torch_npu` / CANN 接口在底座层的实现差异：
+表 4 从 5 个维度汇总了昇腾四代芯片在硬件底座层的实现分叉：
 
 | 对照维度        | 310P（兼容栈）                      | A2（910B）                             | A3（910C 双芯）                       | A5（950PR / 950DT）                   |
 | :-------------- | :---------------------------------- | :------------------------------------- | :------------------------------------ | :------------------------------------ |
@@ -381,12 +414,10 @@ flowchart TB
 | 主机内存注册    | `MAPPED \| PINNED`                  | `MAPPED \| PINNED`                     | `MAPPED \| PINNED`（或 VMM 1G 大页）  | 仅 `ACL_HOST_REG_MAPPED`（防 107000） |
 | 休眠与 VMM 约束 | `arch5162` 裁剪部分 VMM Stub        | `CaMemBackend`（须关可扩展段与 NZ=0）  | `CaMemBackend` + `SleepWakeupManager` | `CaMemBackend` + `SleepWakeupManager` |
 
-### 源码目录树与改码影响面
-
-下列真实仓库目录树覆盖了 `vllm-ascend`、`torch_npu` 与 `cann-runtime` 的核心文件落点：
+下列真实仓库目录树与改码影响面覆盖了 `vllm-ascend`、`torch_npu` 与 `cann-runtime` 的核心文件落点：
 
 <details>
-<summary>展开仓库目录树与核心模块路径</summary>
+<summary>展开硬件抽象、ARM 绑核与显存分配仓库目录树</summary>
 
 ```text
 vllm-ascend/
@@ -429,28 +460,16 @@ cann-runtime/
 | 修改 HBM 预算与 MC2 预热 | `worker/worker.py`、`worker/v2/model_runner.py`、`ascend_forward_context.py` | 保持图前采样峰值、多组缩放与 `310P` 减半规则同步            |
 | 扩展休眠回收或通信组清理 | `device_allocator/{camem,sleep_mode_backend,sleep_mem_optimized}.py`         | 须禁用 `expandable_segments:True` 与保持 `weight_nz_mode=0` |
 
-### 提交记录、单测覆盖与开闭源边界
-
-下表基于本地仓库历史核验了关键演进提交与对应单元测试入口（当前无 NPU 真卡环境，单测执行状态均**未实测**）：
-
-| 关键实现点                   | 相关文档或源码锚点           | 引入提交与 PR 编号                  | 单测文件覆盖                                           |
-| :--------------------------- | :--------------------------- | :---------------------------------- | :----------------------------------------------------- |
-| `CaMemBackend` 接入上游接口  | `docs/.../sleep_mode.md`     | `14d1ddb`（PR 22822）               | `tests/ut/device_allocator/test_sleep_mode_backend.py` |
-| `HardwareProfile` 能力位扩展 | `device/hardware_profile.py` | 提交 2299187（PR 22902）、`1c77143` | `tests/ut/device/test_hardware_profile.py`             |
-| `DeviceOperator` 分代路由    | `device/device_op.py`        | 早于浅克隆基线                      | `tests/ut/device/test_device_op.py`                    |
-| ARM 绑核与 A5 核簇隔离       | `docs/.../cpu_binding.md`    | 早于浅克隆基线                      | `tests/ut/device_allocator/test_cpu_binding.py`        |
-| MC2 预热与 PCP 探测预算      | `worker/v2/model_runner.py`  | `06d0f13`（PR 21985）               | `tests/ut/worker/test_pcp_profile_budget.py`           |
-| 二级休眠参数保留与缓冲恢复   | `worker/worker.py`           | `19454f9`（PR 22447）               | `tests/ut/worker/test_sleep_parameter_retention.py`    |
-
 > [!NOTE] 运行互斥、环境限制与开闭源边界
 >
 > 1. **特性互斥边界**：`CaMemAllocator` 与 `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True` 互斥（`NPUCachingAllocator` 优先截走可扩展段）；开启 RL 休眠与外部权重更新时，`weight_nz_mode` 必须为 0，否则 `wake_up()` 直接抛 `ValueError`。
 > 2. **宿主机权限约束**：ARM 绑核写 `/proc/irq/*/smp_affinity` 需容器拥有写权限并关闭 `irqbalance`；A5 绑定宿主机 `uvb_poll_window_thread` 需容器以 `--pid=host` 启动。
-> 3. **开闭源核验边界**：`vllm-ascend/csrc/camem_allocator.cpp`、`torch_npu/csrc/core/npu/NPUCachingAllocator.cpp` 与 `cann-runtime/src/acl/aclrt_impl/memory.cpp` 均已在本地开源仓库实读核验；而 Runtime 以下的 OS 内核态驱动页表映射、`libascendcl.so` 底层固件、`npu-smi` 探测实现与 `HCCL` 通信窗内部分配属闭源组件，本文分析止步于调用接口与可观测行为。
+> 3. **开闭源核验边界**：`vllm-ascend/csrc/camem_allocator.cpp`、`torch_npu/csrc/core/npu/NPUCachingAllocator.cpp` 与 `cann-runtime/src/acl/aclrt_impl/memory.cpp` 均已在本地开源仓库实读核验；Runtime 以下的 OS 驱动页表映射、`libascendcl.so` 固件、`npu-smi` 实现与 `HCCL` 通信窗内部分配属闭源组件，分析止步于调用接口。
 
-在具备对应 Python 依赖与 CPU 仿真环境的 `vllm-ascend` 仓库根目录下，可执行以下命令运行无需 NPU 卡的单元测试（以下命令均**未实测**）：
+在具备对应 Python 依赖与 CPU 仿真环境的 `vllm-ascend` 仓库根目录下，可执行下列单元测试覆盖硬件抽象、绑核策略、虚拟显存休眠与探测预算（当前无 NPU 真卡环境，以下命令均**未实测**）：
 
 ```bash
+# vLLM-Ascend 硬件抽象、ARM 绑核、CaMem 与 MC2 预算单元测试（未实测）
 pytest tests/ut/device/test_device_config.py \
        tests/ut/device/test_hardware_profile.py \
        tests/ut/device/test_device_op.py \
@@ -462,7 +481,7 @@ pytest tests/ut/device/test_device_config.py \
        tests/ut/worker/test_sleep_parameter_retention.py
 ```
 
-硬件抽象、ARM 绑核与显存分配池就位后，模型执行期还要解决查询长度补齐、五维 `PA_NZ` 缓存排布与多卡层并行冗余。我们将在[03 NPUWorker、分形缓存与 KV 层并行](../03-npu-worker-runner-and-kv-layout/)中继续追踪前向运行通路。
+硬件抽象、ARM 绑核与显存分配池就位后，模型执行期还要解决查询长度补齐、五维 `PA_NZ` 缓存排布与多卡层并行冗余。我们将在[03 NPUWorker、MRV2 与 KV 物理格式](../03-npu-worker-runner-and-kv-layout/)继续追踪前向运行通路。
 
 [^hiascend-hw]: 华为昇腾产品中心 [Atlas 硬件产品家族](https://www.hiascend.com/hardware/product) 与官方文档。
 
@@ -504,11 +523,11 @@ pytest tests/ut/device/test_device_config.py \
 
 [^ascend-cpu-migrate]: `vllm_ascend/cpu_binding.py:639-672` 与 `vllm_ascend/worker/worker.py:1138-1151`（Apache-2.0），尾部调用 `bind_cpus` 与 `migratepages` 页迁移及 Engram 卸载豁免。
 
-[^torch-npu-alloc]: `torch_npu/csrc/core/npu/NPUCachingAllocator.cpp:381-520, 1790-1812, 2290-2435, 3063-3110, 3298-3306`（BSD-3-Clause），`ExpandableSegment` 截断分支与 `PrivatePool` 自定义分配器分流。
+[^torch-npu-alloc]: `torch_npu/csrc/core/npu/NPUCachingAllocator.cpp:381-520, 1790-1812, 2290-2435, 3063-3110`（BSD-3-Clause），`ExpandableSegment` 截断分支与 `PrivatePool` 自定义分配器分流。
 
 [^torch-npu-mem]: `torch_npu/torch_npu/npu/memory.py:709-863`（BSD-3-Clause），`NPUPluggableAllocator`、`MemPool` 与 `use_mem_pool` 上下文封装。
 
-[^ascend-camem]: `vllm_ascend/device_allocator/camem.py:32-319`（Apache-2.0），`CaMemAllocator` 单例、`expandable_segments:True` 互斥断言、D2H 卸载与两阶段 `release_pools()` 析构保护。
+[^ascend-camem]: `vllm_ascend/device_allocator/camem.py:32-319`（Apache-2.0），`CaMemAllocator` 单例、`expandable_segments:True` 互斥断言、D2H 卸载与两阶段 `_shutdown_singleton()` 析构保护。
 
 [^ascend-camem-cpp]: `vllm_ascend/csrc/camem_allocator.cpp:39-249`（Apache-2.0），`my_malloc` / `my_free` 与 `create_and_map` / `unmap_and_release` C++ 扩展。
 

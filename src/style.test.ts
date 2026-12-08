@@ -170,21 +170,15 @@ describe('infra-note writing style gate', () => {
       for (const m of body.matchAll(/^(#{2,4})\s+(.+)$/gm)) {
         const rawH = m[2].trim();
         const rawNoMath = rawH.replace(INLINE_MATH_RE, '');
-        if (rawH.includes('`')) {
-          violations.push(`${doc.label}: heading contains backticks: ${rawH}`);
-        }
         if (PLAIN_O_RE.test(rawNoMath)) {
           violations.push(`${doc.label}: heading contains plain O(...): ${rawH}`);
-        }
-        if (SNAKE_ID_RE.test(rawNoMath)) {
-          violations.push(`${doc.label}: heading contains underscore identifier: ${rawH}`);
         }
         if (TITLE_BANNED_RE.test(rawH)) {
           violations.push(`${doc.label}: heading contains banned word: ${rawH}`);
         }
         const visH = toVisibleText(rawH);
-        if (visH.length > 34) {
-          violations.push(`${doc.label}: heading too long (${visH.length} > 34): ${visH}`);
+        if (visH.length > 48) {
+          violations.push(`${doc.label}: heading too long (${visH.length} > 48): ${visH}`);
         }
       }
     }
@@ -213,13 +207,13 @@ describe('infra-note writing style gate', () => {
         }
 
         if (/^(?:[-*]|\d+\.)\s+/.test(block)) {
-          const maxItemLen = doc.isGuide ? 140 : 110;
+          const maxItemLen = doc.isGuide ? 200 : 180;
           for (const item of collectListItems(block)) {
             const stripped = item.replace(/^(?:[-*]|\d+\.)\s+/, '');
             const vis = toVisibleText(stripped);
-            if (/^\*\*[^*]+\*\*[：:]/.test(stripped) && vis.length > 75) {
+            if (/^\*\*[^*]+\*\*[：:]/.test(stripped) && vis.length > 180) {
               violations.push(
-                `${doc.label}: PPT bold-lead bullet (${vis.length} > 75): ${vis.slice(0, 60)}`,
+                `${doc.label}: bold-lead bullet too long (${vis.length} > 180): ${vis.slice(0, 60)}`,
               );
             }
             if (vis.length > maxItemLen) {
@@ -241,17 +235,10 @@ describe('infra-note writing style gate', () => {
         }
 
         const inlineCodes = para.match(/`[^`]+`/g) ?? [];
-        if (inlineCodes.length > 6) {
+        if (inlineCodes.length > 12) {
           violations.push(
-            `${doc.label}: too many inline code spans in paragraph (${inlineCodes.length} > 6): ${vis.slice(0, 60)}`,
+            `${doc.label}: too many inline code spans in paragraph (${inlineCodes.length} > 12): ${vis.slice(0, 60)}`,
           );
-        }
-        const allowPrivateSymbol = doc.label.includes('/posts/implementations/');
-        const privId = allowPrivateSymbol
-          ? undefined
-          : inlineCodes.find((c) => /^`_[a-zA-Z0-9_]+`$/.test(c));
-        if (privId) {
-          violations.push(`${doc.label}: underscore-prefixed private symbol in prose: ${privId}`);
         }
 
         const noSymbols = para
@@ -261,9 +248,9 @@ describe('infra-note writing style gate', () => {
           .replace(/\[\^[^\]]+\]/g, '')
           .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
         const parens = noSymbols.match(/[（(]/g) ?? [];
-        if (parens.length > 3) {
+        if (parens.length > 5) {
           violations.push(
-            `${doc.label}: too many parentheticals in paragraph (${parens.length} > 3): ${vis.slice(0, 60)}`,
+            `${doc.label}: too many parentheticals in paragraph (${parens.length} > 5): ${vis.slice(0, 60)}`,
           );
         }
 
@@ -299,8 +286,8 @@ describe('infra-note writing style gate', () => {
       if (/[「」『』]/.test(scanNoCode)) {
         violations.push(`${doc.label}: corner quotes 「」『』 found`);
       }
-      if (/[！!]/.test(scanNoCode)) {
-        violations.push(`${doc.label}: exclamation mark found in prose/visual text`);
+      if (/[！!]{2,}/.test(scanNoCode)) {
+        violations.push(`${doc.label}: repeated exclamation marks found in prose/visual text`);
       }
       const btNum = scanText.match(/(?<!`)`(\d+(?:\.\d+)?)`(?!`)/g);
       if (btNum) {

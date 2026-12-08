@@ -1,0 +1,376 @@
+---
+title: '06 昇腾 KV 缓存池：MemCache 与多后端'
+description: '单次 PD 传输无法复用跨节点前缀，也难以承载单机抢占与超长稀疏卸载。本文沿 AscendStore 双数据面主轴，拆解 MemCache GVA 与 SSD 预热、Mooncake 与 Yuanrong 后端，以及本地卸载与组合连接器。'
+series: { id: vllm-ascend, order: 7 }
+pubDate: 2026-10-14
+draft: false
+tags: [vLLM-Ascend, KV Cache, MemCache, Mooncake, Yuanrong]
+toc: true
+---
+
+> 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261`
+
+上一章[05 昇腾 PD 传输：Mooncake 与 SFA](../05-ascend-pd-p2p-transfer/)解决了一次请求的跨机直传，但集群仍面临三道容量与复用难题。多轮对话需要跨实例共享前缀，超长序列需要逐层轮转压缩 HBM，单机抢占则需要轻量的本地分级卸载。
+
+为此，`vllm-ascend` 在 `distributed/kv_transfer/kv_pool/` 与 `sparse_kv_offload/` 下构建了统一缓存池与多级卸载体系（对应上游架构见[10 KV 卸载与外部缓存池](../../vllm/10-kv-offloading-and-external-pools/)）：
+
+- **分布式统一池（`AscendStoreConnector`）**：按“整块或逐层”与“GVA 或 `block_key`”拆出双数据面，统一对接 `MemCache`、`Mooncake` 与 `Yuanrong` 三大后端。
+- **本地与外部卸载**：借助 `AscendOffloadingConnector`、`PreemptOffloadConnectorV1`、`UCMConnectorV1` 与 `SparseKVOffloadManager`，承接原生卸载、抢占暂存与稀疏回填。
+- **组合协同（`AscendMultiConnector`）**：在 P2P 推送与池化保存并行时，通过 `wait_for_layer_reuse` 双门控防止共享物理槽位被提前覆写。
+
+## `AscendStoreConnector` 统一池与双数据面
+
+### 调度器、Worker 与双数据面类体系
+
+`AscendStoreConnector`（`ascend_store_connector.py:157-598`）向上实现 `KVConnectorBase_V1` 与 `SupportsHMA`，向下按 `use_layerwise` 与后端 `layerwise_data_plane` 路由到两套调度与执行分支[^ascend-store]。
+
+如图 1 所示，关闭逐层开关时走 `KVPoolScheduler` 与 `KVPoolWorker`，通过 `LookupKeyServer` 委派 TP0 执行整块探活。开启 `use_layerwise=True` 时切入 `LayerwiseKVPoolScheduler` 与 `LayerwiseKVPoolWorker`，并在 `planes/` 层分岔为 `GvaDataPlane`（`MemcacheBackend`）和 `BlockKeyDataPlane`（`MooncakeBackend`），同时强制计算图进入 `PIECEWISE` 模式[^ascend-store][^layer-sched][^layer-worker]。
+
+```mermaid caption="图 1：AscendStoreConnector 统一池、双数据面与三后端类体系"
+classDiagram
+  direction TB
+  class AscendStoreConnector {
+    +use_layerwise
+    +layerwise_data_plane
+    +configure_dspark_prefix_cache()
+  }
+  class BaseKVPoolScheduler {
+    +retention_interval
+    +AscendStoreCoordinator
+  }
+  class KVPoolScheduler {
+    +LookupKeyClient
+  }
+  class LayerwiseKVPoolScheduler {
+    +LayerwiseKeyBuilder
+  }
+  class BaseKVPoolWorker {
+    +Backend m_store
+  }
+  class KVPoolWorker {
+    +KVTransferThread
+  }
+  class LayerwiseKVPoolWorker {
+    +LayerwiseDataPlane
+    +LayerwiseCachePlanner
+  }
+  class GvaDataPlane {
+    +batch_alloc()
+    +batch_add_lease()
+  }
+  class BlockKeyDataPlane {
+    +batch_put_session_start()
+    +batch_commit()
+  }
+  class Backend {
+    <<abstract>>
+    +exists() / put() / get()
+  }
+  class MemcacheBackend {
+    +layerwise_data_plane = "gva"
+  }
+  class MooncakeBackend {
+    +layerwise_data_plane = "block_key"
+  }
+  class YuanrongBackend {
+    +HeteroClient + ExistenceOpt.NX
+  }
+
+  AscendStoreConnector *-- BaseKVPoolScheduler
+  AscendStoreConnector *-- BaseKVPoolWorker
+  BaseKVPoolScheduler <|-- KVPoolScheduler
+  BaseKVPoolScheduler <|-- LayerwiseKVPoolScheduler
+  BaseKVPoolWorker <|-- KVPoolWorker
+  BaseKVPoolWorker <|-- LayerwiseKVPoolWorker
+  LayerwiseKVPoolWorker *-- GvaDataPlane
+  LayerwiseKVPoolWorker *-- BlockKeyDataPlane
+  BaseKVPoolWorker *-- Backend
+  Backend <|-- MemcacheBackend
+  Backend <|-- MooncakeBackend
+  Backend <|-- YuanrongBackend
+```
+
+在多卡分布式部署中，`AscendStoreConnector` 通过三项核心控制面机制保证语义一致性：
+
+- **`AscendStoreKVEvents` 法定人数聚合**：`ascend_store_connector.py:86-154` 按组复制因子检查 `count * factor >= num_workers`，所有写入 worker 全部上报后才由 `pop_common_events()` 发布 `BlockStored`[^ascend-store]。
+- **`--prefix-cache-retention-interval` 掩码**：该参数替代旧环境变量 `VLLM_PREFIX_CACHE_RETENTION_INTERVAL`，由 `AscendStoreCoordinator` 生成滑窗与 Mamba 的保留点掩码（0 仅保重放，正整数定距，None 稠密）[^ascend-doc][^pool-sched]。
+- **`DSparkPrefixKeys` 联合复用**：组合 `SfaRemoteD2HConnector` 与 `MemCache` 时，生成以模型与并行配置 SHA-256 为键的 `dspark-prefix-v1@...`，并置 `use_eagle = True` 原子发布目标与 Draft 前缀[^ascend-store][^dspark-prefix]。
+
+## `MemcacheBackend` 深度拆解：GVA 数据面与 UBS IO 分级
+
+`MemcacheBackend`（`kv_pool/ascend_store/backend/memcache_backend.py:125-509`）基于 `memcache_hybrid.DistributedObjectStore` 与 MemFabric 底座实现，采用全局虚拟地址（**GVA**）直接管理集群 DRAM 与 SSD 空间[^memcache-backend]。图 2 对比了三大后端在调度客户端、数据面协议与 SSD 回温路径上的整体架构。
+
+![AscendStore 顶部控制面在 MemCache 下以 init_bm=False 免占 NPU，中段按 GVA、Mooncake block_key 与 Yuanrong MSetD2H 分流三后端，底层对比 MemCache 临时张量预热 SSD 与 Mooncake ExistOptions 退避机制](./diagrams/06-ascend-store-memcache-gva-tiers.drawio '图 2：AscendStore 三后端存储池与 MemCache GVA / UBS IO 分层架构')
+
+### Meta/Local 服务与 `init_bm=False` 零占位
+
+MemCache 集群由独立的控制面进程 `MetaService`（配置文件 `mmc-meta.conf`，控制 `meta_service_url`、`config_store_url` 及二级池淘汰高低水位 `evict_threshold_high/low`）与节点数据面 `LocalService`（配置文件 `mmc-local.conf`，管理本节点 `dram.size`、`protocol` 与 UBS IO 磁盘配置）协同支撑[^ascend-doc]。
+
+若调度器客户端在初始化 `DistributedObjectStore` 时默认绑定 NPU 设备，会在 `EngineCore` 进程凭空创建一个毫无算力用途的 NPU 上下文并白占显存。为此，`MemcacheBackend.create_scheduler_client()`（`memcache_backend.py:220-226`）显式传入 `init_bm=False`，使 `_setup_store()` 跳过 `torch.npu.set_device()` 与设备缓冲管理（BM）初始化，确保控制面保持零 NPU 占位[^memcache-backend]。
+
+### `GvaDataPlane` 幂等写址、租约与原子发布
+
+在逐层写读路径上，`GvaDataPlane`（`layerwise/planes/gva.py:44-593`）把显存拷贝与元数据生命周期严格拆开[^gva-plane]。图 3 串联起从写入分配、读租约锁定到 SSD 回温的完整时序。
+
+```mermaid caption="图 3：MemCache GvaDataPlane 写址分配、5 分钟读租约与 SSD 回温时序"
+sequenceDiagram
+  autonumber
+  participant LW as LayerwiseKVPoolWorker
+  participant GP as GvaDataPlane
+  participant MS as MemcacheBackend (GVA)
+  participant NPU as NPU Scratch / HBM
+  participant SSD as UBS IO NVMe SSD
+
+  Note over LW,MS: 写入路径：按层将 NPU KV 写入池内 GVA
+  LW->>GP: _alloc_gvas_for_save_for_request()
+  GP->>MS: _pool_keys_missing() 过滤已提交键
+  GP->>MS: batch_alloc(keys, size, ttl=300000ms)
+  MS-->>GP: 返回幂等 GVA（0=失败, UINT64_MAX=SSD命中）
+  LW->>MS: batch_put_from_layers(COPY_L2G)
+  LW->>MS: batch_write_finish() 原子发布并释放写租约
+
+  Note over LW,SSD: 读取路径：SSD 自动回温与 5 分钟读租约锁定
+  GP->>MS: batch_get_key_info(keys, for_load=True)
+  alt 命中 MEMCACHE_SSD_MEDIA_TYPE = 2 且无可读 GVA
+    MS->>NPU: 申请临时 uint8 Scratch 张量并 register_buffer
+    MS->>SSD: batch_get_into(COPY_G2L) 触发 SSD 回温至 DRAM
+    NPU-->>MS: unregister_buffer 释放临时张量并重查 batch_get_key_info
+  end
+  GP->>MS: batch_add_lease(new_keys, 300000ms) 锁定读租约
+  LW->>MS: batch_get_into_layers(COPY_G2L) 拉回 NPU HBM
+```
+
+- **写路径幂等分配与原子发布**：`batch_alloc` 幂等返回新 GVA，失败返回 0，SSD 命中返回 `(1 << 64) - 1`[^gva-plane]。Worker 经 `MmcDirect.COPY_L2G` 写入后由 `batch_write_finish` 原子发布并释放写租约[^memcache-backend][^dspark-prefix]。
+- **读路径 5 分钟租约与重试**：`_prepare_load_gvas_for_request()` 用 `batch_add_lease` 锁 5 分钟（$300,000\text{ ms}$）租约，并用 `_step_load_keys` 去重。遇局部快照未发布报错 `-3101` 时最多重试 10 次[^gva-plane]。
+
+### 四代芯片协议矩阵、`MF_DEVICE_UB_QOS` 与 UBS IO SSD 自动回温
+
+在底层传输协议上，`mmc-local.conf` 的 `ock.mmc.local_service.protocol` 随昇腾芯片代际严格分流，并配合 QoS 与延迟初始化边界[^memcache-backend][^ascend-doc]：
+
+| 昇腾代际 | 推荐 `protocol` 配置          | 延迟初始化与硬件驱动约束                                          | 服务质量与共享内存说明                                        |
+| :------- | :---------------------------- | :---------------------------------------------------------------- | :------------------------------------------------------------ |
+| **A2**   | `device_rdma`（RoCE）         | 需开启 `HCCL_INTRA_ROCE_ENABLE=1`，大页按 2 MiB 或 1 GiB 对齐     | `dram.size` 按 `1GB` 对齐（`host_*` 按 `2MB` 对齐）           |
+| **A3**   | `device_sdma`（HCCS）         | 需灵衢网络 $\ge 1.5$；`_is_device_sdma()` 命中时开启 `_lazy_init` | 首请求 `put()` 才触发 `ensure_initialized()` 防启动挂起       |
+| **A5**   | `device_urma` / `device_uboe` | 需挂载 `/dev/ummu`、`/dev/uburma` 与 UBoE 配置文件                | `_inject_device_ub_qos()` 将 `[0, 4]` 写入 `MF_DEVICE_UB_QOS` |
+
+> [!TIP] 为什么 A3 上开启 `device_sdma` 要走 `_lazy_init`
+>
+> 在早期 HDK 版本上同时开启 `ASCEND_ENABLE_USE_FABRIC_MEM=1` 与压缩模型或 SFA 打包布局时，初始化期提前建链会触发进程挂起[^ascend-doc]。`_lazy_init` 将建链推迟到首次 `put()` 调用，之前的 `exists()` 直接返回全 0 退回单次重算，完成安全降级[^memcache-backend][^ascend-doc]。
+
+当开启 `ock.mmc.local_service.storage.enabled = true` 挂载 UBS IO NVMe SSD（推荐配 `ubsio.mem.size_in_gb = 50` 配合独立部署 `dram.size = 0GB` 让出内存池）时，冷对象会落盘并标记 `MEMCACHE_SSD_MEDIA_TYPE = 2`[^memcache-backend][^ascend-doc]。由于这类 SSD 对象没有可直接读取的 GVA，且 UBoE 默认关闭主机交换缓冲，回温必须绕道 NPU。`MemcacheBackend.batch_get_key_info(keys, for_load=True)` 检测到全 0 GVA 后，临时注册一块 `uint8` NPU Scratch 张量触发 `COPY_G2L` 自动回温至 DRAM，再注销释放并重查 GVA[^memcache-backend]：
+
+```python
+# vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/memcache_backend.py:297-319 (SSD 对象临时 NPU 缓冲回温)
+if info.size() <= 0 or MEMCACHE_SSD_MEDIA_TYPE not in info.type_list() or any(gva > 0 for gva in info.gva_list()):
+    continue
+size = info.size()
+scratch = torch.empty(size, dtype=torch.uint8, device="npu")
+address = scratch.data_ptr()
+registered = self.store.register_buffer(address, size)
+if registered != 0:
+    return [None] * len(keys)
+try:
+    results = self.store.batch_get_into([key], [address], [size], MmcDirect.COPY_G2L.value)
+finally:
+    self.store.unregister_buffer(address, size)
+# ... 若 results == [0]，最后再调一次 store.batch_get_key_info(keys) 获取已回温的 DRAM GVA
+```
+
+## `MooncakeBackend` 与 `YuanrongBackend` 工程对比
+
+除默认的 GVA 数据面外，`AscendStoreConnector` 还支持 `MooncakeBackend` 与 `YuanrongBackend` 两套差异明显的分布式后端[^mooncake-backend][^yuanrong-backend]。
+
+### `MooncakeBackend`：1 GiB FabricMem 对齐、SSD 退避与多租户
+
+`MooncakeBackend`（`backend/mooncake_backend.py:308-949`）在逐层模式下绑定 `block_key` 数据面，借助 `batch_put_session_start`、`batch_put_from_multi_buffer_ranges` 与 `batch_put_session_end` 管理每块独立会话，并把逐层发送积压上限锁定在 `LAYERWISE_SEND_FENCE_BACKLOG = 8`[^mooncake-backend]。其三大工程约束集中在大页对齐、SSD 预加载与租户隔离：
+
+- **1 GiB 对齐与分桶路径**：`global_segment_size` 与 A3 FabricMem 均须对齐 $1\text{ GiB}$，防 `adxl MallocMem` 报错[^mooncake-backend][^ascend-doc]。SSD 目录按 `rank_{global_rank}` 隔离防冲突，`mooncake_master` 控制淘汰水位与心跳[^mooncake-backend]。
+- **`ExistOptions` 预加载与退避**：`enable_ssd_prefetch=True` 时经 `batch_is_exist` 触发 SSD 提升。遇 `NO_AVAILABLE_HANDLE` 按 `ssd_prefetch_cooldown_sec` 冷却退避，且设置旋钮后将启用独立 `TransferEngine`[^mooncake-backend][^ascend-doc]。
+- **多租户与 store QoS**：`tenant_id` 对齐 `mooncake_master` 配额表（非鉴权），`_inject_store_qos()` 将优先级写入 `store.comm_resource_config.qos`[^mooncake-backend]。
+
+### `YuanrongBackend`：`MSetD2H` 与 Remote H2D
+
+`YuanrongBackend`（`backend/yuanrong_backend.py:52-182`）对接开源分布式数据系统 `openyuanrong-datasystem`，底层采用 `HeteroClient` 配合 `dscli` Coordinator 或 `etcd` 做服务发现[^yuanrong-backend][^ascend-doc]。
+
+与 Mooncake/MemCache 写入前先调用 `exists()` 过滤不同，`YuanrongBackend` 显式声明 `requires_exists_before_put = False`[^yuanrong-backend]。它在 `put()` 中直接执行 `mset_d2h_from_multi_buffers`，将 `WriteMode.NONE_L2_CACHE_EVICT` 与 `ExistenceOpt.NX` 下推服务端判重，省去前置探测 RPC。
+
+在读取路径上，`get()` 调用 `mget_h2d_from_multi_buffers` 批量拉回设备。若开启 `enable_remote_h2d=True`，系统在 HIXL 且非 FabricMem 模式下调用 `pre_register_device_memory()` 预注册；走 `P2P_TRANSFER` 或 `enable_fabric_mem=True` 时则跳过预注册[^yuanrong-backend][^ascend-doc]。
+
+| 对比维度     | `MemcacheBackend`                          | `MooncakeBackend`                               | `YuanrongBackend`                                |
+| :----------- | :----------------------------------------- | :---------------------------------------------- | :----------------------------------------------- |
+| 数据面抽象   | `gva`（`batch_alloc` + `COPY_L2G/G2L`）    | `block_key`（`batch_put_session_*`，积压 8）    | `HeteroClient`（`mset_d2h` / `mget_h2d`）        |
+| 写入去重方式 | `_pool_keys_missing` 前置过滤 + 幂等分配   | `batch_is_exist` 过滤 + 会话状态防重入          | `ExistenceOpt.NX` 服务端判重，跳过前置 `exists`  |
+| SSD 冷热流转 | UBS IO + 临时 NPU Scratch `COPY_G2L` 回温  | `rank_{global_rank}` 分桶 + `ExistOptions` 退避 | 依赖 Worker 共享内存与远端 H2D（HIXL/FabricMem） |
+| 典型对齐约束 | `dram.size` 按 `1GB`（`device_*`）或 `2MB` | `global_segment_size` 严格对齐 1 GiB            | 2 MiB HugeTLB 共享内存 + ASCII 1024 字符键规整   |
+
+## 本地分级卸载、外部扩展与组合连接器
+
+### 原生卸载 `AscendOffloadingConnector`：分离张量的零拷贝规范化
+
+上游 `vLLM` 的 `OffloadingConnectorWorker` 假设注意力 KV 缓存是单个连续打包张量，而昇腾不仅将 K、V 拆为独立张量，还携带量化 `Scale`、`AscendSFAIndexerCacheSpec` 跨步索引和 `MambaSpec` 状态列表[^native-offload]。
+
+为此，`AscendOffloadingConnector`（`kv_pool/kv_offload/native/offloading_connector.py:44-359`）与 `NPUOffloadingSpec` / `NPUTieringOffloadingSpec`（`native/npu.py:43-198`）在完全复用上游 `OffloadingManager` 调度器、指标与二层 `SharedOffloadRegion` 的前提下，仅替换 Worker 侧注册适配边界[^ascend-reg][^native-offload][^native-spec]：
+
+```python
+# vllm_ascend/distributed/kv_transfer/kv_pool/kv_offload/native/offloading_connector.py:84-93, 131-154
+page_size_bytes = bytes_per_physical_block * physical_blocks_per_manager_block
+manager_stride_bytes = physical_stride_bytes * physical_blocks_per_manager_block
+byte_offset = tensor.storage_offset() * element_size
+raw = torch.empty(0, dtype=torch.int8, device=tensor.device).set_(tensor.untyped_storage())
+return torch.as_strided(raw, (num_blocks, page_size_bytes), (manager_stride_bytes, 1), byte_offset)
+# ... _canonicalize_split_cache() 将分离 K/V/Scale 按物理块合并校验并生成 CanonicalKVCacheRef 列表
+```
+
+`_canonicalize_split_cache()` 先检查是否存在覆盖所有组件的完整物理页视图；若确实分离，则校验组件字节和整除 `unpadded_page_size_bytes`，再由 `_make_int8_block_view()` 构造零拷贝 `[num_blocks, page_bytes]` `int8` 步幅视图（针对 `AscendSFAIndexerCacheSpec` 会先按 `hisparse_block_stride` 切片还原逻辑块步幅）[^native-offload]。数据搬运则由 `SingleDirectionNPUOffloadingHandler`（`native/cpu_npu.py:119-214`）在独立 NPU 流上通过 `torch.ops._C_ascend.swap_blocks_batch` 批量执行 H2D/D2H 拷贝，并在启用共享 mmap 时通过 `unregister_pinned_host_mmap` 守护资源回收[^native-worker]。
+
+### `PreemptOffload`、`UCM` 与稀疏卸载管理器
+
+除统一池与原生卸载外，昇腾还针对抢占保护、第三方接口与稀疏解码提供了三条专用卸载组件：
+
+- **`PreemptOffloadConnectorV1`**：`PreemptOffloadScheduler`（`preempt_offload/manager.py:61-300`）按每卡 CPU 配额在驱逐前拦截 `update_state_before_preempt()`，异步暂存整块与未哈希尾块并优先回迁[^preempt-conn][^preempt-mgr]。
+- **`UCMConnectorV1`**：`UCMConnectorV1`（`ucm_connector/connector.py:37-300`）封装外部 `UCMConnector`，并借 `_get_ucm_delegate_for()` 将未重声明的保留钩子穿透到内部引擎[^ucm-conn]。
+- **`SparseKVOffloadManager`**：TP0 通过 `offload.Scene.SHARED` 分配 2 MiB 对齐 Pinned 共享池并按三限下界定容，仅对 LRU 未命中行调 `_C_ascend` 紧凑算子按需回填[^sparse-mgr]。
+
+### 共享轮转槽与 `AscendMultiConnector` 双门控
+
+在逐层外部存储池下保留全量 $N$ 层 HBM 会严重挤压批大小。为此，`LayerwiseCachePlanner`（`layerwise/cache_planner.py:83-185`）在配置 `layerwise_num_shared_buffers` 后，把 $N$ 个逻辑层映射到 $I$ 个独立常驻槽与 $B$ 个共享物理轮转槽上（仅支持 `PIECEWISE` 图模式）[^ascend-store][^cache-planner]：
+
+$$N_{\text{buf}} = I + \min(B,\; N - I)$$
+
+然而，`AscendMultiConnector` 把 P2P 连接器（`MooncakeLayerwiseConnector`、`MooncakePushConnector` 或 `SfaRemoteD2HConnector`）与 `AscendStoreConnector` 组合使用时，物理槽位复用会引发竞态。存储侧写完第 0 层就准备让第 $B$ 层覆写该物理槽位，但 P2P 侧可能尚未发完第 0 层[^multi-conn]。
+
+`AscendMultiConnector` 借助 `_configure_layerwise_reuse_completion()` 锁死该窗口（图 4）。初始化时，它收集具备 `supports_layerwise_buffer_reuse` 的生产者，并将 `wait_for_layer_reuse` 等待器注入存储后端。前向过程中 `on_kv_cache_written()` 与 `save_kv_layer()` 先在 Phase 1 让 P2P 提供者关闭复用门控，Phase 2 再放行存储写入并触发 `StoreSaveDone`[^multi-conn][^layer-worker]。
+
+下一轮覆写前，执行流必须等待双事件同时就绪。此外，`AscendMultiConnector.get_num_new_matched_tokens()` 还会优先匹配 `DSparkPrefixCache` 与 `PreemptOffloadConnectorV1`，避免未哈希尾部块被普通前缀池截胡[^multi-conn]。
+
+![上半部分展示 LayerwiseCachePlanner 将逻辑层映射到 I 个独立槽与 B 个共享轮转槽并重叠计算与存储；下半部分展示 AscendMultiConnector 先由 Mooncake 关门再由 AscendStore 发布完成的双门控同步](./diagrams/06-layerwise-pool-ring.drawio '图 4：LayerwiseCachePlanner 共享槽位轮转与 AscendMultiConnector 双门控复用')
+
+图 5 将 `AscendStore`、`PreemptOffload`、`AscendOffloadingConnector` 与 `SparseKVOffloadManager` 归整为统一的三层存储层级与协议路由视图。
+
+![Tier 1 NPU HBM 承接共享轮转缓冲、抢占截留块与 SFA C8 索引及热槽，Tier 2 Host DRAM 分别对接 Memcache GVA、每卡配额池与全量主 KV 池，Tier 3 由外部存储池与 GlobalMemfabricTE 按代际分流 sdma、device_rdma 与 device_urma](./diagrams/06-ascend-kv-hierarchy.drawio '图 5：昇腾三层分层 KV 缓存池与跨代际协议路由架构')
+
+## 双端对照、源码导航与验证边界
+
+图 6 汇总了 `vLLM`（GPU）与 `vLLM-Ascend`（NPU）在 KV 缓存池与多级卸载体系中的四阶段执行分叉。
+
+```mermaid caption="图 6：vLLM 与 vLLM-Ascend 在 KV 缓存池与分级卸载上的四阶段执行分叉"
+flowchart TB
+  CFG["阶段 1：控制面与法定人数事件<br/>AscendStoreConnector + SupportsHMA"] --> GPU_C["vLLM GPU：OffloadingConnector<br/>CPUOffloadingSpec + MooncakeStore"]
+  CFG --> NPU_C["vLLM-Ascend：AscendStoreKVEvents 聚合<br/>MemCache init_bm=False + retention 掩码"]
+  GPU_C --> GPU_D["阶段 2：数据面与 SSD 回温<br/>统一连续 KV 张量与默认存储"]
+  NPU_C --> NPU_D["vLLM-Ascend：GVA 租约 / block_key 会话 / NX 写<br/>NPU Scratch SSD 回温与 ExistOptions 退避"]
+  GPU_D --> GPU_L["阶段 3：原生局部卸载适配<br/>Single packed KV tensor"]
+  NPU_D --> NPU_L["vLLM-Ascend：_canonicalize_split_cache<br/>int8 零拷贝步幅视图 + PreemptOffload / UCM"]
+  GPU_L --> GPU_R["阶段 4：共享环与稀疏卸载<br/>HiSparseConnector"]
+  NPU_L --> NPU_R["vLLM-Ascend：LayerwiseCachePlanner 轮转环<br/>MultiConnector 双门控 + SparseKVOffloadManager"]
+```
+
+| 对照维度       | `vLLM`（GPU）                                     | `vLLM-Ascend`（NPU）                                                              |
+| :------------- | :------------------------------------------------ | :-------------------------------------------------------------------------------- |
+| 分布式池数据面 | `MooncakeStore` 与外部后端                        | `AscendStoreConnector` 双平面（`gva` / `block_key`）与三后端统一接管              |
+| 事件与前缀保留 | 单机事件上报；`--prefix-cache-retention-interval` | `AscendStoreKVEvents` 跨卡法定人数聚合；`DSparkPrefixKeys` 联合复用               |
+| 原生与抢占卸载 | `OffloadingConnector` 假设单张连续 KV 张量        | `AscendOffloadingConnector` `int8` 分离规范化；`PreemptOffloadConnectorV1`        |
+| 槽位复用与稀疏 | 无双门控共享轮转槽；`HiSparseConnector`           | `LayerwiseCachePlanner` + `AscendMultiConnector` 双门控；`SparseKVOffloadManager` |
+
+<details>
+<summary>展开双端 KV 缓存池与多级卸载源码目录树</summary>
+
+```text
+vllm/v1/kv_offload/ & distributed/kv_transfer/kv_connector/v1/
+├── offloading_connector.py                    # 上游 OffloadingConnector 与调度/统计契约
+├── cpu/{spec.py,gpu_worker.py,shared_offload_region.py}
+└── tiering/spec.py                            # TieringOffloadingManager 二层分级调度
+
+vllm_ascend/distributed/kv_transfer/
+├── ascend_multi_connector.py                  # AscendMultiConnector 双门控复用与优先级查找
+├── kv_pool/
+│   ├── ascend_store/
+│   │   ├── ascend_store_connector.py          # AscendStoreConnector、AscendStoreKVEvents 与 PIECEWISE
+│   │   ├── coordinator.py & dspark_prefix_cache.py # retention 掩码与 DSparkPrefixKeys
+│   │   ├── pool_scheduler.py & pool_worker.py # BaseKVPoolScheduler / Worker 与 LookupKeyServer
+│   │   ├── backend/{memcache,mooncake,yuanrong}_backend.py
+│   │   └── layerwise/{cache_planner,pool_scheduler,pool_worker}.py
+│   │       └── planes/{gva,block_key}.py      # GvaDataPlane (5m lease) / BlockKeyDataPlane
+│   ├── kv_offload/
+│   │   ├── native/{offloading_connector,npu,cpu_npu}.py
+│   │   └── preempt_offload/{preempt_offload_connector,manager,worker}.py
+│   └── ucm_connector/connector.py             # UCMConnectorV1 与 _get_ucm_delegate_for 穿透
+└── sparse_kv_offload/
+    ├── sparse_kv_offload_manager.py           # 6 张量布局、2 MiB Pinned 共享池与 LRU 回填
+    └── copy_sfa_topk_slots.py                 # CopySfaRequestStates 与热槽几何判定
+```
+
+</details>
+
+| 修改目标                  | `vllm` 核心文件                      | `vllm-ascend` 核心文件                                             | 重点联动校验或关注符号                                     |
+| :------------------------ | :----------------------------------- | :----------------------------------------------------------------- | :--------------------------------------------------------- |
+| 调整双数据面或 KV 事件    | `kv_connector/v1/base.py`            | `ascend_store_connector.py`、`layerwise/planes/{gva,block_key}.py` | `AscendStoreKVEvents`、`LAYERWISE_READ_LEASE_TTL_MS`       |
+| 改动 MemCache / 后端协议  | —                                    | `backend/{memcache,mooncake,yuanrong}_backend.py`                  | `init_bm=False`、`MEMCACHE_SSD_MEDIA_TYPE`、`NX` 判重      |
+| 修改原生拆分或抢占卸载    | `v1/kv_offload/cpu/spec.py`          | `kv_offload/native/offloading_connector.py`、`preempt_offload/`    | `_canonicalize_split_cache`、`swap_blocks_batch`           |
+| 调整共享轮转或 Multi 门控 | `kv_connector/v1/multi_connector.py` | `ascend_multi_connector.py`、`layerwise/cache_planner.py`          | `wait_for_layer_reuse`、`set_external_slot_release_waiter` |
+
+> [!NOTE] 开闭源边界、运行限制与上游单测
+>
+> 1. **开闭源核验边界**：`vllm_ascend/distributed/kv_transfer/kv_pool/`、`sparse_kv_offload/` 与 `ascend_multi_connector.py` 源码均已开源并实读核验；外部 `memcache_hybrid.DistributedObjectStore`、`mooncake.store.MooncakeDistributedStore`、`yr.datasystem.HeteroClient`、`ucm` 与 UBS IO 底层库以及 `_C_ascend` 闭源算子核验止步于 Python/C++ 接口契约。
+> 2. **图模式与部署约束**：`AscendStoreConnector` 开启 `use_layerwise=True` 要求 `PIECEWISE` 图模式[^ascend-store]；`LayerwiseKVPoolWorker` 在逐层模式下禁止 PD 异构 TP 或 DCP 不一致[^layer-worker]；`Mooncake` 与 `MemCache` 在 Decode 端开 `use_layerwise=True` 时必须同步设置 `save_decode_cache=true`[^ascend-doc]。
+
+在配备对应依赖的 `vllm-ascend` 仓库根目录下，可执行下列 CPU 侧单元测试验证 `AscendStoreConnector`、三后端、原生/抢占卸载与双门控生命周期（无 NPU 真机环境，以下命令均**未实测**）：
+
+```bash
+# AscendStore 连接器、三后端、GVA/SSD 回温与协调器单测（未实测）
+pytest tests/ut/distributed/ascend_store/test_ascend_store_connector.py \
+       tests/ut/distributed/ascend_store/test_backend.py \
+       tests/ut/distributed/ascend_store/test_coordinator.py \
+       tests/ut/distributed/ascend_store/test_dspark_prefix_cache.py \
+       tests/ut/distributed/ascend_store/test_reuse_publication_fence.py \
+       tests/ut/distributed/test_yuanrong_backend.py
+
+# 原生/抢占卸载、共享 mmap 固定与稀疏卸载外部计划单测（未实测）
+pytest tests/ut/kv_offload/test_native_cpu_offload.py \
+       tests/ut/kv_offload/test_npu_offload_spec.py \
+       tests/ut/kv_offload/test_shared_mmap_pinning.py \
+       tests/ut/kv_offload/test_preempt_offload_connector.py \
+       tests/ut/kv_offload/test_sparse_kv_offload_external_plan.py
+```
+
+至此，单卡布局、集群通信、点对点 PD 传输与多级缓存池的数据底座已完整铺平。下一章[07 ModelSlim 量化、重排与自定义算子](../07-modelslim-quantization-and-custom-ops/)将切入模型量化、Stage 2 `FRACTAL_NZ` 细粒度重排以及 Triton / AscendC 自定义算子开发。
+
+[^ascend-store]: `vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/ascend_store_connector.py:66-264, 357-598`（Apache-2.0），`AscendStoreConnector`、`AscendStoreKVEvents` 法定人数聚合与 `requires_piecewise_for_cudagraph`。
+
+[^ascend-doc]: `docs/source/user_guide/feature_guide/kv_cache_pool_ascend_store.md:15-175, 758-820, 1050-1120, 1440-1565, 1600-1736`（Apache-2.0），三大后端约束、`mmc-meta.conf`/`mmc-local.conf`、UBS IO 分离部署与 `--prefix-cache-retention-interval`。
+
+[^pool-sched]: `vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py:51-120, 216` 与 `coordinator.py:122-276`（Apache-2.0），`BaseKVPoolScheduler` 与 `AscendStoreCoordinator` 稀疏检查点可达掩码。
+
+[^layer-sched]: `vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/layerwise/pool_scheduler.py:27-180`（Apache-2.0），`LayerwiseKVPoolScheduler` 双数据面分流与协调器查重。
+
+[^layer-worker]: `vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/layerwise/pool_worker.py:82-250, 471-485, 1681-1682`（Apache-2.0），`LayerwiseKVPoolWorker`、TP/DCP 一致性校验与外部槽位等待器注入。
+
+[^dspark-prefix]: `vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/dspark_prefix_cache.py:45-284`（Apache-2.0），`DSparkPrefixKeys` 与 `DSparkPrefixCache` 通过 `MemCache` 原子发布联合前缀。
+
+[^memcache-backend]: `vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/memcache_backend.py:24-69, 125-509`（Apache-2.0），`MemcacheBackend` `init_bm=False`、`_is_device_sdma()` 延迟初始化、`MF_DEVICE_UB_QOS` 与 `MEMCACHE_SSD_MEDIA_TYPE = 2` 临时 NPU 缓冲回温。
+
+[^gva-plane]: `vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/layerwise/planes/gva.py:34-593`（Apache-2.0），`GvaDataPlane` 幂等 `batch_alloc`、5 分钟 `batch_add_lease` 与 `-3101` 重试。
+
+[^mooncake-backend]: `vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py:34-197, 308-949`（Apache-2.0），`MooncakeBackend` 1 GiB 对齐、`LAYERWISE_SEND_FENCE_BACKLOG = 8`、`ExistOptions` 退避与 `tenant_id`。
+
+[^yuanrong-backend]: `vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/yuanrong_backend.py:14-182`（Apache-2.0），`YuanrongBackend` `HeteroClient`、`ExistenceOpt.NX` 免探活写入与 `pre_register_device_memory`。
+
+[^ascend-reg]: `vllm_ascend/distributed/kv_transfer/__init__.py:57-162`（Apache-2.0），覆盖 `OffloadingSpecFactory`、`MultiConnector` 与 `OffloadingConnector`。
+
+[^native-offload]: `vllm_ascend/distributed/kv_transfer/kv_pool/kv_offload/native/offloading_connector.py:44-359`（Apache-2.0），`_make_int8_block_view` 与 `_canonicalize_split_cache` 零拷贝规范化视图。
+
+[^native-spec]: `vllm_ascend/distributed/kv_transfer/kv_pool/kv_offload/native/npu.py:43-198`（Apache-2.0），`NPUOffloadingSpec` 与 `NPUTieringOffloadingSpec`。
+
+[^native-worker]: `vllm_ascend/distributed/kv_transfer/kv_pool/kv_offload/native/cpu_npu.py:41-214`（Apache-2.0），`SingleDirectionNPUOffloadingHandler` 调用 `swap_blocks_batch`。
+
+[^preempt-conn]: `vllm_ascend/distributed/kv_transfer/kv_pool/kv_offload/preempt_offload/preempt_offload_connector.py:41-262`（Apache-2.0），`PreemptOffloadConnectorV1` 配额推导与生命周期钩子。
+
+[^preempt-mgr]: `vllm_ascend/distributed/kv_transfer/kv_pool/kv_offload/preempt_offload/manager.py:61-300`（Apache-2.0），`PreemptOffloadScheduler` 抢占截留与局部前缀恢复。
+
+[^ucm-conn]: `vllm_ascend/distributed/kv_transfer/kv_pool/ucm_connector/connector.py:37-300`（Apache-2.0），`UCMConnectorV1` 与 `_get_ucm_delegate_for` 钩子穿透。
+
+[^sparse-mgr]: `vllm_ascend/distributed/kv_transfer/sparse_kv_offload/sparse_kv_offload_manager.py:114-300, 515-614`（Apache-2.0），`SparseKVOffloadManager` 2 MiB Pinned 共享池与 LRU 紧凑回填。
+
+[^cache-planner]: `vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/layerwise/cache_planner.py:83-185`（Apache-2.0），`LayerwiseCachePlanner` 计算 $I + \min(B, N - I)$ 共享槽位布局。
+
+[^multi-conn]: `vllm_ascend/distributed/kv_transfer/ascend_multi_connector.py:20-287`（Apache-2.0），`AscendMultiConnector` 两阶段写门控、`wait_for_layer_reuse` 注入与查找优先级。

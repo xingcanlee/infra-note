@@ -1,0 +1,164 @@
+---
+title: '13 昇腾 mHC 成对融合与序列并行'
+description: 'DeepSeek-V4.1 的 4 路超连接残差使激活宽度翻倍，跨层 AllGather 会迅速打满 HCCS 带宽。本文对照 vLLM 的 mHC 融合，拆解昇腾成对融合算子、SP 轨迹切分与末层退出塌缩顺序。'
+series: { id: vllm-ascend, order: 14 }
+pubDate: 2026-10-21
+draft: false
+tags: [vLLM-Ascend, DeepSeek, mHC, Sequence Parallel, AscendC]
+toc: true
+---
+
+> 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261`
+
+在投机解码与前沿模型前向中，**mHC（Manifold-Constrained Hyper-Connections，流形约束超连接）** 把原本单路隐藏状态扩展为 $n = 4$ 路平行残差流。对照[vLLM mHC 残差融合篇](../../vllm/17-mhc-residual-fusion/)，GPU 侧依托 **TileLang** 把当前层的 `post` 与下一层的 `pre` 跨子层合成为 `mhc_pre_delayed` 算子。
+
+搬上华为昇腾 **NPU（Neural Processing Unit，神经网络处理器）** 后，mHC 面临两道工程约束。第一，CANN 算子 `aclnnHcPre` 与 `aclnnHcPost` 遵循独立的成对契约，不能直接跨子层拼接成单个 TileLang 算子。第二，开启 MoE **SP（Sequence Parallelism，序列并行）** 后，残差张量宽度会增至四倍。如果每层进出时都执行 `AllGather`，**HCCS（Huawei Cache Coherence System，华为缓存一致性系统）** 带宽将迅速打满。
+
+本章聚焦昇腾成对融合算子体系、序列并行穿层切分以及末层退出塌缩顺序的精细协调（图 1）。
+
+```mermaid caption="图 1：DeepSeek-V4.1 在昇腾上的 mHC 成对融合与序列并行穿层主轴"
+flowchart TB
+  IN["进入第 0 层前<br/>sp_shard 切分 hidden_states 与 pre_mix"] --> PRE1["npu_hc_pre_v3<br/>Sinkhorn 混合出单流输入与 pre_mix"]
+  PRE1 --> ATTN["self_attn 前后<br/>局部 sp_all_gather 与 sp_reduce_scatter"]
+  ATTN --> POST1["npu_hc_post<br/>写回 4 路分片残差"]
+  POST1 --> PRE2["npu_hc_pre_v3<br/>输入 MLP"]
+  PRE2 --> MLP["MoE MLP<br/>already_sequence_parallel=True 免聚散"]
+  MLP --> POST2["npu_hc_post<br/>输出分片与 ffn_pre"]
+  POST2 --> EXIT{"退出末层：是否开启投机解码？"}
+  EXIT -->|否| C1["先本地 hc_collapse 缩为 1 流<br/>再 sp_all_gather 省 75% 通信"]
+  EXIT -->|是| C2["先 sp_all_gather 4 流写入 _mtp_hidden_buffer<br/>再 hc_collapse + norm"]
+```
+
+## 成对融合算子与代际分流
+
+在 `vllm_ascend/models/deepseek_v41/model.py` 与 `csrc/torch_binding.cpp` 中，昇腾为 `hc_mult = 4` 的残差流提供 `npu_hc_pre_v2`、`npu_hc_pre_v3` 与 `npu_hc_post` 三组算子[^csrc-hc][^v41-hc]：
+
+- `npu_hc_pre_v2`：面向 DeepSeek-V4 与 GLM-5.3-Flash，输出子层输入 `y`、`post` 与 `comb`[^v4-hc]。
+- `npu_hc_pre_v3`：面向 DeepSeek-V4.1，额外返回 `pre_mix` 传递至末尾延迟塌缩[^v41-hc]。
+- `npu_hc_post`：接收子层输出、4 路残差与混合系数，写回更新后的多路残差状态[^csrc-hc]。
+
+当模型走上游通用 `MHCPreOp` 或 `MHCFusedPostPreOp` 路径（如未走定制模型代码的回退分支）时，`patch_ascend_ops.py` 会补丁接管 `forward_oot` 与 `forward_native`[^patch-mhc]。因为 `_mhc_pre_torch` 默认忽略 `norm_weight` 与 `norm_eps`，补丁必须在调用后手工补回 FP32 RMSNorm 以对齐 CUDA TileLang 语义[^patch-mhc]。
+
+在芯片代际分流上，A2、A3 与 A5 对超连接门控混合采取了不同的行分块阈值[^hw-cap]。`HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK` 在 A2 与 A3 均默认开启，而 A5 额外把 `qwen4exp_hc_gate_mix_row_block_min_rows` 锚定在 1024 行以上才切入行分块路径[^hw-cap]。
+
+以下源码切片展示了 `DeepseekV41DecoderLayer` 如何在注意力与 MoE FFN 边界成对调用 `hc_pre` 与 `hc_post`，并把 `wo_b.reduce_results` 设为 `False` 以配合局部 `sp_reduce_scatter`[^v41-hc]：
+
+```python
+# vllm_ascend/models/deepseek_v41/model.py:1106-1137（成对融合调用与 SP 局部聚散）
+residual = hidden_states
+x, attn_post, attn_comb, attn_pre = self.hc_pre(
+    hidden_states, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, pre_mix,
+)
+x = self.input_layernorm(x)
+if use_sequence_parallel:
+    x = sp_all_gather(x)[: positions.shape[0]]
+x = self.self_attn(positions, x, llama_4_scaling)
+if use_sequence_parallel:
+    x = sp_reduce_scatter(x)
+hidden_states = self.hc_post(x, residual, attn_post, attn_comb)
+
+residual = hidden_states
+x, ffn_post, ffn_comb, ffn_pre = self.hc_pre(
+    hidden_states, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, attn_pre,
+)
+x = self.post_attention_layernorm(x)
+x = self.mlp(x, input_ids=input_ids, already_sequence_parallel=use_sequence_parallel)
+hidden_states = self.hc_post(x, residual, ffn_post, ffn_comb)
+return hidden_states, ffn_pre
+```
+
+## 序列并行穿层轨迹与退出塌缩
+
+为了压低 4 路超连接残差在序列并行下的通信开销，`DeepseekV41Model` 在进入第 0 层前调用一次 `sp_shard()`，让 4 路 `hidden_states`、每层传递的 `pre_mix` 以及 `token_mask` 在整个解码器堆栈中保持按序列切分[^v41-sp]。
+
+如图 2 的类协作与图 3 的轨迹所示，仅在注意力层前后对单流投影输入 `x` 执行局部 `sp_all_gather` 与 `sp_reduce_scatter`；mHC 混合与 MoE 路由之间全程零 4 流全量集合通信，从而守住 HCCS 带宽上限[^v41-hc][^v41-sp]。
+
+```mermaid caption="图 2：DeepSeek-V4.1 昇腾 mHC 成对融合与序列并行穿层类图"
+classDiagram
+  direction LR
+  class DeepseekV41Model {
+    +sp_shard(hidden_states, pre_mix)
+    +hc_collapse(hidden_states, pre_mix)
+    +sp_all_gather(hidden_states)
+  }
+  class DeepseekV41DecoderLayer {
+    +hc_pre()
+    +hc_post()
+    +self_attn.wo_b.reduce_results = False
+  }
+  class AscendOperators {
+    +npu_hc_pre_v3()
+    +npu_hc_post()
+  }
+  DeepseekV41Model *-- DeepseekV41DecoderLayer : 穿层保持 4 路 SP 分片
+  DeepseekV41DecoderLayer ..> AscendOperators : Attn/FFN 前后成对调用
+```
+
+以 $T = 4$ 个 token、$TP = 4$、隐状态宽 $5120$ 为例，单卡穿层仅持有 `[1, 4, 5120]` 切片。离开最后一层后，源码根据是否开启投机解码走两条不同顺序的塌缩路径（图 3）[^v41-sp]：
+
+![上方展示进入第 0 层前 sp_shard 切分为 [1,4,5120]，层间仅 self_attn 聚合单流；下方对比无 MTP 时先本地塌缩再聚合省 75% 通信与开 MTP 时先聚合写入 _mtp_hidden_buffer 再塌缩](./diagrams/08-mhc-ascend-sp-and-collapse.drawio '图 3：Ascend 序列并行穿层轨迹与末层退出塌缩分支对比')
+
+- **无 MTP 或 DSpark（分支 A，省 75% 通信）**：各卡先在本地执行 `hc_collapse(hidden_states, pre_mix)`，把 `[1, 4, 5120]` 压成单流 `[1, 5120]`，再做 `sp_all_gather` 得到 `[4, 5120]` 送入 `norm`，通信量缩为原本的四分之一[^v41-sp]。
+- **开启 MTP 或 DSpark（分支 B）**：投机解码需要完整的 4 路隐藏状态，因此必须先 `sp_all_gather` 凑齐 `[4, 4, 5120]` 与 `pre_mix`，执行 `flatten(1)` 拷入 `_mtp_hidden_buffer`，最后再调 `hc_collapse()` 与 `norm` 得到主模型输出 `[4, 5120]`[^v41-sp]。
+
+以下源码切片核验了末层退出顺序的分支切换逻辑[^v41-sp]：
+
+```python
+# vllm_ascend/models/deepseek_v41/model.py:2002-2015（末层退出塌缩与 MTP 缓冲分支）
+if self._mtp_hidden_buffer is not None:
+    if use_sequence_parallel:
+        hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+        pre_mix = sp_all_gather(pre_mix)[:full_num_tokens]
+    num_tokens = hidden_states.shape[0]
+    self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
+
+hidden_states = last_layer.hc_collapse(hidden_states, pre_mix)
+if use_sequence_parallel and self._mtp_hidden_buffer is None:
+    hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+hidden_states = self.norm(hidden_states)
+```
+
+## 双端对照、兼容边界与源码导航
+
+下表汇总 `vLLM`（GPU）与 `vLLM-Ascend`（NPU）在 mHC 残差融合与序列并行上的核心差异；相关源码落点收在下方折叠块中。
+
+| 对照维度         | `vLLM`（GPU，[第 17 篇](../../vllm/17-mhc-residual-fusion/)） | `vLLM-Ascend`（NPU，本章）                                      |
+| :--------------- | :------------------------------------------------------------ | :-------------------------------------------------------------- |
+| 融合算子边界     | `mhc_pre_delayed` 跨子层 TileLang 融合                        | `npu_hc_pre_v3` / `npu_hc_post` 按子层边界成对调用              |
+| 通用算子回退补丁 | 原生 PyTorch / Triton 实现                                    | `patch_ascend_ops.py` 补回 FP32 RMSNorm                         |
+| 序列并行穿层     | 按张量并行边界处理残差                                        | 第 0 层前 `sp_shard`，仅 `self_attn` 局部聚散、MoE 直接消费分片 |
+| 末层退出塌缩     | 标准单流汇总后送入 `norm`                                     | 无 MTP 先 `hc_collapse` 再聚合省 75%；开 MTP 先聚合写缓冲再塌缩 |
+
+<details>
+<summary>展开昇腾 mHC 成对融合与序列并行核心目录树（text）</summary>
+
+```text
+vllm-ascend/
+├── csrc/torch_binding.cpp                           # npu_hc_post / npu_hc_pre_v2 / npu_hc_pre_v3
+└── vllm_ascend/
+    ├── device/hardware_profile.py                   # QWEN4EXP_HC_GATE_MIX_ROW_BLOCK 与 A5 1024 行阈值
+    ├── patch/worker/patch_ascend_ops.py             # MHCPreOp / MHCFusedPostPreOp 补回 FP32 RMSNorm
+    └── models/
+        ├── deepseek_v4/model.py & glm5next/model.py # npu_hc_pre_v2 + npu_hc_post 调用
+        └── deepseek_v41/model.py                    # npu_hc_pre_v3、SP 穿层与末层双顺序塌缩
+```
+
+</details>
+
+> [!NOTE] 开闭源边界与未实测声明
+>
+> `vllm_ascend/models/deepseek_v41/model.py`、`patch_ascend_ops.py` 与 `csrc/torch_binding.cpp` 绑定层均在仓内开源并经实读核验；底层的 `aclnnHcPre` 与 `aclnnHcPost` 算子库属闭源 CANN 运行时组件。受无真机卡环境限制，上述多卡 SP 通信收益与融合算子吞吐均**未实测**。
+
+打通 mHC 4 路残差穿层后，DeepSeek-V4.1 还需在第 1 层与第 14 层注入挂载在主机内存的 Engram 静态嵌入表。下一章[14 昇腾 Engram 主机大表与异步流水](../14-ascend-engram-host-offload/)将追踪 `HostUvaBuffer` 对齐、ARM NUMA 共享、`E8M0` 符号扩展修复与跨流门控流水。
+
+[^csrc-hc]: `csrc/torch_binding.cpp:1590-1726, 3446-3471`（Apache-2.0），绑定 `npu_hc_post`、`npu_hc_pre_v2` 与 `npu_hc_pre_v3`，内部调用 `aclnnHcPost` 与 `aclnnHcPre`。
+
+[^v41-hc]: `vllm_ascend/models/deepseek_v41/model.py:1035-1137`（Apache-2.0），`DeepseekV41DecoderLayer` 成对调用 `hc_pre` 与 `hc_post`，并保留 `pre_mix` 至退出层调用 `hc_collapse`。
+
+[^v4-hc]: `vllm_ascend/models/deepseek_v4/model.py:761-803` 与 `vllm_ascend/models/glm5next/model.py:536-570`（Apache-2.0），调用 `npu_hc_pre_v2` 与 `npu_hc_post`。
+
+[^patch-mhc]: `vllm_ascend/patch/worker/patch_ascend_ops.py:115-203`（Apache-2.0），为 `MHCPreOp` 与 `MHCFusedPostPreOp` 补回 FP32 RMSNorm。
+
+[^hw-cap]: `vllm_ascend/device/hardware_profile.py:414, 441, 505, 556`（Apache-2.0），配置 `QWEN4EXP_HC_GATE_MIX_ROW_BLOCK` 与 A5 的 1024 行阈值。
+
+[^v41-sp]: `vllm_ascend/models/deepseek_v41/model.py:1914-2015`（Apache-2.0），`sp_shard` 穿层保持残差与 `pre_mix` 切分，末尾区分投机分支先塌缩或先聚散。

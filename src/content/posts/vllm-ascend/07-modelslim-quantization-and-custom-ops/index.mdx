@@ -1,0 +1,383 @@
+---
+title: '07 ModelSlim 量化、重排与自定义算子'
+description: '把量化权重与自研算子部署到昇腾 NPU 时，常遇分形格式报错与静态图中断。本文拆解 ModelSlim 配置路由、Stage 2 FRACTAL_NZ 权重重排及 ATB、Triton、AscendC 三级自定义算子接入。'
+series: { id: vllm-ascend, order: 8 }
+pubDate: 2026-10-15
+draft: false
+tags: [vLLM-Ascend, ModelSlim, Quantization, Triton, AscendC, CustomOp]
+toc: true
+---
+
+> 源码基准：vllm@99b0b0b0 ｜ vllm-ascend@b776261
+
+把量化模型与自研算子部署到华为昇腾 **NPU（Neural Processing Unit，神经网络处理器）** 时，推理栈会依次撞上两道硬件边界。
+
+第一道边界在权重准备期。我们在[01 OOT 插件机制与双进程补丁](../01-oot-plugin-and-patch-architecture/)拆解了 Stage 1 分片加载与 Stage 2 后处理分工。若 Stage 2 未把量化权重转成 **FRACTAL_NZ（昇腾分形矩阵内存布局）** 并对齐缩放因子，前向矩阵乘会在加载后直接拒绝执行。
+
+第二道边界在算子派发与静态图捕获期。若新增算子缺少 `PrivateUse1` 分发键、`Meta` 形状推导或片上 **UB（Unified Buffer，片上统一缓冲）** 容量约束，就会打断计算图。此时 **ACL Graph（Ascend Compute Language Graph，昇腾静态计算图）** 捕获将直接报错回退。本章专注量化配置路由、Stage 2 分形重排与三级自定义算子体系，注意力后端交由下一章独立展开。图 1 给出全链路主轴。
+
+```mermaid caption="图 1：ModelSlim 量化路由、Stage 2 分形重排与三级自定义算子执行主线"
+flowchart TB
+    subgraph S1["启动期：ModelSlim 配置路由与门禁"]
+        direction LR
+        C1["AscendModelSlimConfig<br/>延迟读入量化描述文件"] --> C2["method_adapters.py<br/>适配器委托 @register_scheme"]
+        C2 --> C3["require_mx_weight_format<br/>构造期拦截非 A5 误用 MXFP"]
+    end
+    subgraph S2["Stage 2：FRACTAL_NZ 分形重排与缩放后处理"]
+        direction LR
+        N1["maybe_trans_nz<br/>拦截单元素与 RL 模式"] --> N2["NzCastSpec<br/>统一 C0 分块语义"]
+        N2 --> N3["E8M0 折叠与缩放转置<br/>W8A8 / W4A8 / MXFP"]
+    end
+    subgraph S3["前向期：三级自定义算子与静态图接入"]
+        direction LR
+        O1["Level 1：ATB 与 torch_npu<br/>PrivateUse1 + fake_impl"]
+        O2["Level 2：Triton-Ascend<br/>UB 预留 6 KB + 禁 FX 盘缓存"]
+        O3["Level 3：csrc Ascend C<br/>EXEC_NPU_CMD + Meta 推导"]
+    end
+    S1 --> S2 --> S3
+```
+
+## 启动期：ModelSlim 配置路由与适配器
+
+### 四类量化配置与双层解耦
+
+在 `vllm@99b0b0b0` 主干中，`QuantizationConfig` 通过文件发现、实例构建、前缀映射与逐层分发四个钩子接管量化[^vllm-qbase]。`vllm-ascend` 不改动上游代码，在 `vllm_ascend/quantization/configs/` 中注册四类硬件量化配置[^quant-init]：
+
+- `AscendModelSlimConfig`：对接 `--quantization ascend` 与离线描述文件[^modelslim-cfg]。
+- `AscendCompressedTensorsConfig`：承接 `compressed-tensors` 并补齐 `RoutedExperts`[^ct-cfg]。
+- `AscendFp8Config`：仅放行带 `weight_block_size` 的动态块量化 FP8 权重[^fp8-cfg]。
+- `AscendModelOptMxFp8Config`：注册 `mxfp8` 别名并路由至 A5 动态 MXFP8 实现[^modelopt-cfg]。
+
+围绕上述配置与运行约束，部署期需要核对的关键开关与门禁如下表所示[^modelslim-cfg][^quant-base][^ascend-cfg]：
+
+| 配置项或校验入口           | 所属模块与默认值                    | 作用说明                                         |
+| :------------------------- | :---------------------------------- | :----------------------------------------------- |
+| `quant_model_description`  | `AscendModelSlimConfig`（按需加载） | 声明各层权重键对应的量化标识或 `FLOAT` 回退标记  |
+| `UPDATED_PACKED_MODULES`   | `modelslim_config.py`（模型字典）   | 为上游缺失映射的模型补齐融合分片展开规则         |
+| `weight_nz_mode`           | `AscendConfig`（默认值 1）          | 0 关闭、1 仅量化权重、2 全转分形；RL 强制设为 0  |
+| `require_mx_weight_format` | `methods/base.py`（构造期门禁）     | 在分配权重前拦截 A2/A3 误加载 `MXFP8` 或 `MXFP4` |
+| `enable_fused_mc2`         | `AscendConfig`（默认值 0）          | 开启后将 MoE 尺度转为 `int64` 或逐专家列表       |
+| `VLLM_BATCH_INVARIANT`     | `vllm.envs`（默认值 False）         | 开启确定性模式后关闭运行时自定义算子             |
+
+源码在 `method_adapters.py` 中把框架适配与量化算法拆成两层[^method-adp]。外层适配器 `AscendLinearMethod`、`AscendFusedMoEMethod`、`AscendKVCacheMethod` 与 `AscendEmbeddingMethod` 对接 vLLM 接口，内层委托给 `@register_scheme` 注册的算法方案[^quant-reg]。图 2 展示这组继承与组合关系。
+
+```mermaid caption="图 2：vLLM 抽象基类与 vllm-ascend 量化适配器及方案类关系"
+classDiagram
+  direction TB
+  class QuantizationConfig {
+    <<abstract>>
+    +get_quant_method(layer, prefix)
+  }
+  class LinearMethodBase {
+    <<abstract>>
+    +create_weights()
+    +apply()
+  }
+  class FusedMoEMethodBase {
+    <<abstract>>
+    +create_weights()
+    +apply()
+  }
+  class AscendModelSlimConfig {
+    +apply_vllm_mapper()
+    +maybe_update_config()
+  }
+  class AscendFp8Config {
+    +仅放行块量化 FP8
+  }
+  class AscendLinearMethod {
+    +quant_method: AscendLinearScheme
+  }
+  class AscendFusedMoEMethod {
+    +quant_method: AscendMoEScheme
+  }
+  class AscendLinearScheme {
+    <<abstract>>
+    +get_weight()
+    +process_weights_after_loading()
+  }
+  class AscendMoEScheme {
+    <<abstract>>
+    +get_dynamic_quant_param()
+    +apply_gmm1_act_quant()
+  }
+  QuantizationConfig <|-- AscendModelSlimConfig
+  QuantizationConfig <|-- AscendFp8Config
+  LinearMethodBase <|-- AscendLinearMethod
+  FusedMoEMethodBase <|-- AscendFusedMoEMethod
+  AscendModelSlimConfig ..> AscendLinearMethod : 创建 Linear
+  AscendModelSlimConfig ..> AscendFusedMoEMethod : 创建 MoE
+  AscendLinearMethod *-- AscendLinearScheme
+  AscendFusedMoEMethod *-- AscendMoEScheme
+```
+
+在 `AscendModelSlimConfig` 内部，`get_config_filenames()` 故意返回空列表以跳过上游默认文件报错逻辑[^modelslim-cfg]。真正的描述文件读取推迟到 `maybe_update_config()` 执行，方便在本地或远程仓库缺失描述文件时给出清晰诊断[^modelslim-cfg]。
+
+### 逐层分片校验与硬件格式门禁
+
+进入逐层构造阶段，`get_quant_method()` 按图 3 的流程完成前缀映射、同构校验、硬件门禁与方案实例化。
+
+```mermaid caption="图 3：AscendModelSlimConfig 逐层映射、硬件门禁与方案分流"
+flowchart LR
+    D["quant_model_description<br/>maybe_update_config 读入"] --> M["apply_vllm_mapper<br/>展开融合分片并校验同构"]
+    M -->|"整层为 FLOAT"| F["返回 None<br/>回退未量化实现"]
+    M -->|"Linear / Embedding"| L["AscendLinearMethod<br/>W8A8 / W8A8_MIX / W4A8_MXFP"]
+    M -->|"FusedMoE"| E["AscendFusedMoEMethod<br/>绑定 scale_bias 加载器"]
+    M -->|"Attention"| A["AscendKVCacheMethod<br/>FAKQuant / Indexer / C8-MXFP"]
+    L --> G["require_mx_weight_format<br/>非 A5 构造期拦截 MXFP"]
+    E --> G
+```
+
+遇到融合权重时，`get_quant_type_for_layer()` 会按末尾模块名展开全部子分片并检查量化类型是否一致[^modelslim-cfg]。若发现混合类型则直接报错中止，若整层标记为 `FLOAT` 则返回 `None` 并回退到未量化适配器[^modelslim-cfg]。
+
+对于仅支持昇腾 A5 的 `MXFP4` 与 `MXFP8` 方案，所有相关 `Scheme` 在构造开头调用 `require_mx_weight_format()`[^quant-base]。如果在 A2 或 A3 上误加载微缩放权重，进程会在分配显存前抛出 `NotImplementedError`，避免权重加载末尾才触发底层的 `aclnnNpuFormatCast` 161002 错误[^quant-base]。
+
+## Stage 2：分形重排与量化路由
+
+### 分片对齐与统一分形规则
+
+进入 `create_weights()` 时，微缩放线性层与 MoE 层各自处理一处边界差异。当 `RowParallelLinear` 的并行分片宽度无法整除 `group_size`（默认 32）时，直接均分尺度会切碎跨卡微缩放分组[^method-adp]。`AscendLinearMethod` 在自定义加载器中用 `tp_rank * input_size_per_partition // group_size` 计算起始分组索引，保证边界分组尺度完整读入[^method-adp]。
+
+MoE 层则把描述文件中的 `scale_bias` 重写为上游加载器期望的 `w13_scale` 与 `w2_scale`[^modelslim-cfg]。`AscendModelSlimConfig` 通过 `MethodType` 将映射函数重新绑定到所属层，避免普通闭包形成循环引用导致原层权重无法回收[^modelslim-cfg]。
+
+Stage 1 权重全部加载到设备后，Stage 2 `process_weights_after_loading()` 执行分形转换与尺度后处理，具体规则如图 4 所示。
+
+![上方流程拦截单元素矩阵与强化学习模式保留 ND 格式，其余权重经 NzCastSpec 转为 FRACTAL_NZ；下方对比 W8A8、W4A8 与 MXFP 的缩放表重排规则](./diagrams/06-fractal-nz-and-scale-layout.drawio '图 4：Stage 2 FRACTAL_NZ 分形转换规则与三类量化缩放表后处理')
+
+昇腾硬件对 `FRACTAL_NZ` 矩阵的 C0 分块尺寸取决于 `torch_npu.npu_format_cast` 传入的类型参数[^nz-recipe]。一旦权重的底层存储描述不一致，PyTorch 的 `copy_` 会拒绝跨格式拷贝[^nz-recipe]。为此，`vllm_ascend/quantization/nz.py` 将转换规格封装为不可变 `NzCastSpec`，统一提供 `fp4_packed_nz`、`fp4_semantic_nz`、`mxfp8_nz` 与 `bf16_nz` 四种规格，让量化方法与动态均衡模块共享分块语义[^nz-recipe]。
+
+同时，`utils.py` 的 `_should_trans_nz()` 与 `maybe_trans_nz()` 会拦截归约维或输出维退化为单元素（$k = 1$ 或 $n = 1$）的矩阵并保留 ND 格式，防止触发 `aclnnMatmulWeightNZ` 报错[^nz-guard]。面向 **RL（Reinforcement Learning，强化学习）** 热重载的 `W8A8_MXFP8` 与 `W4A8_MXFP` 会缓存原始形状，重载时调用 `restore_weights_for_rl_loading()` 恢复 ND 并原地覆写，守住已被静态图捕获的指针地址[^mxfp8-sch][^w4a8mx-sch]。
+
+> [!NOTE] 单元素矩阵与 RL 热重载的分形边界
+>
+> 归约维或输出维为 1 的矩阵必须保留 ND 格式；启用强化学习时 `AscendConfig` 会将 `weight_nz_mode` 覆写为 0，确保热更新不改写静态图地址[^ascend-cfg][^nz-guard]。
+
+### W8A8、W4A8 与 MXFP8 形状演化
+
+以批内含 2 个 token、输入维度 $K = 64$、输出维度 $N = 32$、$E = 2$ 专家且 `group_size = 32` 的微型配置为例，图 5 展示 `W8A8_DYNAMIC` 线性层与 `W4A8_MXFP` MoE 层在前向中的张量形状演化。
+
+```mermaid caption="图 5：W8A8_DYNAMIC 线性层与 W4A8_MXFP MoE 层的张量形状演化"
+flowchart LR
+    subgraph L1["线性层：W8A8_DYNAMIC"]
+        direction LR
+        X1["x [2, 64] BF16"] --> DQ["npu_dynamic_quant<br/>int8 + fp32 尺度 [2, 1]"]
+        DQ --> QMM["npu_quant_matmul<br/>W_NZ [64, 32] INT8"]
+        QMM --> LO["out [2, 32] BF16"]
+    end
+    subgraph M1["MoE 层：W4A8_MXFP（E = 2）"]
+        direction LR
+        X2["x [2, 64] BF16"] --> MXQ["npu_dynamic_mx_quant<br/>FP8 + E8M0 [2, 2]"]
+        MXQ --> G1["gmm1 分组乘<br/>w13_NZ [2, 32, 64] FP4"]
+        G1 --> SQ["npu_swiglu_group_quant<br/>或 situ_mx_quant"]
+        SQ --> G2["gmm2 下投影<br/>w2_NZ [2, 32, 64] FP4"]
+    end
+```
+
+若抽取前 4 维向量 $x = [1.2, -0.8, 0.5, -1.5]$ 与权重行 $w = [0.6, -0.4, 0.2, 0.8]$（精确点积 $-0.06$），静态量化固定尺度 $s_{x,\text{static}} = 0.0157$ 的反量化结果为 $-0.072690$（SQNR $13.49\text{ dB}$）。逐 token 动态量化按当前行极值计算尺度后，精度收敛至 $-0.060339$（SQNR $44.97\text{ dB}$）。因此 `AscendW8A8PDMixLinearMethod` 在 Prefill 节点走动态量化保精度，在解码节点依据 `layer.is_kv_consumer` 切回静态路径省去在线归约开销[^pdmix-sch]。
+
+在 `W4A8_MXFP` 路径中，每字节 `uint8` 存放两个 `E2M1` 浮点值，缩放字节 `E8M0`（`float8_e8m0fnu`）表示 $2^{e - 127}$[^wna16-mx]。以下源码切片展示加载后 `E8M0` 折叠转置以及前向融合激活量化的真实派发逻辑[^w4a8mx-sch]：
+
+```python
+# vllm_ascend/quantization/methods/w4a8/w4a8_mxfp4.py:328-375（加载后 NZ 与 E8M0 折叠重排）
+g, n, k = layer.w13_weight_scale.shape
+layer.w13_weight_scale.data = layer.w13_weight_scale.data.reshape(g, n, k // 2, 2)
+layer.w13_weight.data = self._w13_cast_spec(layer).cast(w13)
+layer.w2_weight.data = fp4_packed_nz().cast(layer.w2_weight.data)
+layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
+layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
+layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(-3, -2)
+layer.w2_weight_scale.data = layer.w2_weight_scale.data.transpose(-3, -2)
+
+# vllm_ascend/quantization/methods/w4a8/w4a8_mxfp4.py:450-497（gmm1 后派发 _C_ascend 融合量化）
+hidden_states = torch_npu.npu_grouped_matmul(
+    x=[hidden_states], weight=w1, scale=None, antiquant_scale=w1_scale,
+    per_token_scale=[pertoken_scale], per_token_scale_dtype=torch_npu.float8_e8m0fnu,
+    split_item=2, group_type=0, group_list=mlp_compute_input.group_list,
+    group_list_type=mlp_compute_input.group_list_type,
+    x_dtype=torch.float8_e4m3fn, weight_dtype=torch_npu.float4_e2m1fn_x2, output_dtype=torch.bfloat16,
+)[0]
+hidden_states, out_scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
+    hidden_states, topk_weight=None, group_index=group_index,
+    dst_type=torch.float8_e4m3fn, quant_mode=2, clamp_value=mlp_compute_input.swiglu_limit,
+)
+```
+
+## 前向派发：三级自定义算子与静态图接入
+
+### ATB 与 torch_npu 扩展挂载
+
+`vllm-ascend` 按硬件控制粒度与研发成本，将算子接入划分为 ATB / `torch_npu` OOT、Triton-Ascend 与 `csrc/` Ascend C 三条平行路径（图 6）。
+
+```mermaid caption="图 6：单步前向三级自定义算子路径与静态图入图分发时序"
+sequenceDiagram
+  autonumber
+  participant WRK as NPUWorker 与模型前向
+  participant FX as torch.compile / npugraph_ex
+  participant TR as Triton-Ascend 预热器
+  participant C as _C_ascend 与 ACLNN
+  alt 一级路径：ATB 扩展与 torch_npu OOT
+    WRK->>FX: _register_atb_extensions 与 CustomOp.register_oot
+    FX-->>WRK: 绑定 PrivateUse1 与 fake_impl 推导形状
+  else 二级路径：Triton-Ascend UB Tiling
+    WRK->>TR: 启动期 AscendTritonJitKernel 预编译 Key
+    WRK->>FX: 含 triton_kernel_wrapper 时跳过磁盘 FX 缓存
+  else 三级路径：csrc 自研 Ascend C / ACLNN
+    WRK->>C: set_device 后调 enable_custom_op 注入库路径
+    FX->>C: 查询 torch_binding_meta.cpp 的 Meta 推导
+    C-->>WRK: EXEC_NPU_CMD 解析符号并提交 OpCommand
+  end
+```
+
+第一级路径面向 CANN 与 **ATB（Ascend Transformer Boost，昇腾大模型加速库）** 已覆盖的算子。在 `NPUWorker.__init__` 阶段，A2 与 A3 依据 `HardwareCapability.ATB_EXTENSIONS` 调用 `_register_atb_extensions()` 挂载 ATB 扩展算子，并在编译预热末尾依据 `ATB_WARMUP` 执行 `_warm_up_atb()`（调用 `torch_npu._npu_matmul_add_fp32` 避免首轮算子退化）[^atb-worker]。
+
+对于直接走 `torch_npu` 原语的层（如 `FusedRMSNormGated`、`muls_add` 与量化原语），源码通过 `@CustomOp.register_oot` 或 `direct_register_custom_op()` 注册[^oot-ops]。注册必须显式指定 `dispatch_key="PrivateUse1"` 并提供无计算副作用的 `fake_impl`；若算子在导入期会提前探测 NPU 设备，源码采用延迟导入避免过早锁定设备上下文[^oot-ops]。
+
+### Triton-Ascend UB Tiling 与静态图缓存门禁
+
+当模型引入 CANN 尚未覆盖的融合计算且暂不需手写双缓冲汇编流水时，二级路径使用 `Triton-Ascend` 并由 `AscendTritonJitKernel` 在启动期并行预编译热点变体[^triton-warmup]。二级路径必须守住片上 UB 容量与静态图缓存两道门禁，具体约束如图 7 所示。
+
+![左侧展示 TritonQRmsKernel 从 192 KB 默认 UB 减去 6144 B 余量并向下取 2 的幂次收敛编译键；右侧展示 npugraph_ex 检测到 triton_kernel_wrapper 时主动跳过磁盘 FX 缓存](./diagrams/06-triton-ub-tiling-and-cache.drawio '图 7：Triton-Ascend 片上 UB 分块预热与静态图缓存门禁')
+
+在 UB 约束方面，`TritonQRmsKernel` 读取设备 UB 字节数（A2 与 A3 默认 192 KB），扣除 6144 B 安全余量后按 `data_multiplier` 计算最大行分块[^triton-warmup]。随后系统把分块尺寸向下取整到 2 的幂次，既防 UB 溢出又收敛 `CompileKey` 数量[^triton-warmup]。
+
+在缓存门禁方面，由于 Triton 的 `kernel_side_table` 索引仅在当前进程内存有效，`npugraph_ex` 的补丁函数 `patched_get_compiled_gm()` 检测到 `triton_kernel_wrapper` 时会主动跳过磁盘 FX 缓存，避免新进程反序列化加载后触发断言崩溃[^fx-cache-skip]。
+
+### Ascend C 构建产线与 Meta 推导
+
+若需深度编排 AI Core 的 Cube 与 Vector 协同流水，或实现分组矩阵乘融合量化，则进入 `csrc/` 三级路径[^csrc-build]。构建与运行加载边界如图 8 所示。
+
+```mermaid caption="图 8：csrc 三路构建产物、延迟环境注入与开闭源调用边界"
+flowchart TB
+    subgraph BLD["构建期产线（CMakeLists.txt 与 build_aclnn.sh）"]
+        direction LR
+        B1["csrc/kernels/<br/>libvllm_ascend_kernels.so（仅 A2/A3）"]
+        B2["csrc/gmm, moe, mc2, mla<br/>自研 OPP（_cann_ops_custom）"]
+        B3["torch_binding*.cpp<br/>vllm_ascend_C 扩展"]
+    end
+    subgraph RUN["运行时延迟注入与边界（utils.py 与 op_api_common.h）"]
+        direction LR
+        R1["set_device 后调 enable_custom_op()<br/>注入 ASCEND_CUSTOM_OPP_PATH"] --> R2["TORCH_LIBRARY(_C_ascend)<br/>PrivateUse1 + Meta 推导"]
+        R2 --> R3["EXEC_NPU_CMD<br/>dlsym 解析符号提交 OpCommand"]
+        R3 --> R4["开源自研算子<br/>libcust_opapi.so"]
+        R3 --> R5["闭源 CANN 算子<br/>libopapi.so / libascendcl.so"]
+    end
+    BLD --> RUN
+```
+
+运行时，`Worker` 必须在 `torch.npu.set_device` 之后调用 `enable_custom_op()`，在确定性模式门禁通过后由 `bootstrap_custom_op_env()` 注入自定义算子包路径并加载 `vllm_ascend_C`，避免过早初始化运行时锁死可见卡号[^enable-custom-op]。以下 C++ 切片贯通了 `_C_ascend` 注册、`EXEC_NPU_CMD` 动态符号分发以及 Ascend C 1:2 双核流水[^csrc-binding]：
+
+```cpp
+// 1) csrc/torch_binding.cpp:3078-3084（注册 PrivateUse1 分发）
+ops.def("grouped_matmul_swiglu_quant_weight_nz_tensor_list(...) -> (Tensor, Tensor, Tensor)");
+ops.impl("grouped_matmul_swiglu_quant_weight_nz_tensor_list",
+         torch::kPrivateUse1, &vllm_ascend::grouped_matmul_swiglu_quant_weight_nz_tensor_list);
+
+// 2) csrc/gmm/grouped_matmul_swiglu_quant_weight_nz_tensor_list/grouped_matmul_swiglu_quant_torch_adpt.h:82-95
+EXEC_NPU_CMD(aclnnGroupedMatmulSwigluQuantWeightNzTensorList, x, weight, bias, offset,
+             weight_scale, x_scale, group_list, swiglu_limit_f, output, output_scale, output_offset);
+
+// 3) csrc/gmm/grouped_matmul_swiglu_quant/op_kernel/grouped_matmul_swiglu_quant.cpp:26-41
+KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+using xType = MatmulType<AscendC::TPosition::GM, CubeFormat::ND, DTYPE_X, false>;
+using weightType = MatmulType<AscendC::TPosition::GM, CubeFormat::NZ, DTYPE_WEIGHT, false>;
+```
+
+静态图捕获所需的形状推导由 `csrc/torch_binding_meta.cpp` 与 Python 侧 `meta_registration.py` 共同承接[^meta-reg]。结合 `hardware_profile.py` 与 `csrc/build_aclnn.sh`，昇腾四代芯片在量化格式与算子构建上的分叉如下表所示[^hw-profile][^csrc-build]：
+
+| 昇腾代际       | 原生量化格式与布局策略                | 构建产物与差异算子                                     | 典型前向算子派发路线                       |
+| :------------- | :------------------------------------ | :----------------------------------------------------- | :----------------------------------------- |
+| **310P**       | `BF16/FP16/INT8`；`FORCE_NZ` 强制分形 | 跳过 ATB 预热与 LoRA 核库；仅编兼容性 OPP              | `W8A8` 走兼容性算子集                      |
+| **A2（910B）** | 增补 `INT4`；`CONFIGURABLE`           | 启用 ATB；编 `vllm_ascend_kernels` 与 `grouped_matmul` | `W8A8_DYNAMIC` / `W4A8` 走分形乘或 MegaMoe |
+| **A3（910C）** | 同 A2，支持共享专家融合               | 启用 ATB；增编 MC2 与 `engram_host_vmm` 库             | `W8A8` / `W4A8` 走 `MegaMoe` 或双核预处理  |
+| **A5（950）**  | 增补 `FP8/HIF8/MXFP8/MXFP4`           | 跳过 ATB 与 LoRA 核库；编 `situ_mx_quant` 等微缩放     | `W4A8_MXFP` / `W8A8_MXFP8` 走原生 MX 乘    |
+
+## 源码导航与双端核心对照
+
+表 1 从配置路由、Stage 2 分形重排、三级算子与静态图接入四个维度汇总 `vLLM` 与 `vLLM-Ascend` 差异；仓库目录结构收在下方折叠栏中。
+
+| 对照维度         | `vLLM`（GPU）                      | `vLLM-Ascend`（NPU，本章）                                |
+| :--------------- | :--------------------------------- | :-------------------------------------------------------- |
+| 量化配置与门禁   | `QuantizationConfig` + 构造加载    | `AscendModelSlimConfig` + `require_mx_weight_format`      |
+| Stage 2 权重重排 | Marlin / DeepGEMM 连续权重重排     | `NzCastSpec` 转 `FRACTAL_NZ` + 单元素/RL 拦截与 E8M0 折叠 |
+| 三级自定义算子   | CUDA / Triton / PyTorch 原语       | ATB + `torch_npu`、Triton UB 6 KB 留余、`csrc/` Ascend C  |
+| 静态图接入       | `FakeTensor` + CUDA Graph 磁盘缓存 | `Meta` 推导注册 + `triton_kernel_wrapper` 跳过 FX 盘缓存  |
+
+<details>
+<summary>展开量化、Stage 2 重排与三级自定义算子核心目录树（text）</summary>
+
+```text
+vllm-ascend/
+├── CMakeLists.txt & csrc/build_aclnn.sh              # 按 310P/A2/A3/A5 编扩展与自研 OPP
+├── csrc/
+│   ├── torch_binding.cpp & torch_binding_meta.cpp    # _C_ascend PrivateUse1 与 Meta 推导
+│   ├── aclnn_torch_adapter/op_api_common.h           # EXEC_NPU_CMD 动态符号解析
+│   └── gmm/ | moe/ | mc2/ | mla_preprocess/          # Ascend C 自研 OPP 算子
+└── vllm_ascend/
+    ├── compilation/compiler_interface.py             # triton_kernel_wrapper 跳过 FX 盘缓存
+    ├── quantization/
+    │   ├── configs/{modelslim,fp8,compressed_tensors,modelopt_mxfp8}_config.py
+    │   ├── method_adapters.py & nz.py                # 适配器委托与 NzCastSpec 分形规则
+    │   └── methods/{base,registry}.py & w8a8/ w4a8/  # 硬件门禁与 E8M0/INT4 后处理
+    ├── ops/
+    │   ├── register_custom_ops.py                    # PrivateUse1 + fake_impl OOT 注册
+    │   └── triton/{ascend_jit_warmup,rms_norm}.py    # 并行预热与 UB 6 KB 分块
+    └── worker/worker.py                              # _register_atb_extensions 与 ATB 预热
+```
+
+</details>
+
+> [!NOTE] 开闭源边界与未实测声明
+>
+> `vllm-ascend/csrc/` 下的绑定层与自研 OPP 算子、`vllm_ascend/quantization/` 与 `vllm_ascend/ops/` 全部在仓内开源并经源码核验；闭源 CANN 二进制库 `libopapi.so`、`libascendcl.so`、ATB 扩展本体与 `npugraph_ex` 编译器本体核验止步于 Python/C++ 调用契约。受限于无真实昇腾 NPU 硬件环境，上述分支的真实吞吐与算子执行均**未实测**。
+
+完成量化权重重排与自定义算子挂载后，下一章[08 昇腾 MLA 与混合滑窗注意力后端](../08-ascend-mla-and-swa-attention/)将进入注意力计算层，拆解 `AscendMLAImpl` 的 `PA_NZ` 布局、`UpdatableGraph` 任务更新与混合滑窗掩码调度。
+
+[^vllm-qbase]: `vllm/model_executor/layers/quantization/base_config.py:220-309`（Apache-2.0），定义 `QuantizationConfig` 与 `QuantizeMethodBase` 钩子。
+
+[^quant-init]: `vllm_ascend/quantization/__init__.py:24-57`（Apache-2.0），暴露四类昇腾量化配置。
+
+[^modelslim-cfg]: `vllm_ascend/quantization/configs/modelslim_config.py:87-235, 382-496, 843-941, 1048-1100`（Apache-2.0），包含 `UPDATED_PACKED_MODULES_MAPPING`、绑定方法 MoE 加载器与 `maybe_update_config`。
+
+[^ct-cfg]: `vllm_ascend/quantization/configs/compressed_tensors_config.py:45-105`（Apache-2.0），扩展融合 `RoutedExperts` 映射。
+
+[^fp8-cfg]: `vllm_ascend/quantization/configs/fp8_config.py:21-100`（Apache-2.0），校验 `weight_block_size` 与动态激活。
+
+[^modelopt-cfg]: `vllm_ascend/quantization/configs/modelopt_mxfp8_config.py:32-86`（Apache-2.0），注册 `mxfp8` 别名路由。
+
+[^quant-base]: `vllm_ascend/quantization/methods/base.py:78-96, 271-445`（Apache-2.0），定义 `require_mx_weight_format` 硬件门禁。
+
+[^ascend-cfg]: `vllm_ascend/ascend_config.py:396-401, 574, 750, 795-796`（Apache-2.0），定义 `weight_nz_mode` 与强化学习覆盖逻辑。
+
+[^method-adp]: `vllm_ascend/quantization/method_adapters.py:43-229, 267-370`（Apache-2.0），定义外层方法适配器与非对齐 TP 边界尺度加载器。
+
+[^quant-reg]: `vllm_ascend/quantization/methods/registry.py:21-62`（Apache-2.0），`@register_scheme` 方案注册表。
+
+[^nz-recipe]: `vllm_ascend/quantization/nz.py:29-88`（Apache-2.0），`NzCastSpec` 四种标准分形转换规则。
+
+[^nz-guard]: `vllm_ascend/utils.py:404-504`（Apache-2.0），`SINGLETON_DIM_SIZE` 拦截单元素矩阵并控制 `maybe_trans_nz`。
+
+[^mxfp8-sch]: `vllm_ascend/quantization/methods/w8a8/w8a8_mxfp8.py:57-350`（Apache-2.0），`AscendW8A8MXFP8DynamicLinearMethod` 与 RL 重载恢复。
+
+[^w4a8mx-sch]: `vllm_ascend/quantization/methods/w4a8/w4a8_mxfp4.py:310-380, 450-498`（Apache-2.0），`E8M0` 折叠转置、RL 恢复与融合算子派发。
+
+[^pdmix-sch]: `vllm_ascend/quantization/methods/w8a8/w8a8_pdmix.py:36-93`（Apache-2.0），`AscendW8A8PDMixLinearMethod` 动静态切换。
+
+[^wna16-mx]: `vllm_ascend/quantization/methods/wna16/w4a16_mxfp4.py:40-52, 144-156`（Apache-2.0），`E2M1` 解包表与 `bf16_nz` 重排。
+
+[^atb-worker]: `vllm_ascend/worker/worker.py:34, 213-214, 1136-1137, 1166-1170`（Apache-2.0），按 `HardwareCapability.ATB_EXTENSIONS` 与 `ATB_WARMUP` 注册并预热 ATB 扩展。
+
+[^oot-ops]: `vllm/model_executor/custom_op.py:102-120`、`vllm_ascend/ops/fused_rms_norm_gated.py:10-37` 与 `vllm_ascend/ops/register_custom_ops.py:252-306`（Apache-2.0），`CustomOp.register_oot` 与 `PrivateUse1` 注册。
+
+[^triton-warmup]: `vllm_ascend/ops/triton/ascend_jit_warmup.py:25-34` 与 `vllm_ascend/ops/triton/rms_norm.py:51-135`（Apache-2.0），并行预编译与 UB 6144 B 安全余量分块。
+
+[^fx-cache-skip]: `vllm_ascend/compilation/compiler_interface.py:237-260`（Apache-2.0），`patched_get_compiled_gm` 跳过含 `triton_kernel_wrapper` 的图缓存。
+
+[^csrc-build]: `CMakeLists.txt:54-107, 185-272` 与 `csrc/build_aclnn.sh:78-235, 264-301`（Apache-2.0），按 `SOC_VERSION` 分芯片编译产物。
+
+[^enable-custom-op]: `vllm_ascend/utils.py:516-534, 614-670` 与 `worker/worker.py:590-594`（Apache-2.0），`set_device` 后延迟调用 `enable_custom_op()`。
+
+[^csrc-binding]: `csrc/torch_binding.cpp:3078-3084`、`csrc/aclnn_torch_adapter/op_api_common.h:705-770` 与 `csrc/gmm/grouped_matmul_swiglu_quant/op_kernel/grouped_matmul_swiglu_quant.cpp:24-75`（Apache-2.0），Torch 绑定、`EXEC_NPU_CMD` 与 Ascend C 1:2 流水。
+
+[^meta-reg]: `csrc/torch_binding_meta.cpp:10-99` 与 `vllm_ascend/meta_registration.py:42-81`（Apache-2.0），C++ 与 Python `Meta` 推导注册。
+
+[^hw-profile]: `vllm_ascend/device/hardware_profile.py:356-566`（Apache-2.0），四代昇腾芯片 `WeightFormat`、`WeightLayoutPolicy` 与 `HardwareCapability`。

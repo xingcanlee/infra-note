@@ -1,0 +1,180 @@
+---
+title: '15 昇腾 DeepSeek-V4.1 与异步分桶'
+description: '昇腾跑通 DeepSeek-V4.1 时，为何在平台层强制禁用 GPU DBO 双微批？本文对照 vLLM 整网重叠篇，拆解单批异步流水、ExternalEvent 按图桶预热及 DP 空闲卡越界防护。'
+series: { id: vllm-ascend, order: 16 }
+pubDate: 2026-10-23
+draft: false
+tags: [vLLM-Ascend, DeepSeek, ExternalEvent, ACL Graph, Dummy Batch]
+toc: true
+---
+
+> 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261`
+
+前面八章依次拆解了量化分形重排、MLA/SFA 注意力、MegaMoE 通算融合、动态 EPLB、投机解码、mHC 穿层与 Engram 主机流水。把全部组件拼装进 `DeepseekV41Model` 的生产级多卡集群时，最后一公里聚焦于一个调度抉择与两道图重放护栏。
+
+对照[vLLM DeepSeek-V4.1 与 DBO 双微批重叠篇](../../vllm/19-deepseek-v41-and-dbo-overlap/)，GPU 通过 **DBO（Dual-Batch Overlap，双微批重叠）** 把单批对半拆开，让一个微批的通信与另一个微批的计算交错。而在华为昇腾 **NPU（Neural Processing Unit，神经网络处理器）** 上，平台校验层却直接把 `enable_dbo` 强制重置为 `False`。
+
+放弃微批交错后，昇腾改走“单批完整计算 + 辅助流异步 `Prefetch`”路线。为了让异步准备流安全进入 `FULL` 模式的 **ACL Graph（Ascend Compute Language Graph，昇腾静态计算图）**，系统须完成 `ExternalEvent` 分桶预热与 `Dummy Batch` 越界防护（图 1）。
+
+```mermaid caption="图 1：昇腾 DeepSeek-V4.1 整网集成、单批异步流水与 ExternalEvent 分桶防护总览"
+flowchart TB
+  subgraph CFG["平台校验：禁用 GPU DBO"]
+    direction LR
+    P1["platform.py<br/>重置 enable_dbo=False / ubatch_size=0"] --> P2["保留整批 Cube 利用率<br/>依赖 MegaMoE 单批内通算融合"]
+  end
+  subgraph PIPE["DeepseekV41Model 整网集成栈"]
+    direction LR
+    M1["sp_shard + _engram_prepare_stream<br/>第 0 层前同步启动"] --> M2["L0..L14 mHC 穿层 + CSA2/CED<br/>+ FusedMC2"]
+    M2 --> M3["末层 hc_collapse + DSpark 验证<br/>或 decoder_replay_forward"]
+  end
+  subgraph BUCKET["FULL 图分桶预热与空闲卡防越界"]
+    direction LR
+    E1["_get_engram_external_events<br/>V1 batch_descriptor / V2 padded_tokens"] --> E2["prime=True 捕获期预打点<br/>非 FULL 清空等待字典"]
+    E2 --> E3["query_start_loc.numel()>1 护栏<br/>+ engram_valid_token_count 掩码"]
+  end
+  CFG --> PIPE --> BUCKET
+```
+
+## DeepSeek-V4.1 整网集成与单批异步路线
+
+### 整网组件串联与单步执行时序
+
+在 `vllm_ascend/models/deepseek_v41/model.py` 中，单步前向按图 2 的时序把前文各模块串成完整调用链[^v41-model]。若运行在带有上下文编码解码前缀重播的配置下，循环走到 `decoder_replay_start` 时还会切换到 `torch.ops.vllm.dsv41_decoder_replay_forward` 统一回放前段隐藏状态与辅助特征[^v41-model]。
+
+```mermaid caption="图 2：DeepseekV41Model 整网单步执行与跨流异步掩盖时序"
+sequenceDiagram
+  autonumber
+  participant RUN as NPUModelRunner (V1 / V2)
+  participant ENG as _engram_prepare_stream
+  participant MOD as DeepseekV41Model 主计算流
+  participant LYR as 解码层栈 (L0..L14)
+  RUN->>ENG: prepare_engram_inputs() 异步查表写固定缓冲
+  RUN->>MOD: 进入 forward()，按 FULL 模式决定是否保留 ExternalEvent
+  alt 开启 SP 且未禁用 Engram
+    MOD->>ENG: 等待 mask_ready_event 后切分 token_mask
+  end
+  MOD->>LYR: sp_shard() 切分 4 路残差并进入 L0（mHC + CSA2 + FusedMC2）
+  ENG-->>LYR: wait_lookup(L1) 消费 L1 Engram 门控（L0 已掩盖 H2D）
+  LYR-->>MOD: 推进 L2-L13 计算窗口并用 MegaMoE 重叠 MoE 通信
+  ENG-->>MOD: wait_lookup(L14) 消费 L14 Engram 门控
+  MOD->>RUN: 末层输出至 hc_collapse + norm，按需写入 _mtp_hidden_buffer
+```
+
+### 为什么昇腾不走 GPU DBO 双微批
+
+在硬件与配置层面，`vllm_ascend/platform.py:1117-1129` 在配置校验期直接拦截并忽略用户传入的 `enable_dbo` 与 `ubatch_size`，强制重置为 `False` 与 0[^ascend-no-dbo]。同时，`expert_offload_config.py:63` 也明确声明双微批与序列化专家卸载池互斥[^offload-no-dbo]。
+
+```python
+# vllm_ascend/platform.py:1117-1129（平台校验期强行关闭 GPU DBO 双微批）
+if getattr(vllm_config.parallel_config, "enable_dbo", False):
+    logger.warning(
+        "Parameter is currently ignored on Ascend. parameter=enable_dbo, action: resetting to False. "
+    )
+    vllm_config.parallel_config.enable_dbo = False
+
+ubatch_size = getattr(vllm_config.parallel_config, "ubatch_size", 0)
+if ubatch_size != 0:
+    logger.warning(
+        "Parameter is currently ignored on Ascend. parameter=ubatch_size, value=%d, action: resetting to 0. ",
+        ubatch_size,
+    )
+    vllm_config.parallel_config.ubatch_size = 0
+```
+
+昇腾放弃 DBO 双微批、改走单批内异步流掩盖，背后由两项物理约束决定[^ascend-no-dbo][^offload-no-dbo]：
+
+- **保住 Cube 算子饱满度与算子内融合**：昇腾依托 `MegaMoE` 与 `FusedMC2` 已在单批内部完成通算融合流水；若强行把批大小对半切分，小批量解码的矩阵乘 M 维过窄，会直接拉低 AI Core 的 Cube 单元利用率。
+- **避免双流并发撞坏静态共享池**：如 `expert_offload_config.py` 所示，双微批并发前向无法安全共享序列化专家卸载池与单套静态缓冲；保持单批主计算流推进、只把 Engram 主机查表拆到辅助流，就能利用 L0 与 L2–L13 窗口天然吸收主机访存延迟。
+
+## ExternalEvent 分桶预热与图重放边界
+
+要把辅助流上的 Engram 准备安全接入 `FULL` ACL Graph，最棘手的是静态图捕获与运行时多桶重放的事件生命周期匹配。为此，`DeepseekV41Model` 引入了按图桶管理的 `ExternalEvent` 字典与三段护栏（图 3 上半部分）[^engram-ext-event]。
+
+![上方展示 FULL 图模式按 padded_tokens 分桶并由 prime=True 预热防止首次等待死锁，非 FULL 模式清空事件字典；下方展示空闲 DP 卡跳过真实哈希与 engram_valid_token_count 屏蔽填充槽](./diagrams/08-ascend-external-event-buckets.drawio '图 3：ExternalEvent 按静态图分桶预热与 Dummy Batch 防护')
+
+`_get_engram_external_events(key, *, prime)` 针对 V1 与 V2 两套运行器采用了不同的分桶键[^engram-ext-event]：
+
+- **V1 路径按 `batch_descriptor` 分桶**：在前向上下文内部由 `prepare_engram_graph_inputs` 调用，直接取当前上下文的 `batch_descriptor` 索引事件对 `(mask_ready, {1: e1, 14: e14})`。
+- **V2 路径按 `padded_tokens` 分桶**：V2 早期调用 `prime_engram_v2_graph_inputs`，以 `padded_tokens` 为键注册并与 `FULL` 重放对齐。
+
+由于静态图捕获与预热阶段没有真实的后台辅助流生产者发射记录，如果主图内直接执行 `wait_lookup` 就会在首次执行时永久挂死。因此捕获期必须传入 `prime=True`，先在当前主计算流对每个 `ExternalEvent` 执行一次 `event.record(torch.npu.current_stream())` 完成打点预热[^engram-ext-event]。
+
+而到了图重放与降级边界，V2 早期绑定并不知道实际运行图模式是否退化为 `PIECEWISE` 或 `NONE`。一旦进入 `forward()` 检测到当前并非 `CUDAGraphMode.FULL`，系统立即清空 `engram_pending` 与 `engram_mask_ready_event` 并把 `engram_graph_events` 置 `False`，防止静态图编译器在分段追踪中误捕获流控原语[^engram-ext-event][^engram-model-prep]：
+
+```python
+# vllm_ascend/models/deepseek_v41/model.py:1902-1907（非 FULL 模式清空事件字典防编译器追踪）
+if engram_graph_events and not (
+    is_forward_context_available() and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+):
+    engram_pending = None
+    engram_graph_events = False
+    engram_mask_ready_event = None
+```
+
+## DP 空闲卡 Dummy Batch 越界防护
+
+多卡 **DP（Data Parallelism，数据并行）** 开启 `FULL` 图重放时，某个副本可能当前步没有分配到任何真实请求，调度器会下发一个仅含 1 个填充 token、零条请求的 `Dummy Batch`。此时 `query_start_loc.numel() == 1` 且块表为 0 行。
+
+如果这个 `Dummy Batch` 继续走常规哈希核函数，请求索引二分搜索会夹紧到 `-1`，导致哈希算子越界读取块表前一行地址，在设备上直接触发 `GM address ... exceeds 48 bits` 硬件故障[^engram-guard]。为此，`prepare_engram()` 入口立起两道防越界护栏（图 3 下半部分）[^engram-guard]：
+
+- **空请求卡旁路哈希**：通过 `query_start_loc.numel() > 1` 与块表行数非空校验，把空闲 DP 卡直接切入上游 `dummy_hashes()` 分支（无共享内存时仍同步参与 DP 集合通信但写入空哈希）。
+- **静态桶尾部 `dead` 掩码**：`FULL` 重放期输入按桶填充，`engram_valid_token_count` 把 `[valid_token_count, padded)` 标为 `dead`，隔离尾部填充位[^engram-guard]。
+
+以下源码切片展示这两道护栏的精确校验条件[^engram-guard]：
+
+```python
+# vllm_ascend/models/deepseek_v41/model.py:1464-1482 & 1505-1509（Dummy Batch 越界拦截与有效计数掩码）
+hashing = (
+    not force_dummy
+    and hash_state is not None
+    and hash_state.ensure_cache()
+    and query_start_loc is not None
+    and query_start_loc.numel() > 1
+    and (not hash_state.use_slot_cache or (block_table is not None and block_table.shape[0] > 0))
+)
+# ...
+if valid_token_count is not None:
+    dead = dead | (torch.arange(input_ids.shape[0], device=device) >= valid_token_count)
+```
+
+## 双端对照、兼容边界与源码导航
+
+表 1 从并行重叠路线、事件同步分桶与空卡护栏三个维度汇总 `vLLM` 与 `vLLM-Ascend` 在 DeepSeek-V4.1 整网调度上的核心差异；相关源码落点收在下方折叠块中。
+
+| 对照维度         | `vLLM`（GPU，[第 19 篇](../../vllm/19-deepseek-v41-and-dbo-overlap/)） | `vLLM-Ascend`（NPU，本章）                                                 |
+| :--------------- | :--------------------------------------------------------------------- | :------------------------------------------------------------------------- |
+| 整网重叠策略     | DBO 双微批交错 `All-to-All` 与计算                                     | 强制 `enable_dbo=False`，单批 `MegaMoE` + 辅助流异步 `Prefetch`            |
+| 静态图跨流同步   | CUDA Event 与分段图                                                    | `_get_engram_external_events` 按 `batch_descriptor` / `padded_tokens` 分桶 |
+| 捕获期与降级保护 | 标准图捕获前预热                                                       | `prime=True` 预打点防挂死；非 `FULL` 模式清空 `engram_pending`             |
+| DP 空闲副本防护  | 常规填充槽屏蔽                                                         | `query_start_loc.numel() > 1` 转 `dummy_hashes` + `valid_token_count`      |
+
+<details>
+<summary>展开昇腾 DeepSeek-V4.1 整网与异步分桶核心目录树（text）</summary>
+
+```text
+vllm-ascend/
+└── vllm_ascend/
+    ├── platform.py                                  # 强制重置 enable_dbo = False 与 ubatch_size = 0
+    ├── distributed/expert_transfer/expert_offload_config.py  # enable_dbo 与序列化卸载互斥声明
+    └── models/deepseek_v41/model.py                 # 整网前向、ExternalEvent 分桶预热与 Dummy Batch 护栏
+```
+
+</details>
+
+> [!NOTE] 开闭源边界与未实测声明
+>
+> `vllm_ascend/platform.py`、`expert_offload_config.py` 与 `models/deepseek_v41/model.py` 均在仓内开源并经源码实读核验；底层的 `torch.npu.ExternalEvent` 运行时调度与 CANN 图捕获二进制实现核验止步于 Python 接口契约。受无真机卡环境限制，本章全部单批流水重叠收益与高并发重放延迟均**未实测**。
+
+至此，[《vLLM-Ascend 插件底座与昇腾实现》](../)十五章正文已全部展开。如需深入 `ExternalEvent` 与 `UpdatableGraph` 的底层任务描述符流转，可参阅[《推理执行图：CUDA Graph 与 ACL Graph》](../../execgraph/)；如需查询线上环境变量与错误码排查路径，可继续阅读[《部署配置与故障排查手册》](../../ops/)。
+
+[^v41-model]: `vllm_ascend/models/deepseek_v41/model.py:1868-2015`（Apache-2.0），`DeepseekV41Model.forward` 整网编排、`dsv41_decoder_replay_forward` 与流间同步消费。
+
+[^ascend-no-dbo]: `vllm_ascend/platform.py:1117-1129`（Apache-2.0），显式忽略并重置 `enable_dbo = False` 与 `ubatch_size = 0`。
+
+[^offload-no-dbo]: `vllm_ascend/distributed/expert_transfer/expert_offload_config.py:63`（Apache-2.0），声明 `enable_dbo` 与序列化专家卸载池互斥。
+
+[^engram-ext-event]: `vllm_ascend/models/deepseek_v41/model.py:1717-1753, 1902-1907`（Apache-2.0），按图桶分配与预热 `ExternalEvent`，并在非 `FULL` 模式清空等待字典。
+
+[^engram-model-prep]: `vllm_ascend/models/deepseek_v41/model.py:1755-1866`（Apache-2.0），`prepare_engram_inputs`、`prepare_engram_graph_inputs` 与三类图模式同步分流。
+
+[^engram-guard]: `vllm_ascend/models/deepseek_v41/model.py:1464-1510`（Apache-2.0），`query_start_loc.numel() > 1` 拦截 DP `Dummy Batch` 并用 `engram_valid_token_count` 屏蔽填充行。

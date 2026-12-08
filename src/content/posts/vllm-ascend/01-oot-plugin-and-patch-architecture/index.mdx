@@ -1,35 +1,37 @@
 ---
-title: '01 OOT 插件机制与双进程 Patch 体系'
-description: '长期维护源码分支会被 vLLM V1 高频重构拖垮。本文沿插件发现到运行期分发主线，拆解 vllm-ascend 如何通过 entry_points、NPUPlatform、PrivateUse1 与双进程补丁零分叉接入主干。'
+title: '01 OOT 插件机制与双进程补丁'
+description: '直接分叉修改上游 vLLM 会在高频重构时陷入合并冲突。本文沿插件发现、两阶段配置、模型挂载覆盖与双进程补丁边界，拆解 vLLM-Ascend 的 OOT 接入实现。'
 series: { id: vllm-ascend, order: 2 }
-pubDate: 2026-10-06
+pubDate: 2026-10-09
 draft: false
-tags: [vLLM-Ascend, OOT, Ascend]
+tags: [vLLM-Ascend, OOT, Ascend, ModelLoader]
 toc: true
 ---
 
-> 源码基准：`vllm-ascend@b776261` ｜ `vllm@99b0b0b0`
+> 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261`
 
-直接分叉修改上游 `vllm` 源码并在热点路径硬编码设备分支，短期内推进快，一旦遇到 V1 架构高频重构就会陷入持续的合并冲突。例如 `FusedMoE` 已重命名为 `FusedMoEFactory`，KV Cache 精度与休眠后端也已改为插件注册机制[^vllm-doc][^ascend-kv-sleep]。
+直接分叉修改上游 `vllm` 源码并在热点路径硬编码设备分支，一旦遇到 V1 架构高频重构（例如 `FusedMoE` 演进为 `FusedMoEFactory`、KV 精度与休眠后端改为工厂注册），就会陷入持续的合并冲突[^vllm-doc][^ascend-kv-sleep]。
 
-为此，`vllm-ascend` 采用 **OOT（Out-of-Tree，独立硬件插件）** 路线，在不修改上游安装文件的前提下接管全链路推理[^vllm-doc]。图 1 先展示启动期两阶段插件发现与配置改写，以及运行期三进程隔离、补丁重放拦截和算子派发路径。
+为此，`vllm-ascend` 采用 **OOT（Out-of-Tree，独立硬件插件）** 路线，在不改动上游安装源码的前提下接管全链路推理[^vllm-doc]。在相同的生命周期阶段上，上游默认路径与昇腾插件覆写分出三条主线：
 
-![顶部启动期完成 entry_points 发现、pre_register 注入与 check_and_update 配置改写，下方 Main API、EngineCore 与 NPUWorker 按三进程泳道隔离加载补丁并派发 PrivateUse1 算子](./diagrams/01-oot-e2e-swimlane.drawio '图 1：OOT 插件两阶段启动发现与运行期三进程隔离执行泳道')
+- **控制面与配置入口**：上游 `vllm` 默认探测内置平台（如 CUDA）并按 GPU 假设校验 `VllmConfig`；`vllm-ascend` 注册唯一 OOT 平台 `NPUPlatform`，清洗 GPU 开关并注入 `AscendConfig` 与芯片工作类。
+- **模型注册与权重加载**：上游 `ModelRegistry` 与 `BaseModelLoader` 默认保留普通 ND 连续张量；`vllm-ascend` 通过 `ascend_model` 入口覆写架构映射，在加载后执行线性层与 MoE 层的 `FRACTAL_NZ` 分形重排。
+- **算子派发与进程补丁**：上游直接走 `forward_cuda` 且无需外挂补丁层；`vllm-ascend` 通过三路接口把算子转向 `PrivateUse1`，并把剩余接口空窗拆为 `patch/platform/` 与 `patch/worker/` 两套隔离补丁。
 
-## 启动期：插件发现、配置改写与核心类体系
+前序 V1 进程拓扑与 `VllmConfig` 切分见[01 vLLM V1 总体架构与请求生命周期](../../vllm/01-vllm-v1-architecture/)。后续四代芯片抽象与显存池见[02 硬件抽象、ARM 绑核与显存管理](../02-hardware-abstraction-cpu-binding-and-memory/)，量化重排与自定义算子见[07 ModelSlim 量化、重排与自定义算子](../07-modelslim-quantization-and-custom-ops/)。
 
-### 入口发现、配置项与核心类关系
+## 启动期：插件发现、核心类体系与两阶段配置
 
-`vllm-ascend` 的自动化接入起点位于打包配置 `setup.py` 的 `entry_points` 字段（`pyproject.toml` 仅声明构建依赖与代码检查规范）[^ascend-setup]。它向上游注册了 `vllm.platform_plugins` 平台入口、4 个 `vllm.general_plugins` 通用入口，以及 1 个指标提供方入口[^ascend-setup]。
+`vllm-ascend` 的自动化接入起点位于打包配置 `setup.py:506-517` 的 `entry_points` 字段（`pyproject.toml` 仅声明构建依赖与代码检查规范）[^ascend-setup]。它向上游注册了 `vllm.platform_plugins` 平台入口、4 个 `vllm.general_plugins` 通用入口，以及 1 个指标提供方入口。
 
-当上层首次访问 `vllm.platforms.current_platform` 时，`vllm` 借助模块级动态属性钩子延迟探测所有内置平台与 OOT 平台插件[^vllm-platform]。探测逻辑禁止同时激活 2 个以上 OOT 平台插件，若唯一激活 `"ascend"`，便实例化 `NPUPlatform`[^vllm-platform][^ascend-init]。
+当上层首次访问 `vllm.platforms.current_platform` 时，`vllm/platforms/__init__.py:240-325` 借助模块级 `__getattr__` 钩子延迟探测内置平台与 OOT 插件[^vllm-platform]。探测逻辑禁止同时激活 2 个及以上 OOT 平台插件，唯一激活 `"ascend"` 时便实例化 `NPUPlatform`[^vllm-platform][^ascend-init]。
 
-启动发现与运行策略主要通过 `VLLM_PLUGINS`、`VLLM_VERSION` 等环境变量以及 `AscendConfig` 控制[^ascend-cfg]，完整 10 项参数与默认值可按需展开查阅：
+启动发现与运行策略主要通过 `VLLM_PLUGINS`、`VLLM_VERSION` 等环境变量以及 `AscendConfig` 控制[^ascend-cfg]，核心参数可按需展开查阅：
 
 <details>
 <summary>展开插件发现与 AscendConfig 核心配置参数表（10 项）</summary>
 
-| 配置项 / 环境变量              | 所属位置与默认值              | 作用说明                                            |
+| 配置项或环境变量               | 所属位置与默认值              | 作用说明                                            |
 | :----------------------------- | :---------------------------- | :-------------------------------------------------- |
 | `VLLM_PLUGINS`                 | `vllm.envs`（`None`）         | 控制允许加载的插件名白名单，默认全量加载            |
 | `VLLM_VERSION`                 | `vllm_ascend.envs`（`None`）  | 手动指定上游版本号，对齐源码修改版补丁分支          |
@@ -39,17 +41,18 @@ toc: true
 | `enable_cpu_binding`           | `AscendConfig`（`True`）      | 控制 Worker 初始化是否执行 ARM 多路核绑定           |
 | `xlite_graph_config.enabled`   | `AscendConfig`（`False`）     | 开启后将默认工作类从 `NPUWorker` 切至 `XliteWorker` |
 | `ascend_compilation_config`    | `AscendConfig`（开启图融合）  | 管理图融合与静态优化开关，图模式关闭时自动降级      |
-| `scheduler_config`             | `AscendConfig`（全部关闭）    | 嵌套声明均衡调度、重算调度与动态负载均衡参数        |
+| `weight_nz_mode`               | `AscendConfig`（1）           | 0 关闭 NZ、1 仅量化权重转 NZ、2 含浮点权重转 NZ     |
 | `refresh`                      | `AscendConfig`（`False`）     | 强制重建单例配置对象，其余未知键直接报错拦截        |
 
 </details>
 
-类关系上，`AscendConfig` 通过 Pydantic 数据类校验与 `extra="forbid"` 拦截拼写错误，再与 `NPUPlatform`、`NPUWorker` 家族以及图编译、通信后端协同工作[^ascend-cfg][^ascend-worker]。图 2 对照上游抽象基类与昇腾实现类，展示继承、组合与替换边界。
+图 1 对照上游抽象基类与昇腾实现类，展示平台、工作进程、模型注册与量化后处理的核心类体系（`platform.py:108-256`、`worker.py:180-230`、`ascend_config.py:522-970`）[^ascend-cfg][^ascend-worker][^ascend-platform]：
 
-```mermaid caption="图 2：vLLM 上游抽象接口与 vllm-ascend 核心插件类体系"
+```mermaid caption="图 1：vLLM 上游抽象接口与 vllm-ascend 核心插件类体系"
 classDiagram
   direction TB
   class Platform {
+    <<abstract>>
     +pre_register_and_update()
     +check_and_update_config()
     +get_attn_backend_cls()
@@ -75,86 +78,62 @@ classDiagram
     +XliteModelRunnerV2
   }
   class AscendConfig {
+    +weight_nz_mode
     +derive_and_validate()
   }
-  class CustomOp_PluggableLayer {
+  class ModelRegistry {
+    +register_model()
+    +resolve_model_cls()
+  }
+  class CustomOp {
     +op_registry_oot
     +forward_oot()
   }
+
   Platform <|-- NPUPlatform
   GPUWorker <|-- NPUWorker
   NPUWorker <|-- NPUWorker310
   NPUWorker <|-- XliteWorker
-  NPUPlatform ..> AscendConfig : 校验与锁定单例
+  NPUPlatform ..> AscendConfig : 校验并锁定单例
   NPUPlatform ..> NPUWorker : 注入 worker_cls
-  NPUWorker ..> CustomOp_PluggableLayer : 注册 OOT 子类
+  NPUWorker ..> CustomOp : 注册 OOT 算子
+  ModelRegistry ..> NPUWorker : 实例化 Ascend 模型
 ```
 
-在多进程拉起阶段，主进程、引擎核心子进程和计算子进程分别在不同节点触发插件加载与平台钩子[^vllm-plugin]。图 3 沿着真实调用链串起从命令行参数解析到子进程就绪的完整启动时序。
+### 两阶段平台钩子与多进程启动时序
 
-```mermaid caption="图 3：启动期插件发现、两阶段平台配置与 spawn 子进程重放时序"
+在多进程拉起阶段，主进程、`EngineCore` 子进程与 `NPUWorker` 子进程分别在不同节点触发插件加载与平台钩子（`vllm/plugins/__init__.py:77-90`、`vllm/engine/arg_utils.py:2264, 3297`）[^vllm-plugin]。图 2 沿着真实调用链串起从命令行解析到子进程就绪的启动时序：
+
+```mermaid caption="图 2：启动期插件发现、两阶段平台配置与 spawn 子进程重放时序"
 sequenceDiagram
+  autonumber
   participant CLI as Main API 进程
   participant EP as entry_points
   participant PLT as NPUPlatform
   participant CFG as VllmConfig
   participant CORE as EngineCore
   participant WKR as NPUWorker
+
   CLI->>EP: load_general_plugins() 与访问 current_platform
   EP-->>CLI: 返回 NPUPlatform 并触发 4 个通用插件
   CLI->>PLT: pre_register_and_update(parser)
-  PLT->>PLT: adapt_patch(True) 注入全局补丁与量化选项
-  CLI->>CFG: 构建 VllmConfig 并触发后置初始化
+  Note over PLT: 执行 adapt_patch(True) 并追加 ascend 选项
+  CLI->>CFG: 构建 VllmConfig 并触发配置校准
   CFG->>PLT: check_and_update_config(vllm_config)
-  PLT-->>CFG: 清洗开关、校验 AscendConfig 并写入 worker_cls
+  PLT-->>CFG: 清洗 GPU 开关、校验 AscendConfig 并写 worker_cls
   CLI->>CORE: spawn EngineCore 子进程
   CORE->>EP: load_general_plugins() 重放全局补丁
   CLI->>WKR: spawn NPUWorker 子进程
   WKR->>EP: load_general_plugins()
-  WKR->>WKR: adapt_patch(False) 与 register_ascend_customop()
+  Note over WKR: 执行 adapt_patch(False) 与 register_ascend_customop()
 ```
 
-### 两阶段平台钩子与软硬件分层
+`vllm` 将平台初始化拆为参数解析前的 `pre_register_and_update`（`platform.py:398-441`）与配置定型期的 `check_and_update_config`（`platform.py:621-716`）[^ascend-platform]。前者注入全局补丁、注册 `KV Cache` 精度处理器、追加 `"ascend"` 命令行选项并导入量化配置类。
 
-`vllm` 将平台初始化拆分为参数解析前的 `pre_register_and_update` 与配置定型期的 `check_and_update_config` 两个钩子[^vllm-plugin][^ascend-platform]。第一阶段负责注入全局补丁、导入 `KV Cache` 精度处理器、向命令行补充 `"ascend"` 量化选项，并注册各代芯片的量化配置类[^ascend-platform]。
-
-第二阶段在 `VllmConfig` 构造完成时调用，把配置校验、不兼容开关清理、图编译器切换与工作类注入串联起来[^ascend-platform]。除配置入口外，`NPUPlatform` 还通过其余官方 OOT 接口接管注意力后端、自定义算子、整层替换、集合通信与静态图执行，如图 4 所示[^ascend-platform]。
-
-![左侧 vLLM 六类官方抽象接口通过 entry_points、查表路由、PrivateUse1 派发与类名直换映射到右侧 NPUPlatform、注意力后端、CustomOp、PluggableLayer、NPUCommunicator 与 AscendCompiler](./diagrams/01-oot-plugin-hooks.drawio '图 4：vLLM 上游抽象接口与 vllm-ascend 六大 OOT 实现映射')
-
-经过 OOT 接口路由的模型与算子调用，最终落到如图 5 所示的四层昇腾软硬件栈执行。上层由 `PyTorch` 经 `PrivateUse1` 分发键接入 `torch_npu` 与 `vllm_ascend` 的 C++ 绑定层，或经 `Triton Ascend` 编译直达计算单元。下层则由闭源 **CANN（Compute Architecture for Neural Networks，异构计算架构）** 运行时支撑。**Ascend HDK（Huawei Device Kit，硬件开发套件）** 驱动则负责管理硬件队列与页表。
-
-![上方开源层包括 vLLM 与 vllm-ascend Python 插件、PyTorch 加 torch_npu PrivateUse1 与 csrc 绑定及 Triton Ascend；下方虚线框为闭源运行时边界，包括 CANN Runtime 与 NNAL 共享库及 Ascend HDK 驱动固件](./diagrams/01-oot-software-stack.drawio '图 5：vllm-ascend 软硬件协同分层与开闭源运行时边界')
-
-## 贯穿样本：配置清洗、六大接口与三路算子接管
-
-### 配置清洗、互斥裁决与组件路由
-
-理解完静态接口后，我们锁定一个启动样本跟踪完整运行时链路。样本在 Atlas A3 双芯节点上以 `TP = 2` 启动 DeepseekV41ForCausalLM，拉起 Main、EngineCore 与 2 个 NPUWorker 共 4 个进程。命令行启用 `--quantization ascend`、`PIECEWISE` 分段图与默认 `"auto"` 工作类，并故意混入几个 GPU 遗留与冲突开关。
-
-进入 `NPUPlatform.check_and_update_config` 后，样本依次穿过四步拦截与改写管线（图 6）[^ascend-platform]。
-
-![左侧贯穿样本携带 GPU 遗留开关、冲突并行特性、PIECEWISE 图模式与 auto 工作类进入中间校验管线，右侧依次产出置回默认值、保留融合 MC2、注入 AscendCompiler 与切分点以及确定 NPUWorker](./diagrams/01-oot-sample-config-flow.drawio '图 6：贯穿样本在 check_and_update_config 内的配置清洗与互斥裁决流程')
-
-1. 不兼容参数清洗重置 `disable_cascade_attn`、`enable_layerwise_nvtx_tracing` 与非默认 `kv_buffer_size` 并打印告警[^ascend-platform]。
-2. `init_ascend_config` 在 `derive_and_validate` 检测到 `enable_fused_mc2=1` 时强制关闭共享专家重叠并锁定单例[^ascend-cfg]。
-3. 图编译设置将 `oot_compiler` 指向 `AscendCompiler`，关闭 Inductor 并在 `PIECEWISE` 分段图下切分昇腾注意力算子[^ascend-platform]。
-4. 工作节点路由把 `"auto"` 解析为 `NPUWorker` 并开启全量自定义算子；310P 默认切至 `NPUWorker310`，开启 Xlite 则切至 `XliteWorker`[^ascend-platform]。
-
-样本穿越配置阶段前后，关键字段的状态跃迁与下游消费方如下表所示：
-
-| 样本输入字段与初值                  | 清洗与裁决阶段                     | 最终生效值与下游消费者                              |
-| :---------------------------------- | :--------------------------------- | :-------------------------------------------------- |
-| `disable_cascade_attn=True`         | 不兼容参数清洗                     | 重置为 `False`，避免模型前向进入 CUDA 分支          |
-| `enable_fused_mc2=1` + 共享专家重叠 | `AscendConfig.derive_and_validate` | 保留融合 MC2，强制将重叠开关置 `False`              |
-| `cudagraph_mode=PIECEWISE`          | 图编译后端装配                     | 关闭 Inductor，`oot_compiler` 指向 `AscendCompiler` |
-| `worker_cls="auto"`                 | `HardwareProfile` 能力路由         | 写入 `NPUWorker`，Worker 启动时据此实例化           |
-| `custom_ops=[]`                     | 硬件默认能力注入                   | 在标准芯片自动设为 `["all"]`，激活 `CustomOp`       |
-
-下面的核心源码切片展示了 `NPUPlatform.check_and_update_config` 如何把 V2 运行器补丁、量化自动探测、互斥校验与组件装配串成统一入口[^ascend-platform]：
+后者在 `VllmConfig` 构造完成时串联参数清洗、互斥裁决与组件注入，核心主干如下（`vllm_ascend/platform.py:621-716`）[^ascend-platform]：
 
 ```python
-# vllm_ascend/platform.py:621-716 (配置校验、互斥裁决与组件注入主干)
+# vllm_ascend/platform.py:621-716（配置校验、互斥裁决与组件注入主干）
 @classmethod
 def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
     apply_v2_model_runner_config_patch()
@@ -176,55 +155,167 @@ def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
     _setup_worker_and_scheduler(vllm_config, ascend_config)
 ```
 
-### 算子分发、整层替换与运行期调用链
+以 Atlas A3 上开启 `--quantization ascend`、`PIECEWISE` 分段图与默认 `"auto"` 工作类的启动配置为例，关键字段在 `check_and_update_config` 前后的状态跃迁见表 1[^ascend-platform][^ascend-cfg]：
 
-配置文件序列化下发后，模型与算子会在 `NPUWorker` 进程内实例化。由于 `CustomOp` 的替换粒度仅限于单模块前向，无法覆盖多子模块状态重组，也无法直接拦截纯函数算子，因此插件在运行期分流为三条接管路径（图 7）[^vllm-customop][^ascend-ops]。
+| 输入字段与初值                      | 清洗与裁决阶段                     | 最终生效值与下游消费者                              |
+| :---------------------------------- | :--------------------------------- | :-------------------------------------------------- |
+| `disable_cascade_attn=True`         | `_fix_incompatible_config`         | 重置为 `False`，避免模型前向进入 CUDA 分支          |
+| `enable_fused_mc2=1` + 共享专家重叠 | `AscendConfig.derive_and_validate` | 保留融合 MC2，强制将重叠开关置 `False`              |
+| `cudagraph_mode=PIECEWISE`          | `_setup_compile_backend`           | 关闭 Inductor，`oot_compiler` 指向 `AscendCompiler` |
+| `worker_cls="auto"`                 | `_setup_worker_and_scheduler`      | 解析为 `NPUWorker`（310P 切至 `NPUWorker310`）      |
+| `custom_ops=[]`                     | `AUTO_ENABLE_CUSTOM_OPS`           | 标准芯片自动设为 `["all"]`，激活 `CustomOp`         |
 
-![上方路径 1 为 CustomOp 通过 op_registry_oot 与 forward_oot 保留父类构造；中间路径 2 为 PluggableLayer 整层替换及显式子类的动态 MRO 组合；下方路径 3 为 direct_register_custom_op 经 PrivateUse1 与 fake_impl 派发至 NPU 算子](./diagrams/01-oot-customop-pluggable-dispatch.drawio '图 7：运行期 CustomOp、PluggableLayer 与 PrivateUse1 三路算子接管机制')
+### 六大 OOT 接口与四层软硬件栈
 
-第一条路径针对 `RMSNorm`、`SiluAndMul` 等 `CustomOp` 子类。计算子进程启动时调用 `register_ascend_customop`，将昇腾子类写入 `op_registry_oot`，遇到 310P 设备则由兼容子目录覆盖对应条目[^ascend-ops]。
+除两阶段配置钩子外，`NPUPlatform` 还通过六大官方 OOT 接口接管注意力后端、自定义算子、整层替换、集合通信、静态图与编译后端（`platform.py:130-282`）[^ascend-platform]。图 3 展示接口映射与最终落地的四层昇腾软硬件栈（含开闭源边界）：
 
-上游构造层对象时命中昇腾子类并保留父类初始化参数。前向绑定阶段检测 `is_out_of_tree()` 为真值标记后，执行路径切到 `forward_oot`[^vllm-customop]。
+```mermaid caption="图 3：vllm-ascend 六大 OOT 接口映射与四层软硬件执行栈"
+flowchart TB
+  subgraph UP["vLLM 上游抽象与 vllm-ascend 六大 OOT 接口"]
+    direction LR
+    I1["Platform 钩子<br/>NPUPlatform"]
+    I2["Attention 后端<br/>AscendMLA / AttentionBackend"]
+    I3["算子与整层替换<br/>CustomOp / PluggableLayer"]
+    I4["通信与图执行<br/>NPUCommunicator / AscendCompiler / ACLGraphWrapper"]
+  end
 
-第二条路径针对状态复杂的多层组件，由 `PluggableLayer` 在构造最早期按类名直换整层对象，如将 `MoERunner` 换为 `AscendMoERunner`[^vllm-customop][^ascend-moe]。面对显式传入的派生子类 `GptOssRoutedExperts`，基类注册名无法命中。插件于是在 MoE 工厂补丁里动态合成继承链 **MRO（Method Resolution Order，方法解析顺序）** 新类，保住权重加载重写并接入昇腾执行逻辑[^ascend-moe]。
+  subgraph OPEN["开源运行时层（Apache-2.0 / BSD-3-Clause）"]
+    direction LR
+    O1["PyTorch + torch_npu (PrivateUse1)<br/>vllm_ascend/csrc/ 算子与 VMM 绑定"]
+    O2["Triton Ascend<br/>bishengir 编译片上算子"]
+  end
 
-> [!TIP] 三路算子接管的选型边界
->
-> 单模块前向改写走 `CustomOp`；涉及多子模块状态重组或显式派生类时，改用 `PluggableLayer` 与动态 MRO 组合；纯张量算子则经 `direct_register_custom_op` 绑定 `PrivateUse1` 并补充 `fake_impl`[^vllm-customop][^ascend-ops]。
+  subgraph CLOSED["闭源运行时边界（二进制库与驱动）"]
+    direction TB
+    C1["CANN Runtime + NNAL 加速库<br/>libascendcl.so · libhccl.so · cann_ops_transformer"]
+    C2["Ascend HDK 驱动与固件<br/>管理 SQ/CQ 队列、页表与 310P/A2/A3/A5 芯片"]
+    C1 --> C2
+  end
 
-第三条路径面向量化、旋转位置编码与通信辅助等纯张量算子。插件通过 `direct_register_custom_op` 向 `vllm` 算子库注册实现，指定 `dispatch_key="PrivateUse1"` 并提供 `fake_impl` 供图编译推演输出形状[^ascend-ops]。此外，为避免在 API 进程导入 **FLA（Flash Linear Attention，线性注意力库）** 提前创建 NPU 上下文，插件将相关算子注册推迟到选定物理卡之后执行[^ascend-ops][^ascend-worker]。
-
-图 8 沿着运行期执行顺序，串起样本模型 `DeepseekV41ForCausalLM` 在 `NPUWorker` 内完成模型映射替换、注意力后端路由、算子派发与静态图和通信执行的完整调用链[^ascend-platform][^ascend-model]：
-
-```mermaid caption="图 8：贯穿样本在 NPUWorker 内的模型替换、算子派发与前向执行调用时序"
-sequenceDiagram
-  participant WKR as NPUWorker
-  participant REG as Registry / OOT
-  participant MDL as AscendDeepseekV41
-  participant ATTN as AscendMLABackend
-  participant COMM as NPUCommunicator
-  participant GRPH as ACLGraphWrapper
-  WKR->>REG: register_ascend_customop() 与 init_device()
-  WKR->>REG: 延后执行 register_ascend_fla_customop()
-  WKR->>MDL: ModelRegistry 命中 AscendDeepseekV41ForCausalLM
-  MDL->>REG: CustomOp / PluggableLayer 实例化替换与 MRO 组合
-  MDL->>ATTN: get_attn_backend_cls(use_mla=True) 路由并核验 dtype
-  WKR->>GRPH: compile_or_warm_up_model() 启用 AscendCompiler 与分段图
-  MDL->>REG: torch.ops.vllm.* 经 PrivateUse1 派发至 NPU 算子
-  MDL->>COMM: NPUCommunicator 调用 HCCL 完成 TP=2 AllReduce
+  UP --> O1
+  UP --> O2
+  O1 --> C1
+  O2 --> C2
 ```
 
-下面切片对照了 `CustomOp` 的前向分派核心与 `patch_fused_moe.py` 中对显式子类的动态 MRO 组合逻辑[^vllm-customop][^ascend-moe]：
+在图 3 边界之下，上层算子由 `PyTorch` 经 `PrivateUse1` 分发键接入 `torch_npu` 与 `vllm_ascend/csrc/`，或经 `Triton Ascend` 编译直达计算单元。下层则由闭源 **CANN（Compute Architecture for Neural Networks，异构计算架构）** 支撑。**Ascend HDK（Huawei Device Kit，硬件开发套件）** 驱动接管硬件队列与页表。
+
+## 模型挂载：OOT 注册覆盖与两阶段权重重排
+
+当模型引入多模态外包、专属路由偏置或融合专家排布时，仅靠算子级 `CustomOp` 无法覆写整网模型类的构造与权重分发。为此，`vllm-ascend` 在 `setup.py:512` 声明 `ascend_model = vllm_ascend:register_model` 通用插件，在进程启动期覆盖上游模型映射[^ascend-setup][^ascend-model]。
+
+### 模型注册覆盖与 Stage 1 分片加载
+
+上游 `ModelRegistry` 默认将 `"DeepseekV41ForCausalLM"` 指向 `vllm.models.deepseek_v41`（`registry.py:387-390`）[^vllm-registry]。当 `ascend_model` 触发 `vllm_ascend/models/__init__.py:4-149` 的 `register_model()` 后，插件把需要定制的架构名直接覆写为 `Ascend*` 类，并在覆盖时由上游记录 `"Model architecture %s is already registered..."` 调试日志[^vllm-registry][^ascend-model]。
+
+以下源码切片对比了插件入口声明与 `ModelRegistry` 覆盖注册的关键绑定（`setup.py:506-515`、`vllm_ascend/models/__init__.py:58-78`）[^ascend-setup][^ascend-model]：
 
 ```python
-# vllm/model_executor/custom_op.py:117-126, 202-203 (CustomOp 构造换类与 OOT 前向绑定)
+# setup.py:506-515 & vllm_ascend/models/__init__.py:58-61, 75-78（插件入口与 OOT 模型覆盖）
+entry_points = {
+    "vllm.platform_plugins": ["ascend = vllm_ascend:register"],
+    "vllm.general_plugins": [
+        "ascend_kv_connector = vllm_ascend:register_connector",
+        "ascend_model_loader = vllm_ascend:register_model_loader",
+        "ascend_service_profiling = vllm_ascend:register_service_profiling",
+        "ascend_model = vllm_ascend:register_model",
+    ],
+}
+# vllm_ascend/models/__init__.py
+ModelRegistry.register_model(
+    "DeepseekV41ForCausalLM",
+    "vllm_ascend.models.deepseek_v41.vl_model:AscendDeepseekV41ForCausalLM",
+)
+ModelRegistry.register_model(
+    "DeepseekV41DSparkModel",
+    "vllm_ascend.models.deepseek_v41.dspark:DSparkDeepseekV41ForCausalLM",
+)
+```
+
+需要注意投机解码辅助模型的命名差异：V4.1 Draft 模型在 `vllm` 注册为 `DSparkV41DraftModel`，在 `vllm-ascend` 则注册为 `DeepseekV41DSparkModel`[^ascend-model]。对于仍可复用上游主干的模型（如 `DeepseekV2ForCausalLM` 与 `DeepseekV3ForCausalLM`），插件不覆写整网类，而是留在 `patch/worker/patch_deepseek_v2.py` 做局部补丁。
+
+完成模型实例化后，`BaseModelLoader.load_model()`（`vllm/model_executor/model_loader/base_loader.py:130-192`）按两阶段推进权重落地[^vllm-loader]。图 4 展示了从 `ascend_model` 注册覆盖到 Stage 1 分片映射、Stage 2 `FRACTAL_NZ` 分形重排的完整时序：
+
+```mermaid caption="图 4：OOT 模型覆盖注册与 BaseModelLoader 两阶段权重重排时序"
+sequenceDiagram
+  autonumber
+  participant REG as ModelRegistry
+  participant LD as BaseModelLoader
+  participant MDL as Ascend 模型实例
+  participant LIN as 线性 / MoE 方法
+  participant NZ as utils.py / nz.py
+
+  Note over REG: ascend_model 覆盖 DeepseekV41 等架构
+  LD->>REG: resolve_model_cls() 解析 Ascend 类
+  LD->>MDL: create_model() 构造占位参数
+  LD->>MDL: Stage 1: load_weights() 分片映射与加载
+  Note over MDL: 剥离未启用视觉塔、保流转 sink、split mix_placement 共享专家
+  LD->>LIN: Stage 2: process_weights_after_loading()
+  LIN->>NZ: _should_trans_nz() 校验精度、单维与策略
+  alt 命中 NZ 条件
+    NZ-->>LIN: npu_format_cast 转 FRACTAL_NZ (或 NzCastSpec)
+  else RL 模式或单维权重
+    NZ-->>LIN: 保留 ND 并维护持久化地址缓冲
+  end
+```
+
+进入 Stage 1 `load_weights()` 时，以 `AscendDeepseekV41ForCausalLM`（`vl_model.py:322-347`、`model.py:2193-2495`）为例，昇腾模型类在通用 `stacked_params_mapping` 之外处理了三项结构适配[^ascend-v41-load]：
+
+- **纯文本模式跳过视觉塔权重**：当 `self.vision is None` 时，`_vision_parameter_name(name)` 命中的视觉张量直接跳过，避免加载不存在的模态参数。
+- **路由偏置与 `sink` 走 `weight_loader`**：保留视觉分支的 `gate.bias_vl`，并将 `attn_sink` 切分后经 `param.weight_loader` 写入，保证分层在线重载（layerwise reload）可重放。
+- **`mix_placement` 尾插共享专家**：开启 `mix_placement` 时按张量维度切分 `mlp.shared_experts`，把切片映射为 `mlp.experts.{n_routed_experts + j}` 追加进路由专家槽位。
+
+### Stage 2 后处理：`FRACTAL_NZ` 门控与分流边界
+
+Stage 1 结束后，上游 `process_weights_after_loading()`（`vllm/model_executor/model_loader/utils.py:148-220`）遍历所有子模块，调用各层 `quant_method.process_weights_after_loading(module)`[^vllm-loader-utils]。
+
+在昇腾硬件上，Cube 矩阵单元按 $16 \times 16$ 分块步幅读取右矩阵。因此，昇腾侧在 Stage 2 先由统一门控 `_should_trans_nz()` 与 `maybe_trans_nz()` 决定是否转入 **FRACTAL_NZ（昇腾分形矩阵内存布局）**（`vllm_ascend/utils.py:410-476`）[^ascend-utils]：
+
+```python
+# vllm_ascend/utils.py:410-444（FRACTAL_NZ 转换门控核心判断）
+def _should_trans_nz(weight: torch.Tensor) -> bool:
+    if weight.dtype == torch.float32 or weight.is_meta:
+        return False
+    if weight.ndim >= MIN_MATMUL_WEIGHT_NDIMS and (
+        weight.shape[-1] == SINGLETON_DIM_SIZE or weight.shape[-2] == SINGLETON_DIM_SIZE
+    ):
+        return False
+    if get_current_hardware_profile().weight_layout_policy is WeightLayoutPolicy.FORCE_NZ:
+        return True
+    config = get_ascend_config()
+    nz_mode = config.weight_nz_mode
+    if not nz_mode:
+        return False
+    if weight.dtype in {torch.bfloat16, torch.float16}:
+        return nz_mode == 2
+    return True
+```
+
+这段门控挡住了 `float32`、`meta` 占位张量以及任一矩阵维为 1（$k=1$ 或 $n=1$）的标量门控权重，避免底层 `aclnnMatmulWeightNZ` 拒绝执行[^ascend-utils]。芯片策略上，310P 通过 `WeightLayoutPolicy.FORCE_NZ` 强制转换，而 A2/A3/A5 按 `weight_nz_mode` 分流：0 全保留 ND，1 仅转量化权重，2 连同 BF16/FP16 一并转换。
+
+至于各量化线性层与 MoE 专家层在 Stage 2 中的具体重排细节（如 `NzCastSpec`、`MXFP8` 保址缓冲与 RL 重载回退 ND），将在[07 ModelSlim 量化、重排与自定义算子](../07-modelslim-quantization-and-custom-ops/)展开拆解。
+
+## 运行期：三路算子接管与双进程补丁隔离
+
+### 三路算子接管：`CustomOp`、`PluggableLayer` 与 `PrivateUse1`
+
+模型实例化与权重就绪后，前向计算在 `NPUWorker` 进程内分流为三条算子接管路径[^vllm-customop][^ascend-ops]：
+
+- **单模块前向覆写（`CustomOp`）**：`register_ascend_customop()` 把 `AscendRMSNorm` 等子类写入 `op_registry_oot`（310P 由兼容实现覆写），并在 `dispatch_forward()` 切入 `forward_oot`。
+- **整层替换与动态 MRO**：`PluggableLayer` 直接替换 `MoERunner` 为 `AscendMoERunner`；遇到 `GptOssRoutedExperts` 等显式子类时，`patch_fused_moe.py` 动态合成 **MRO（方法解析顺序）** 新类[^ascend-moe]。
+- **纯张量算子（`PrivateUse1`）**：通过 `direct_register_custom_op(..., dispatch_key="PrivateUse1")` 注册并附带 `fake_impl`；**FLA（线性注意力库）** 算子推迟到 `register_ascend_fla_customop()` 注册，避免 API 进程过早建上下文。
+
+下面两段源码分别展示了 `CustomOp` 的前向分派核心与显式派生类的动态 MRO 组合实现（`custom_op.py:117-126, 202-203`、`patch_fused_moe.py:55-73`）[^vllm-customop][^ascend-moe]：
+
+```python
+# vllm/model_executor/custom_op.py:117-126, 202-203（CustomOp 构造换类与 OOT 前向绑定）
 op_cls_to_instantiate = op_registry_oot.get(op_name, cls)
 return super().__new__(op_cls_to_instantiate)
 # ... dispatch_forward() 内根据平台属性选择前向入口
 elif current_platform.is_out_of_tree():
     return self.forward_oot
 
-# vllm_ascend/patch/platform/patch_fused_moe.py:55-73 (显式子类动态 MRO 组合)
+# vllm_ascend/patch/platform/patch_fused_moe.py:55-73（显式子类动态 MRO 组合）
 def _adapt_routed_experts_cls(routed_experts_cls: Any | None) -> Any | None:
     if routed_experts_cls is None:
         return None
@@ -238,27 +329,43 @@ def _adapt_routed_experts_cls(routed_experts_cls: Any | None) -> Any | None:
     )
 ```
 
-## 双进程隔离：全局与计算子进程补丁边界
+### 双进程隔离：`patch/platform/` 与 `patch/worker/` 边界
 
-### 三进程内存隔离、防重入与子进程重放
+当上游尚未开放特定扩展钩子时（例如 `torch.accelerator` 显存转发、V2 Runner 默认选择或 `EngramConfig` 校验），`vllm-ascend` 必须依靠运行时猴子补丁兜底[^ascend-patch]。受限于 Python `spawn` 多进程隔离模型，父进程的猴子补丁不会遗传给子进程。
 
-六大 OOT 接口和三路算子注册覆盖了绝大部分硬件扩展，但上游快速迭代仍会留下少量接口空窗。例如上游将显存查询迁到 `torch.accelerator` 而该命名空间尚未默认转交 NPU、或上游 `EngramConfig` 默认拒绝 PCP 副本共享表、以及 V2 Runner 尚未开放平台默认选择钩子时，插件必须依靠运行时补丁兜底[^ascend-patch]。
+因此，插件在 `vllm_ascend/patch/` 下严格切出控制面 `platform/`（25 个补丁模块）与计算面 `worker/`（30 个补丁模块）两道边界（图 5）[^ascend-init][^ascend-patch][^ascend-worker]：
 
-受限于 Python `spawn` 多进程隔离模型，父进程的内存猴子补丁不会自动遗传给重新启动的子进程。为此 `vllm-ascend` 将补丁严格切分为面向控制面的平台目录（共 25 个补丁模块）与面向计算面的工作目录（共 30 个补丁模块），加载边界如图 9 所示[^ascend-init][^ascend-patch][^ascend-worker]。
+```mermaid caption="图 5：vLLM V1 三进程 spawn 隔离下的双层补丁注入与防重入边界"
+flowchart TB
+  subgraph M["Main API 进程"]
+    direction TB
+    M1["4 个 general_plugins + pre_register_and_update"] --> M2{"_GLOBAL_PATCH_APPLIED?"}
+    M2 -->|False| M3["apply_v2_model_runner_config_patch + adapt_patch(True)<br/>加载 patch/platform/ (25 个模块) 并置位"]
+    M2 -->|True| M4["直接返回（幂等防重入）"]
+  end
 
-![左侧 Main 进程经 4 个通用入口与 pre_register 触发全局幂等拦截确保 platform 补丁只生效 1 次；中间 EngineCore 子进程独立地址空间通过 general_plugins 重放全局补丁并由 patch_engine_core 统一封装；右侧 NPUWorker 由 adapt_patch 加载 worker 补丁并按 310P 分流](./diagrams/01-oot-dual-patch-isolation.drawio '图 9：vLLM V1 三进程 spawn 隔离下的双层补丁注入与防重入边界')
+  subgraph E["EngineCore 子进程（spawn 独立地址空间）"]
+    direction TB
+    E1["load_general_plugins() 重放通用入口"] --> E2["_ensure_global_patch()"]
+    E2 --> E3["patch_engine_core 统一包装 run_engine_core<br/>按需切换 Balance / DyntraLB DPEngineCoreProc"]
+  end
 
-这套双层防重入与隔离机制由四道工程约束共同守住：
+  subgraph W["NPUWorker 子进程（spawn 独立地址空间）"]
+    direction TB
+    W1["接收序列化 VllmConfig<br/>不重跑 platform 配置钩子"] --> W2["NPUWorker.__init__ 重装 V2 Runner<br/>调用 adapt_patch(False)"]
+    W2 --> W3{"HardwareProfile 能力位<br/>STANDARD_WORKER_PATCHES?"}
+    W3 -->|True| W4["加载标准 patch/worker/ (30 个模块)"]
+    W3 -->|"False：310P"| W5["加载 patch_idex_310 / patch_spec_decode_310<br/>跳过标准特性补丁"]
+  end
 
-- **Main 进程幂等保护**：主进程 4 个通用插件入口与预注册钩子均调用全局补丁守卫，确保单进程只导入 1 次[^ascend-init]。
-- **EngineCore 重放**：引擎核心子进程跳过预注册钩子，靠 `load_general_plugins` 重放通用插件并封装单层包装[^ascend-init][^ascend-patch]。
-- **Worker 独立注入**：`NPUWorker` 初始化先重装 V2 Runner 属性，再调用 `adapt_patch` 注入工作子进程补丁集[^ascend-worker]。
-- **310P 条件分流**：工作进程补丁入口按硬件能力位分流，决定加载标准补丁或 310P 专用适配补丁[^ascend-patch]。
+  M1 -.->|spawn| E1
+  E1 -.->|spawn| W1
+```
 
-下面这段源码拼接了全局补丁防重入守卫与计算子进程入口的真实防线[^ascend-init][^ascend-worker]：
+全局补丁守卫与计算子进程入口的真实代码边界如下（`vllm_ascend/__init__.py:52-71`、`vllm_ascend/worker/worker.py:201-203`）[^ascend-init][^ascend-worker]：
 
 ```python
-# vllm_ascend/__init__.py:52-82 (全局补丁幂等标记与通用插件入口防重入)
+# vllm_ascend/__init__.py:52-71（全局补丁幂等守卫）
 _GLOBAL_PATCH_APPLIED = False
 
 def _ensure_global_patch():
@@ -271,131 +378,117 @@ def _ensure_global_patch():
     adapt_patch(is_global_patch=True)
     _GLOBAL_PATCH_APPLIED = True
 
-# vllm_ascend/worker/worker.py:197-204 (Worker 子进程补丁与配置重装)
+# vllm_ascend/worker/worker.py:201-203（Worker 子进程配置重装与补丁入口）
 apply_v2_model_runner_config_patch()
 sync_v2_extra_kwargs(vllm_config)
 adapt_patch()
 ```
 
-面向不得不引入的兼容补丁，设计文档确立了三条治理准则。第一，能用 OOT 接口或向上游提 PR 解决的问题绝不打补丁。第二，每条补丁必须在总清单登记目标、原因、关联 PR 与移除计划。一旦上游合入对应钩子（如 `get_mla_prefill_backend_cls` 与 `register_kv_cache_dtype`），便立即删除旧补丁[^ascend-patch][^ascend-commits-clean]。
+面向补丁生命周期管理，`vllm_ascend/patch/__init__.py:17-27` 确立了两条工程约束：凡能通过 OOT 接口或上游钩子解决的问题一律不打补丁；每条补丁必须在总清单登记目标、原因与退出计划，待上游合入对应接口（如 `get_mla_prefill_backend_cls` 与 `register_kv_cache_dtype`）后立即清理[^ascend-patch]。
 
-## 附录：OOT 接入总览与源码导航
+## 源码对照与验证命令
 
-图 10 将前文跨越启动发现、两阶段平台接口、运行期三路算子替换与双进程补丁的四阶段执行链路汇总为一张全貌流程图。
+表 2 按同生命周期阶段汇总了 `vLLM` 上游默认行为与 `vLLM-Ascend` 覆写落点：
 
-```mermaid caption="图 10：vllm-ascend 四阶段 OOT 扩展与双层补丁执行总览"
-flowchart TB
-  S1["阶段 1：entry_points 自动发现<br/>1 个平台插件 + 4 个通用插件 + 幂等防重入"] --> S2["阶段 2：NPUPlatform 两阶段配置<br/>pre_register_and_update 与 check_and_update_config"]
-  S2 --> S3["阶段 3：Worker 三路算子与模型接管<br/>CustomOp / PluggableLayer+MRO / PrivateUse1"]
-  S3 --> S4["阶段 4：双层进程隔离补丁兜底<br/>platform/ 25 个 + worker/ 30 个（310P 分流）"]
-```
+| 生命周期阶段 | `vLLM` 上游默认路径                           | `vLLM-Ascend` 覆写与适配落点                                |
+| :----------- | :-------------------------------------------- | :---------------------------------------------------------- |
+| 插件与配置   | `entry_points` 探测内置 CUDA、`VllmConfig`    | `setup.py` 注册 `NPUPlatform`；两阶段清洗开关并锁定单例     |
+| 模型注册     | `ModelRegistry` 指向 `vllm.models.*` GPU 实现 | `ascend_model` 入口覆盖架构映射；V2/V3 留做 Worker 局部补丁 |
+| 权重加载重排 | `BaseModelLoader` 加载并维持 ND 连续布局      | Stage 1 剥离/尾插分片；Stage 2 经 `_should_trans_nz` 转分形 |
+| 算子派发     | `CustomOp` 默认走 `forward_cuda`              | `op_registry_oot`、动态 `MRO` 组合及 `PrivateUse1` + `fake` |
+| 多进程补丁   | 无外挂补丁层                                  | `patch/platform/`（25）与 `patch/worker/`（30）分进程隔离   |
 
-下表按 5 个核心维度对照上游 `vLLM` 默认路径与 `vllm-ascend` 的插件介入落点：
-
-| 对照维度           | `vLLM` 上游抽象与默认路径                       | `vllm-ascend` OOT 与补丁实现                             |
-| :----------------- | :---------------------------------------------- | :------------------------------------------------------- |
-| 平台发现与生命周期 | `entry_points` 探测内置或唯一 OOT 平台          | `setup.py` 注册 `NPUPlatform`，4 个通用入口重放防重入    |
-| 配置校验与硬件路由 | `VllmConfig` 校验参数并默认走 GPU 路径          | 两阶段钩子清洗 GPU 开关，`HardwareProfile` 分流芯片      |
-| 算子与整层替换     | `CustomOp` 默认走 `forward_cuda` 或原生 PyTorch | `register_oot` 覆写、`MRO` 组合及 `PrivateUse1` 算子库   |
-| 通信、编译与休眠   | NCCL 通信器、Inductor 与 `cumem` 休眠           | `NPUCommunicator`（HCCL）、`AscendCompiler` 与 `"camem"` |
-| 进程补丁与兼容     | 无外挂补丁层，直接演进调度与运行器              | `patch/platform/` 与 `patch/worker/` 隔离并建档清理      |
-
-### 源码目录树与改码影响面
-
-下列核心目录树与改码影响面表供源码定位与二次开发核查时速查：
+下列仓库目录树与改码影响面索引供进一步溯源核对：
 
 <details>
-<summary>展开仓库目录树与核心模块路径</summary>
+<summary>展开 vLLM 与 vLLM-Ascend 核心插件、模型挂载及补丁目录树</summary>
 
 ```text
 vllm/
 ├── plugins/__init__.py                           # entry_points 发现与 load_general_plugins
 ├── platforms/__init__.py & interface.py          # current_platform 延迟实例化与 Platform 契约
-├── engine/arg_utils.py                           # CLI/EngineArgs 调用 pre_register_and_update
-├── model_executor/custom_op.py                   # CustomOp / PluggableLayer 与 op_registry_oot
+├── engine/arg_utils.py                           # pre_register_and_update 调用点
+├── model_executor/
+│   ├── custom_op.py                              # CustomOp / PluggableLayer 与 op_registry_oot
+│   ├── models/registry.py                        # ModelRegistry 覆盖与模块解析
+│   └── model_loader/{base_loader.py,utils.py}    # Stage 1 load_weights 与 Stage 2 后处理遍历
 └── v1/{engine/core.py,worker/worker_base.py}     # EngineCore 与 Worker 子进程重放入口
 
 vllm-ascend/
 ├── setup.py & pyproject.toml                     # setup.py 声明 entry_points；pyproject 管构建检查
-├── csrc/                                         # 开源 C++ 算子绑定（torch_binding.cpp 等）
+├── csrc/                                         # 开源 C++ 算子与 VMM 绑定
 └── vllm_ascend/
     ├── __init__.py                               # register* 入口与 _GLOBAL_PATCH_APPLIED 守卫
     ├── platform.py                               # NPUPlatform 六大钩子与 check_and_update_config
-    ├── ascend_config.py & envs.py                # AscendConfig 校验与环境变量定义
-    ├── mrv2_utils.py & utils.py                  # V2 Runner 配置覆盖、adapt_patch 与注册表
-    ├── device/hardware_profile.py                # 310P / A2 / A3 / A5 能力位与默认工作类
-    ├── worker/worker.py & xlite/xlite_worker.py  # NPUWorker / XliteWorker 初始化骨架
-    ├── _310p/worker_310p.py                      # NPUWorker310 兼容工作类
-    ├── ops/register_custom_ops.py & models/      # PrivateUse1 算子与 OOT 模型注册表
+    ├── ascend_config.py & envs.py                # AscendConfig 校验（weight_nz_mode）与环境变量
+    ├── mrv2_utils.py & utils.py                  # V2 覆盖、adapt_patch、_should_trans_nz 与注册表
+    ├── models/{__init__.py,deepseek_v41/}        # register_model 覆盖与 Ascend 模型加载适配
+    ├── quantization/nz.py & ops/{linear.py,fused_moe/routed_experts.py}
+    ├── worker/worker.py & _310p/worker_310p.py   # NPUWorker / NPUWorker310 初始化入口
     └── patch/{__init__.py,platform/,worker/}     # 补丁清单、25 个平台补丁与 30 个工作进程补丁
 ```
 
 </details>
 
-| 修改目标               | `vllm` 关联锚点                    | `vllm-ascend` 核心文件                                         | 重点联动校验或关注符号                    |
-| :--------------------- | :--------------------------------- | :------------------------------------------------------------- | :---------------------------------------- |
-| 增删插件入口与防重入   | `vllm/plugins/__init__.py`         | `setup.py`、`vllm_ascend/__init__.py`                          | `VLLM_PLUGINS` 过滤与跨进程幂等守卫       |
-| 调整配置清洗与芯片路由 | `vllm/config/vllm.py`              | `platform.py`、`ascend_config.py`、`hardware_profile.py`       | `derive_and_validate` 与 `extra="forbid"` |
-| 注册自定义算子或模型   | `vllm/model_executor/custom_op.py` | `utils.py`、`ops/register_custom_ops.py`、`models/__init__.py` | `310P` 兼容覆写与 `fake_impl` 形状推导    |
-| 增删运行时兼容补丁     | `vllm/v1/engine/core.py`           | `vllm_ascend/patch/{__init__.py,platform/,worker/}`            | `patch_engine_core` 封装顺序与移除计划    |
+| 修改目标             | `vllm` 关联锚点                    | `vllm-ascend` 核心文件                                   | 重点关注约束                              |
+| :------------------- | :--------------------------------- | :------------------------------------------------------- | :---------------------------------------- |
+| 增删插件入口与防重入 | `vllm/plugins/__init__.py`         | `setup.py`、`vllm_ascend/__init__.py`                    | `VLLM_PLUGINS` 过滤与跨进程幂等守卫       |
+| 调整配置清洗与路由   | `vllm/config/vllm.py`              | `platform.py`、`ascend_config.py`                        | `derive_and_validate` 与 `extra="forbid"` |
+| 覆写模型或分形门控   | `vllm/model_executor/models/`      | `models/__init__.py`、`utils.py`                         | `_should_trans_nz` 与 `weight_nz_mode`    |
+| 增删算子或兼容补丁   | `vllm/model_executor/custom_op.py` | `ops/register_custom_ops.py`、`patch/{platform,worker}/` | 310P 分流、`fake_impl` 与移除计划登记     |
 
-### 关键演进提交、开闭源边界与上游单测
-
-下表基于本地仓库历史核验了近期接口演进、补丁退场与重构提交（当前无 NPU 卡环境，全部硬件与测试执行均**未实测**）：
-
-| 关键演进与重构点             | 上游文档或演进背景                          | 提交记录与 PR 编号                           | 单测文件覆盖                                      | 验证状态           |
-| :--------------------------- | :------------------------------------------ | :------------------------------------------- | :------------------------------------------------ | :----------------- |
-| 清理过时补丁改用平台钩子     | 采用 `get_mla_prefill_backend_cls`          | `vllm-ascend` `3489ff6`（PR 20848）          | `test_platform.py`                                | 源码核验（未实测） |
-| 采用可插拔 KV 精度机制       | 改用 `register_kv_cache_dtype`              | `vllm-ascend` `898880f`（PR 21925）          | `test_kv_cache_dtype_validation.py`               | 源码核验（未实测） |
-| `NPUWorker` 继承 `GPUWorker` | 显式声明拒绝契约与 `XliteWorker` 钩子       | `f69732c`（PR 20865）、`113c55b`（PR 22412） | `test_worker_inheritance.py`                      | 源码核验（未实测） |
-| 接入上游休眠后端工厂         | 注册 `"camem"` 至 `SleepModeBackendFactory` | `vllm-ascend` `14d1ddb`（PR 22822）          | `test_sleep_mode_backend.py`                      | 源码核验（未实测） |
-| 对齐 API 与 Worker 日志路径  | 同步读取 `ascend_log_path` 配置             | `vllm-ascend` `07181f9`（PR 22482）          | `test_platform.py`                                | 源码核验（未实测） |
-| 插件入口与双进程补丁底座     | `design/plugin_system.md` 与 `patch.md`     | 早于浅克隆基线 `3649b8f`                     | `test_mrv2_utils.py`、`test_patch_engine_core.py` | 源码核验（未实测） |
-
-> [!NOTE] 开闭源边界与运行时约束
+> [!NOTE] 开闭源边界与运行约束
 >
-> 1. **开源源码范围**：`vllm` 主干、`vllm_ascend/` Python 插件层、`vllm_ascend/csrc/` C++ 算子与 VMM 绑定代码（如 `torch_binding.cpp`、`camem_allocator.cpp` 与 `engram_vmm/native.cpp`）及 `torch_npu` 桥接层均已开源并经实读核验。
-> 2. **闭源组件边界**：底层 `libascendcl.so`、集合通信库 `libhccl.so`、大模型算子库 `cann_ops_transformer` 运行时二进制产物，以及 Ascend HDK 驱动固件均属闭源二进制组件，本文核验止步于 Python 与 C++ 调用接口及入参契约。
-> 3. **版本与运行边界**：本地修改 `vllm` 导致版本号变化时须设 `VLLM_VERSION` 对齐补丁条件；`VLLM_USE_V2_MODEL_RUNNER=0` 会直接报错中止；`310P` 启用兼容工作类与算子包，跳过标准 Worker 补丁集。
+> 1. **开闭源源码边界**：`vllm` 主干、`vllm_ascend/` Python 插件层、`vllm_ascend/csrc/` C++ 绑定与 `torch_npu` 桥接层均已开源实读核验；底层 `libascendcl.so`、`libhccl.so`、`cann_ops_transformer` 与 Ascend HDK 驱动固件属闭源二进制组件，核验止步于 Python/C++ 接口契约。
+> 2. **运行前置约束**：本地修改 `vllm` 源码导致版本号变化时须设 `VLLM_VERSION` 对齐补丁条件；`VLLM_USE_V2_MODEL_RUNNER=0` 会直接报错中止；310P 启用兼容工作类并跳过标准 Worker 补丁集。
 
-在具备对应 Python 依赖与测试环境的仓库根目录下，可运行下列 CPU 侧上游单测校验平台钩子、配置校对、V2 Runner 覆盖与引擎补丁封装（受环境限制，以下命令均**未实测**）：
+在具备对应 Python 依赖的 `vllm-ascend` 仓库根目录下，可执行下列 CPU 侧单元测试验证平台钩子、配置校对、权重转换与补丁封装（当前无 NPU 真卡环境，以下命令均**未实测**）：
 
 ```bash
-# vLLM-Ascend 平台配置、AscendConfig、Runner 覆盖与补丁封装单测（未实测）
+# vLLM-Ascend 插件、配置、NZ 转换与双进程补丁单元测试（未实测）
 pytest tests/ut/test_platform.py tests/ut/test_ascend_config.py \
        tests/ut/test_mrv2_utils.py tests/ut/test_utils.py \
+       tests/ut/ops/test_linear.py tests/ut/quantization/test_utils.py \
        tests/ut/patch/platform/test_patch_engine_core.py \
        tests/ut/worker/test_worker_inheritance.py
 ```
 
-插件与双进程补丁框架搭建好之后，真正落到硬件执行前还必须回答三个底座问题。同一套插件如何屏蔽昇腾 A2、A3、A5 与 310P 的芯片差异，多路 ARM CPU 上如何设置 NUMA 亲和性，是前两道关卡。NPU 显存池如何协同管理则是第三道关卡，我们将在[02 昇腾芯片抽象、CPU 亲和性与显存](../02-hardware-abstraction-cpu-binding-and-memory/)中继续拆解。
+插件接入、模型挂载与权重分形重排就绪后，推理引擎落到物理昇腾节点还必须解决四代芯片指令抽象、多路 ARM NUMA 绑核与显存分配器协同问题。我们将在[02 硬件抽象、ARM 绑核与显存管理](../02-hardware-abstraction-cpu-binding-and-memory/)继续拆解底座实现。
 
-[^vllm-doc]: `vllm`：`docs/design/plugin_system.md:1-198`（Apache-2.0），定义 `vllm.general_plugins`、`vllm.platform_plugins`、`CustomOp`、`PluggableLayer` 与插件接口演进说明。
+[^vllm-doc]: `vllm`：`docs/design/plugin_system.md:1-198`（Apache-2.0），定义 `vllm.general_plugins`、`vllm.platform_plugins`、`CustomOp`、`PluggableLayer` 与插件接口演进契约。
 
 [^ascend-kv-sleep]: `vllm_ascend/core/kv_cache_dtype_handlers.py:21-74` 与 `vllm_ascend/device_allocator/sleep_mode_backend.py:28-59`（Apache-2.0），通过 `register_kv_cache_dtype` 与 `SleepModeBackendFactory` 接入上游可插拔机制。
 
-[^ascend-setup]: `setup.py:506-517` 与 `pyproject.toml:1-100`（Apache-2.0），`setup.py` 声明 `vllm.platform_plugins`（`ascend = vllm_ascend:register`）、4 个 `vllm.general_plugins` 与 1 个 `ms_service_metric.providers`。
+[^ascend-setup]: `vllm_ascend`：`setup.py:506-517` 与 `pyproject.toml:1-100`（Apache-2.0），声明 `vllm.platform_plugins`（`ascend`）、4 个 `vllm.general_plugins` 与指标提供方入口。
 
 [^vllm-platform]: `vllm/platforms/__init__.py:240-325`（Apache-2.0），`resolve_current_platform_cls_qualname` 探测内置与 OOT 平台并限制最多激活 1 个 OOT 平台，由 `__getattr__` 延迟实例化 `current_platform`。
 
 [^ascend-init]: `vllm_ascend/__init__.py:52-120`（Apache-2.0），定义 `register()`、`_GLOBAL_PATCH_APPLIED` 标记、`_ensure_global_patch()` 与 4 个通用插件入口。
 
-[^ascend-cfg]: `vllm_ascend/ascend_config.py:522-545, 684-728, 828-970, 1963-2137` 与 `vllm_ascend/envs.py:51-95`（Apache-2.0），定义 `AscendConfig`（`extra="forbid"`）、`derive_and_validate` 互斥裁决、`init_ascend_config` 单例管理及环境变量。
+[^ascend-cfg]: `vllm_ascend/ascend_config.py:396-401, 522-545, 684-758, 828-970` 与 `vllm_ascend/envs.py:51-95`（Apache-2.0），定义 `AscendConfig`（`extra="forbid"`）、`weight_nz_mode`、RL 强制覆写 0 及 `derive_and_validate`。
 
-[^ascend-worker]: `vllm_ascend/worker/worker.py:175-238, 648-679`、`vllm_ascend/_310p/worker_310p.py:35-64`、`vllm_ascend/xlite/xlite_worker.py:25-39` 与 `vllm_ascend/mrv2_utils.py:29-89`（Apache-2.0），定义三类 Worker 骨架、补丁重装、设备初始化及 V2 Runner 锁定。
+[^ascend-worker]: `vllm_ascend/worker/worker.py:180-238, 648-679`、`vllm_ascend/_310p/worker_310p.py:35-64`、`vllm_ascend/xlite/xlite_worker.py:25-39` 与 `vllm_ascend/mrv2_utils.py:29-89`（Apache-2.0），定义三类 Worker 骨架与 V2 Runner 锁定。
 
 [^vllm-plugin]: `vllm/plugins/__init__.py:16-91`、`vllm/engine/arg_utils.py:917-919, 2264, 3283, 3297`、`vllm/v1/engine/core.py:149-151` 与 `vllm/v1/worker/worker_base.py:317-319`（Apache-2.0），三进程中 `load_general_plugins` 与平台钩子的真实调用入口。
 
-[^ascend-platform]: `vllm_ascend/platform.py:90-256, 281-442, 514-521, 621-717, 917-1050, 1232-1365, 1460-1637` 与 `vllm_ascend/device/hardware_profile.py:417-520`（Apache-2.0），实现 `NPUPlatform` 元数据、两阶段配置校准、图编译与工作类路由。
+[^ascend-platform]: `vllm_ascend/platform.py:108-282, 398-441, 621-717, 904-1060, 1460-1637`（Apache-2.0），实现 `NPUPlatform` 元数据、两阶段配置校准、图编译与工作类路由。
 
-[^vllm-customop]: `vllm/model_executor/custom_op.py:21-206`（Apache-2.0），实现 `op_registry_oot` 查找、`PluggableLayer.__new__` 整层替换及 `CustomOp.dispatch_forward` 向 `forward_oot` 派发。
+[^vllm-registry]: `vllm/model_executor/models/registry.py:93-100, 383-390, 1307-1313`（Apache-2.0），定义 `ModelRegistry` 覆盖日志与硬件隔离模型路径解析。
 
-[^ascend-ops]: `vllm_ascend/utils.py:886-1039`、`vllm_ascend/ops/register_custom_ops.py:252-305` 与 `vllm/utils/torch_utils.py:1009-1046`（Apache-2.0），实现 `register_ascend_customop`、310P 覆写、FLA 延后注册及 `PrivateUse1` 算子注册。
+[^ascend-model]: `vllm_ascend/models/__init__.py:4-149`（Apache-2.0），`register_model()` 将指定架构名覆写为 `Ascend*` 模型类并注册 `DeepseekV41DSparkModel`。
 
-[^ascend-moe]: `vllm_ascend/patch/platform/patch_fused_moe.py:55-73, 114-249` 与 `vllm_ascend/patch/worker/patch_fused_moe.py:18-20`（Apache-2.0），接管 `FusedMoEFactory` 并通过动态 MRO 组合适配显式 `RoutedExperts` 子类。
+[^vllm-loader]: `vllm/model_executor/model_loader/base_loader.py:130-192`（Apache-2.0），调度 `create_model()`、`load_weights()` 与 `process_weights_after_loading()` 两阶段加载。
 
-[^ascend-model]: `vllm_ascend/models/__init__.py:4-100`（Apache-2.0），`register_model()` 将上游模型架构名覆盖为 `Ascend*` 适配实现。
+[^ascend-v41-load]: `vllm_ascend/models/deepseek_v41/vl_model.py:322-347` 与 `model.py:2193-2495`（Apache-2.0），实现视觉塔跳过、`gate.bias_vl` 保留、`sink` loader 写入与 `mix_placement` 共享专家尾插。
 
-[^ascend-patch]: `docs/source/developer_guide/Design_Documents/patch.md:1-75`、`vllm_ascend/patch/__init__.py:17-27, 48-194`、`vllm_ascend/patch/platform/__init__.py:17-54`、`vllm_ascend/patch/platform/patch_engine_core.py:26-68`、`vllm_ascend/patch/worker/__init__.py:18-92` 与 `vllm_ascend/utils.py:750-754`（Apache-2.0），规定双进程补丁隔离、清单建档、`EngineCore` 单层包装与 310P 分流。
+[^vllm-loader-utils]: `vllm/model_executor/model_loader/utils.py:148-220`（Apache-2.0），`process_weights_after_loading()` 逐层触发设备内权重后处理。
 
-[^ascend-commits-clean]: `vllm-ascend` 提交 `3489ff6`（PR 20848）与 `898880f`（PR 21925），分别移除过时的 MLA Prefill 与 KV 精度补丁并迁移至官方钩子。
+[^ascend-utils]: `vllm_ascend/utils.py:405-476`（Apache-2.0），`_should_trans_nz` 门控与 `maybe_trans_nz` 分形转换。
+
+[^vllm-customop]: `vllm/model_executor/custom_op.py:107-206`（Apache-2.0），实现 `op_registry_oot` 查找、`PluggableLayer.__new__` 整层替换及 `CustomOp.dispatch_forward` 向 `forward_oot` 派发。
+
+[^ascend-ops]: `vllm_ascend/utils.py:886-1039` 与 `vllm_ascend/ops/register_custom_ops.py:252-305`（Apache-2.0），实现 `register_ascend_customop`、310P 覆写、FLA 延后注册及 `PrivateUse1` 算子注册。
+
+[^ascend-moe]: `vllm_ascend/patch/platform/patch_fused_moe.py:55-73, 114-249`（Apache-2.0），接管 `FusedMoEFactory` 并通过动态 MRO 组合适配显式 `RoutedExperts` 子类。
+
+[^ascend-patch]: `docs/source/developer_guide/Design_Documents/patch.md:1-75`、`vllm_ascend/patch/__init__.py:17-27`、`vllm_ascend/patch/platform/__init__.py:17-54`、`vllm_ascend/patch/platform/patch_engine_core.py:26-68` 与 `vllm_ascend/patch/worker/__init__.py:18-92`（Apache-2.0），规定双进程补丁隔离、清单建档、`EngineCore` 单层包装与 310P 分流。

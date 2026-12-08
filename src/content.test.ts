@@ -10,10 +10,9 @@ const PAGES = join(SRC, 'content', 'pages');
 const SERIES_EXPECTED = [
   { id: 'foundations', count: 10 },
   { id: 'deepseek', count: 11 },
-  { id: 'vllm', count: 10 },
-  { id: 'vllm-ascend', count: 7 },
+  { id: 'vllm', count: 20 },
+  { id: 'vllm-ascend', count: 16 },
   { id: 'execgraph', count: 8 },
-  { id: 'implementations', count: 13 },
   { id: 'ops', count: 5 },
 ] as const;
 
@@ -132,14 +131,13 @@ describe('infra-note content integrity', () => {
         Array.from({ length: count }, (_, idx) => ({ id, order: idx + 1 })),
       );
     }
-    expect(allPosts).toHaveLength(64);
+    expect(allPosts).toHaveLength(70);
 
     const topDirs = readdirSync(POSTS).filter((d) => statSync(join(POSTS, d)).isDirectory());
     expect(topDirs.sort()).toEqual([
       'deepseek',
       'execgraph',
       'foundations',
-      'implementations',
       'ops',
       'vllm',
       'vllm-ascend',
@@ -158,7 +156,6 @@ describe('infra-note content integrity', () => {
       'vllm',
       'vllm-ascend',
       'execgraph',
-      'implementations',
       'ops',
     ]);
   });
@@ -186,7 +183,7 @@ describe('infra-note content integrity', () => {
 
   it('removes legacy toy.py scripts and verifies 4-way visual routing + GPU/NPU code coverage', () => {
     const chapterPosts = allPosts.filter((p) => p.series.order >= 2);
-    expect(chapterPosts).toHaveLength(57);
+    expect(chapterPosts).toHaveLength(64);
 
     const aboutText = readFileSync(join(PAGES, 'about.md'), 'utf8');
     expect(aboutText).not.toMatch(/\btoy\.py\b|verify_toys/);

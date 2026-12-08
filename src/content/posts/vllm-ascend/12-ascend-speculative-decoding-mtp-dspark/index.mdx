@@ -1,0 +1,188 @@
+---
+title: '12 昇腾投机解码：MTP 与 DSpark'
+description: '投机解码把多步验证或并行预测块塞入静态图时，昇腾常遇索引地址漂移与双向滑窗掩码失效。本文对照 vLLM 投机解码篇，拆解双 ACL Graph 管理器、DSpark 持久缓冲与三代 SWA 派发。'
+series: { id: vllm-ascend, order: 13 }
+pubDate: 2026-10-20
+draft: false
+tags: [vLLM-Ascend, Speculative Decoding, MTP, DSpark, ACL Graph, SWA]
+toc: true
+---
+
+> 源码基准：`vllm@99b0b0b0` ｜ `vllm-ascend@b776261`
+
+完成主模型单步 MoE 与负载均衡后，进一步压低单请求延迟的手段是投机解码。对照[vLLM 投机解码与 MTP 篇](../../vllm/15-speculative-decoding-and-mtp/)，GPU 侧依托 `SpeculatorCudaGraphManager` 与 `DFlashCudaGraphManager` 管理自回归验证与并行预测图重放。
+
+搬上华为昇腾 **NPU（Neural Processing Unit，神经网络处理器）** 后，投机草案的执行会撞上两道新约束。第一，并行预测模型 **DSpark** 与 **DFlash** 打破了因果边界。若每步动态创建索引，**ACL Graph（Ascend Compute Language Graph，昇腾静态计算图）** 重放就会读到旧地址或脏行。第二，不同代际的昇腾注意力算子对双向滑窗的支持并不统一，促使后端演化出三代非因果 **SWA（Sliding Window Attention，滑窗注意力）** 调度路线。
+
+本章沿“双 ACL Graph 管理器接入 → DSpark 持久缓冲保址与设备侧尾部清零 → 三代 SWA 非因果调度与四代硬件派发”推进（图 1）。
+
+```mermaid caption="图 1：昇腾 MTP 与 DSpark 投机解码的图管理、持久缓冲与硬件派发主线"
+flowchart TB
+  subgraph MGR["补丁替换与双 ACL Graph 管理器"]
+    direction LR
+    P["patch/__init__.py<br/>替换 Speculator / DFlash 管理器"] --> AR["AutoRegressiveAclGraphManager<br/>MTP / EAGLE 双池 + ALLTOALL 过滤"]
+    P --> DF["DFlashAclGraphManager<br/>DFlash / DSpark 统一草案图池"]
+  end
+  subgraph BUF["DSpark 持久缓冲保址与无同步清零"]
+    direction LR
+    B1["AscendDSAMetadataBuilder<br/>锁定 dspark_swa_indices_buffer"] --> B2["_dspark_swa_indices_kernel<br/>活跃行覆写 + 尾部填 -1 与 0"]
+  end
+  subgraph SWA["三代 SWA 非因果调度与芯片派发"]
+    direction LR
+    S1["FIA 模板掩码 / MLA TND_NTD"] --> S2["DSA 持久索引 128 对齐<br/>A2/A3 与 A5 分流"]
+  end
+  MGR --> BUF --> SWA
+```
+
+## 投机解码双 ACL Graph 管理器
+
+在初始化阶段，`vllm_ascend/patch/__init__.py` 通过双进程补丁把上游 `SpeculatorCudaGraphManager` 与 `DFlashCudaGraphManager` 替换为昇腾专用实现[^patch-spec]。面对自回归草案（EAGLE、MTP）与并行块草案（DFlash、DSpark）截然不同的序列长度变化特征，昇腾拆分为两套图管理器（图 2）[^ar-aclgraph][^dflash-aclgraph]。
+
+```mermaid caption="图 2：vLLM 与 vLLM-Ascend 投机解码图管理器及 Speculator 类的映射关系"
+classDiagram
+  direction TB
+  class SpeculatorCudaGraphManager
+  class DFlashCudaGraphManager
+  class AutoRegressiveAclGraphManager {
+    +prefill / decode 双参数池
+    +ALLTOALL 过滤退回 Eager
+  }
+  class AutoRegressiveAclGraphManager310 {
+    +跳过空更新握手
+  }
+  class DFlashAclGraphManager {
+    +is_draft_model_prefill = False
+    +run_fullgraph()
+  }
+  SpeculatorCudaGraphManager <|-- AutoRegressiveAclGraphManager
+  AutoRegressiveAclGraphManager <|-- AutoRegressiveAclGraphManager310
+  DFlashCudaGraphManager <|-- DFlashAclGraphManager
+```
+
+两套管理器在静态图捕获与重放上的核心职责如下[^ar-aclgraph][^ar-310][^dflash-aclgraph]：
+
+- **自回归草案双池调度**：`AutoRegressiveAclGraphManager` 服务 EAGLE 与 MTP，区分 `prefill` 与 `decode` 双池。Drafter 含 MoE 且遇 `FULL` + `ALLTOALL` 时退回 Eager[^ar-aclgraph]，310P 则跳过空更新[^ar-310]。
+- **并行草案统一图池**：`DFlashAclGraphManager` 服务 DFlash 与 DSpark，设 `is_draft_model_prefill = False` 维持单池。全 FIA 走设备缓冲，其余后端进 `UpdatableGraph`[^dflash-aclgraph]。
+
+以下源码切片展示 `DFlashAclGraphManager.run_fullgraph()` 如何区分纯设备更新与 `UpdatableGraph` 路径[^dflash-aclgraph]：
+
+```python
+# vllm_ascend/worker/v2/spec_decode/dflash/aclgraph.py:99-115（DFlash 静态图重放分流）
+def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+    num_tokens = desc.num_tokens
+    attn_backend = list(self.speculator.attn_backends.values())[0]
+    if all(backend is AscendFlashAttentionBackend for backend in self.speculator.attn_backends.values()):
+        # 长度准备与 FlashAttn tiling 在图内执行，重放期直接读取草案持久设备缓冲
+        return super().run_fullgraph(desc)
+    draft_attn_metadatas = self.speculator.build_draft_attn_metadatas(
+        desc.num_reqs,
+        self.speculator.input_batch.seq_lens_cpu_upper_bound,
+    )
+    if use_updatable_graph(attn_backend):
+        return self._updatable_graph_replay(desc, draft_attn_metadatas)
+    return self._graph_replay(desc, attn_backend, num_tokens, draft_attn_metadatas)
+```
+
+## DSpark 持久缓冲保址与尾部清零
+
+在 DSpark 并行块预测路径中，DSA 算子在静态图捕获期绑定了 `ori_sparse_indices` 与 `ori_topk_length` 的设备指针。若每步动态分配索引张量，重放就会读到旧步废弃地址或残余脏行[^dsa-dspark]。
+
+为此，`AscendDSAMetadataBuilder` 在构造期预分配固定容量的持久缓冲 `dspark_swa_indices_buffer` 与辅助长度缓冲 `dspark_lens_scratch`，确保捕获期与重放期张量地址始终不变（图 3 上半部分）[^dsa-dspark-buf]。
+
+![上方展示持久缓冲 dspark_swa_indices_buffer 在活跃行原位覆写且尾部填 -1 与长度 0；下方展示 MTP 与 DSpark 双管理器分流进 UpdatableGraph 参数更新](./diagrams/08-spec-aclgraph-persistent-buf.drawio '图 3：DSpark 持久缓冲尾部清零与投机解码双 ACL Graph 管理器')
+
+开启设备侧 Triton 融合路径后，`_dspark_swa_indices_kernel` 从设备端读取 `active_rows = qsl_ptr[num_reqs]`，在单次核函数发射内并行把 `[0, active_rows)` 覆写为新槽位，同时把 `[active_rows, num_rows_padded)` 尾部填充行置为 `indices = -1`、`lens = 0`，彻底消除主机同步开销[^triton-dspark]：
+
+```python
+# vllm_ascend/ops/triton/dspark_swa_indices.py:66-85（设备侧分布式尾部清零，无 CPU 同步）
+active_rows = tl.load(qsl_ptr + num_reqs).to(tl.int32)
+for w in range(pid, total_items, num_progs):
+    r = w // NUM_CB
+    cb = w % NUM_CB
+    row_lo = tl.maximum(r * num_query_per_req, active_rows)
+    row_hi = tl.minimum((r + 1) * num_query_per_req, num_rows_padded)
+    if row_lo < row_hi:
+        pad_offs = tl.arange(0, BLOCK_W)
+        pad_mask = (cb * BLOCK_W + pad_offs) < INDEX_W
+        for row in range(row_lo, row_hi):
+            tl.store(slots_ptr + row * INDEX_W + cb * BLOCK_W + pad_offs, -1, mask=pad_mask)
+            if cb == 0:
+                tl.store(lens_ptr + row, 0)
+```
+
+## 三代 SWA 非因果调度与硬件派发
+
+与常规自回归草案不同，DSpark 一次并行验证并预测整块草案 token。块内各查询需要互相可见（非因果双向注意力），但又只能看到固定滑窗内的历史前缀。为此，昇腾三代注意力后端演化出三种不同的 SWA 非因果调度方式[^fia-attn][^mla-v1][^dsa-dspark]：
+
+| 演进代际与代表后端       | 核心调度实现                        | 源码落点与关键参数                                             |
+| :----------------------- | :---------------------------------- | :------------------------------------------------------------- |
+| **第一代：FIA 模板掩码** | 共享 `_non_causal_swa_attn_mask`    | `attention_v1.py:638-648`，`sparse_mode = 4`，`radius = W - 1` |
+| **第二代：MLA 双向步幅** | K3 DSpark 切为 `TND_NTD` 无掩码     | `mla_v1.py:2932-2947`，`sparse_mode = 0`，`atten_mask = None`  |
+| **第三代：DSA 持久索引** | `build_dspark_swa_indices` 128 对齐 | `dsa_v1.py:557-620`，`start_pos = max(prefix - W, 0)`          |
+
+在最新的第三代 `AscendDSAImpl` 中，无论底层是物理槽位还是 `SparseFlashMLA` 所需的逻辑序列位置（`use_logical_indices=True`），算子都直接读取经 `dspark_swa_indices_buffer` 算好的可见窗口与有效长度，摆脱了固定三角掩码模板的序列长度限制[^dsa-dspark]。
+
+横向对比 GPU 与昇腾不同代际芯片，图 4 展示了 `vLLM` CUDA、Ascend A2/A3 与 Ascend A5 在上下文写入和非因果索引生成上的完整硬件派发分叉[^dsa-dspark][^triton-dspark]。
+
+![对照 vLLM GPU、Ascend A2/A3 与 Ascend A5 在上下文缓存写入及 DSpark 非因果索引构建上的硬件派发路径](./diagrams/10-dspark-swa-hardware-dispatch.drawio '图 4：DSpark 非因果滑窗索引的双端三代硬件派发对照')
+
+如图 4 所示，三类硬件在非因果索引生成上走出了三条分支：
+
+- **vLLM GPU（CUDA）**：`fused_deepseek_v4_kv_rope` 写入后，走 64 对齐 Triton 核刷新 `decode_swa_indices_noncausal` 固定缓冲。
+- **Ascend A2 / A3**：先由 `scatter_cache_sk` 写入，再进 128 对齐 `dspark_swa_indices` Triton 融合核（`ROW <= 8192`），V4.1 通过 `use_logical_indices` 复用[^dsa-dspark][^triton-dspark]。
+- **Ascend A5**：通过 `packed_cache_ops` 调用 `kv_compress_epilog_v2`，V4 物理槽退回 Eager Torch 链，V4.1 逻辑索引通道共享 Triton 构建路径[^dsa-dspark][^triton-dspark]。
+
+## 双端对照、兼容边界与源码导航
+
+下表从图管理器、持久缓冲、非因果 SWA 与硬件派发四个维度汇总双端实现差异；完整目录树收在下方折叠块中。
+
+| 对照维度         | `vLLM`（GPU，[第 15 篇](../../vllm/15-speculative-decoding-and-mtp/)） | `vLLM-Ascend`（NPU，本章）                                       |
+| :--------------- | :--------------------------------------------------------------------- | :--------------------------------------------------------------- |
+| 静态图管理器     | `SpeculatorCudaGraphManager` + `DFlashCudaGraphManager`                | `AutoRegressiveAclGraphManager`（双池）+ `DFlashAclGraphManager` |
+| 持久缓冲保址     | `decode_swa_indices_noncausal` 固定缓冲                                | `dspark_swa_indices_buffer` + `_dspark_swa_indices_kernel`       |
+| 非因果 SWA 调度  | 64 对齐 Triton 核直接生成可见索引                                      | FIA `sparse_mode=4` / MLA `TND_NTD` / DSA 128 对齐持久索引       |
+| 硬件代际兼容边界 | CUDA 统一走单一融合核                                                  | 310P 跳过更新握手；A5 V4 物理槽回退 Eager、V4.1 共享逻辑索引     |
+
+<details>
+<summary>展开昇腾 MTP 与 DSpark 投机解码核心目录树（text）</summary>
+
+```text
+vllm-ascend/
+└── vllm_ascend/
+    ├── patch/__init__.py                            # 补丁替换 Speculator / DFlash 图管理器
+    ├── ops/triton/dspark_swa_indices.py             # _dspark_swa_indices_kernel 设备侧尾部清零
+    ├── attention/
+    │   ├── attention_v1.py & mla_v1.py              # 一代 FIA 掩码与二代 MLA TND_NTD
+    │   └── dsa_v1.py                                # 三代 dspark_swa_indices_buffer 与持久索引
+    ├── worker/v2/spec_decode/
+    │   ├── target_dependent_ar/aclgraph.py          # AutoRegressiveAclGraphManager 双池与过滤
+    │   ├── dflash/aclgraph.py                       # DFlashAclGraphManager 与 UpdatableGraph
+    │   └── {dspark,mtp}/speculator.py               # AscendDSparkSpeculator / AscendMTPSpeculator
+    └── _310p/worker/v2/spec_decode/aclgraph.py      # AutoRegressiveAclGraphManager310
+```
+
+</details>
+
+> [!NOTE] 兼容边界与未实测声明
+>
+> `AutoRegressiveAclGraphManager` 在 Drafter 含 MoE 且遇 `FULL` + `ALLTOALL` 时会主动退回 Eager；A5 V4 物理槽路径遇到未适配算子时退回 Eager Torch 链[^ar-aclgraph]。上述源码路径与核函数已于 `vllm-ascend@b776261` 核验，受无真机卡环境限制，投机重放吞吐与加速比均**未实测**。
+
+在投机草案输出之前，DeepSeek-V4.1 主干网络还面对两项整网级的张量形态改造：4 路超连接残差穿层与数百 GiB 主机大表访存。下一章[13 昇腾 mHC 成对融合与序列并行](../13-ascend-mhc-residual-fusion/)将先拆解超连接残差流如何在序列并行下穿层流转并在末层安全塌缩。
+
+[^patch-spec]: `vllm_ascend/patch/__init__.py:1444-1474`（Apache-2.0），补丁替换 `DFlashCudaGraphManager` 与 `SpeculatorCudaGraphManager`。
+
+[^ar-aclgraph]: `vllm_ascend/worker/v2/spec_decode/target_dependent_ar/aclgraph.py:60-271`（Apache-2.0），`AutoRegressiveAclGraphManager` 双池管理与 `ALLTOALL` 过滤。
+
+[^ar-310]: `vllm_ascend/_310p/worker/v2/spec_decode/aclgraph.py:52-77`（Apache-2.0），`AutoRegressiveAclGraphManager310` 跳过空更新握手。
+
+[^dflash-aclgraph]: `vllm_ascend/worker/v2/spec_decode/dflash/aclgraph.py:32-155`（Apache-2.0），`DFlashAclGraphManager` 统一池重放与 `UpdatableGraph` 更新。
+
+[^dsa-dspark]: `vllm_ascend/attention/dsa_v1.py:557-620, 1497-1553`（Apache-2.0），`build_dspark_swa_indices` 与持久缓冲视图切片。
+
+[^dsa-dspark-buf]: `vllm_ascend/attention/dsa_v1.py:828-861, 1130-1163`（Apache-2.0），`dspark_swa_indices_buffer` 与 `dspark_lens_scratch` 容量锁定。
+
+[^triton-dspark]: `vllm_ascend/ops/triton/dspark_swa_indices.py:38-141`（Apache-2.0），`_dspark_swa_indices_kernel` 在设备端计算可见槽并清理尾部填充行。
+
+[^fia-attn]: `vllm_ascend/attention/attention_v1.py:638-648`（Apache-2.0），第一代 FIA 共享 `_non_causal_swa_attn_mask` 与 `sparse_mode = 4`。
+
+[^mla-v1]: `vllm_ascend/attention/mla_v1.py:2932-2947`（Apache-2.0），第二代 MLA 切换 `TND_NTD` 与 `sparse_mode = 0`。

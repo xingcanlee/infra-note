@@ -1,70 +1,82 @@
 ---
-title: 'vLLM 引擎核心架构：调度、内存与并行'
-description: '在线推理常受分词阻塞、KV 显存碎片与 CPU 发射延迟拖累。本文导览 vLLM V1 三层进程架构，梳理调度、缓存池、ModelRunner V2 与集群协同九章主线。'
+title: 'vLLM 引擎核心架构与 GPU 实现'
+description: '在线推理常受分词阻塞、KV 显存碎片、CPU 发射瓶颈与稀疏通信拖累。本文导览 vLLM V1 三层进程架构与 NVIDIA GPU 核心实现，梳理十九章单主题主线。'
 series: { id: vllm, order: 1 }
-pubDate: 2026-10-12
+pubDate: 2026-10-30
 draft: false
-tags: [vLLM, Architecture, PagedAttention, Scheduler, Profiling]
+tags: [vLLM, Architecture, PagedAttention, Scheduler, MoE]
 toc: true
 ---
 
-单卡算力与跨卡通信决定模型理论上限，将模型部署为在线推理服务后，端到端吞吐与尾延迟受制于 vLLM 运行时。线上压测常见两类故障：硬件算力与显存仍有余量，Decode 小批量吞吐却上不去；或者启用静态图后出现静默回退、跨卡挂死与输出异常。
+单卡算力与跨卡通信决定模型理论上限，把模型部署为在线推理服务后，吞吐与尾延迟受制于 vLLM 运行时。线上压测常见两类故障：算力与显存仍有余量，解码吞吐却提不上去；或开启多卡 MoE 并行、外部缓存卸载与静态图后，出现步间阻塞、跨卡挂死与输出异常。
 
-定位这些问题的根因，需要理清 vLLM V1 的三道边界。控制面把请求拆成不阻塞计算的独立进程，调度面把变长序列映射到统一物理显存池，执行面再把动态批计划装填进静态张量与通信图。本系列对照 `vLLM` V1 与 ModelRunner V2[^vllm-repo] 源码，逐层解析这三道结构边界。
+定位这些问题的根因，需要先理清 vLLM V1 的三道进程边界与 GPU 执行栈。控制面把请求拆成不阻塞计算的独立进程，调度面把变长序列映射到分页显存池与异步队列，执行面再把动态批计划装填进 ModelRunner V2、注意力与 MoE 算子。本系列对照 `vLLM` V1 源码[^vllm-repo]，按“单章聚焦单一机制”的原则梳理十九章主线。
 
-## 自顶向下的 vLLM 三层边界
+## 自顶向下的 vLLM 三层边界与 GPU 执行栈
 
-为避免在线服务触发同步阻塞或实时重新编译，vLLM V1 隔离了进程、显存与执行流三层边界。整体分层与数据流如图 1 所示。
+为避免在线服务触发同步阻塞，vLLM V1 隔离了前端服务、调度缓存与 GPU 执行三层边界，并在分布式与算子层进一步按职责解耦。整体分层与核心数据流如图 1 所示：
 
-```mermaid caption="图 1：vLLM V1 自顶向下三层架构与请求流向"
+```mermaid caption="图 1：vLLM V1 三层进程架构与 GPU 核心执行栈总览"
 flowchart TB
     subgraph FE["前端服务层（API Server / AsyncLLM）"]
         direction LR
-        F1["InputProcessor 分词"] --> F2["ZMQ IPC 客户端"]
-        F2 --> F3["OutputProcessor 增量解码"]
+        F1["InputProcessor 分词与校验"] --> F2["ZMQ IPC 客户端"]
+        F2 --> F3["OutputProcessor 与流式 Parser"]
     end
-    subgraph EC["调度与缓存层（EngineCoreProc）"]
+    subgraph EC["调度与分布式层（EngineCoreProc）"]
         direction LR
-        E1["Scheduler 统一配额"] --> E2["BlockPool 物理块表"]
-        E2 --> E3["shm_broadcast 无锁环"]
+        E1["Scheduler 与 BlockPool 分页"] --> E2["DPCoordinator 波次共识"]
+        E2 --> E3["NIXL / Offloading / UMBP 传输与池"]
+        E3 --> E4["shm_broadcast 与异步 FSM"]
     end
-    subgraph WK["执行与硬件层（Executor / Worker）"]
+    subgraph WK["GPU 执行层（Executor / GPUModelRunner V2）"]
         direction LR
-        W1["ModelRunner V2 差量组装"] --> W2["前向与静态图重放"]
-        W2 --> W3["AsyncOutput 异步回传"]
+        W1["常驻批、StagedWrite 与 PCP/DCP"] --> W2["MLA 与 DSA/CSA/CED 注意力"]
+        W2 --> W3["MoE / DeepEP / 动态 EPLB"]
+        W3 --> W4["mHC / Engram / DBO / 投机与采样"]
     end
     FE -->|"EngineCoreRequest"| EC
     EC -->|"SchedulerOutput"| WK
-    WK -->|"ModelRunnerOutput"| EC
+    WK -->|"ModelRunnerOutput / AsyncOutput"| EC
     EC -->|"EngineCoreOutputs"| FE
 ```
 
-在控制面，前端进程承担 HTTP 接流、分词与增量文本还原，让模型前向线程避开 Python **GIL（Global Interpreter Lock，全局解释器锁）**与字符串处理开销。调度进程只用统一配额编排批计划并维护分页块表，再经无锁共享内存环向各卡 Worker 进程广播调度指令。
+在控制面，前端进程承担 HTTP 接流、分词与增量工具解析，让模型前向线程避开 Python **GIL（Global Interpreter Lock，全局解释器锁）** 开销。调度进程用统一 `token_budget` 编排连续批计划并维护分页块表，再通过无锁共享内存环向各卡 Worker 广播指令。
 
-在执行面，ModelRunner V2 将跨步不变的请求状态常驻设备显存，只传递增量变化与槽位映射，并用独立拷贝流把采样结果异步回传主机。
+在分布式与执行面，系列按职责切分上下文并行、多副本 DP 协同、PD 传输与外部 KV 缓存池。模型计算层则把 MLA、稀疏注意力、DeepEP、动态 EPLB、投机解码、结构化输出以及 DeepSeek-V4.1 的 mHC、Engram 与 DBO 各自独立成篇。
 
-## 九章路线与系列分工
+## 四段十九章路线与关联系列分工
 
-本系列聚焦 vLLM 的进程边界、显存虚拟化、批调度、执行器、集群协同以及投机与采样架构，其余专项内容分布在四个关联系列：
+本系列按“引擎核心主干 → 分布式与多级 KV 协同 → 注意力、MoE 与输出管线 → 前沿整网子系统”四段组织，其余专项分布在关联系列：
 
-- 昇腾插件与 NPU 适配见[《vLLM-Ascend 插件底座》](../vllm-ascend/)，静态图录制机制见[《推理执行图：CUDA Graph 与 ACL Graph》](../execgraph/)。
-- 注意力、MoE 与模型双端实现见[《双端核心实现：注意力、MoE 与模型落地》](../implementations/)，部署配置与排障见[《部署配置与故障排查手册》](../ops/)。
+- 华为昇腾 NPU 插件适配与算子对照见[《vLLM-Ascend 插件底座与昇腾实现》](../vllm-ascend/)，静态图录制机制见[《推理执行图：CUDA Graph 与 ACL Graph》](../execgraph/)。
+- 硬件 Roofline 与集合通信基础见[《硬件、算子与分布式基础》](../foundations/)，模型算法推导见[《DeepSeek 模型架构演进》](../deepseek/)，部署与排障见[《部署配置与故障排查手册》](../ops/)。
 
-全系列按以下九章推进：
+全系列十九章目录如下：
 
-| 章节                                                                                 | 核心机制                                | 解决痛点                 |
-| :----------------------------------------------------------------------------------- | :-------------------------------------- | :----------------------- |
-| [01 vLLM V1 总体架构与请求生命周期](./01-vllm-v1-architecture/)                      | 三层进程边界、`VllmConfig` 切分         | 分词阻塞与加载 OOM       |
-| [02 运行拓扑、并行映射与进程通信](./02-runtime-topology-and-parallel-mapping/)       | 5D 并行拓扑映射、`shm_broadcast` 环     | 进程拓扑与通信组混乱     |
-| [03 PagedAttention 与分块 KV 缓存池](./03-paged-attention-and-block-kv-cache/)       | 页表寻址、链式 APC、混合 KV 分组        | 显存碎片与重复前缀计算   |
-| [04 连续批处理、Chunked Prefill 与统一调度](./04-continuous-batching-and-scheduler/) | 步级插队、统一 `token_budget`           | 阶段隔离毛刺与抢占恢复   |
-| [05 Worker 启动与 ModelRunner V2](./05-worker-and-model-runner-v2/)                  | 显存峰值探测、常驻请求行、`StagedWrite` | 跨步状态复制与组装开销   |
-| [06 异步执行模型与 CPU 发射瓶颈](./06-async-execution-and-launch-wall/)              | 跨步乐观占位、`AsyncOutput` 回传        | 步间等待与 D2H 阻塞      |
-| [07 多卡 DP 协同与 PD 分离 KV 传输](./07-dp-coordination-and-kv-transfer/)           | DP 图模式共识、`KVConnectorBase`        | 多卡阻塞与 PD 状态交接   |
-| [08 投机解码引擎、拒绝采样与异步回退](./08-speculative-decoding-engine/)             | 五大 Draft 家族、融合图与占位回退       | 单步权重带宽利用不足     |
-| [09 结构化输出、采样与工具解析](./09-structured-outputs-and-parsing/)                | 异步 FSM、`Bitmask` 与有序采样管线      | Agent 语法越界与流式解析 |
+| 章节                                                                                 | 核心机制                                      | 解决痛点                 |
+| :----------------------------------------------------------------------------------- | :-------------------------------------------- | :----------------------- |
+| [01 vLLM V1 总体架构与请求生命周期](./01-vllm-v1-architecture/)                      | 三层进程边界、`VllmConfig` 切分与 ZMQ 环      | 分词阻塞与加载 OOM       |
+| [02 连续批处理、Chunked Prefill 与统一调度](./02-continuous-batching-and-scheduler/) | 步级插队、统一 `token_budget` 与抢占恢复      | 阶段隔离毛刺与长请求饥饿 |
+| [03 PagedAttention 与 KV 缓存池](./03-paged-attention-and-block-kv-cache/)           | 页表寻址、混合滑窗、Prefix Cache 与回收       | 显存碎片与重复前缀计算   |
+| [04 Worker 启动与 ModelRunner V2](./04-worker-and-model-runner-v2/)                  | 显存峰值探测、常驻请求行与 `StagedWrite`      | 跨步状态复制与组装开销   |
+| [05 异步执行模型与 CPU 发射瓶颈](./05-async-execution-and-launch-wall/)              | 跨步乐观占位、`AsyncOutput` 无锁回传          | 步间等待与 D2H 阻塞      |
+| [06 运行拓扑、并行映射与集合通信](./06-runtime-topology-and-collectives/)            | 5D 并行拓扑、`ShmRingBuffer` 与自定义归约派发 | 多卡通信域混乱与归约延迟 |
+| [07 上下文并行：PCP 与 DCP](./07-context-parallel-pcp-and-dcp/)                      | PCP `DualChunkSwap` 与 DCP 交错槽位归并       | 超长序列单卡瓶颈         |
+| [08 多卡 DP 协同与静态图波次共识](./08-dp-coordination-and-wave-sync/)               | `DPCoordinator`、7 项共识矩阵与 `Dummy Batch` | 多副本步间挂死与桶错配   |
+| [09 PD 分离传输与 NIXL 租约机制](./09-pd-disaggregation-and-nixl/)                   | `NixlConnector`、租约延迟释放与 HMA 块裁剪    | P/D 显存耦合与释放竞态   |
+| [10 多级 KV 卸载与外部缓存池](./10-kv-offloading-and-external-pools/)                | CPU LRU/ARC、Tiering 晋升与 LMCache/UMBP/3FS  | 单机 HBM 容量瓶颈        |
+| [11 注意力后端契约与 MLA 实现](./11-attention-backends-and-mla/)                     | 后端分发、FlashMLA Hopper Seesaw 与 SWA 防护  | 计算显存平衡与掩码越界   |
+| [12 稀疏注意力：DSA、CSA 与 CED](./12-sparse-attention-dsa-csa-ced/)                 | `DeepSeekIndexer`、Top-K 打包 ABI 与 CED 重放 | 长上下文稀疏检索开销     |
+| [13 MoE 路由、模块化核与 DeepEP](./13-moe-routing-and-deepep/)                       | `GroupedTopK`、量化缩放、DeepEP 与共享流      | 专家通信拥塞与计算气泡   |
+| [14 动态 EPLB 负载均衡与热迁移](./14-dynamic-eplb-load-balancing/)                   | 热点统计、边染色分批迁移与原子切换            | 专家负载倾斜拖慢整步     |
+| [15 投机解码、MTP 与 DSpark](./15-speculative-decoding-and-mtp/)                     | Speculator 家族、Triton 拒绝采样与前瞻槽位    | 单步解码权重带宽利用率低 |
+| [16 结构化输出、采样与工具解析](./16-structured-outputs-and-parsing/)                | 异步 FSM、Triton 位掩码与不可交换采样管线     | Agent 语法越界与流式解析 |
+| [17 mHC 四流残差与算子延迟融合](./17-mhc-residual-fusion/)                           | 四流 Sinkhorn、10-D 延迟融合与 LL/BT 权衡     | 多流残差访存带宽放大     |
+| [18 Engram 主机大表与异步 Prefetch](./18-engram-host-offload-and-prefetch/)          | 2 MB 大页 TLB、回溯哈希与后台流水掩盖         | 千亿查表占用 HBM 空间    |
+| [19 DeepSeek-V4.1 整网与 DBO 重叠](./19-deepseek-v41-and-dbo-overlap/)               | 七子系统集成、DBO 双微批划分与禁分段图契约    | 超大整网通信流冲突       |
 
 > [!TIP] 阅读建议
-> 建议从[01 vLLM V1 总体架构与请求生命周期](./01-vllm-v1-architecture/)开始顺序阅读。若需补充单卡硬件、集合通信或 DeepSeek 模型算子结构，可随时对照[《硬件、算子与分布式基础》](../foundations/)与[《DeepSeek 模型架构演进》](../deepseek/)。
+> 建议从[01 vLLM V1 总体架构与请求生命周期](./01-vllm-v1-architecture/)按顺序阅读。对照算法原理时，可跳转[《DeepSeek 模型架构演进》](../deepseek/)；核查华为昇腾硬件实现时，直接阅读[《vLLM-Ascend 插件底座与昇腾实现》](../vllm-ascend/)对应章节。
 
-[^vllm-repo]: 上游 vLLM 仓库 `vllm-project/vllm`，本文系列主要对照提交 `99b0b0b0`（Apache-2.0 协议）及 [vLLM 官方文档](https://docs.vllm.ai/)。
+[^vllm-repo]: 上游 vLLM 仓库 `vllm-project/vllm`，本系列主要对照提交 `99b0b0b0`（Apache-2.0 协议）及 [vLLM 官方文档](https://docs.vllm.ai/)。

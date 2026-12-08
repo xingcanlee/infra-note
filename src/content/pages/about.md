@@ -1,23 +1,22 @@
 ---
 title: '关于'
-description: '面向工程实践的大模型推理系统笔记：涵盖单卡与多卡基础、DeepSeek 模型演进、vLLM 核心骨架、昇腾插件、执行图、双端机制实现与部署排障。'
+description: '面向工程实践的大模型推理系统笔记：涵盖单卡与多卡基础、DeepSeek 模型演进、vLLM 引擎与 GPU 实现、昇腾插件与硬件适配、执行图与部署排障。'
 ---
 
 `infra-note` 是一份关于大模型推理系统的工程笔记。读者具备 Python 基础即可起步。每一章都从可手算的小例子出发，串联公式推导、硬件约束与工程取舍，并对照 NVIDIA GPU 与华为昇腾 NPU 两套软硬件栈。
 
 ## 内容结构
 
-全站按七个正交系列展开，涵盖单卡与多卡基础、DeepSeek 模型演进、vLLM 核心骨架、vLLM-Ascend 插件底座、推理执行图、双端机制源码实现以及部署排障手册。每个系列均以导览篇开篇，后续章节按编号逐层深入：
+全站按六个正交系列展开，涵盖单卡与多卡基础、DeepSeek 模型演进、vLLM 核心引擎与 GPU 实现、vLLM-Ascend 插件与昇腾实现、推理执行图以及部署排障手册。每个系列均以导览篇开篇，后续章节按编号逐层深入：
 
 1. **[硬件、算子与分布式基础](../posts/foundations/)**：单卡算力与带宽瓶颈、GPU 与昇腾微架构、自注意力、KV 压缩、FlashAttention、量化与多卡通信并行。
 2. **[DeepSeek 模型架构演进](../posts/deepseek/)**：从 V2 到 V4.1 的 MLA 与稀疏注意力、细粒度 MoE、mHC、Engram 与 DSpark 算法推导。
-3. **[vLLM 引擎核心架构](../posts/vllm/)**：V1 进程架构、并行拓扑、PagedAttention、连续批调度、ModelRunner V2、PD 协议与通用投机采样。
-4. **[vLLM-Ascend 插件底座](../posts/vllm-ascend/)**：OOT 插件、ARM 绑核、`PA_NZ`、KVPP、专属 HCCL 通信域、Mooncake 与自定义算子。
+3. **[vLLM 引擎核心架构与 GPU 实现](../posts/vllm/)**：V1 进程架构、连续批调度、PagedAttention、MRV2、上下文并行、PD 协议、注意力与 MoE 后端及前沿模型 GPU 落地。
+4. **[vLLM-Ascend 插件底座与昇腾实现](../posts/vllm-ascend/)**：OOT 插件、ARM 绑核、`PA_NZ`、HCCL 通信域、MegaMoE、Mooncake、量化算子与前沿模型昇腾适配。
 5. **[推理执行图：CUDA Graph 与 ACL Graph](../posts/execgraph/)**：异步队列、编译分段、CUDA/ACL Graph 与 vLLM 模式编排。
-6. **[双端核心实现：注意力、MoE 与模型落地](../posts/implementations/)**：MLA、SWA、DeepEP、MegaMoE、EPLB、mHC 与 Engram 源码实现。
-7. **[部署配置与故障排查手册](../posts/ops/)**：vLLM 与昇腾启动配置模板、环境变量、Profiler 与常见异步错误码排查清单。
+6. **[部署配置与故障排查手册](../posts/ops/)**：vLLM 与昇腾启动配置模板、环境变量、Profiler 与常见异步错误码排查清单。
 
-按前五系列顺序阅读最连贯，随后进入[双端核心实现](../posts/implementations/)对照真实仓库代码，部署调优与排障随时翻阅[部署配置与故障排查手册](../posts/ops/)。
+按前五个系列顺序阅读最连贯，部署调优与排障随时翻阅[部署配置与故障排查手册](../posts/ops/)。
 
 ## 代码与源码基准
 

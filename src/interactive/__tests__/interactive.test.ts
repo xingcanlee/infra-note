@@ -72,14 +72,14 @@ import SpecDecVerifyInteractive, {
 
 import PagedSchedulerInteractive, {
   buildPagedSchedulerSteps,
-} from '@/content/posts/vllm/04-continuous-batching-and-scheduler/interactive/PagedSchedulerInteractive';
+} from '@/content/posts/vllm/02-continuous-batching-and-scheduler/interactive/PagedSchedulerInteractive';
 import RequestLifecycleInteractive, {
   buildRequestLifecycleSteps,
 } from '@/content/posts/vllm/01-vllm-v1-architecture/interactive/request-lifecycle';
 
 import MooncakePdFlowInteractive, {
   buildMooncakePdFlowSteps,
-} from '@/content/posts/vllm-ascend/05-mooncake-pd-and-kv-pool/interactive/mooncake-pd-flow';
+} from '@/content/posts/vllm-ascend/05-ascend-pd-p2p-transfer/interactive/mooncake-pd-flow';
 
 import StreamEventPipelineInteractive, {
   buildStreamEventPipelineSteps,
@@ -87,13 +87,13 @@ import StreamEventPipelineInteractive, {
 
 import HybridSwaPoolInteractive, {
   buildHybridSwaPoolSteps,
-} from '@/content/posts/implementations/04-swa-hybrid-kv/interactive/HybridSwaPoolInteractive';
+} from '@/content/posts/vllm/03-paged-attention-and-block-kv-cache/interactive/HybridSwaPoolInteractive';
 import EplbMigrationInteractive, {
   buildEplbMigrationSteps,
-} from '@/content/posts/implementations/07-dynamic-eplb/interactive/eplb-migration';
+} from '@/content/posts/vllm-ascend/11-ascend-dynamic-eplb/interactive/eplb-migration';
 import DboMicrobatchInteractive, {
   buildDboMicrobatchSteps,
-} from '@/content/posts/implementations/11-deepseek-v41-pipeline-and-dbo/interactive/dbo-microbatch';
+} from '@/content/posts/vllm/19-deepseek-v41-and-dbo-overlap/interactive/dbo-microbatch';
 import MoeOverlapGanttInteractive, {
   buildMoeOverlapGanttSteps,
 } from '@/content/posts/foundations/09-moe-comm-and-overlap/interactive/moe-overlap-gantt';
@@ -105,25 +105,25 @@ import PagedMappingInteractive, {
 } from '@/content/posts/vllm/03-paged-attention-and-block-kv-cache/interactive/PagedMappingInteractive';
 import AsyncStepOverlapInteractive, {
   buildAsyncStepOverlapSteps,
-} from '@/content/posts/vllm/06-async-execution-and-launch-wall/interactive/async-step-overlap';
+} from '@/content/posts/vllm/05-async-execution-and-launch-wall/interactive/async-step-overlap';
 import AclTaskUpdateInteractive, {
   buildAclTaskUpdateSteps,
 } from '@/content/posts/execgraph/06-acl-graph-task-update-and-conditional-subgraph/interactive/acl-task-update';
 import PrefillFlopsInteractive, {
   buildPrefillFlopsSteps,
-} from '@/content/posts/implementations/12-kv-cache-lifecycle-and-cp/interactive/PrefillFlopsInteractive';
+} from '@/content/posts/vllm/11-attention-backends-and-mla/interactive/PrefillFlopsInteractive';
 import AdmissionRefcntInteractive, {
   buildAdmissionRefcntSteps,
-} from '@/content/posts/implementations/12-kv-cache-lifecycle-and-cp/interactive/AdmissionRefcntInteractive';
+} from '@/content/posts/vllm-ascend/03-npu-worker-runner-and-kv-layout/interactive/AdmissionRefcntInteractive';
 import PhysicalMemoryLayoutInteractive, {
   buildPhysicalMemoryLayoutSteps,
-} from '@/content/posts/implementations/12-kv-cache-lifecycle-and-cp/interactive/PhysicalMemoryLayoutInteractive';
+} from '@/content/posts/vllm-ascend/03-npu-worker-runner-and-kv-layout/interactive/PhysicalMemoryLayoutInteractive';
 import PcpTriangleBalanceInteractive, {
   buildPcpTriangleBalanceSteps,
-} from '@/content/posts/implementations/12-kv-cache-lifecycle-and-cp/interactive/PcpTriangleBalanceInteractive';
+} from '@/content/posts/vllm/07-context-parallel-pcp-and-dcp/interactive/PcpTriangleBalanceInteractive';
 import DcpSlotMappingInteractive, {
   buildDcpSlotMappingSteps,
-} from '@/content/posts/implementations/12-kv-cache-lifecycle-and-cp/interactive/DcpSlotMappingInteractive';
+} from '@/content/posts/vllm/07-context-parallel-pcp-and-dcp/interactive/DcpSlotMappingInteractive';
 import QuantizationPrecisionInteractive from '@/content/posts/foundations/06-quantization/interactive/QuantizationPrecisionInteractive';
 import Parallel1F1BInteractive from '@/content/posts/foundations/08-parallelism-and-disaggregation/interactive/Parallel1F1BInteractive';
 import CedDraftVerifyInteractive, {
@@ -141,18 +141,18 @@ import CudaGraphModeInteractive from '@/content/posts/execgraph/04-vllm-cudagrap
 import AclGraphCaptureInteractive from '@/content/posts/execgraph/05-acl-graph-architecture-and-capture/interactive/AclGraphCaptureInteractive';
 import ParallelTopologyInteractive, {
   buildParallelTopologySteps,
-} from '@/content/posts/vllm/02-runtime-topology-and-parallel-mapping/interactive/ParallelTopologyInteractive';
+} from '@/content/posts/vllm/06-runtime-topology-and-collectives/interactive/ParallelTopologyInteractive';
 import DpKvTransferInteractive, {
   buildDpKvTransferSteps,
-} from '@/content/posts/vllm/07-dp-coordination-and-kv-transfer/interactive/DpKvTransferInteractive';
+} from '@/content/posts/vllm/09-pd-disaggregation-and-nixl/interactive/DpKvTransferInteractive';
 import SpeculativeEngineInteractive, {
   buildSpeculativeEngineSteps,
-} from '@/content/posts/vllm/08-speculative-decoding-engine/interactive/SpeculativeEngineInteractive';
+} from '@/content/posts/vllm/15-speculative-decoding-and-mtp/interactive/SpeculativeEngineInteractive';
 import NumaCpuBindInteractive from '@/content/posts/vllm-ascend/02-hardware-abstraction-cpu-binding-and-memory/interactive/NumaCpuBindInteractive';
 import AscendKvLayoutInteractive from '@/content/posts/vllm-ascend/03-npu-worker-runner-and-kv-layout/interactive/AscendKvLayoutInteractive';
-import MlaDualBackendInteractive from '@/content/posts/implementations/02-mla-dual-backend/interactive/MlaDualBackendInteractive';
-import DeepEpDispatchInteractive from '@/content/posts/implementations/05-moe-routing-and-deepep/interactive/DeepEpDispatchInteractive';
-import EngramPrefetchOverlapInteractive from '@/content/posts/implementations/09-engram-offload-and-prefetch/interactive/EngramPrefetchOverlapInteractive';
+import MlaDualBackendInteractive from '@/content/posts/vllm-ascend/08-ascend-mla-and-swa-attention/interactive/MlaDualBackendInteractive';
+import DeepEpDispatchInteractive from '@/content/posts/vllm/13-moe-routing-and-deepep/interactive/DeepEpDispatchInteractive';
+import EngramPrefetchOverlapInteractive from '@/content/posts/vllm-ascend/14-ascend-engram-host-offload/interactive/EngramPrefetchOverlapInteractive';
 import KvMemoryBudgetInteractive from '@/content/posts/ops/01-vllm-launch-config-and-tuning/interactive/KvMemoryBudgetInteractive';
 
 interface InteractiveEntry {
