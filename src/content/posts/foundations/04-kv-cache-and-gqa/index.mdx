@@ -124,6 +124,10 @@ $$
 
 ![上区展示传统连续预分配的三类显存浪费，下区展示 PagedAttention 按块大小 4 对请求 A 和请求 B 执行两级页表映射与一维槽位计算](./diagrams/04-paged-attention-mapping.drawio '图 5：连续预分配碎片与 PagedAttention 两级物理块寻址对照')
 
+在工程选型上，块大小 $B_s$ 并非越小越好。期望尾部碎片占比约为 $\frac{B_s - 1}{2 L_{\text{seq}}}$。若把 $B_s$ 降为 1，每条请求的页表长度会膨胀 16 倍。算子每算 1 个 token 都得先查一次页表并重算基址，直接打碎 GPU Warp 合并访存与 TMA 对齐。
+
+现代推理 Kernel 也不再被非连续物理块拖垮融合。FlashAttention 与昇腾 FIA 在内层循环直接按 `block_table` 跳转取块，并在片上寄存器维护局部最大值与指数和（Online Softmax）。计算与缩放归并全程留在片上 SRAM 或 UB，无需把中间分数写回 HBM。
+
 ### 链式前缀哈希与写时复制隔离
 
 分页隔离不仅消除碎片，还打通了跨序列与跨请求的前缀显存复用。在并行采样、束搜索以及共用系统提示词的多轮对话场景中，多个序列只需把逻辑页表前面相同的条目指向同一组物理块，并靠物理块引用计数 `ref_cnt` 保护内容不被覆写。
@@ -135,7 +139,15 @@ $$
 > [!NOTE]
 > `BlockPool` 用双向链表维持块生命周期，前缀命中时 `touch` 将 `ref_cnt` 加 1，释放时无哈希尾块回队头而满块逆序挂到队尾以留住系统前缀[^vllm-block-pool]。越界保护依赖两类哨兵：`null_block`（`block_id = 0`）永久移出空闲队列[^vllm-block-pool]，静态图 `Padding` 槽位填入 `PAD_SLOT_ID = -1` 由写算子直接跳过[^vllm-block-table]。
 
-完整调度与混合注意力对齐策略见[《vLLM 引擎核心架构》第 03 章](../../vllm/03-paged-attention-and-block-kv-cache/)。
+在工程实现上，开源推理引擎对前缀缓存索引形成了两条代表路径：
+
+| 对比维度           | `vLLM`（Hash-Based `BlockPool`）       | `SGLang`（`RadixAttention` 基数树）     |
+| :----------------- | :------------------------------------- | :-------------------------------------- |
+| 索引结构与匹配粒度 | 扁平链式哈希字典，最小定长块 $B_h$     | 动态压缩前缀树，支持变长 token 边界分裂 |
+| 异构多组适应性     | `group_id` 后缀天然隔离 Full/SWA/Mamba | 需按层类型扩展树节点或单独追踪          |
+| 淘汰机制与外部同步 | 嵌入式链表 $O(1)$ 懒驱逐与扁平事件     | 树叶子引用计数归零后递归剪枝            |
+
+完整控制面与混合多组协调策略见[《vLLM 引擎核心架构》第 05–06 章](../../vllm/05-block-pool-and-prefix-caching/)。
 
 ![上区展示 vLLM V1 链式前缀哈希构造，下区展示物理块引用计数共享、未满尾块写时复制分叉与 LRU 空闲队列生命周期](./diagrams/04-prefix-cache-cow.drawio '图 6：vLLM V1 链式前缀哈希、物理块引用计数与写时复制隔离')
 
@@ -273,7 +285,16 @@ DeepSeek-V3 :  68.62 KiB/tok | 32K(B=1/16):  2.14/  34.31 GiB | MLA
 slots=[28, 31, 4, 5, 7, 12], pa_nz=(1, 0, 2, 5, 3)
 ```
 
-KV Cache、GQA 与分页池分别化解了重复投影、算术强度锁死与外部碎片难题，但在超长上下文的 `Prefill` 阶段和单步多块并行读取中，显式写回 $O(S^2)$ 注意力分数矩阵仍会再次堵死总线。下一章[05 FlashAttention 与硬件对齐 Kernel](../05-flash-attention/)继续深入片上分块在线归并与 `Split-KV` 调度，看算子如何在 `SRAM` 与 `UB` 内消解这轮往返。后续的[06 模型与 KV 低比特量化](../06-quantization/)则把每元素字节数压向 FP8 与 INT8，而 5D 步幅、虚拟内存扩展与上下文并行落地在[第 03 章](../../vllm/03-paged-attention-and-block-kv-cache/)、[第 07 章](../../vllm/07-context-parallel-pcp-and-dcp/)以及[昇腾第 03 章](../../vllm-ascend/03-npu-worker-runner-and-kv-layout/)中。
+KV Cache 优化并非单一技巧，而是沿着四个正交方向协同推进（表 3）：
+
+| 优化方向       | 代表技术           | 压缩对象与核心机制                   | 本站深入章节                                                                                      |
+| :------------- | :----------------- | :----------------------------------- | :------------------------------------------------------------------------------------------------ |
+| 头共享         | GQA / MQA          | 多查询头共用少组 KV 头，提升算术强度 | 本章 & [第 01 章](../01-workload-and-roofline/)                                                   |
+| 低秩联合投影   | MLA                | 缓存压缩潜向量，Decode 矩阵吸收权重  | [DeepSeek 第 01 篇](../../deepseek/01-mla/)                                                       |
+| 窗口与稀疏选择 | SWA / DSA / CSA    | 只留近期窗口或 Top-K 索引块减少读取  | [DeepSeek 第 02–05 篇](../../deepseek/02-swa-and-nsa/)                                            |
+| 低比特与页管理 | FP8 / INT8 / Paged | 缩小元素位宽并用离散分页消除显存碎片 | [第 06 章](../06-quantization/) & [vLLM 03–07](../../vllm/03-paged-attention-and-block-kv-cache/) |
+
+下一章[05 FlashAttention 与硬件对齐 Kernel](../05-flash-attention/)继续深入片上分块在线归并与 `Split-KV` 调度，看算子如何在 `SRAM` 与 `UB` 内消解 $O(S^2)$ 往返。随后的[06 低比特量化](../06-quantization/)把每元素字节数压向 FP8 与 INT8。引擎侧的 5D `stride` 规划、`BlockPool` 前缀哈希与上下文并行落地在[vLLM 第 03–07 章](../../vllm/03-paged-attention-and-block-kv-cache/)、[第 11 章](../../vllm/11-context-parallel-pcp-and-dcp/)以及[昇腾第 03 章](../../vllm-ascend/03-npu-worker-runner-and-kv-layout/)。模型压缩算法推导见[DeepSeek 第 01–05 篇](../../deepseek/01-mla/)。
 
 [^mqa-paper]: Noam Shazeer，“Fast Transformer Decoding: One Write-Head is All You Need”，2019。[arXiv:1911.02150](https://arxiv.org/abs/1911.02150)，§2 与 Tables 1–3。
 

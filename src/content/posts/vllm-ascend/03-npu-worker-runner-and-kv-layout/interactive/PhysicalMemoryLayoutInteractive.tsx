@@ -29,22 +29,22 @@ export function buildPhysicalMemoryLayoutSteps(): Step<PhysLayoutStepState>[] {
   assertMaxHues(['active', 'done', 'highlight']);
   return [
     {
-      label: 'LBHNC 层外置',
+      label: 'LBHNC 按层优先',
       state: {
         mode: 'lbhnc',
         vmmPhase: 'warmup',
         formulaTex: '$\\text{stride}(L_1, B_1) = 480\\text{ B}\\;(\\text{同层物理块连续})$',
       },
-      caption: 'LBHNC 把 L 维放在最外层，同一层的全部物理块在底池中连续排放。',
+      caption: 'LBHNC 把 L 维放在最外层，同一层的全部物理块在显存池中连续排放。',
     },
     {
-      label: 'BLHNC 块外置',
+      label: 'BLHNC 按块优先',
       state: {
         mode: 'blhnc',
         vmmPhase: 'warmup',
         formulaTex: '$\\text{stride}(B_1, L_1) = 384\\text{ B}\\;(\\text{同块多组交错对齐})$',
       },
-      caption: 'BLHNC 按物理块交错打包多层，天然适配异构混合模型共享同一底池。',
+      caption: 'BLHNC 按物理块交错打包多层，天然适配异构混合模型共享同一显存池。',
     },
   ];
 }
@@ -100,7 +100,7 @@ const TOUR_STAGES: readonly { mode: PhysLayoutMode; vmmPhase: 'warmup' | 'commit
 ];
 
 export default function PhysicalMemoryLayoutInteractive({
-  title = '图 4：5D 步幅、CUDA VMM 与昇腾非连续跨步物理底池',
+  title = '图 4：5D stride、CUDA VMM 与昇腾非连续物理显存池',
 }: {
   title?: string;
 }) {
@@ -161,17 +161,17 @@ export default function PhysicalMemoryLayoutInteractive({
 
   const caption =
     mode === 'lbhnc'
-      ? `5D 连续 LBHNC（选中 $L_${activeCell.l}, B_${activeCell.b}$，偏移 $${lbhncOffset}\\text{ B}$）：L 维外置使同层物理块紧邻排列，$\\text{stride}(L_1,B_1)=480\\text{ B}$。`
+      ? `5D 连续 LBHNC（选中 $L_${activeCell.l}, B_${activeCell.b}$，偏移 $${lbhncOffset}\\text{ B}$）：L 维在最外层使同层物理块紧邻排列，$\\text{stride}(L_1,B_1)=480\\text{ B}$。`
       : mode === 'blhnc'
-        ? `5D 交错 BLHNC（选中 $L_${activeCell.l}, B_${activeCell.b}$，偏移 $${blhncOffset}\\text{ B}$）：按物理块交错打包多层并对齐 128 B 页尾，支撑异构模型共享底池。`
+        ? `5D 交错 BLHNC（选中 $L_${activeCell.l}, B_${activeCell.b}$，偏移 $${blhncOffset}\\text{ B}$）：按物理块交错打包多层并对齐 128 B 页尾，支撑异构模型共享显存池。`
         : mode === 'vmm'
           ? `CUDA VMM 虚拟拼接（${vmmPhase === 'warmup' ? '预热仅提交 2 块' : '图捕获后原地 commit 6 块'}）：先保留连续虚址锁定基址指针，编译峰值过后再原地补页而免于重捕获静态图。`
-          : `昇腾非连续跨步（选中 $L_${activeCell.l}, B_${activeCell.b}$，偏移 $${noncontigOffset}\\text{ B}$）：2 MiB 对齐底池用 block_stride = 64 元素（128 B）零拷贝跨越 32 B 对齐缝隙。`;
+          : `昇腾非连续跨步（选中 $L_${activeCell.l}, B_${activeCell.b}$，偏移 $${noncontigOffset}\\text{ B}$）：2 MiB 对齐显存池用 block_stride = 64 元素（128 B）零拷贝跨越 32 B 对齐缝隙。`;
 
   return (
     <InteractiveFigure
       title={title}
-      label="5D 步幅排布、CUDA VMM 动态提交与昇腾非连续跨步视图对比"
+      label="5D stride 排布、CUDA VMM 动态提交与昇腾非连续跨步视图对比"
       caption={caption}
       figureRef={figureRef}
       demo={{
@@ -233,7 +233,7 @@ export default function PhysicalMemoryLayoutInteractive({
               />
             ) : (
               <span className="wisp-tl-bar__hint">
-                自动按步幅顺序扫过 1D 底池 · 悬停或点击切片定格追踪（再点恢复）
+                自动按 stride 顺序扫过 1D 显存池 · 悬停或点击切片定格追踪（再点恢复）
               </span>
             )}
           </div>
@@ -340,7 +340,7 @@ function MemoryStageSvg({
     <SvgStage
       width={700}
       height={320}
-      ariaLabel="5D 逻辑张量切片网格到 1D 物理底池、CUDA VMM 与昇腾非连续跨步视图"
+      ariaLabel="5D 逻辑张量切片网格到 1D 物理显存池、CUDA VMM 与昇腾非连续跨步视图"
     >
       <SvgLegend
         x={16}
@@ -490,7 +490,7 @@ function MemoryStageSvg({
       {/* Lower Tier: 1D Physical Backing Pool */}
       <g className="wisp-svg-fade" opacity={mode === 'vmm' && beat === 0 ? 0.42 : 1}>
         <text x={16} y={188} className="wisp-svg-title">
-          1D HBM 底池
+          1D HBM 缓冲区
         </text>
         <SvgTex
           x={684}

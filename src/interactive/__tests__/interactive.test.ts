@@ -87,31 +87,34 @@ import StreamEventPipelineInteractive, {
 
 import HybridSwaPoolInteractive, {
   buildHybridSwaPoolSteps,
-} from '@/content/posts/vllm/03-paged-attention-and-block-kv-cache/interactive/HybridSwaPoolInteractive';
+} from '@/content/posts/vllm/07-hybrid-kv-cache-and-hma/interactive/HybridSwaPoolInteractive';
 import EplbMigrationInteractive, {
   buildEplbMigrationSteps,
 } from '@/content/posts/vllm-ascend/11-ascend-dynamic-eplb/interactive/eplb-migration';
 import DboMicrobatchInteractive, {
   buildDboMicrobatchSteps,
-} from '@/content/posts/vllm/19-deepseek-v41-and-dbo-overlap/interactive/dbo-microbatch';
+} from '@/content/posts/vllm/23-deepseek-v41-and-dbo-overlap/interactive/dbo-microbatch';
 import MoeOverlapGanttInteractive, {
   buildMoeOverlapGanttSteps,
 } from '@/content/posts/foundations/09-moe-comm-and-overlap/interactive/moe-overlap-gantt';
 import PrefixCacheLruInteractive, {
   buildPrefixCacheLruSteps,
-} from '@/content/posts/vllm/03-paged-attention-and-block-kv-cache/interactive/prefix-cache-lru';
+} from '@/content/posts/vllm/05-block-pool-and-prefix-caching/interactive/prefix-cache-lru';
+import ContiguousWasteInteractive, {
+  buildContiguousWasteSteps,
+} from '@/content/posts/vllm/03-paged-attention-and-block-kv-cache/interactive/ContiguousWasteInteractive';
 import PagedMappingInteractive, {
   buildPagedMappingSteps,
 } from '@/content/posts/vllm/03-paged-attention-and-block-kv-cache/interactive/PagedMappingInteractive';
 import AsyncStepOverlapInteractive, {
   buildAsyncStepOverlapSteps,
-} from '@/content/posts/vllm/05-async-execution-and-launch-wall/interactive/async-step-overlap';
+} from '@/content/posts/vllm/09-async-execution-and-launch-wall/interactive/async-step-overlap';
 import AclTaskUpdateInteractive, {
   buildAclTaskUpdateSteps,
 } from '@/content/posts/execgraph/06-acl-graph-task-update-and-conditional-subgraph/interactive/acl-task-update';
 import PrefillFlopsInteractive, {
   buildPrefillFlopsSteps,
-} from '@/content/posts/vllm/11-attention-backends-and-mla/interactive/PrefillFlopsInteractive';
+} from '@/content/posts/vllm/15-attention-backends-and-mla/interactive/PrefillFlopsInteractive';
 import AdmissionRefcntInteractive, {
   buildAdmissionRefcntSteps,
 } from '@/content/posts/vllm-ascend/03-npu-worker-runner-and-kv-layout/interactive/AdmissionRefcntInteractive';
@@ -120,10 +123,10 @@ import PhysicalMemoryLayoutInteractive, {
 } from '@/content/posts/vllm-ascend/03-npu-worker-runner-and-kv-layout/interactive/PhysicalMemoryLayoutInteractive';
 import PcpTriangleBalanceInteractive, {
   buildPcpTriangleBalanceSteps,
-} from '@/content/posts/vllm/07-context-parallel-pcp-and-dcp/interactive/PcpTriangleBalanceInteractive';
+} from '@/content/posts/vllm/11-context-parallel-pcp-and-dcp/interactive/PcpTriangleBalanceInteractive';
 import DcpSlotMappingInteractive, {
   buildDcpSlotMappingSteps,
-} from '@/content/posts/vllm/07-context-parallel-pcp-and-dcp/interactive/DcpSlotMappingInteractive';
+} from '@/content/posts/vllm/11-context-parallel-pcp-and-dcp/interactive/DcpSlotMappingInteractive';
 import QuantizationPrecisionInteractive from '@/content/posts/foundations/06-quantization/interactive/QuantizationPrecisionInteractive';
 import Parallel1F1BInteractive from '@/content/posts/foundations/08-parallelism-and-disaggregation/interactive/Parallel1F1BInteractive';
 import CedDraftVerifyInteractive, {
@@ -141,17 +144,17 @@ import CudaGraphModeInteractive from '@/content/posts/execgraph/04-vllm-cudagrap
 import AclGraphCaptureInteractive from '@/content/posts/execgraph/05-acl-graph-architecture-and-capture/interactive/AclGraphCaptureInteractive';
 import ParallelTopologyInteractive, {
   buildParallelTopologySteps,
-} from '@/content/posts/vllm/06-runtime-topology-and-collectives/interactive/ParallelTopologyInteractive';
+} from '@/content/posts/vllm/10-runtime-topology-and-collectives/interactive/ParallelTopologyInteractive';
 import DpKvTransferInteractive, {
   buildDpKvTransferSteps,
-} from '@/content/posts/vllm/09-pd-disaggregation-and-nixl/interactive/DpKvTransferInteractive';
+} from '@/content/posts/vllm/13-pd-disaggregation-and-nixl/interactive/DpKvTransferInteractive';
 import SpeculativeEngineInteractive, {
   buildSpeculativeEngineSteps,
-} from '@/content/posts/vllm/15-speculative-decoding-and-mtp/interactive/SpeculativeEngineInteractive';
+} from '@/content/posts/vllm/19-speculative-decoding-and-mtp/interactive/SpeculativeEngineInteractive';
 import NumaCpuBindInteractive from '@/content/posts/vllm-ascend/02-hardware-abstraction-cpu-binding-and-memory/interactive/NumaCpuBindInteractive';
 import AscendKvLayoutInteractive from '@/content/posts/vllm-ascend/03-npu-worker-runner-and-kv-layout/interactive/AscendKvLayoutInteractive';
 import MlaDualBackendInteractive from '@/content/posts/vllm-ascend/08-ascend-mla-and-swa-attention/interactive/MlaDualBackendInteractive';
-import DeepEpDispatchInteractive from '@/content/posts/vllm/13-moe-routing-and-deepep/interactive/DeepEpDispatchInteractive';
+import DeepEpDispatchInteractive from '@/content/posts/vllm/17-moe-routing-and-deepep/interactive/DeepEpDispatchInteractive';
 import EngramPrefetchOverlapInteractive from '@/content/posts/vllm-ascend/14-ascend-engram-host-offload/interactive/EngramPrefetchOverlapInteractive';
 import KvMemoryBudgetInteractive from '@/content/posts/ops/01-vllm-launch-config-and-tuning/interactive/KvMemoryBudgetInteractive';
 
@@ -333,6 +336,13 @@ const ALL_INTERACTIVE: InteractiveEntry[] = [
     buildSteps: buildPrefixCacheLruSteps,
   },
   {
+    name: 'ContiguousWaste',
+    kind: 'lab',
+    tier: 'svg',
+    Component: ContiguousWasteInteractive,
+    buildSteps: buildContiguousWasteSteps,
+  },
+  {
     name: 'PagedMapping',
     kind: 'lab',
     tier: 'svg',
@@ -454,9 +464,9 @@ const ALL_INTERACTIVE: InteractiveEntry[] = [
   { name: 'KvMemoryBudget', kind: 'lab', tier: 'svg', Component: KvMemoryBudgetInteractive },
 ];
 
-describe('all 50 interactive figures', () => {
-  it('registers all 50 interactive figures across 7 series', () => {
-    expect(ALL_INTERACTIVE).toHaveLength(50);
+describe('all 51 interactive figures', () => {
+  it('registers all 51 interactive figures across 7 series', () => {
+    expect(ALL_INTERACTIVE).toHaveLength(51);
   });
 
   it.each(ALL_INTERACTIVE)(

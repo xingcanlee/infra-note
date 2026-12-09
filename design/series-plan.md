@@ -1,6 +1,6 @@
 # 系列规划与交付总账
 
-本文记录 `infra-note` 全站**六大系列**（共 `70` 篇文章：`6` 篇系列导览 + `64` 篇精讲正文章）的正交职责划分、四选一可视化路由与双硬件源码对照结构。写作细则见 `design/writing-guide.md`。
+本文记录 `infra-note` 全站**六大系列**（共 `74` 篇文章：`6` 篇系列导览 + `68` 篇精讲正文章）的正交职责划分、四选一可视化路由与双硬件源码对照结构。写作细则见 `design/writing-guide.md`。
 
 ## 全站架构：六大系列与正交分层
 
@@ -47,30 +47,34 @@
 
 ---
 
-## 系列三：vLLM 引擎核心架构与 GPU 实现（`series.id = vllm`，`order: 1..20`，`pubDate: 2026-10-11..2026-10-30`）
+## 系列三：vLLM 引擎核心架构与 GPU 实现（`series.id = vllm`，`order: 1..24`，`pubDate: 2026-10-11..2026-10-30`）
 
-| `order` | 目录 / 篇目                             | 核心讲解内容                                                     |
-| :-----: | :-------------------------------------- | :--------------------------------------------------------------- |
-|   `1`   | `vllm/index.mdx`                        | vLLM V1 引擎架构与 NVIDIA GPU 核心实现十九章导览                 |
-|   `2`   | `01-vllm-v1-architecture`               | V1 三层进程边界、`VllmConfig` 切分、零拷贝 IPC 与分片权重加载    |
-|   `3`   | `02-continuous-batching-and-scheduler`  | 四代批处理演进、统一 `token_budget`、`FCFS`/Priority 与重算抢占  |
-|   `4`   | `03-paged-attention-and-block-kv-cache` | 探测规划、单缓冲 5D、`BlockPool`、多轮 Step 推进与 `KVConnector` |
-|   `5`   | `04-worker-and-model-runner-v2`         | Worker 冷启动定容、常驻请求行、`StagedWriteTensor` 与 MRV2 采样  |
-|   `6`   | `05-async-execution-and-launch-wall`    | CPU 发射队列、异步调度跨步占位与 `AsyncOutput` 无锁回传          |
-|   `7`   | `06-runtime-topology-and-collectives`   | 5D 并行群组、`ShmRingBuffer` 与自定义归约派发                    |
-|   `8`   | `07-context-parallel-pcp-and-dcp`       | PCP `DualChunkSwap` 与 DCP 交错槽位归并                          |
-|   `9`   | `08-dp-coordination-and-wave-sync`      | `DPCoordinator`、`7 × dp_size` 共识矩阵与 `Dummy Batch`          |
-|  `10`   | `09-pd-disaggregation-and-nixl`         | PD 隔离、`NixlConnector` 租约与 `KVOutputAggregator` 屏障        |
-|  `11`   | `10-kv-offloading-and-external-pools`   | CPU LRU/ARC、Tiering 晋升、LMCache、MooncakeStore、UMBP 与 HF3FS |
-|  `12`   | `11-attention-backends-and-mla`         | `AttentionBackend` 契约、`FlashMLABackend` Seesaw 与 SWA 防护    |
-|  `13`   | `12-sparse-attention-dsa-csa-ced`       | DSA `DeepSeekIndexer`、CSA 环形状态与 CED 有界重放               |
-|  `14`   | `13-moe-routing-and-deepep`             | `GroupedTopKRouter`、量化缩放、`DeepEP` 与共享专家双流           |
-|  `15`   | `14-dynamic-eplb-load-balancing`        | 热点统计、物理槽位、边染色分批迁移与原子提交                     |
-|  `16`   | `15-speculative-decoding-and-mtp`       | Speculator 家族、Triton 拒绝采样与 MTP/DSpark 非因果 SWA         |
-|  `17`   | `16-structured-outputs-and-parsing`     | 异步 FSM 编译、Triton `Bitmask`、有序采样与工具流式解析          |
-|  `18`   | `17-mhc-residual-fusion`                | mHC 四流残差、10-D 延迟融合与 LL/BT AllReduce 权衡               |
-|  `19`   | `18-engram-host-offload-and-prefetch`   | Engram 2 MB 大页 TLB、回溯哈希与异步 Prefetch 流水               |
-|  `20`   | `19-deepseek-v41-and-dbo-overlap`       | DeepSeek-V4.1 七子系统整网、DBO 双微批与禁分段图契约             |
+| `order` | 目录 / 篇目                                  | 核心讲解内容                                                        |
+| :-----: | :------------------------------------------- | :------------------------------------------------------------------ |
+|   `1`   | `vllm/index.mdx`                             | vLLM V1 引擎架构与 NVIDIA GPU 核心实现二十三章导览                  |
+|   `2`   | `01-vllm-v1-architecture`                    | V1 三层进程边界、`VllmConfig` 切分、零拷贝 IPC 与分片权重加载       |
+|   `3`   | `02-continuous-batching-and-scheduler`       | 四代批处理演进、统一 `token_budget`、`FCFS`/Priority 与重算抢占     |
+|   `4`   | `03-paged-attention-and-block-kv-cache`      | 连续预分配显存瓶颈、虚拟内存分页映射、分块注意力与 CoW 共享         |
+|   `5`   | `04-kv-cache-memory-vmm-and-block-tables`    | `block_size` 解耦、`KVCacheSpec`、`CUDA VMM` 与设备页表             |
+|   `6`   | `05-block-pool-and-prefix-caching`           | 零 GC 双向链表、`_dup_ids`、链式哈希、懒驱逐与 KV Cache Events      |
+|   `7`   | `06-kv-cache-manager-and-scheduler-protocol` | `allocate_slots()` 五段布局、多轮增量推进与 `KVConnectorBase_V1`    |
+|   `8`   | `07-hybrid-kv-cache-and-hma`                 | `LBHNC`/`BLHNC` 分组、多管理器前缀检索与不动点协调                  |
+|   `9`   | `08-worker-and-model-runner-v2`              | Worker 冷启动显存规划、常驻请求行、`StagedWriteTensor` 与 MRV2 采样 |
+|  `10`   | `09-async-execution-and-launch-wall`         | CPU 发射队列、异步调度跨步占位与 `AsyncOutput` 无锁回传             |
+|  `11`   | `10-runtime-topology-and-collectives`        | 5D 并行群组、`ShmRingBuffer` 与自定义归约派发                       |
+|  `12`   | `11-context-parallel-pcp-and-dcp`            | PCP `DualChunkSwap` 与 DCP 交错槽位归并                             |
+|  `13`   | `12-dp-coordination-and-wave-sync`           | `DPCoordinator`、`7 × dp_size` 共识矩阵与 `Dummy Batch`             |
+|  `14`   | `13-pd-disaggregation-and-nixl`              | PD 隔离、`NixlConnector` 租约与 `KVOutputAggregator` 屏障           |
+|  `15`   | `14-kv-offloading-and-external-pools`        | CPU LRU/ARC、Tiering 晋升、LMCache、MooncakeStore、UMBP 与 HF3FS    |
+|  `16`   | `15-attention-backends-and-mla`              | `AttentionBackend` 契约、`FlashMLABackend` Seesaw 与 SWA 防护       |
+|  `17`   | `16-sparse-attention-dsa-csa-ced`            | DSA `DeepSeekIndexer`、CSA 环形状态与 CED 有界重放                  |
+|  `18`   | `17-moe-routing-and-deepep`                  | `GroupedTopKRouter`、量化缩放、`DeepEP` 与共享专家双流              |
+|  `19`   | `18-dynamic-eplb-load-balancing`             | 热点统计、物理槽位、边染色分批迁移与原子提交                        |
+|  `20`   | `19-speculative-decoding-and-mtp`            | Speculator 家族、Triton 拒绝采样与 MTP/DSpark 非因果 SWA            |
+|  `21`   | `20-structured-outputs-and-parsing`          | 异步 FSM 编译、Triton `Bitmask`、有序采样与工具流式解析             |
+|  `22`   | `21-mhc-residual-fusion`                     | mHC 四流残差、10-D 延迟融合与 LL/BT AllReduce 权衡                  |
+|  `23`   | `22-engram-host-offload-and-prefetch`        | Engram 2 MB 大页 TLB、回溯哈希与异步 Prefetch 流水                  |
+|  `24`   | `23-deepseek-v41-and-dbo-overlap`            | DeepSeek-V4.1 七子系统整网、DBO 双微批与禁分段图契约                |
 
 ---
 
@@ -128,6 +132,6 @@
 
 ## 系列质量门与站点校验（`content.test.ts`、`style.test.ts` 与 `interactive.test.ts`）
 
-- **四选一可视化与零遗留**：全站 `70` 篇文章按需组合 `Mermaid`、`Draw.io`、`Excalidraw` 与交互式 `<InteractiveFigure>` 组件，所有 `diagrams/` 目录零孤立未引用文件，`pnpm diagram lint --strict` 与 `pnpm diagram build` 零告警通过。
+- **四选一可视化与零遗留**：全站 `74` 篇文章按需组合 `Mermaid`、`Draw.io`、`Excalidraw` 与交互式 `<InteractiveFigure>` 组件，所有 `diagrams/` 目录零孤立未引用文件，`pnpm diagram lint --strict` 与 `pnpm diagram build` 零告警通过。
 - **交互组件与风格门禁测试**：`src/interactive/__tests__/interactive.test.ts` 验证全部 `50` 枚交互组件的步骤边界、公式配对与零硬编码 `#hex` SSR 渲染；`src/style.test.ts` 校验全站标题、小标题、句段长度、单段符号密度、直译黑名单与弯引号一致性。
 - **写作与构建门禁**：`check_post.py --all --strict` 返回 `0 error / 0 warning`；`pnpm format:check`、`pnpm check` 与 `pnpm build` 全部通过。

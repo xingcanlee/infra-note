@@ -17,140 +17,127 @@ import {
   type AnyTone,
 } from '@/interactive/kit';
 
-export type LayoutMode = 'contiguous' | 'paged';
 export type StepPhase = 'prefill' | 'decode1' | 'decode2';
 
+const BLOCK_SIZE = 4;
 const TOTAL_TOKENS = 9;
+const NUM_PHYS_BLOCKS = 8;
+const LOGICAL_BLOCKS_A = [7, 1, 3] as const;
 
 export interface PagedMappingStepState {
-  mode: LayoutMode;
   phase: StepPhase;
   formulaTex: string;
 }
 
 export function buildPagedMappingSteps(): Step<PagedMappingStepState>[] {
-  assertMaxHues(['active', 'done', 'error']);
+  assertMaxHues(['active', 'done', 'highlight']);
   return [
     {
-      label: '连续预分配碎片',
+      label: 'Prefill (t0..t6)',
       state: {
-        mode: 'contiguous',
         phase: 'prefill',
-        formulaTex:
-          '$\\text{连续分配 } 12 \\text{ 块} \\Rightarrow 3\\text{ 块有效，} 9\\text{ 块闲置/碎片}$',
+        formulaTex: '$k=\\lfloor 6/4 \\rfloor=1,\\; p=\\text{bt}[1]=1,\\; o=2,\\; \\text{slot}=6$',
       },
-      caption: '传统连续预分配必须按 max_len 锁死整段显存，内部预留与外部夹缝浪费大量物理槽。',
+      caption: '按需申请 2 个离散物理块，消除连续预留槽位浪费。',
     },
     {
-      label: 'PagedAttention 两级寻址',
+      label: 'Decode 步 1 (写入 t7)',
       state: {
-        mode: 'paged',
-        phase: 'decode2',
-        formulaTex:
-          '$k=\\lfloor t/4 \\rfloor,\\; b=\\text{bt}[k],\\; o=t\\bmod 4,\\; \\text{slot}=4b+o$',
+        phase: 'decode1',
+        formulaTex: '$k=\\lfloor 7/4 \\rfloor=1,\\; p=\\text{bt}[1]=1,\\; o=3,\\; \\text{slot}=7$',
       },
-      caption: 'PagedAttention 按 4-token 块离散分配物理显存，仅末块存在最多 B_s - 1 槽内部余量。',
+      caption: '优先填满未满尾块空槽，无需申请新物理块。',
+    },
+    {
+      label: 'Decode 步 2 (分配 P3)',
+      state: {
+        phase: 'decode2',
+        formulaTex: '$k=\\lfloor 8/4 \\rfloor=2,\\; p=\\text{bt}[2]=3,\\; o=0,\\; \\text{slot}=12$',
+      },
+      caption: '尾块写满后按需挂入 P3，跨过已被其他请求占用的 P2，实现零外部碎片扩张。',
     },
   ];
 }
-
-const LOGICAL_BLOCKS_A = [7, 1, 3] as const;
 
 interface PhysBlockSpec {
   id: number;
   tag: string;
   usedSlots: number;
+  isTailBlock: boolean;
   tone: AnyTone;
-  hatched?: boolean;
   dashed?: boolean;
+  tokenBase?: number;
+  isOtherReq?: boolean;
 }
 
-function buildPhysicalPool(mode: LayoutMode, filledCount: number): PhysBlockSpec[] {
+function buildPhysicalPool(filledCount: number): PhysBlockSpec[] {
+  const hasL1 = filledCount >= 5;
   const hasL2 = filledCount >= 9;
 
-  if (mode === 'contiguous') {
-    const out: PhysBlockSpec[] = [];
-    for (let b = 0; b < 16; b++) {
-      if (b === 0) {
-        const used = Math.min(4, filledCount);
-        const tag = used >= 4 ? 'A·0..3' : used <= 1 ? 'A·0' : `A·0..${used - 1}`;
-        out.push({ id: 0, tag, usedSlots: used, tone: 'active' });
-      } else if (b === 1) {
-        if (filledCount > 4) {
-          const endIdx = Math.min(7, filledCount - 1);
-          out.push({
-            id: 1,
-            tag: endIdx === 4 ? 'A·t4' : `A·4..${endIdx}`,
-            usedSlots: Math.min(4, filledCount - 4),
-            tone: 'active',
-          });
-        } else {
-          out.push({ id: 1, tag: '预留', usedSlots: 0, tone: 'error', hatched: true });
-        }
-      } else if (b === 2) {
-        out.push(
-          hasL2
-            ? { id: 2, tag: 'A·t8', usedSlots: 1, tone: 'active' }
-            : { id: 2, tag: '内碎片', usedSlots: 0, tone: 'error', hatched: true },
-        );
-      } else if (b >= 3 && b <= 5) {
-        out.push({
-          id: b,
-          tag: b === 5 ? '内碎片' : '预留',
-          usedSlots: 0,
-          tone: 'error',
-          hatched: true,
-        });
-      } else if (b === 6 || b === 7) {
-        out.push({ id: b, tag: '外碎片', usedSlots: 0, tone: 'error', hatched: true });
-      } else if (b === 8) {
-        out.push({ id: 8, tag: 'B·0..3', usedSlots: 4, tone: 'done' });
-      } else if (b >= 9 && b <= 11) {
-        out.push({ id: b, tag: '预留', usedSlots: 0, tone: 'error', hatched: true });
-      } else {
-        out.push({ id: b, tag: 'free', usedSlots: 0, tone: 'neutral', dashed: true });
-      }
+  return Array.from({ length: NUM_PHYS_BLOCKS }, (_, p) => {
+    if (p === 7) {
+      return {
+        id: 7,
+        tag: 'P7 · L0',
+        usedSlots: Math.min(BLOCK_SIZE, filledCount),
+        isTailBlock: !hasL1,
+        tone: 'active',
+        tokenBase: 0,
+      };
     }
-    return out;
-  }
-
-  return Array.from({ length: 16 }, (_, b) => {
-    if (b === 0) {
-      return { id: 0, tag: 'null', usedSlots: 0, tone: 'neutral', hatched: true };
-    }
-    if (b === 7) {
-      return { id: 7, tag: 'A·L0', usedSlots: Math.min(4, filledCount), tone: 'active' };
-    }
-    if (b === 1) {
-      if (filledCount >= 5) {
+    if (p === 1) {
+      if (hasL1) {
         return {
           id: 1,
-          tag: 'A·L1',
-          usedSlots: Math.min(4, filledCount - 4),
+          tag: 'P1 · L1',
+          usedSlots: Math.min(BLOCK_SIZE, filledCount - BLOCK_SIZE),
+          isTailBlock: !hasL2,
           tone: 'active',
+          tokenBase: 4,
         };
       }
-      return { id: 1, tag: 'free', usedSlots: 0, tone: 'neutral', dashed: true };
+      return { id: 1, tag: 'P1', usedSlots: 0, isTailBlock: false, tone: 'neutral', dashed: true };
     }
-    if (b === 3 && hasL2) {
-      return { id: 3, tag: 'A·L2', usedSlots: 1, tone: 'active' };
+    if (p === 3) {
+      if (hasL2) {
+        return {
+          id: 3,
+          tag: 'P3 · L2',
+          usedSlots: 1,
+          isTailBlock: true,
+          tone: 'active',
+          tokenBase: 8,
+        };
+      }
+      return { id: 3, tag: 'P3', usedSlots: 0, isTailBlock: false, tone: 'neutral', dashed: true };
     }
-    if (b === 2) {
-      return { id: 2, tag: 'B·L0', usedSlots: 4, tone: 'done' };
+    if (p === 2) {
+      return {
+        id: 2,
+        tag: 'P2 · 其他请求',
+        usedSlots: BLOCK_SIZE,
+        isTailBlock: false,
+        tone: 'neutral',
+        isOtherReq: true,
+      };
     }
-    return { id: b, tag: 'free', usedSlots: 0, tone: 'neutral', dashed: true };
+    return { id: p, tag: `P${p}`, usedSlots: 0, isTailBlock: false, tone: 'neutral', dashed: true };
   });
 }
 
+function tokX(idx: number): number {
+  const blk = Math.floor(idx / BLOCK_SIZE);
+  const off = idx % BLOCK_SIZE;
+  return 76 + blk * 200 + off * 46;
+}
+
 function StageContent({
-  mode,
   effPos,
   filledCount,
   isPinned,
   onSelectPos,
   onHoverPos,
 }: {
-  mode: LayoutMode;
   effPos: number;
   filledCount: number;
   isPinned: boolean;
@@ -158,81 +145,88 @@ function StageContent({
   onHoverPos: (pos: number | null) => void;
 }) {
   const { hatch } = useSvgDefs();
-  const isContig = mode === 'contiguous';
-  const isPadSel = effPos === 9;
 
-  const k = Math.floor(effPos / 4);
-  const o = effPos % 4;
-  const physBlk = isPadSel ? 0 : isContig ? k : (LOGICAL_BLOCKS_A[k] ?? 0);
-  const slotId = isPadSel ? -1 : physBlk * 4 + o;
-  const pool = buildPhysicalPool(mode, filledCount);
+  const k = Math.floor(effPos / BLOCK_SIZE);
+  const o = effPos % BLOCK_SIZE;
+  const physBlk = LOGICAL_BLOCKS_A[k] ?? 7;
+  const slotId = physBlk * BLOCK_SIZE + o;
+  const pool = buildPhysicalPool(filledCount);
 
-  const tokX = (idx: number) => 38 + idx * 43;
-  const selTokCenterX = tokX(effPos) + 19.5;
+  const selTokCenterX = tokX(effPos) + 20;
+  const formulaEntryX = Math.max(384, Math.min(620, selTokCenterX));
+  const rowCenterY = 140 + k * 26;
 
-  const btX = (idx: number) => 16 + idx * 76;
-  const activeBtCenterX = btX(k) + 34;
+  const blockX = (p: number) => 17 + p * 84;
+  const slotX = (p: number, s: number) => blockX(p) + 2 + s * 18.5;
+  const hitSlotCenterX = slotX(physBlk, o) + 8.5;
 
-  const blkCol = physBlk % 8;
-  const blkRow = Math.floor(physBlk / 8);
-  const blkCenterX = 16 + blkCol * 84.5 + 38;
-  const blkTopY = 166 + blkRow * 58;
+  const claimedBlocks = Math.ceil(filledCount / BLOCK_SIZE);
+  const claimedSlots = claimedBlocks * BLOCK_SIZE;
+  const slackSlots = claimedSlots - filledCount;
+  const utilRatio = filledCount / claimedSlots;
+  const slackRatio = slackSlots / claimedSlots;
 
-  const activeSlots = filledCount + 4;
-  const pagedBlocksClaimed = filledCount <= 4 ? 2 : filledCount <= 8 ? 3 : 4;
-  const totalClaimed = isContig ? 16 * 4 : pagedBlocksClaimed * 4;
-  const utilRatio = activeSlots / totalClaimed;
-  const wasteRatio = 1 - utilRatio;
-
-  const formulaTex = isPadSel
-    ? '\\text{PAD} \\Rightarrow \\text{write:}\\; -1,\\quad \\text{read:}\\; B_0\\;(\\text{null})'
-    : isContig
-      ? `t=${effPos} \\Rightarrow \\text{物理偏移 } ${effPos}\\;(\\text{静态连续，无页表})`
-      : `k=\\lfloor ${effPos}/4\\rfloor=${k},\\; b=\\text{bt}[${k}]=${physBlk},\\; o=${o},\\; \\text{slot}=4\\cdot${physBlk}+${o}=${slotId}`;
+  const arrow1Path =
+    Math.abs(selTokCenterX - formulaEntryX) < 4
+      ? `M ${selTokCenterX} 77 L ${formulaEntryX} 101`
+      : `M ${selTokCenterX} 77 C ${selTokCenterX} 90, ${formulaEntryX} 88, ${formulaEntryX} 101`;
 
   return (
     <SvgStage
       width={700}
-      height={330}
-      ariaLabel="连续预分配碎片与 PagedAttention 两级寻址及 2x8 物理块池对比画布"
+      height={374}
+      ariaLabel="PagedAttention 逻辑块、页表与一维物理显存槽位映射画布"
     >
       <SvgLegend
         x={16}
         y={8}
-        itemGap={176}
+        itemGap={92}
         items={[
-          { label: 'Req A 逻辑与物理块', tone: 'active' },
-          { label: '并发 Req B / 命中槽位', tone: 'done' },
-          { label: '预留与碎片浪费', tone: 'error', hatched: true },
+          { label: '有效槽位', tone: 'active' },
+          { label: '命中寻址', tone: 'done' },
+          { label: '末块余量', tone: 'highlight', hatched: true, dashed: true },
+          { label: '空闲块', tone: 'neutral', dashed: true },
         ]}
       />
+      <g>
+        <rect
+          x={384}
+          y={8}
+          width={11}
+          height={11}
+          rx={3}
+          fill={hatch('neutral')}
+          stroke={toneStrokeVar('neutral')}
+          strokeWidth={1.1}
+        />
+        <text x={400} y={17.5} className="wisp-svg-note">
+          其他请求
+        </text>
+      </g>
+
       <text x={684} y={20} textAnchor="end" className="wisp-svg-mono" fill="var(--wisp-muted)">
-        {isPinned
-          ? isPadSel
-            ? '检视 PAD'
-            : `检视 t${effPos}`
-          : `推进 ${effPos + 1}/${TOTAL_TOKENS}`}
+        {isPinned ? `检视 t${effPos} · 显存 32 槽` : `当前序列：${filledCount} tokens · 显存 32 槽`}
       </text>
 
-      {/* Zone 1: Clean Logical Token Strip (no outer framing rect) */}
+      {/* Zone 1: Logical Token Sequence L0, L1, L2 (4 slots per logical block) */}
       {[
-        { tex: 'L_0', x: 36, w: 172, visible: true },
-        { tex: 'L_1', x: 210, w: 172, visible: filledCount >= 5 },
-        { tex: 'L_2', x: 384, w: 43, visible: filledCount >= 9 },
+        { tex: 'L_0\\;[0..3]', x: 72, w: 186, visible: true },
+        { tex: 'L_1\\;[4..7]', x: 272, w: 186, visible: filledCount >= 5 },
+        { tex: 'L_2\\;[8..11]', x: 472, w: 186, visible: filledCount >= 9 },
       ].map((grp) => (
-        <g key={grp.tex} className="wisp-svg-fade" opacity={isContig || !grp.visible ? 0.16 : 0.9}>
+        <g key={grp.tex} className="wisp-svg-fade" opacity={grp.visible ? 0.92 : 0.28}>
           <SvgTex
             x={grp.x + grp.w / 2}
             y={34}
-            width={40}
-            height={18}
+            width={76}
+            height={16}
             tex={grp.tex}
             tone="active"
-            size={11.5}
+            size={11}
           />
           <rect
             x={grp.x}
-            y={42}
+            y={43}
             width={grp.w}
             height={36}
             rx={3}
@@ -244,33 +238,53 @@ function StageContent({
         </g>
       ))}
 
-      <SvgTex x={24} y={60} width={22} height={20} tex="A:" tone="active" size={12} />
+      <text x={62} y={65} textAnchor="end" className="wisp-svg-mono" fill={toneStrokeVar('active')}>
+        逻辑序列
+      </text>
 
-      {Array.from({ length: 10 }, (_, idx) => {
-        const isPad = idx === 9;
-        const isQueued = !isPad && idx >= filledCount;
-        const isSel = idx === effPos;
+      {Array.from({ length: 12 }, (_, idx) => {
         const cx = tokX(idx);
-        const tone: AnyTone = isPad ? 'error' : isQueued ? 'neutral' : isSel ? 'done' : 'active';
+        const isValidPos = idx < TOTAL_TOKENS;
+        if (!isValidPos) {
+          return (
+            <g key={idx} className="wisp-svg-fade" opacity={filledCount >= 9 ? 0.65 : 0.22}>
+              <rect
+                x={cx}
+                y={46}
+                width={40}
+                height={30}
+                rx={3}
+                fill={hatch('highlight')}
+                stroke={toneStrokeVar('highlight')}
+                strokeWidth={0.9}
+                strokeDasharray="3 2"
+              />
+            </g>
+          );
+        }
+
+        const isQueued = idx >= filledCount;
+        const isSel = idx === effPos;
+        const tone: AnyTone = isQueued ? 'neutral' : isSel ? 'done' : 'active';
 
         return (
           <InteractiveCell
             key={idx}
-            label={isPad ? '尾部对齐 PAD 槽位' : `Req A 第 ${idx} 号 token`}
+            label={`逻辑 token t_${idx}`}
             active={isSel}
             onActivate={() => onSelectPos(idx)}
             onHover={(h) => onHoverPos(h ? idx : null)}
           >
-            <g className="wisp-svg-fade" opacity={isQueued ? 0.42 : 1}>
+            <g className="wisp-svg-fade" opacity={isQueued ? 0.35 : 1}>
               {isSel && (
                 <rect
                   x={cx - 2.5}
-                  y={42.5}
-                  width={44}
+                  y={43.5}
+                  width={45}
                   height={35}
                   rx={4}
                   fill="none"
-                  stroke={toneStrokeVar(tone)}
+                  stroke={toneStrokeVar('done')}
                   strokeWidth={1.9}
                   className="wisp-svg-pulse"
                   pointerEvents="none"
@@ -278,185 +292,200 @@ function StageContent({
               )}
               <rect
                 x={cx}
-                y={45}
-                width={39}
+                y={46}
+                width={40}
                 height={30}
                 rx={3}
-                fill={isPad ? hatch('error') : toneFillVar(tone)}
+                fill={toneFillVar(tone)}
                 stroke={isSel ? 'var(--wisp-accent)' : toneStrokeVar(tone)}
                 strokeWidth={isSel ? 2.1 : 1.1}
-                strokeDasharray={isQueued || isPad ? '3 3' : undefined}
+                strokeDasharray={isQueued ? '3 3' : undefined}
               />
-              {isPad ? (
-                <text
-                  x={cx + 19.5}
-                  y={64}
-                  textAnchor="middle"
-                  className="wisp-svg-mono"
-                  fill={toneStrokeVar(tone)}
-                >
-                  PAD
-                </text>
-              ) : (
-                <SvgTex
-                  x={cx + 19.5}
-                  y={60}
-                  width={34}
-                  height={20}
-                  tex={`t_${idx}`}
-                  tone={tone}
-                  size={12}
-                />
-              )}
+              <SvgTex
+                x={cx + 20}
+                y={61}
+                width={34}
+                height={20}
+                tex={`t_${idx}`}
+                tone={tone}
+                size={12}
+              />
             </g>
           </InteractiveCell>
         );
       })}
 
-      {/* Req B compact reference strip */}
-      <SvgTex x={498} y={60} width={22} height={20} tex="B:" tone="done" size={12} />
-      {Array.from({ length: 4 }, (_, idx) => {
-        const bx = 514 + idx * 43;
+      {/* Z-Flow Step 1: Token -> Formula Calculation Box */}
+      <FlowPath d={arrow1Path} tone="done" flow speed="fast" strokeWidth={1.9} />
+
+      {/* Zone 2 Left: Structured OS-Style Page Table (block_table) */}
+      <rect
+        x={16}
+        y={102}
+        width={296}
+        height={104}
+        rx={4}
+        fill="var(--wisp-surface)"
+        stroke="var(--wisp-border)"
+        strokeWidth={1.2}
+      />
+      <rect x={16} y={102} width={296} height={24} rx={4} fill="var(--wisp-bg)" />
+      <line x1={16} y1={126} x2={312} y2={126} stroke="var(--wisp-border)" strokeWidth={1} />
+      <line x1={96} y1={102} x2={96} y2={206} stroke="var(--wisp-border)" strokeWidth={0.9} />
+      <line x1={232} y1={102} x2={232} y2={206} stroke="var(--wisp-border)" strokeWidth={0.9} />
+
+      <text x={56} y={118} textAnchor="middle" className="wisp-svg-mono" fill="var(--wisp-muted)">
+        逻辑块 k
+      </text>
+      <text x={164} y={118} textAnchor="middle" className="wisp-svg-mono" fill="var(--wisp-muted)">
+        物理块 p (物理槽)
+      </text>
+      <text x={272} y={118} textAnchor="middle" className="wisp-svg-mono" fill="var(--wisp-muted)">
+        已用槽位
+      </text>
+
+      {LOGICAL_BLOCKS_A.map((pb, idx) => {
+        const allocated = filledCount >= idx * BLOCK_SIZE + 1;
+        const isHitRow = k === idx;
+        const rowY = 127 + idx * 26;
+        const entryUsed = Math.max(0, Math.min(BLOCK_SIZE, filledCount - idx * BLOCK_SIZE));
+
         return (
-          <g key={`b-${idx}`}>
-            <rect
-              x={bx}
-              y={45}
-              width={39}
-              height={30}
-              rx={3}
-              fill={toneFillVar('done')}
-              stroke={toneStrokeVar('done')}
-              strokeWidth={1.1}
-            />
-            <SvgTex
-              x={bx + 19.5}
-              y={60}
-              width={34}
-              height={20}
-              tex={`b_${idx}`}
-              tone="done"
-              size={12}
-            />
+          <g key={`row-${idx}`} className="wisp-svg-fade" opacity={allocated ? 1 : 0.42}>
+            {isHitRow && (
+              <rect
+                x={18}
+                y={rowY + 1}
+                width={292}
+                height={24}
+                rx={3}
+                fill={toneFillVar('done')}
+                stroke={toneStrokeVar('done')}
+                strokeWidth={1.5}
+              />
+            )}
+            {idx < 2 && (
+              <line
+                x1={16}
+                y1={rowY + 26}
+                x2={312}
+                y2={rowY + 26}
+                stroke="var(--wisp-border)"
+                strokeWidth={0.8}
+              />
+            )}
+            <text
+              x={56}
+              y={rowY + 17}
+              textAnchor="middle"
+              className="wisp-svg-mono"
+              fill={isHitRow ? toneStrokeVar('done') : 'var(--wisp-fg)'}
+            >
+              L{idx}
+            </text>
+            <text
+              x={164}
+              y={rowY + 17}
+              textAnchor="middle"
+              className="wisp-svg-mono"
+              fill={isHitRow ? toneStrokeVar('done') : 'var(--wisp-fg)'}
+            >
+              {allocated ? `P${pb} (槽 ${pb * 4}..${pb * 4 + 3})` : '未分配'}
+            </text>
+            <text
+              x={272}
+              y={rowY + 17}
+              textAnchor="middle"
+              className="wisp-svg-mono"
+              fill={isHitRow ? toneStrokeVar('done') : 'var(--wisp-muted)'}
+            >
+              {allocated ? `${entryUsed} / 4` : '—'}
+            </text>
           </g>
         );
       })}
 
-      {/* Level 1 FlowPath: Token -> block_table */}
-      {!isContig && !isPadSel && (
-        <FlowPath
-          d={`M ${selTokCenterX} 76 C ${selTokCenterX} 92, ${activeBtCenterX} 88, ${activeBtCenterX} 102`}
-          tone="done"
-          flow
-          speed="fast"
-          strokeWidth={1.9}
-        />
-      )}
+      {/* Z-Flow Step 2: Formula Card Left -> Active Page Table Row Right */}
+      <FlowPath
+        d={`M 343 ${rowCenterY} L 313 ${rowCenterY}`}
+        tone="done"
+        flow
+        speed="fast"
+        strokeWidth={1.9}
+      />
 
-      {/* Zone 2: block_table Capsules + Central SvgTex Addressing Formula */}
-      <g className="wisp-svg-fade" opacity={isContig ? 0.26 : 1}>
-        {(filledCount >= 9 ? [7, 1, 3] : [7, 1]).map((pb, idx) => {
-          const isHitBt = !isContig && !isPadSel && k === idx;
-          const bx = btX(idx);
-          return (
-            <g key={`bt-${idx}`}>
-              {isHitBt && (
-                <rect
-                  x={bx - 3}
-                  y={101}
-                  width={74}
-                  height={38}
-                  rx={4}
-                  fill="none"
-                  stroke={toneStrokeVar('done')}
-                  strokeWidth={2}
-                  className="wisp-svg-pulse"
-                  pointerEvents="none"
-                />
-              )}
-              <rect
-                x={bx}
-                y={104}
-                width={68}
-                height={32}
-                rx={3}
-                fill={isHitBt ? toneFillVar('done') : 'var(--wisp-surface)'}
-                stroke={isHitBt ? toneStrokeVar('done') : toneStrokeVar('active')}
-                strokeWidth={isHitBt ? 1.9 : 1.1}
-              />
-              <SvgTex
-                x={bx + 34}
-                y={120}
-                width={64}
-                height={22}
-                tex={`\\text{bt}[${idx}]=${pb}`}
-                tone={isHitBt ? 'done' : 'active'}
-                size={11.5}
-              />
-            </g>
-          );
-        })}
-      </g>
+      {/* Zone 2 Right: Address Translation Card */}
+      <rect
+        x={344}
+        y={102}
+        width={340}
+        height={104}
+        rx={4}
+        fill="var(--wisp-surface)"
+        stroke="var(--wisp-border)"
+        strokeWidth={1.2}
+      />
+      <text x={358} y={120} className="wisp-svg-mono" fill="var(--wisp-muted)">
+        页表映射寻址（逻辑位置 t = {effPos}）
+      </text>
+      <SvgTex
+        x={358}
+        y={142}
+        width={316}
+        height={22}
+        anchor="start"
+        tex={`\\text{块号与偏移：}\\; k=\\lfloor ${effPos}/4\\rfloor=${k},\\quad o=${effPos}\\bmod 4=${o}`}
+        tone="active"
+        size={11.5}
+      />
+      <SvgTex
+        x={358}
+        y={168}
+        width={316}
+        height={22}
+        anchor="start"
+        tex={`\\text{查页表得：}\\; p=\\text{block\\_table}[${k}]=P_{${physBlk}}`}
+        tone="done"
+        size={11.5}
+      />
+      <SvgTex
+        x={358}
+        y={193}
+        width={316}
+        height={22}
+        anchor="start"
+        tex={`\\text{物理槽位：}\\; \\text{slot}=4\\cdot ${physBlk}+${o}=${slotId}`}
+        tone="done"
+        size={11.5}
+      />
 
-      <g className="wisp-svg-fade" opacity={1}>
-        <SvgTex
-          x={264}
-          y={120}
-          width={420}
-          height={28}
-          anchor="start"
-          tex={formulaTex}
-          tone={isPadSel ? 'error' : isContig ? 'error' : 'done'}
-          size={12.5}
-        />
-      </g>
+      {/* Z-Flow Step 3: Active Page Table Row Bottom -> Exact Physical Slot in 1D HBM Strip */}
+      <FlowPath
+        d={`M 164 207 C 164 226, ${hitSlotCenterX} 226, ${hitSlotCenterX} 245`}
+        tone="done"
+        flow
+        speed="fast"
+        strokeWidth={2.0}
+      />
 
-      {/* Level 2 FlowPath: block_table (or token) -> Physical HBM Block */}
-      {isContig ? (
-        <FlowPath
-          d={`M ${selTokCenterX} 76 L ${selTokCenterX} 90 L 248 90 L 248 150 L ${blkCenterX} 150 L ${blkCenterX} ${blkTopY - 2}`}
-          tone={isPadSel ? 'error' : 'done'}
-          flow
-          dashed={isPadSel}
-          strokeWidth={1.9}
-        />
-      ) : (
-        <FlowPath
-          d={
-            isPadSel
-              ? `M ${selTokCenterX} 76 L ${selTokCenterX} 90 L 248 90 L 248 150 L ${blkCenterX} 150 L ${blkCenterX} ${blkTopY - 2}`
-              : `M ${activeBtCenterX} 137 C ${activeBtCenterX} 152, ${blkCenterX} 152, ${blkCenterX} ${blkTopY - 2}`
-          }
-          tone={isPadSel ? 'error' : 'done'}
-          flow
-          speed="fast"
-          dashed={isPadSel}
-          strokeWidth={2.0}
-        />
-      )}
-
-      {/* Zone 3: Spacious 2x8 Physical HBM Block Pool */}
+      {/* Zone 3: 1D Linear Physical HBM Strip (8 Physical Blocks P0..P7 = 32 Slots) */}
       {pool.map((blk) => {
-        const col = blk.id % 8;
-        const row = Math.floor(blk.id / 8);
-        const bx = 16 + col * 84.5;
-        const by = 166 + row * 58;
-        const isSpot = blk.id === physBlk;
-        const isFragPulse = isContig && blk.hatched && effPos === TOTAL_TOKENS - 1;
-        const spotTone: AnyTone = isPadSel ? 'error' : 'done';
+        const bx = blockX(blk.id);
+        const by = 246;
+        const isSpotBlk = blk.id === physBlk;
 
         return (
           <g key={blk.id} className="wisp-svg-fade">
-            {(isSpot || isFragPulse) && (
+            {isSpotBlk && (
               <rect
-                x={bx - 3}
-                y={by - 3}
+                x={bx - 2}
+                y={by - 2}
                 width={82}
-                height={56}
+                height={78}
                 rx={5}
                 fill="none"
-                stroke={toneStrokeVar(isFragPulse ? 'error' : spotTone)}
-                strokeWidth={2}
+                stroke={toneStrokeVar('done')}
+                strokeWidth={1.8}
                 className="wisp-svg-pulse"
                 pointerEvents="none"
               />
@@ -464,100 +493,131 @@ function StageContent({
             <rect
               x={bx}
               y={by}
-              width={76}
-              height={50}
-              rx={3}
-              fill={blk.hatched ? hatch(blk.tone) : toneFillVar(blk.tone)}
-              stroke={isSpot ? toneStrokeVar(spotTone) : toneStrokeVar(blk.tone)}
-              strokeWidth={isSpot ? 2.1 : 1.1}
+              width={78}
+              height={74}
+              rx={4}
+              fill="var(--wisp-surface)"
+              stroke={isSpotBlk ? toneStrokeVar('done') : toneStrokeVar(blk.tone)}
+              strokeWidth={isSpotBlk ? 1.8 : 1.1}
               strokeDasharray={blk.dashed ? '3 3' : undefined}
             />
-            <SvgTex
-              x={bx + 17}
-              y={by + 15}
-              width={26}
-              height={18}
-              tex={`B_{${blk.id}}`}
-              tone={blk.tone}
-              size={11.5}
-            />
+
+            {[0, 1, 2, 3].map((s) => {
+              const sx = slotX(blk.id, s);
+              const absSlot = blk.id * BLOCK_SIZE + s;
+              const isFilled = s < blk.usedSlots;
+              const isHitSlot = isSpotBlk && s === o;
+              const isTailSlack = blk.isTailBlock && !isFilled;
+              const tokTxt =
+                !blk.isOtherReq && isFilled && blk.tokenBase !== undefined
+                  ? `t${blk.tokenBase + s}`
+                  : '';
+
+              return (
+                <g key={absSlot}>
+                  <rect
+                    x={sx}
+                    y={by + 4}
+                    width={17}
+                    height={46}
+                    rx={2.5}
+                    fill={
+                      isHitSlot
+                        ? toneFillVar('done')
+                        : blk.isOtherReq
+                          ? hatch('neutral')
+                          : isFilled
+                            ? toneFillVar(blk.tone)
+                            : isTailSlack
+                              ? hatch('highlight')
+                              : 'var(--wisp-bg)'
+                    }
+                    stroke={
+                      isHitSlot
+                        ? toneStrokeVar('done')
+                        : isFilled
+                          ? toneStrokeVar(blk.tone)
+                          : isTailSlack
+                            ? toneStrokeVar('highlight')
+                            : 'var(--wisp-border)'
+                    }
+                    strokeWidth={isHitSlot ? 1.8 : 0.9}
+                    strokeDasharray={isTailSlack ? '3 2' : undefined}
+                  />
+                  {tokTxt && (
+                    <text
+                      x={sx + 8.5}
+                      y={by + 21}
+                      textAnchor="middle"
+                      fontSize={9.5}
+                      className="wisp-svg-mono"
+                      fill={isHitSlot ? toneStrokeVar('done') : toneStrokeVar(blk.tone)}
+                    >
+                      {tokTxt}
+                    </text>
+                  )}
+                  <text
+                    x={sx + 8.5}
+                    y={by + 42}
+                    textAnchor="middle"
+                    fontSize={9}
+                    className="wisp-svg-mono"
+                    fill={isHitSlot ? toneStrokeVar('done') : 'var(--wisp-muted)'}
+                  >
+                    {absSlot}
+                  </text>
+                </g>
+              );
+            })}
+
             <text
-              x={bx + 70}
-              y={by + 18}
-              textAnchor="end"
+              x={bx + 39}
+              y={by + 66}
+              textAnchor="middle"
+              fontSize={9.5}
               className="wisp-svg-mono"
-              fill={toneStrokeVar(blk.tone)}
+              fill={isSpotBlk ? toneStrokeVar('done') : toneStrokeVar(blk.tone)}
             >
               {blk.tag}
             </text>
-            {[0, 1, 2, 3].map((slotIdx) => {
-              const isHitSlot = isSpot && !isPadSel && slotIdx === o;
-              const isFilled = slotIdx < blk.usedSlots;
-              return (
-                <rect
-                  key={slotIdx}
-                  x={bx + 7 + slotIdx * 16}
-                  y={by + 34}
-                  width={13.5}
-                  height={8}
-                  rx={2}
-                  fill={
-                    isHitSlot
-                      ? toneStrokeVar('done')
-                      : isFilled
-                        ? toneFillVar(blk.tone)
-                        : 'var(--wisp-bg)'
-                  }
-                  stroke={
-                    isHitSlot
-                      ? toneStrokeVar('done')
-                      : isFilled
-                        ? toneStrokeVar(blk.tone)
-                        : 'var(--wisp-border)'
-                  }
-                  strokeWidth={isHitSlot ? 1.4 : 0.8}
-                />
-              );
-            })}
           </g>
         );
       })}
 
-      {/* Zone 4: VisualBar Utilization vs Fragmentation */}
+      {/* Zone 4: Utilization vs Bounded Tail Slack */}
       <VisualBar
         x={16}
-        y={298}
-        labelWidth={84}
-        maxWidth={148}
+        y={342}
+        labelWidth={106}
+        maxWidth={140}
         ratio={utilRatio}
-        label="显存利用率"
-        valueText={`${activeSlots}/${totalClaimed} (${Math.round(utilRatio * 100)}%)`}
-        tone={isContig ? 'error' : 'done'}
+        label="已申请块利用率"
+        valueText={`${filledCount}/${claimedSlots} (${Math.round(utilRatio * 100)}%)`}
+        tone="done"
       />
       <VisualBar
-        x={368}
-        y={298}
-        labelWidth={84}
-        maxWidth={148}
-        ratio={wasteRatio}
-        label="预留碎片率"
-        valueText={`${totalClaimed - activeSlots}/${totalClaimed} (${Math.round(wasteRatio * 100)}%)`}
-        tone={isContig ? 'error' : 'neutral'}
-        hatched={isContig}
+        x={364}
+        y={342}
+        labelWidth={106}
+        maxWidth={140}
+        ratio={slackRatio}
+        label="末块余量 (<=3槽)"
+        valueText={`${slackSlots}/${claimedSlots} (${Math.round(slackRatio * 100)}%)`}
+        tone="highlight"
+        hatched={slackSlots > 0}
       />
     </SvgStage>
   );
 }
 
 export function PagedMappingInteractive({
-  title = '图 1：连续预分配碎片与 PagedAttention 两级寻址',
+  title = '图 2：PagedAttention 逻辑块、页表与物理槽位映射交互推演',
 }: {
   title?: string;
 }) {
-  assertMaxHues(['active', 'done', 'error']);
+  assertMaxHues(['active', 'done', 'highlight']);
 
   const figureRef = useRef<HTMLElement>(null);
-  const [mode, setMode] = useState<LayoutMode>('paged');
   const [playing, setPlaying] = useState<boolean>(true);
   const [manualPos, setManualPos] = useState<number | null>(null);
   const [hoveredPos, setHoveredPos] = useState<number | null>(null);
@@ -566,35 +626,34 @@ export function PagedMappingInteractive({
 
   const seq = usePhaseSequence({
     beats: TOTAL_TOKENS,
-    beatMs: 800,
+    beatMs: 850,
     holdMs: 2400,
-    resetKey: mode,
+    resetKey: 0,
     autoPlay: true,
     paused: !playing || isPinned,
     observeRef: figureRef,
   });
 
   const effPos = isPinned ? (hoveredPos ?? manualPos!) : seq.beat;
-  const filledCount = isPinned ? TOTAL_TOKENS : Math.min(TOTAL_TOKENS, effPos + 1);
+  const filledCount = isPinned
+    ? Math.max(7, effPos + 1)
+    : Math.max(7, Math.min(TOTAL_TOKENS, effPos + 1));
   const activePhase: StepPhase = effPos <= 6 ? 'prefill' : effPos === 7 ? 'decode1' : 'decode2';
-  const k = Math.floor(effPos / 4);
-  const o = effPos % 4;
-  const b = effPos === 9 ? 0 : mode === 'contiguous' ? k : (LOGICAL_BLOCKS_A[k] ?? 0);
 
   const caption = useMemo(() => {
-    if (effPos === 9) {
-      return '选中尾部 PAD 槽时，写侧置为 slot_mapping = -1（PAD_SLOT_ID）直接跳过写回，读侧重定向至全零块 $B_0$（null_block）防止越界污染。';
+    if (effPos <= 6) {
+      return '按需申请 2 个离散物理块，消除连续预留槽位浪费。';
     }
-    if (mode === 'contiguous') {
-      return `传统连续预分配按最大序列长度静态锁死整段物理块，当前 $t = ${effPos}$ 仅用前段槽位，后方预留与外部夹缝全成斜线碎片。`;
+    if (effPos === 7) {
+      return '优先填满未满尾块空槽，无需申请新物理块。';
     }
-    return `PagedAttention 按 $B_s = 4$ 物理块离散映射：逻辑位置 $t = ${effPos}$ 先算逻辑块 $k = \\lfloor ${effPos}/4 \\rfloor = ${k}$，查表得物理块 $b = \\text{bt}[${k}] = ${b}$，加块内偏移 $o = ${o}$ 落入物理槽 ${b * 4 + o}。`;
-  }, [mode, effPos, k, b, o]);
+    return '尾块写满后按需挂入 P3，跨过已被其他请求占用的 P2，实现零外部碎片扩张。';
+  }, [effPos]);
 
   return (
     <InteractiveFigure
       title={title}
-      label="连续预分配碎片与 PagedAttention 两级地址映射交互图"
+      label="PagedAttention 逻辑块、页表与一维物理槽位映射交互图"
       figureRef={figureRef}
       demo={{
         playing: playing && !isPinned,
@@ -606,29 +665,11 @@ export function PagedMappingInteractive({
         label: playing && !isPinned ? '暂停推演' : '继续推演',
       }}
       onReset={() => {
-        setMode('paged');
         setManualPos(null);
         setHoveredPos(null);
         setPlaying(true);
         seq.restart();
       }}
-      headerExtra={
-        <Segmented
-          ariaLabel="切换显存分配模式"
-          value={mode}
-          onChange={(nextMode) => {
-            setManualPos(null);
-            setHoveredPos(null);
-            setPlaying(true);
-            if (nextMode === mode) seq.restart();
-            else setMode(nextMode);
-          }}
-          options={[
-            { id: 'contiguous', label: '传统连续预分配' },
-            { id: 'paged', label: 'PagedAttention 分页' },
-          ]}
-        />
-      }
       controls={
         <div className="wisp-tl-bar">
           <div className="wisp-tl-bar__left">
@@ -639,24 +680,20 @@ export function PagedMappingInteractive({
                 setManualPos(null);
                 setHoveredPos(null);
                 setPlaying(true);
-                seq.jumpTo(nextPhase === 'prefill' ? 0 : nextPhase === 'decode1' ? 7 : 8);
+                seq.jumpTo(nextPhase === 'prefill' ? 6 : nextPhase === 'decode1' ? 7 : 8);
               }}
               options={[
-                { id: 'prefill', label: 'Prefill 7 tok' },
-                { id: 'decode1', label: mode === 'contiguous' ? 't=7 续写' : 't=7 填满' },
-                { id: 'decode2', label: mode === 'contiguous' ? 't=8 线性写入' : 't=8 跨块溢出' },
+                { id: 'prefill', label: 'Prefill (t0..t6)' },
+                { id: 'decode1', label: 'Decode 步 1 (写入 t7)' },
+                { id: 'decode2', label: 'Decode 步 2 (分配 P3)' },
               ]}
             />
           </div>
-          <span className="wisp-tl-bar__hint">
-            底部阶段随 t0→t8 实时联动 · 点阶段跳转或点 token 定格检视
-          </span>
         </div>
       }
       caption={caption}
     >
       <StageContent
-        mode={mode}
         effPos={effPos}
         filledCount={filledCount}
         isPinned={isPinned}

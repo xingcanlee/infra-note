@@ -1,0 +1,348 @@
+---
+title: '11 上下文并行：PCP 与 DCP'
+description: '长上下文场景下，Prefill 因果下三角偏斜与 MLA 单头 KV 复制各撞上一道墙。本文结合 PCPManager 与 DCP Triton 算子源码，拆解 DualChunkSwap 首尾配对与交错槽位归并。'
+series: { id: vllm, order: 12 }
+pubDate: 2026-10-17
+draft: false
+tags: [vLLM, Parallelism, KV Cache, Attention]
+toc: true
+---
+
+import PcpTriangleBalanceInteractive from './interactive/PcpTriangleBalanceInteractive';
+import DcpSlotMappingInteractive from './interactive/DcpSlotMappingInteractive';
+
+> 源码基准：`vllm@99b0b0b0`
+
+把提示词长度推到数十万 token 后，单卡显存和单卡算力都会迅速耗尽。直接沿序列切分长请求，马上会撞上两道硬墙。一是因果注意力只算左下角下三角，按段顺序切分会让末卡计算量倍增。二是 **MLA（Multi-Head Latent Attention，多头潜变量注意力）** 每层只有 $1$ 个潜变量头。它无法沿头维做 **TP（Tensor Parallelism，张量并行）** 切分，每张 TP 卡只能保存完整 KV Cache 副本。
+
+vLLM V1 在[10 运行拓扑、并行映射与集合通信](../10-runtime-topology-and-collectives/)建好的五维网格上引入两套机制。**PCP（Prefill Context Parallelism，Prefill 上下文并行）** 分摊长序列计算。**DCP（Decode Context Parallelism，Decode 上下文并行）** 交错分片 KV 存储。两者都不改写[03 PagedAttention 与 KV 缓存池](../03-paged-attention-and-block-kv-cache/)的调度器页表。全部逻辑收敛在运行器 `PCPManager`、设备槽位 Triton 算子与 LSE 归并层。正文剥离 DP 路由与昇腾适配细节，按配置约束、PCP 计算分片与 DCP 交错存储主线推进。图 1 展示两者的协同总览。
+
+```mermaid caption="图 1：PCP 计算分片与 DCP 交错存储的协同主线"
+flowchart TB
+  CFG["ParallelConfig 校验<br/>PCP 与 DCP 整除约束与交错粒度对齐"] --> PCP["PCPManager 批重组<br/>DualChunkSwap 首尾配对 + 去重写入掩码"]
+  CFG --> DCPW["DCP 写侧槽位映射<br/>_compute_slot_mappings_kernel + 1:N 块表展开"]
+  PCP --> DCPR["DCP 读侧归并<br/>all_gather(Q) + correct_attn_out + reduce_scatter"]
+  DCPR --> RESTORE["restore_for_sampling<br/>all_gather 隐状态按 _hidden_restore_idx 复原"]
+```
+
+## 核心架构与拓扑约束
+
+启动阶段，`ParallelConfig` 先校验上下游群组能否合法嵌套[^vllm-cfg]。当 `PCP == 1` 时，DCP 直接复用 TP 物理卡，要求 `TP % DCP == 0`。一旦开启 `PCP > 1`，DCP 只能取 $1$、`PCP` 或 `TP × PCP` 三者之一，避免切出跨副本的碎通信组。此外，若搭配 `NIXL` 异步传输，`adjust_dcp_kv_cache_interleave_size()` 会将交错粒度对齐至 `block_size`[^vllm-vllmcfg]。
+
+进入执行端，`GPUModelRunner` 在初始化时通过 `maybe_build_pcp_manager()` 构造 `PCPManager`（`vllm/v1/worker/gpu/pcp_manager.py:901-932`），并在 `BlockTables` 就绪后挂接设备页表。图 2 展示 PCP 批管理器、段描述符、设备页表与 DCP 归并算子之间的完整类关系。
+
+```mermaid caption="图 2：PCPManager、RankSegment、BlockTables 与 DCP 归并算子核心类关系"
+classDiagram
+  direction TB
+  class GPUModelRunner {
+    +PCPManager pcp_manager
+    +BlockTables block_tables
+    +execute_model()
+  }
+  class PCPManager {
+    +int pcp_world_size
+    +int pcp_rank
+    +bool shard_decode_requests
+    +InputBatch _global_batch
+    +InputBatch _local_batch
+    +Tensor _hidden_restore_idx
+    +Tensor _gathered_kv_write_mask
+    +partition_batch(batch, desc) InputBatch
+    +prepare_attn(batch) tuple
+    +restore_for_sampling(hidden, aux) tuple
+  }
+  class RankSegment {
+    +int global_batch_req_idx
+    +slice global_batch_slice
+    +slice rank_local_batch_slice
+    +num_tokens() int
+  }
+  class PCPBatchMetadata {
+    +int global_num_tokens
+    +ndarray global_query_lens_np
+    +Tensor dcp_local_seq_lens_cpu_upper_bound
+  }
+  class BlockTables {
+    +int cp_interleave
+    +gather_block_tables() tuple
+    +compute_slot_mappings() Tensor
+  }
+  class DCPAttentionOps {
+    +prepare_dcp_local_seq_lens() Tensor
+    +correct_attn_out() tuple
+    +cp_lse_ag_out_rs() Tensor
+    +cp_lse_ag_out_ar() Tensor
+    +dcp_a2a_lse_reduce() Tensor
+  }
+  GPUModelRunner *-- PCPManager : 持有可选管理器
+  GPUModelRunner *-- BlockTables : 持有设备页表
+  PCPManager *-- RankSegment : _get_rank_segments 生成
+  PCPManager ..> PCPBatchMetadata : 封装局部元数据
+  PCPManager --> BlockTables : prepare_attn 委托写侧映射
+  BlockTables ..> DCPAttentionOps : 读侧按交错位归并输出
+```
+
+`PCPManager.validate_config()` 划定了当前 GPU MRV2 的适用边界（`pcp_manager.py:156-217`）。PCP 目前仅支持 **MLA** 模型，暂不支持编码器-解码器、多模态输入与 LoRA。若同时开启 `PCP + DCP`，仅限带 `index_topk` 的稀疏 MLA 模型且 `dcp_comm_backend` 必须设为 `"ag_rs"`。这是因为稠密 MLA 的各卡局部 KV gather 形状会随分段长度发散。
+
+## PCP 负载均衡：`DualChunkSwap` 与批重组
+
+### 首尾配对消除下三角负载偏斜
+
+因果注意力只计算矩阵左下角下三角（共 $L(L+1)/2$ 个有效块）。若按序列连续切成 $P$ 段分给 $P$ 张卡，末尾 Rank 既要处理靠后查询又要关注全部历史前缀，计算量远超首卡。以 $8\times 8$ 因果网格（$36$ 格）分给 $4$ 张卡为例，连续切分的四卡负载为 `[3, 7, 11, 15]`，末尾卡负载达到首卡的 $5.0$ 倍。
+
+`PCPManager` 采用 `DualChunkSwap` 策略破局[^vllm-pcp]。它将每条待 Prefill 序列切为 $2P$ 段，让 Rank $r$ 同时认领首段块 $r$ 与对称尾段块 $2P - 1 - r$。回到 $8\times 8$ 例子的 $8$ 段序列，四卡配对 `[0+7]`、`[1+6]`、`[2+5]` 与 `[3+4]` 后计算面积精确拉平为 `[9, 9, 9, 9]`。点击切换图 3 中的两种切分策略，可直观对比算力倾斜与折叠均摊。
+
+<PcpTriangleBalanceInteractive
+  client:visible
+  title="图 3：PCP 因果注意力下三角负载均衡（连续切分 vs DualChunkSwap）"
+/>
+
+在 `pcp_manager.py:257-305` 中，`_iter_rank_chunks()` 实现了上述分段与短序列回退逻辑。长 Prefill 返回首尾双段 `(rank, 2P - 1 - rank)`。对 Decode 或不足 $2P$ 段的短 Prefill，开启 `shard_decode_requests` 时按 `decode_ordinal` 轮询分片，否则全卡复制。
+
+```python
+# vllm/v1/worker/gpu/pcp_manager.py:275-298 (_iter_rank_chunks 分片与复制分支)
+decode_ordinal = 0
+num_chunks = 2 * self.pcp_world_size
+replicated = self.replicated_requests(num_scheduled_tokens, is_prefilling)
+for global_batch_req_idx, num_tokens in enumerate(num_scheduled_tokens):
+    query_len = int(num_tokens)
+    if query_len == 0:
+        continue
+    if not replicated[global_batch_req_idx]:
+        chunk_size = (query_len + num_chunks - 1) // num_chunks
+        chunk_indices = (rank, num_chunks - 1 - rank)
+    elif self.shard_decode_requests:
+        chunk_size = query_len
+        owner_rank = decode_ordinal % self.pcp_world_size
+        decode_ordinal += 1
+        chunk_indices = (0,) if rank == owner_rank else ()
+    else:  # DCP 要求所有参与卡均持有完整 Decode 查询
+        chunk_size = query_len
+        chunk_indices = (0,)
+```
+
+### 批重组、写侧去重与采样前复原
+
+拿到各卡片段后，`PCPManager` 并不暴露零散张量给模型，而是保留 `self._global_batch` 并在内部改写出卡内局部批[^vllm-pcp]。图 4 展示了一个全局批从 `partition_batch()` 进入局部前向，到 `restore_for_sampling()` 恢复全局排布的完整调用时序。
+
+```mermaid caption="图 4：PCPManager 从 partition_batch 重组、去重写入到采样前恢复的调用时序"
+sequenceDiagram
+  autonumber
+  participant MR as GPUModelRunner
+  participant PM as PCPManager
+  participant BT as BlockTables
+  participant MD as Model Forward
+  participant PG as _PCP 通信组
+  MR->>PM: partition_batch(global_batch, batch_desc)
+  Note over PM: _reorder_segments() 先解码后 Prefill 排序，再经 _build_batch_layout() 生成掩码
+  PM-->>MR: 返回卡内局部 InputBatch
+  MR->>PM: prepare_attn(local_batch)
+  PM->>BT: gather_block_tables() 与 compute_slot_mappings()
+  BT-->>PM: 返回 global_batch_slot_mappings
+  PM-->>MR: _convert_to_gathered_slot_mappings() 置重复制写槽为 -1
+  MR->>MD: 前向计算与注意力 KV 写入
+  MD-->>MR: 产出各卡局部 hidden_states
+  MR->>PM: restore_for_sampling(hidden_states, aux)
+  PM->>PG: all_gather(hidden_states, dim=0)
+  PG-->>PM: 返回拼接后的扩展批次张量
+  PM-->>MR: 按 _hidden_restore_idx 重排回 global_batch 形状
+```
+
+图 4 中的关键在于写侧去重与张量索引恢复（`pcp_manager.py:371-402, 793-825`）：
+
+- **索引先解码后 Prefill 重排**：`_reorder_segments()` 统一把本卡分段排成“Decode 在前、Prefill 在后”，保证静态图批次形态一致。
+- **复制行写侧仅保留 Rank 0**：对全卡复制的短请求，`_build_batch_layout()` 只对 `rank == 0` 将 `_gathered_kv_write_mask` 置为 `True`，其余卡在 `_convert_to_gathered_slot_mappings()` 中被统一覆写为 `PAD_SLOT_ID = -1`，防止多卡重复写入同一 KV 槽位。
+- **投机解码与隐状态恢复**：模型前向结束后，`restore_hidden_states()` 先经 `_PCP` 组 `all_gather(dim=0)` 拼出各卡产出，再用 `_hidden_restore_idx` 还原为全局请求顺序；若启用投机解码，`sync_drafts()` 由 Rank 0 广播 Draft token 与分布。
+
+```python
+# vllm/v1/worker/gpu/pcp_manager.py:371-401 (_build_batch_layout 去重写入掩码与恢复下标)
+for rank, segments in enumerate(segments_by_rank):
+    expanded_rank_offset = rank * padded_num_tokens
+    for segment in segments:
+        padded_gathered_slice = slice(
+            expanded_rank_offset + segment.rank_local_batch_slice.start,
+            expanded_rank_offset + segment.rank_local_batch_slice.stop,
+        )
+        padded_gather_idx[padded_gathered_slice] = np.arange(
+            segment.global_batch_slice.start,
+            segment.global_batch_slice.stop,
+            dtype=np.int64,
+        )
+        is_sharded_decode = (
+            not bool(is_prefilling[segment.global_batch_req_idx])
+            and self.shard_decode_requests
+        )
+        if replicated[segment.global_batch_req_idx] and not is_sharded_decode and rank != 0:
+            continue
+        gathered_kv_write_mask[padded_gathered_slice] = True
+        hidden_restore_idx[segment.global_batch_slice] = np.arange(
+            padded_gathered_slice.start, padded_gathered_slice.stop, dtype=np.int64,
+        )
+```
+
+## DCP 交错分片、槽位展开与 LSE 归并
+
+### 虚拟块交错公式与写侧算子核
+
+解决长 Prefill 算力偏斜后，再看单潜变量头模型的显存墙。开启 DCP 后，物理卡直接复用 TP（或 `TP × PCP`）卡组，将同一逻辑序列的 KV 槽位交错分摊到 `dcp_world_size` 张卡上[^vllm-cfg][^vllm-dcp-ops]。
+
+设调度块大小为 $B_s$、交错粒度为 $I =$ `cp_kv_cache_interleave_size`（满足 $1 \le I \le B_s$ 且 $B_s \bmod I = 0$）。分片后调度器视角的一个虚拟块可容纳 $B_{\text{virt}} = B_s \cdot \text{dcp\_world\_size}$ 个 token[^vllm-cfg][^vllm-bt]。对序列位置 $p$，其虚拟块偏移 $o_v = p \bmod B_{\text{virt}}$ 的归属卡号与卡内局部位置唯一确定：
+
+$$
+\text{rank}(p) = \left\lfloor \frac{o_v}{I} \right\rfloor \bmod \text{dcp\_world\_size}, \qquad p_{\text{local}} = \left\lfloor \frac{p}{B_{\text{virt}}} \right\rfloor B_s + \left\lfloor \frac{o_v}{I \cdot \text{dcp\_world\_size}} \right\rfloor I + (o_v \bmod I)
+$$
+
+锁定微缩算例 `block_table = [3, 7]`、$B_s = 4$、`dcp_size = 2`（虚拟块长 $8$）。图 5 演示了 `interleave = 1`（逐 token 交错）与 `interleave = 4`（按块对齐）切换时两张卡的物理槽位写入与 `PAD_SLOT_ID = -1` 掩码，同时展示底层算子块长 $B_k = 2$ 时的 $1{:}2$ 块表展开与稀疏索引全量复制边界。
+
+<DcpSlotMappingInteractive client:visible title="图 5：DCP 虚拟块交错分片、槽位映射与算子块展开" />
+
+图 5 的交互逻辑直接对应设备侧的三项实现约束：
+
+- **非分片组全量豁免**：`KVCacheSpec.dcp_sharded` 控制该组是否分片[^vllm-kv-spec]。对 `Glm5NextTailCache` 或 `dcp_size=1` 的 Draft 层设为 `False`[^vllm-glm-tail][^vllm-mr-dcp]，使每卡写满全量位置[^vllm-bt]。
+- **算子块表动态展开**：调度器用较大块 $B_s$ 降页表体积，部分算子要求更小步幅 $B_k$。`map_to_kernel_block_table()` 动态把 `[3, 7]` 展开为 `[6, 7, 14, 15]`，控制面无需感知[^vllm-worker-utils]。
+- **NIXL PD 对齐约束**：配合 `NixlPullConnector` 时，`adjust_dcp_kv_cache_interleave_size()` 自动将 $I$ 调至 $B_s$，确保每块整块落在单卡便于 RDMA 拉取[^vllm-vllmcfg]。
+
+下面切片来自 GPU Triton 槽位计算核与算子块展开入口，直观呈现交错判定与 `1:N` 块表展开[^vllm-bt][^vllm-worker-utils]：
+
+```python
+# vllm/v1/worker/gpu/block_table.py:409-432 & vllm/v1/worker/utils.py:379-388
+# 1) _compute_slot_mappings_kernel 计算 DCP 本地偏移并屏蔽非本地槽位
+virtual_block_size = kv_block_size * CP_SIZE
+virtual_block_indices = positions // virtual_block_size
+virtual_block_offsets = positions % virtual_block_size
+is_local = virtual_block_offsets // CP_INTERLEAVE % CP_SIZE == cp_rank
+rounds = virtual_block_offsets // (CP_INTERLEAVE * CP_SIZE)
+remainder = virtual_block_offsets % CP_INTERLEAVE
+local_positions = virtual_block_indices * kv_block_size + rounds * CP_INTERLEAVE + remainder
+local_positions = tl.where(sharded, local_positions, positions)
+is_local = ~sharded | is_local
+# ... 查 block_table 后，非本地与填充位统一置为 PAD_ID (-1)
+slot_ids = tl.where(is_local, slot_ids, PAD_ID)
+
+# 2) AttentionGroup.map_to_kernel_block_table 展开调度块表至算子块表
+blocks_per_kv_block = self.kv_cache_spec.block_size // self.kernel_block_size
+torch.add(
+    self.kernel_block_offsets, block_table.unsqueeze(-1),
+    alpha=self.kernel_block_stride or blocks_per_kv_block,
+    out=out.unflatten(1, (cols, -1)),
+)
+```
+
+同时，每张卡在读侧必须知道本卡分摊到的局部序列长度。`prepare_dcp_local_seq_lens()`（`vllm/v1/worker/gpu/cp_utils.py:37-64`）启动 Triton 算子 `_dcp_local_seq_lens_kernel`，按交错轮数 `rounds` 与余数段 `clamp(rem - dcp_rank * interleave, 0, interleave)` 计算每条请求在本卡的局部历史长度。
+
+### 读侧查询聚合、LSE 校正与归并
+
+进入读侧注意力计算时，每张 DCP 卡只存有序列的 $1/\text{dcp\_world\_size}$ 上下文键值。如图 6 所示，标准 `"ag_rs"` 路径先调用 `get_dcp_group().all_gather(query, dim=1)`（开启 `dcp_q_replicate` 时可跳过聚合）拼出全组查询头，算完局部输出 $O_r$ 与局部对数和指数 $\text{LSE}_r$ 后进入 `cp_lse_ag_out_rs()`[^vllm-dcp][^vllm-dcp-ops]。该函数先掩码空分片并 `all_gather` 全部 $\text{LSE}$，再经 Triton 算子 `correct_attn_out()` 按 $\exp(\text{LSE}_r - \text{LSE}_{\text{global}})$ 修正权重。最后 `reduce_scatter(out, dim=1)` 把多卡结果求和并拆回各卡负责的头（开 PCP 时改走 `cp_lse_ag_out_ar` 做 `all_reduce`；设为 `"a2a"` 时用 `dcp_a2a_lse_reduce` 将每层通信压至 $2$ 次）[^vllm-cfg][^vllm-dcp-ops]。
+
+```mermaid caption="图 6：DCP 查询聚合、LSE 权重校正与 cp_lse_ag_out_rs 归并时序"
+sequenceDiagram
+  autonumber
+  participant Q as 本地 Query 分片
+  participant DCP as _DCP 通信组
+  participant ATTN as 局部 FlashAttention / MLA
+  participant TRITON as correct_attn_out 核
+  Q->>DCP: all_gather(query, dim=1) 聚合全组查询头
+  DCP-->>ATTN: 拼合全头 query 并读取本地 1/N 交错 KV
+  ATTN-->>TRITON: 产出局部输出 O_r 与局部 LSE_r
+  TRITON->>DCP: mask_dcp_empty_shards_ 后 all_gather(LSE_r, dim=0)
+  DCP-->>TRITON: 按 global_LSE 权重融合修正输出 out
+  TRITON->>DCP: reduce_scatter(out, dim=1) 求和并拆回各卡头分片
+```
+
+图 6 中 `_cp_lse_common()`（`vllm/v1/attention/ops/dcp.py:443-474`）的核心在于先用 `mask_dcp_empty_shards_()` 将短序列在无数据卡上的 $\text{LSE}$ 掩码为 $-\infty$，防止空分片污染全局 Softmax 分母：
+
+```python
+# vllm/v1/attention/ops/dcp.py:455-473 (_cp_lse_common 掩码空分片并归并局部输出)
+if cp_group.world_size == 1:
+    return cp_attn_out
+
+if ctx is None:
+    ctx = CPTritonContext()
+
+cp_attn_lse = cp_attn_lse.contiguous()
+mask_dcp_empty_shards_(cp_attn_lse, seq_lens, query_start_loc)
+lses = cp_group.all_gather(cp_attn_lse, dim=0).reshape(
+    (cp_group.world_size,) + cp_attn_lse.shape
+)
+out, lse = correct_attn_out(
+    cp_attn_out,
+    lses,
+    cp_group.rank_in_group,
+    ctx,
+    is_lse_base_on_e=is_lse_base_on_e,
+)
+return out, lse
+```
+
+## 运行边界、源码导航与测试入口
+
+| 对照维度         | PCP                                          | DCP                                           |
+| :--------------- | :------------------------------------------- | :-------------------------------------------- |
+| 核心解决矛盾     | 因果注意力下三角算力偏斜                     | 单头 MLA KV 缓存跨卡显存冗余                  |
+| 并行分组维度     | 独立 `_PCP` 通信组                           | 复用 `_TP` 或 `TP × PCP` 卡组（`_DCP`）       |
+| 调度与批改写方式 | `PCPManager` 局部切分 `DualChunkSwap`        | 调度器零感知，仅设虚拟块长与 `dcp_sharded`    |
+| 设备映射与去重   | `_gathered_kv_write_mask` 仅 Rank 0 写复制行 | `_compute_slot_mappings_kernel` 非本地置 `-1` |
+| 归并与恢复时机   | 层间正常计算，采样前 `all_gather` 隐状态     | 每层注意力后 `cp_lse_ag_out_rs` / `a2a` 融合  |
+
+<details>
+<summary>展开上下文并行源码目录树与关键入口</summary>
+
+```text
+vllm/
+├── config/
+│   ├── parallel.py                            # PCP/DCP 整除校验、interleave 与后端选择
+│   └── vllm.py                                # adjust_dcp_kv_cache_interleave_size 对齐
+├── v1/worker/
+│   ├── utils.py                               # AttentionGroup.map_to_kernel_block_table()
+│   └── gpu/
+│       ├── pcp_manager.py                     # PCPManager：DualChunkSwap 与隐状态恢复
+│       ├── cp_utils.py                        # prepare_dcp_local_seq_lens Triton 算子
+│       ├── block_table.py                     # _compute_slot_mappings_kernel 交错槽位计算
+│       └── model_runner.py                    # MRV2 调用 partition_batch / restore_for_sampling
+└── v1/attention/ops/
+    └── dcp.py                                 # correct_attn_out、cp_lse_ag_out_rs 与 a2a 归并
+```
+
+</details>
+
+| 修改目标               | 核心修改文件                                          | 重点联动校验或关注符号                                 |
+| :--------------------- | :---------------------------------------------------- | :----------------------------------------------------- |
+| 放宽 PCP 模型/特性支持 | `v1/worker/gpu/pcp_manager.py`                        | `validate_config()`、多模态/LoRA/稀疏 MLA 边界         |
+| 调整 DCP 交错存储公式  | `v1/worker/gpu/block_table.py`、`cp_utils.py`         | `cp_local_slot()`、`_dcp_local_seq_lens_kernel` 一致性 |
+| 优化读侧 LSE 通信模式  | `v1/attention/ops/dcp.py`、`attention/backends/`      | `cp_lse_ag_out_rs`、`cp_lse_ag_out_ar`、`dcp_a2a`      |
+| 联调 DCP 与 NIXL PD    | `config/vllm.py`、`distributed/kv_transfer/.../nixl/` | `adjust_dcp_kv_cache_interleave_size` 对齐整块         |
+
+> [!NOTE] 兼容性护栏与核验边界
+>
+> 1. **PCP 与静态图护栏**：开启 PCP 时，若使用全图模式仅限解码专属路径（`FULL_DECODE_ONLY` 或 `FULL_AND_PIECEWISE`）；若使用稀疏 MLA 且未开 DCP，仅 `DeepSeek-V3.2` 与 `GLM-5.2/5.3` 支持静态图[^vllm-pcp]。
+> 2. **开源可核验边界**：`PCPManager`、`cp_utils.py` Triton 算子、`dcp.py` 融合算子均开源可查；底层 NCCL `all_gather`/`reduce_scatter` 集合通信实现属闭源二进制库，核验止步于 Python 调用层。
+
+在具备多卡 GPU 环境的 `vllm` 仓库根目录下，可运行下列上游单测核验 PCP 分片与 DCP 归并（本地无多卡环境，以下命令均**未实测**）：
+
+```bash
+pytest tests/distributed/test_context_parallel.py \
+       tests/distributed/test_dcp_direct_a2a_lse_reduce.py \
+       tests/v1/worker/test_gpu_pcp_manager.py
+```
+
+打通单副本内的长上下文切分后，下一步跨越独立 DP 实例与分离式 PD 集群。多副本步前对齐由[12 多卡 DP 协同与静态图波次共识](../12-dp-coordination-and-wave-sync/)展开，跨节点 KV 传输见[13 PD 分离传输与 NIXL 租约机制](../13-pd-disaggregation-and-nixl/)。底层算子对展开块表的消费见[15 注意力后端与 MLA](../15-attention-backends-and-mla/)，昇腾适配见[03 NPUWorker、MRV2 与 KV 物理格式](../../vllm-ascend/03-npu-worker-runner-and-kv-layout/)。
+
+[^vllm-cfg]: `vllm/config/parallel.py:248-606, 681-771`（Apache-2.0），`ParallelConfig` 字段定义、`PCP`/`DCP` 整除校验、`cp_kv_cache_interleave_size` 与 `dcp_comm_backend`。
+
+[^vllm-vllmcfg]: `vllm/config/vllm.py:3703-3773`（Apache-2.0），在 `adjust_dcp_kv_cache_interleave_size` 与 `validate_block_size` 中对齐并检查 DCP 交错粒度。
+
+[^vllm-pcp]: `vllm/v1/worker/gpu/pcp_manager.py:53-217, 257-412, 759-932`（Apache-2.0），`PCPManager` 的 `DualChunkSwap` 下三角负载均衡、输入批改写、KV 去重写入与 `restore_for_sampling` 恢复逻辑。
+
+[^vllm-kv-spec]: `vllm/v1/kv_cache_interface.py:189-200, 457`（Apache-2.0），`KVCacheSpec.dcp_sharded` 与 `KVCacheGroup` 分组匹配。
+
+[^vllm-glm-tail]: `vllm/models/glm5next/common/attention.py:187-197`（Apache-2.0），`Glm5NextTailCache` 设 `dcp_sharded=False` 让每张 DCP 卡持有完整尾环。
+
+[^vllm-mr-dcp]: `vllm/v1/worker/gpu/model_runner.py:676-689, 785`（Apache-2.0），Draft 层 `dcp_size == 1` 时覆写 `dcp_sharded=False` 并透传各组开关给 `BlockTables`。
+
+[^vllm-bt]: `vllm/v1/worker/gpu/block_table.py:352-432`（Apache-2.0），`_compute_slot_mappings_kernel` 按 `cp_kv_cache_interleave_size` 计算局部位置并屏蔽非本地槽位为 `PAD_SLOT_ID`。
+
+[^vllm-worker-utils]: `vllm/v1/worker/utils.py:325-389`（Apache-2.0），`AttentionGroup.map_to_kernel_block_table()` 将调度块表动态展开为算子块表。
+
+[^vllm-dcp]: `vllm/v1/attention/backends/flash_attn.py:1608-1704` 与 `vllm/v1/attention/backends/flashinfer.py:524, 2468`（Apache-2.0），注意力层调用 `get_dcp_group().all_gather` 聚合查询并接入 `dcp_combine`。
+
+[^vllm-dcp-ops]: `vllm/v1/attention/ops/dcp.py:381-535, 1027-1090, 1685-1839`（Apache-2.0），`correct_attn_out`、`cp_lse_ag_out_rs`、`cp_lse_ag_out_ar`、`dcp_a2a_lse_reduce` 与 `DirectDCPA2AWorkspace` 实现。

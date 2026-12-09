@@ -48,7 +48,7 @@ flowchart TB
 1. **画布上下限与纵向扩容**：draw.io 画布推荐宽 `640–720px`（`lint` 上限 `760px`，随宽屏 `45rem / 48rem` 栏宽按比例舒展），严格对齐 `8px` 网格；**高度没有上限**（推荐 `320–760px`），禁止为了迁就单屏高度而压扁节点或硬塞“二合一”大图，复杂流程拆成两张独立小图。跨区连线走干净外侧走廊，不穿过第三个节点或分组标题栏；正交折线默认使用 `edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=10;`（相邻节点间距 `<= 20px` 的紧凑连接用 `jettySize=6`，避免 `jettySize=auto` 在 `< 40px` 间隙中产生回折倒钩）。
 2. **字号层级、内边距与 MathJax 缩放**：核心节点、分组标题与主体标签统一用 `12px`（不再使用 `11px` 充当主标签，仅极端窄条注释允许 `11px`）；常规节点使用 `spacing=6`（分组标题 `spacingTop=8`），单行节点最低 `32px`（推荐 `36–40px`），双行卡片 `56–64px`，禁用 `16px`/`24px` 扁框放文字。站点通过 `src/styles/custom.css` 与 `wisp-diagram` 导出器对 `.wisp-diagram-body mjx-container` 设 `font-size: 0.85em`，抵消 Inter 超高 x-height（`0.545em`）相对于 MathJax SVG `ex` 基准（`0.442em`）造成的 `+23%` 视觉放大。
 3. **中性底框 + 最多 3 种语义色**：外层分组容器优先中性灰淡底（`#f4f4f2` / `#e2e2dd`）或单一主色淡底，每图非 slate 色调 `<= 3` 种；重点输出靠加粗描边（`strokeWidth=2`）或虚线区分。
-4. **几何编码信息，拒绝“文字套壳 `.drawio`”与大段文字框**：只对真正依赖二维空间位置、内存条带切分、矩阵网格或等比时间线的机制画 `.drawio`，善用梯形投影（`shape=trapezoid`）、算子圆（`orEllipse` ⊕ / `sumEllipse` ⊗ / `ellipse` ·）、圆柱存储（`shape=datastore`）、菱形路由（`shape=rhombus`）、叠卡（`opacity=50` 偏移 `+8,-8`）、紧凑 `16×16` 微缩矩阵块、一维/二维内存条带等直接表达张量切分、维度变化与算子作用。图内每个框尽量控制在 **3–6 词短标牌**，严禁把纯文字控制流或卡片列表塞进 `.drawio`（这类图一律改用 Mermaid）。算子圆全站统一 **`32×32`**（`strokeWidth=1.25`），`orEllipse` / `sumEllipse` 留空文本；点积/Hadamard 在单圆内仅写圆点（禁止 `\(\odot\)` 套圆），求和圆用 `\(\Sigma\)`（禁止 `\(\sum\)` 因下沉留白偏上）；相邻卡片高度取 16 的倍数以保证 `8px` 网格精确居中。
+4. **几何编码信息，拒绝“文字套壳 `.drawio`”与大段文字框**：只对真正依赖二维空间位置、内存条带切分、矩阵网格或等比时间线的机制画 `.drawio`，善用梯形投影（`shape=trapezoid`）、算子圆（`orEllipse` ⊕ / `sumEllipse` ⊗ / `ellipse` ·）、圆柱存储（`shape=datastore`）、菱形路由（`shape=rhombus`）、叠卡（`opacity=50` 偏移 `+8,-8`）、紧凑 `16×16` 微缩矩阵块、一维/二维内存条带等直接表达张量切分、维度变化与算子作用。画显存、KV 块、页表或流式计算时，必须画出具体槽位、硬件边界框（如 `HBM` 虚线域 vs `片上 SRAM` 实线域）与单通道迭代循环，严禁把逐块流式载入画成多条并行箭头同时塞入。图内禁用 `占`/`闲`/`4 tok` 等截断缩写，优先用斜线纹理、虚线框与统一图例表达状态；每个框尽量控制在 **3–6 词短标牌**，严禁把纯文字控制流或卡片列表塞进 `.drawio`（这类图一律改用 Mermaid）。算子圆全站统一 **`32×32`**（`strokeWidth=1.25`），`orEllipse` / `sumEllipse` 留空文本；点积/Hadamard 在单圆内仅写圆点（禁止 `\(\odot\)` 套圆），求和圆用 `\(\Sigma\)`（禁止 `\(\sum\)` 因下沉留白偏上）；相邻卡片高度取 16 的倍数以保证 `8px` 网格精确居中。
 5. **公式与模块名划界**：含 `\(...\)` MathJax 公式的页面设置 `math="1"`；公式不自动换行，框宽预留余量。
 6. **避让连线标签**：节点间距 `< 64px` 或长直角边标签优先拆成独立 `text` 标签摆在留白侧边，禁止把标签压在水平/垂直线中间或与箭头头部重合。
 7. **禁止横向花括号**：`shape=curlyBracket` 仅用于左右竖向标注；上下横向分组改用虚线横条或分组标题。
@@ -76,7 +76,7 @@ flowchart TB
    uv run $W export src/content/posts/<path>/diagrams/<name>.wisp.svg --theme light -o "$TEMP/<name>.light.png"
    uv run $W export src/content/posts/<path>/diagrams/<name>.wisp.svg --theme dark  -o "$TEMP/<name>.dark.png"
    ```
-   检查组标题不被压住、文字不折行溢出、箭头不穿盒、暗色模式对比清晰。临时 PNG 不提交进仓库。
+   检查组标题不被压住、文字不折行溢出、箭头不穿盒且精准命中目标行或槽位、`math="1"` 下 `\(...\)` 公式已正常渲染（无原始 TeX 字符泄漏）、暗色模式对比清晰。临时 PNG 不提交进仓库。
 4. **文章引用与全仓门禁**
    - `.mdx` 中引用源文件：`![结论导向 alt 描述](./diagrams/<name>.drawio '图 N：图注')`；
    - 运行最终门禁：

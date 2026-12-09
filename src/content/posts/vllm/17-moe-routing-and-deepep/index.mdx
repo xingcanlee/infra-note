@@ -1,0 +1,267 @@
+---
+title: '17 MoE 路由、模块化核与 DeepEP'
+description: '大规模稀疏 MoE 需隔离路由、量化通信与分组计算。本文聚焦 vLLM GPU 侧，拆解 GroupedTopKRouter、FP8/NVFP4/MXFP4 激活缩放、DeepEP 三代通信缓冲与共享专家双流重叠。'
+series: { id: vllm, order: 18 }
+pubDate: 2026-10-23
+draft: false
+tags: [vLLM, MoE, DeepEP, CUDA]
+toc: true
+---
+
+import DeepEpDispatchInteractive from './interactive/DeepEpDispatchInteractive';
+
+> 源码基准：`vllm@99b0b0b0`
+
+在大规模 **EP（Expert Parallelism，专家并行）** 部署下，稀疏 **MoE（Mixture of Experts，混合专家）** 层必须同时解决两道执行难题。一方面，路由层将每个 `token` 送往任意卡上的专家，激活量化格式与跨卡通信原语必须和静态图捕获兼容；另一方面，共享专家与路由专家互不依赖，若全部串行排队会白白放大通信气泡。
+
+`vLLM` 将 GPU 侧 MoE 执行拆为正交的四段流水：`[Router] -> [Quantize-Dispatch] -> [Permute-Experts-Unpermute] -> [Combine]`[^vllm-modular]。其中路由选路与多格式量化可以自由搭配三代 `DeepEP` 通信适配器，并在异步返回窗口内重叠共享专家计算。
+
+无辅助损失动态偏置路由和 `moe_align_block_size` 的数学推导见[06 稀疏 MoE 与负载均衡算法](../../deepseek/06-moe/)。双微批全局重叠泳道见[09 MoE 通信与双微批重叠](../../foundations/09-moe-comm-and-overlap/)。热点统计与物理槽位热迁移则在[18 动态 EPLB 负载均衡与热迁移](../18-dynamic-eplb-load-balancing/)单独展开。昇腾侧 `MegaMoE` 与 `MC2` 通算融合可对照[10 昇腾 MegaMoE 与 MC2][asc-moe]。
+
+## 模块化 MoE 架构与 `GroupedTopKRouter`
+
+### 从 `FusedMoEFactory` 到 `FusedMoEKernelModularImpl`
+
+在早期实现中，`FusedMoE` 层把路由、跨卡通信与分组矩阵乘硬耦合在同一个分支树里，新增一种通信原语就得重写所有量化算子。在 `vllm@99b0b0b0` 中，模型构造层通过 `FusedMoEFactory` 组装出三段独立组件：`FusedMoERouter` 负责选出逻辑专家编号，`RoutedExperts` 托管分片权重与 `FusedMoEModularMethod`，再由 `MoERunner` 调度 `FusedMoEKernel` 与 `SharedExperts` 分支[^vllm-layer][^vllm-runner]。
+
+当非单体后端启用时，`FusedMoEKernel` 内部实例化 `FusedMoEKernelModularImpl`，将前置量化与跨卡分发收归 `FusedMoEPrepareAndFinalizeModular`，将分组矩阵乘与激活收归 `FusedMoEExpertsModular`[^vllm-modular][^vllm-modular-method]。图 1 展示了模块化 MoE 体系的核心类继承与组合关系。
+
+```mermaid caption="图 1：vLLM GPU 模块化 MoE 路由、执行核与 DeepEP 通信类关系"
+classDiagram
+    direction TB
+    class MoERunner {
+        +router: FusedMoERouter
+        +routed_experts: RoutedExperts
+        +_shared_experts: SharedExperts
+        +_apply_quant_method()
+    }
+    class BaseRouter {
+        +eplb_state: EplbLayerState
+        +select_experts()
+        #_apply_eplb_mapping()
+    }
+    class GroupedTopKRouter {
+        +num_expert_group: int
+        +topk_group: int
+        +e_score_correction_bias
+        #_compute_routing()
+    }
+    class SharedExperts {
+        +_stream: Stream
+        +maybe_forward_async()
+        +forward()
+    }
+    class FusedMoEKernel {
+        +impl: FusedMoEKernelModularImpl
+        +apply()
+    }
+    class FusedMoEKernelModularImpl {
+        +prepare_finalize: FusedMoEPrepareAndFinalizeModular
+        +fused_experts: FusedMoEExpertsModular
+        +_prepare()
+        +_fused_experts()
+        +_finalize()
+    }
+    class FusedMoEPrepareAndFinalizeModular {
+        <<abstract>>
+        +activation_format
+        +prepare_async()
+        +finalize_async()
+    }
+    class DeepEPHTPrepareAndFinalize
+    class DeepEPLLPrepareAndFinalize
+    class DeepEPV2PrepareAndFinalize
+
+    MoERunner --> BaseRouter : routes via
+    MoERunner --> SharedExperts : overlaps
+    MoERunner --> FusedMoEKernel : invokes
+    BaseRouter <|-- GroupedTopKRouter
+    FusedMoEKernel *-- FusedMoEKernelModularImpl
+    FusedMoEKernelModularImpl --> FusedMoEPrepareAndFinalizeModular : delegates comm
+    FusedMoEPrepareAndFinalizeModular <|-- DeepEPHTPrepareAndFinalize
+    FusedMoEPrepareAndFinalizeModular <|-- DeepEPLLPrepareAndFinalize
+    FusedMoEPrepareAndFinalizeModular <|-- DeepEPV2PrepareAndFinalize
+```
+
+### `GroupedTopKRouter` 分组路由与填充行屏蔽
+
+以 DeepSeek 系列常用的 `GroupedTopKRouter` 为例，路由计算在 `_compute_routing()` 中先校验分组整除性，再根据 `VLLM_USE_FUSED_MOE_GROUPED_TOPK` 与硬件限制分流[^vllm-grouped-router]。当 `num_expert_group <= 32`、$k \le 32$ 且存在 `e_score_correction_bias` 时，系统走融合 CUDA Kernel 路径，`ops.grouped_topk` 在单次启动中完成 `sigmoid` 激活、加偏置组内 Top-2 求和筛选以及无偏权重回收[^vllm-grouped-router]。
+
+为适配 CUDA Graph 批对齐填充，路由器通过 `get_moe_padding_mask()` 读取前向上下文里的 `is_padding` 标记。填充行的 `topk_weights` 会被置为 $0$、`topk_ids` 置为 `-1`，防止无效 `token` 触发跨卡分发或挤占专家槽位[^vllm-base-router]。若启用动态负载重排，`BaseRouter._apply_eplb_mapping()` 还会把逻辑编号映射为物理专家槽位，映射与热迁移细节见[18 动态 EPLB 负载均衡与热迁移](../18-dynamic-eplb-load-balancing/)。
+
+## 激活格式、低比特缩放与共享专家双流重叠
+
+### 激活布局与 FP8 / NVFP4 / MXFP4 缩放
+
+由于三代通信适配器与不同计算后端对尾部无效槽位的容忍度不同，模块化执行器定义了三种激活布局格式 `FusedMoEActivationFormat`（`vllm/model_executor/layers/fused_moe/modular_kernel.py:91-142`）[^vllm-modular]：
+
+- **`Standard`**：紧致连续的 `[num_tokens, hidden_dim]` 张量，所有行均有效。
+- **`BatchedExperts`**：按最坏容量预分配的三维缓冲 `[num_experts, max_tokens_per_expert, hidden_dim]`，超出真实计数尾槽可能残留旧值。
+- **`PaddedStandard`**：形状 `[num_tokens_upper, hidden_dim]`，尾部对齐填充行的 `topk_ids` 统一写为 `-1`；仅声明支持超集映射（`is_superset`）的计算后端才允许接入。
+
+在量化路径上，`moe_kernel_quantize_input`（`vllm/model_executor/layers/fused_moe/utils.py:312-421, 621-645`）负责将激活压至 `FP8`、`NVFP4`、`MXFP4` 或 `MXFP8`[^vllm-moe-utils]：
+
+| 激活量化格式 | 缩放粒度与存储形式             | 通信分发前的打包或屏蔽处理                             |
+| :----------- | :----------------------------- | :----------------------------------------------------- |
+| Block FP8    | 每 $128$ 维分块缩放或张量级    | `DeepEPLL` 调用 `masked_amax_scale` 屏蔽无效尾槽脏数据 |
+| `NVFP4`      | 每 $16$ 元素 `E4M3` + 全局尺度 | 融合 `VLLM_DEEPEPLL_NVFP4_DISPATCH` 或重排交错缩放因子 |
+| `MXFP4`      | 模拟反量化路径（待原生集成）   | 当前经 `quant_dequant_mxfp4` 保持浮点张量进入专家计算  |
+| `MXFP8`      | 每 $32$ 元素 $1$ B `UE8M0`     | `_pack_mxfp8_scale` 转 `int32` 发送，接收后 `F8_128x4` |
+
+图 2 展示了 `FusedMoEActivationFormat` 的三态内存布局，以及 `MXFP8` 缩放因子如何以 `sf_pack_t` 4 字节不透明块穿过跨卡传输并在对端重排[^vllm-modular][^vllm-deepep-v2]。
+
+![顶部对比 FusedMoEActivationFormat 三态张量布局（Standard、BatchedExperts、PaddedStandard）；底部展示 MXFP8 缩放因子如何通过 view(int32) 打包进 4 字节 sf_pack_t 随 DeepEP 分发后再执行 F8_128x4 重排](./diagrams/09-moe-activation-formats-and-scale.drawio '图 2：FusedMoEActivationFormat 三态张量布局与 MXFP8 缩放因子打包重排')
+
+### `SharedExperts` 双流重叠与 `_finalize()` 异步掩盖
+
+拥有共享专家（Shared Experts）的模型在每层都会执行一次无路由的稠密 MLP。`MoERunner` 将其封装为 `SharedExperts`（`vllm/model_executor/layers/fused_moe/runner/shared_experts.py:26-193`），根据计算和通信特征从 `SharedExpertsOrder` 枚举中择一调度[^vllm-runner][^vllm-shared]：
+
+1. **`MK_INTERNAL_OVERLAPPED`（与 `combine_async` 重叠）**：通信支持异步回传时，`_finalize()` 先发 `combine_async`，同时主计算流运行共享专家，最后等待 `hook()` 与 `receiver()` 落齐[^vllm-modular]。
+2. **`MULTI_STREAM_OVERLAPPED`（辅助流重叠）**：若不支持模块化异步且 `token` 数未超 `VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD`，`maybe_forward_async()` 通过 `_input_ready_event` 将共享专家派至独立 `aux_stream`，步末再由 `wait()` 同步[^vllm-shared]。
+3. **`NO_OVERLAP`（安全串行回退）**：当开启 `fully_sharded_loras`（防止双流同域发集合通信导致静态图重放死锁）或开启 `EPLB` 且通信后端不在安全白名单（`allgather_reducescatter`、`deepep_v2`、`flashinfer_nvlink_one_sided`）时，系统退回路由前串行执行[^vllm-shared]。
+
+图 3 对照了 `vLLM` GPU 侧基于异步回传掩盖共享分支的双流流水，以及 `vllm-ascend` `AscendMoERunner` 基于三段事件里程碑的交错调度（昇腾侧详见[10 昇腾 MegaMoE 与 MC2][asc-moe]）。
+
+![上方展示 vLLM GPU 侧 FusedMoEKernelModularImpl 在通信流发射 combine_async 后由主计算流并发运行 Shared Experts 并通过事件等待 receiver 写回；下方对照 vLLM-Ascend AscendMoERunner 通过三段事件里程碑错峰调度共享专家](./diagrams/05-shared-expert-dual-stream-overlap.drawio '图 3：vLLM GPU 与 vLLM-Ascend 共享专家双流异步重叠时序对照')
+
+下面这段核心代码摘自 `FusedMoEKernelModularImpl._finalize()`，展示 `combine_async`、共享专家并发触发与 `DBO` 微批挂起钩子的衔接顺序[^vllm-modular]：
+
+```python
+# vllm/model_executor/layers/fused_moe/modular_kernel.py:1595-1625 (combine_async 重叠共享专家)
+finalize_ret = self.prepare_finalize.finalize_async(
+    output, fused_out, topk_weights, topk_ids,
+    apply_router_weight_on_input,
+    self.fused_experts.finalize_weight_and_reduce_impl(),
+)
+self._maybe_apply_shared_experts(shared_experts, shared_experts_input)
+
+hook, receiver = (
+    finalize_ret if isinstance(finalize_ret, tuple) else (None, finalize_ret)
+)
+if hook is not None:
+    if dbo_enabled():
+        dbo_register_recv_hook(hook)
+        dbo_yield()
+    else:
+        hook()
+receiver()
+```
+
+## DeepEP 跨卡通信：三代缓冲与静态图兼容
+
+为了同时适配大吞吐 **Prefill（预填充）** 与低延迟 **Decode（解码）**，`vLLM` 在 `vllm/model_executor/layers/fused_moe/prepare_finalize/` 下实现了三套 `DeepEP` 适配器[^vllm-all2all]。三者均要求隐藏维度字节数按 $512\text{ B}$ 对齐，对应机内 Warp 每次搬运 $32$ 个 `16 B` 的 `int4` 向量单元[^vllm-deepep-ht][^vllm-deepep-v2]。
+
+### `DeepEPHTPrepareAndFinalize`：高吞吐变长路由
+
+`DeepEPHTPrepareAndFinalize` 面向高吞吐 **NVLink（NVIDIA 高速卡间互连）** 与跨机 **RDMA（Remote Direct Memory Access，远程直接内存访问）** 混合分发[^vllm-deepep-ht]。它在 `prepare_async()` 中先对块量化输入做量化，再调用 `buffer.get_dispatch_layout()` 统计各卡与各 RDMA 节点的目标接收量，随后发起 `AllToAllV` 变长分发，输出紧致连续的 `Standard` 激活张量。
+
+它的工程约束在于主机同步与静态图不兼容。分发结束后，`_receiver()` 必须把本地专家计数组 `expert_num_tokens_per_expert_list` 构造为带 **Pinned Memory（锁页内存）** 副本的 `ExpertTokensMetadata`。这不仅会触发设备到主机同步，也导致变长输出行数随路由实时波动，无法捕获为 **CUDA Graph**[^vllm-deepep-ht]。在回传阶段，`buffer.combine()` 仅接受 `bfloat16` 张量，并在 **DBO** 模式下通过 `_dbo_record_stream()` 跨流标记释放时机，防止缓存分配器提前回收仍在通信流读取的缓冲。
+
+### `DeepEPLLPrepareAndFinalize`：无锁对称双向缓冲
+
+低并发 Decode 阶段每卡往往只有几个 `token`，变长布局的元信息收集开销反超通信本身。`DeepEPLLPrepareAndFinalize` 改用 **IBGDA（InfiniBand GPUDirect Async，网卡直连显存异步通信）** 单边语义，在对称显存上按最坏容量预分配定长三维缓冲 `[E_local, max_M, H]`（`BatchedExperts` 格式）[^vllm-deepep-ll]。
+
+该实现要求隐藏维度落在编译好的 `SUPPORTED_HIDDEN_SIZES`（$2048$ 至 $8192$）离散集合内[^vllm-deepep-ll]。执行时，`low_latency_dispatch(..., return_recv_hook=True)` 与 `low_latency_combine(..., return_recv_hook=do_recv_hook)` 均不阻塞主机，而是把等待对端数据落齐的动作封装进 `hook()`。`TopKWeightAndReduceDelegate` 把权重加权与归约直接下推给 `low_latency_combine` 融合完成。
+
+开启 `VLLM_DEEPEPLL_NVFP4_DISPATCH` 时，量化与分发会融为一步完成；若采用张量级缩放的非融合路径，由于缓冲按 `max_M` 预分配，超出真实计数的尾部槽位残留着上一轮旧数据，`_do_quant()` 必须调用 `masked_amax_scale(..., expert_num_tokens=expert_num_tokens)` 屏蔽无效尾槽，避免脏数据污染缩放因子[^vllm-deepep-ll]。
+
+### `DeepEPV2PrepareAndFinalize`：二次幂分桶与设备侧去同步
+
+`DeepEPHT` 不能入图，而 `DeepEPLL` 的三维定长缓冲在中等批量下浪费显存并受限于固定隐藏维。`DeepEPV2PrepareAndFinalize` 基于 `deep_ep.ElasticBuffer` 引入 `PaddedStandard` 布局，把高吞吐可变分发与 **CUDA Graph** 兼容性统一起来[^vllm-deepep-v2]。
+
+在容量规划上，`_do_dispatch()` 从所有 **DP（Data Parallelism，数据并行）** 副本的批大小上界 `n` 出发。按序列并行切分后，它将其向上取整至最近的二次幂 $2^{\lceil \log_2 n \rceil}$ 作为接收上界，既消灭主机同步，又把 `DeepEP` 的 JIT 编译特化数量压在对数级[^vllm-deepep-v2]。
+
+为处理接收缓冲尾部可能残留的未初始化槽位，`_globalize_recv_topk_idx_kernel` Triton 算子直接在设备侧读取前缀和末尾 `num_recv = tl.load(psum_ptr + P - 1)`[^vllm-deepep-v2]。它将合法本地专家编号加上 `rank_expert_offset` 转为全局编号，并把越界行与非本地槽统一写为 `-1`。若后续 `HummingIndexedExperts` 自带编号全局化，`FusedMoEKernelModularImpl` 会置位 `defer_globalize = True` 跳过此次独立核发射[^vllm-modular]。
+
+对于 `MXFP8` 量化，`DeepEP` 将缩放因子作为 4 字节不透明块 `sf_pack_t` 传输。分发前，`_pack_mxfp8_scale()` 通过 `.view(torch.int32)` 把行序 `[M, K/32]` 的 `uint8` 缩放因子打包成 `[M, K/128]` 随激活发送[^vllm-deepep-v2]。到达对端 `_receiver()` 后，`_unpack_mxfp8_scale()` 解包回 `uint8` 并执行 `F8_128x4` 跨 $128$ 行交错重排（因交错依赖对端收齐后的整块行号，无法提前完成）。
+
+图 4 可交互对比 Normal 变长路由与 Low-Latency 无锁对称缓冲的数据落位与 Combine 生命周期。点击或悬停任意专家单元，即可追踪该专家在两张卡间的本地命中与跨卡搬运路径。
+
+<DeepEpDispatchInteractive
+  client:visible
+  title="图 4：DeepEP Normal 变长路由与 Low-Latency 无锁对称缓冲生命周期"
+/>
+
+下表汇总三代 `DeepEP` 适配器在激活布局、同步代价与静态图支持上的工程分工[^vllm-deepep-ht][^vllm-deepep-ll][^vllm-deepep-v2]：
+
+| 适配器实现                   | 激活布局格式     | 主机同步需求         | 静态图支持 | 核心硬件原语与量化细节                       |
+| :--------------------------- | :--------------- | :------------------- | :--------- | :------------------------------------------- |
+| `DeepEPHTPrepareAndFinalize` | `Standard`       | 需回传专家计数数组   | 不支持     | `AllToAllV`；仅支持 FP8 块量化前置与 BF16 回 |
+| `DeepEPLLPrepareAndFinalize` | `BatchedExperts` | 零主机同步           | 全程支持   | `IBGDA` 对称缓冲；`masked_amax_scale` 防脏读 |
+| `DeepEPV2PrepareAndFinalize` | `PaddedStandard` | 零主机同步（`psum`） | 全程支持   | 二次幂分桶、`_globalize` 核与 `MXFP8` 打包   |
+
+## 源码导航与运行边界
+
+下表整理了 `vLLM` GPU 侧 MoE 路由、共享专家重叠与 `DeepEP` 适配在 `vllm@99b0b0b0` 中的核心目录分布，供改码与排障定位。
+
+<details>
+<summary>展开 vLLM GPU MoE 路由、模块化核与 DeepEP 源码目录树</summary>
+
+```text
+vllm/model_executor/layers/fused_moe/
+├── layer.py                                         # FusedMoEFactory 构建入口与配置校验
+├── modular_kernel.py                                # FusedMoEActivationFormat 与 FusedMoEKernelModularImpl
+├── utils.py                                         # moe_kernel_quantize_input (FP8/NVFP4/MXFP4/MXFP8)
+├── all2all_utils.py                                 # All2All 后端工厂与 512 B 维度对齐
+├── runner/
+│   ├── moe_runner.py                                # MoERunner 前向编排与分段裁剪
+│   └── shared_experts.py                            # SharedExpertsOrder 与双流异步重叠调度
+├── router/
+│   ├── base_router.py                               # padding 屏蔽与 _apply_eplb_mapping 钩子
+│   └── grouped_topk_router.py                       # GroupedTopKRouter 与 CUDA 融合分组路由
+└── prepare_finalize/
+    ├── deepep_ht.py                                 # Normal 高吞吐 AllToAllV 适配器
+    ├── deepep_ll.py                                 # Low-Latency IBGDA 对称缓冲与 NVFP4 分发
+    └── deepep_v2.py                                 # ElasticBuffer 二次幂分桶、_globalize 与 MXFP8
+```
+
+</details>
+
+| 修改目标               | 核心源码文件                                          | 重点联动校验或关注符号                                  |
+| :--------------------- | :---------------------------------------------------- | :------------------------------------------------------ |
+| 调整分组路由与填充屏蔽 | `router/grouped_topk_router.py`、`base_router.py`     | 校验 `num_expert_group <= 32` 与 `is_padding` `-1` 置位 |
+| 修改量化格式与缩放打包 | `fused_moe/utils.py`、`prepare_finalize/deepep_v2.py` | 同步 `F8_128x4` 交错、`masked_amax_scale` 与 128 对齐   |
+| 改动共享专家重叠策略   | `runner/shared_experts.py`、`modular_kernel.py`       | 保护 `fully_sharded_loras` 与 `_EPLB_OVERLAP_SAFE`      |
+| 调整 DeepEP 缓冲与分桶 | `prepare_finalize/deepep_{ht,ll,v2}.py`               | 对齐 512 B 字节步幅、`psum` 与 `SUPPORTED_HIDDEN_SIZES` |
+
+> [!NOTE] 运行约束与硬件核验边界
+>
+> 1. **维度与对齐约束**：`DeepEPHT` 与 `DeepEPV2` 要求隐藏层字节数满足 $512\text{ B}$ 对齐；`DeepEPLL` 要求隐藏维度位于 `{2048, 2560, 3072, 4096, 5120, 6144, 7168, 8192}` 且开启 `FP8` 分发时需被 $128$ 整除；`DeepEPV2` 传递 `MXFP8` 缩放因子同样要求隐藏维度被 $128$ 整除[^vllm-deepep-ht][^vllm-deepep-ll][^vllm-deepep-v2]。
+> 2. **静态图与测试边界**：`DeepEPHT` 因返回主机计数且形状动态变化而无法纳入 CUDA Graph；文中全部文件路径、类名与行号均已在本地 `vllm@99b0b0b0` 仓库实读核验，未在物理 GPU 集群上运行实测压测。
+
+在配备 NVIDIA GPU 的 `vllm` 仓库根目录下，可运行下列上游单测核验分组路由、模块化 MoE 与 `DeepEP` 适配（当前无本地加速卡，以下命令均**未实测**）：
+
+```bash
+# 分组 TopK 路由、模块化 MoE 与 DeepEP 通信单测（未实测）
+pytest tests/kernels/moe/test_moe_router.py \
+       tests/kernels/moe/test_modular_moe.py \
+       tests/kernels/moe/test_deepep.py
+```
+
+打通单步路由与通信重叠后，生产集群还必须解决特定领域请求长期挤占少数热点专家的长尾倾斜问题。下一章[18 动态 EPLB 负载均衡与热迁移](../18-dynamic-eplb-load-balancing/)将拆解 `vLLM` 如何统计负载窗口、规划冗余槽位，并通过边着色分批与逐层双槽热切换在线均衡负载。
+
+[asc-moe]: ../../vllm-ascend/10-ascend-megamoe-and-mc2/
+
+[^vllm-modular]: `vllm/model_executor/layers/fused_moe/modular_kernel.py:91-142, 1226-1744, 1883-2061`（Apache-2.0），`FusedMoEActivationFormat`、`FusedMoEKernelModularImpl`、`_finalize` 与 `FusedMoEKernel`。
+
+[^vllm-layer]: `vllm/model_executor/layers/fused_moe/layer.py:95-490`（Apache-2.0），`FusedMoEFactory` 工厂装配入口。
+
+[^vllm-runner]: `vllm/model_executor/layers/fused_moe/runner/moe_runner.py:240-374, 616-706`（Apache-2.0），`MoERunner` 与共享专家调度编排。
+
+[^vllm-shared]: `vllm/model_executor/layers/fused_moe/runner/shared_experts.py:26-193`（Apache-2.0），`SharedExpertsOrder`、`SharedExperts.maybe_forward_async` 与 `_disable_shared_experts_overlap` 安全门禁。
+
+[^vllm-modular-method]: `vllm/model_executor/layers/fused_moe/fused_moe_modular_method.py:33-128`（Apache-2.0），`FusedMoEModularMethod` 模块化适配。
+
+[^vllm-grouped-router]: `vllm/model_executor/layers/fused_moe/router/grouped_topk_router.py:31-178, 263-380`（Apache-2.0），`fused_grouped_topk`、`grouped_topk` 与 `GroupedTopKRouter`。
+
+[^vllm-base-router]: `vllm/model_executor/layers/fused_moe/router/base_router.py:132-210`（Apache-2.0），`get_moe_padding_mask` 与 `BaseRouter._apply_eplb_mapping`。
+
+[^vllm-moe-utils]: `vllm/model_executor/layers/fused_moe/utils.py:312-421, 621-645`（Apache-2.0），`moe_kernel_quantize_input` 对 `nvfp4`、`mxfp4`、`mxfp8` 与 `fp8` 的输入量化分派。
+
+[^vllm-all2all]: `vllm/model_executor/layers/fused_moe/all2all_utils.py:150-312`（Apache-2.0），`maybe_roundup_layer_hidden_size` 与 `maybe_make_prepare_finalize`。
+
+[^vllm-deepep-ht]: `vllm/model_executor/layers/fused_moe/prepare_finalize/deepep_ht.py:47-474`（Apache-2.0），`DeepEPHTPrepareAndFinalize` 与 DBO 交接。
+
+[^vllm-deepep-ll]: `vllm/model_executor/layers/fused_moe/prepare_finalize/deepep_ll.py:51-463`（Apache-2.0），`DeepEPLLPrepareAndFinalize`、`NVFP4` 分发、`return_recv_hook` 与 `masked_amax_scale`。
+
+[^vllm-deepep-v2]: `vllm/model_executor/layers/fused_moe/prepare_finalize/deepep_v2.py:42-498`（Apache-2.0），`_pack_mxfp8_scale`、`_unpack_mxfp8_scale`、`DeepEPV2PrepareAndFinalize` 与 `_globalize_recv_topk_idx_kernel`。

@@ -1,0 +1,246 @@
+---
+title: '13 PD 分离传输与 NIXL 租约机制'
+description: 'PD 拆分部署必须安全交接跨节点 KV 物理块。本文沿请求调度隔离与执行传输主线，拆解 NIXL Pull/Push 租约续期、HMA 块裁剪、异构块平铺与 KVOutputAggregator 屏障。'
+series: { id: vllm, order: 14 }
+pubDate: 2026-10-19
+draft: false
+tags: [vLLM, PD Disaggregation, NIXL, KVConnector]
+toc: true
+---
+
+import DpKvTransferInteractive from './interactive/DpKvTransferInteractive';
+
+> 源码基准：`vllm@99b0b0b0`
+
+将 **Prefill（预填充）** 与 **Decode（解码）** 拆到独立实例部署后，两条计算链路虽然解除了显存与步长相互干扰，却把难题转移到了物理块交接上。P 实例算完最后一个提示词 token 就退出前向计算，此时 D 实例往往还没有通过 **RDMA（Remote Direct Memory Access，远程直接内存访问）** 读完这批 KV 物理块。如果 P 端调度器立刻回收物理块，新请求就会直接覆写正在被远端读取的显存。
+
+在[06 KVCacheManager、多步事务与外部接口](../06-kv-cache-manager-and-scheduler-protocol/)中，我们已经建立了 `KVConnectorBase_V1` 的双角色契约：本地 `BlockPool` 分配权永远归 `KVCacheManager`，连接器只负责远程匹配、步内搬运与延迟释放。本文承接这一契约，剥离 DP 波次共识（见[第 12 章](../12-dp-coordination-and-wave-sync/)）与多级卸载池（见[第 14 章](../14-kv-offloading-and-external-pools/)）。下文沿 PD 隔离调度、NIXL 租约保活、异步提交、HMA 裁剪平铺与多卡屏障主线拆解源码。图 1 展示这四阶段交接主干。
+
+```mermaid caption="图 1：PD 分离调度隔离、NIXL 租约与多卡聚合屏障四阶段总览"
+flowchart TB
+  FACT["KVConnectorFactory 分派<br/>NixlConnector / Pull / Push 与双角色实例化"] --> SCHED["PD 调度状态隔离<br/>WAITING_FOR_REMOTE_KVS + delay_free 与 30s 租约"]
+  SCHED --> EXEC["ActiveKVConnector 提交分流<br/>post_forward 发射异步 RDMA 与逐层分段降级"]
+  EXEC --> HMA["HMA 裁剪与异构平铺<br/>SWA/SSM 裁剪 + LBHNC 子块展开与尾槽置零"]
+  HMA --> AGG["KVOutputAggregator 聚合屏障<br/>expected_finished_count 归零后放行释放"]
+```
+
+## 调度隔离：`delay_free` 与 `WAITING_FOR_REMOTE_KVS`
+
+### P/D 调度队列与物理块生命周期拆解
+
+启动期，`KVConnectorFactory` 按 `transfer_mode` 与配置分派 `NixlConnector`、`NixlPullConnector` 或 `NixlPushConnector`[^vllm-factory][^vllm-nixl-facade]，并按 `KVConnectorRole` 拆成 `SCHEDULER`（驻留 `EngineCore`）与 `WORKER`（驻留计算进程）两套对象。
+
+跨实例交接以样本请求 `r1` 的物理块 `[b4, b5, b6, b7]` 为例。为了阻止 P 端在计算结束后提前覆写块内容，`Scheduler` 将“请求退出计算队列”与“归还物理块”彻底拆开，P/D 两端的状态隔离如图 2 所示[^vllm-sched-hook][^vllm-nixl-lease]。
+
+![上方展示 P 端将 finished 请求移出 running 却保留在 self.requests 以锁定物理块，D 端将请求泊入 WAITING_FOR_REMOTE_KVS；下方展示 30 秒初始租约、5 秒批量心跳续约 20 秒与 5 秒安全余量重检时间线](./diagrams/07-pd-lease-and-delayed-free.drawio '图 2：PD 分离调度端物理块延迟释放隔离与租约续期时间线')
+
+在 P 端，请求完成时调度器调用连接器的 `request_finished()`（混合内存组调用 `request_finished_all_groups()`）。`NixlPullConnectorScheduler` 会记下过期时间戳 `blocks_expiry_time`，并返回 `delay_free = True` 与经裁剪后的远端块列表[^vllm-nixl-pull-sched]。
+
+此时 `Scheduler` 把 `r1` 移出 `running` 队列，却保留在 `self.requests` 字典中。这使得 `has_finished_requests()` 保持为 `True`；对于 Push 模式，`Scheduler.has_requests()` 还额外检查 `self.connector.has_pending_push_work()`，确保 P 端在传输彻底完成前不退出主循环或休眠（`scheduler.py:3347-3373`）。
+
+在 D 端，防过期保护从请求入队那一刻就已经开始。请求刚抵达 D 端调度器，`on_new_request()` 就会立刻把 `(remote_engine_id, remote_request_id)` 登记到心跳追踪表[^vllm-nixl-base-sched]。选入步进并完成目标块分配后，请求进入 `WAITING_FOR_REMOTE_KVS` 状态挂起等待异步拉取，不占用前向计算名额，直到 Worker 汇总回传 `finished_recving` 才晋升、回传 `finished_sending` 才在 P 端触发 `_free_blocks()`（`scheduler.py:3778-3792`）：
+
+```python
+# vllm/v1/core/sched/scheduler.py:3357-3373, 3778-3792 (调度保活与传输完结回执)
+def has_requests(self) -> bool:
+    return (
+        self.has_unfinished_requests()
+        or self.has_finished_requests()
+        or bool(self.dropped_streaming_updates)
+        or (self.connector is not None and self.connector.has_pending_push_work())
+        or (
+            self.ec_connector is not None
+            and self.ec_connector.has_pending_push_work()
+        )
+    )
+# ... 在 _update_from_kv_xfer_finished 收到 Worker 汇总回执后放行或回收：
+for req_id in kv_connector_output.finished_recving or ():
+    req = self.requests[req_id]
+    if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+        self.finished_recving_kv_req_ids.add(req_id)
+        self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
+for req_id in kv_connector_output.finished_sending or ():
+    self._free_blocks(self.requests[req_id])
+```
+
+### 心跳续租、时钟偏差重检与过期回收
+
+即使设置了租约，如果代理层在路由时把请求滞留超过 $30$ 秒才发往 D 端，心跳还没有启动，P 端就已经先期回收了物理块。为了拦截这种跨机陈旧读取，NIXL 租约协议在两端设置了三道防线[^vllm-nixl-lease]：
+
+- **批量心跳续约**：默认 `kv_lease_duration` 为 $30$ 秒时，`_heartbeat_interval` 取 $1/6$ 即每 $5$ 秒发一次批量心跳，每次顺延 $20$ 秒[^vllm-nixl-base-sched][^vllm-nixl-base-worker]。
+- **时钟偏差校正与安全余量**：握手回包附带打标进程的 `time.perf_counter()`[^vllm-nixl-base-sched]。D 端在读写前后均以 `clock_offset` 折算截止时间并加 $5$ 秒余量重检，拦截过期块[^vllm-nixl-pull-worker]。
+- **过期拒绝与发送端回收**：一旦 D 端判定租约可能过期，立即拒收这批块并把请求放入 `failed_recving`，由 `kv_load_failure_policy` 决定直接报错或本地重算；P 端则在每步末通过 `_reap_expired_send_leases()` 扫描已超时且无在途传输的条目自动释放死块[^vllm-nixl-base-worker]。
+
+## 异步提交、静态图边界与 HMA 裁剪平铺
+
+### 前向前后提交分流与逐层静态图边界
+
+调度器把本步指令 `KVConnectorMetadata` 装入 `SchedulerOutput` 发给 Worker 后，执行端按图 3 所示的调用链驱动连接器[^vllm-mr][^vllm-gpu-kv]。
+
+```mermaid caption="图 3：单步执行期从 ActiveKVConnector 到 KVOutputAggregator 的代码调用时序"
+sequenceDiagram
+  autonumber
+  participant SCH as Scheduler
+  participant MR as GPUModelRunner
+  participant ACT as ActiveKVConnector
+  participant ATTN as Attention (@maybe_transfer_kv_layer)
+  participant XFER as NIXL / 传输后端
+  participant AGG as KVOutputAggregator
+  SCH->>MR: 下发 SchedulerOutput（含 kv_connector_metadata）
+  MR->>ACT: pre_forward() 绑定元数据并处理抢占
+  alt has_sync_kv_loads 为 True（本地同步加载）
+    ACT->>XFER: 前向前立即执行 _start_load_kv()
+  end
+  MR->>ATTN: 执行模型前向（FULL 图跳过逐层 Python 钩子）
+  opt 逐层流式连接器（PIECEWISE 模式）
+    ATTN->>ACT: wait_for_layer_load(layer_name)
+    ATTN->>XFER: Attention 计算后调 save_kv_layer(layer_name)
+  end
+  MR->>ACT: finish_forward() -> post_forward()
+  opt has_sync_kv_loads 为 False（NIXL / Mooncake 异步传输）
+    ACT->>XFER: 前向后发射 _start_load_kv() 避开关键路径
+  end
+  ACT->>XFER: wait_for_save() 与 get_transfer_results()
+  XFER-->>AGG: 各 TP/PCP Worker 返回 KVConnectorOutput
+  AGG-->>SCH: 预期进程全部归零后回传聚合结果
+```
+
+`ActiveKVConnector` 在 `pre_forward()` 与 `post_forward()` 之间做了一层精确的提交时机分流（`vllm/v1/worker/gpu/kv_connector.py:86-175`）。只有当 `has_sync_kv_loads` 为 `True`（前向算子立刻要读取同步加载的缓存）时，才在前向前调用 `_start_load_kv()`。面向 `WAITING_FOR_REMOTE_KVS` 挂起请求的异步 PD 传输，则把组装描述符和提交 RDMA 读写的 `_start_load_kv()` 推迟到模型计算流发射完毕后的 `post_forward()`，避免关键路径卡顿。
+
+| 传输实现或组合器    | 传输方向与线程模型                   | 静态图兼容与拓扑要求                                                                        |
+| :------------------ | :----------------------------------- | :------------------------------------------------------------------------------------------ |
+| `NixlPullConnector` | D 端异步 `NIXL READ` 拉取            | 逐层钩子留空，支持 `FULL` 图；支持异构块大小                                                |
+| `NixlPushConnector` | P 端 `nixl-push-writer` 后台 `WRITE` | 要求 P/D 块大小一致、仅支持 `dcp_size == 1`                                                 |
+| `MooncakeConnector` | P 端合并连续块区间批量 `WRITE`       | 共享区扁平化映射，昇腾实现见[05 昇腾 PD 分离](../../vllm-ascend/05-ascend-pd-p2p-transfer/) |
+| `MultiConnector`    | 读首个命中子路，写全部分支子路       | 按子连接器交集裁决图模式与 HMA，详见[第 14 章](../14-kv-offloading-and-external-pools/)     |
+
+凡是需要边算边传的逐层连接器，会在注意力方法外层挂接 `@maybe_transfer_kv_layer`[^vllm-kv-utils]，并令 `requires_piecewise_for_cudagraph()` 返回 `True`。这会促使 `VllmConfig` 自动把静态图降级为 `PIECEWISE` 以保留 Python 回调点（`vllm/config/vllm.py:2099`）[^vllm-cfg]。整批传输的 NIXL 与 Mooncake 将逐层钩子留空，可直接运行在 `FULL` 整图下。
+
+### HMA 块裁剪、异构块平铺与多卡汇聚释放
+
+当模型混排全局注意力、SWA 滑窗与状态空间组，或 P/D 两端使用不同的物理块大小与张量并行度时，块号映射与跨卡释放必须过最后两道关口（图 4）。
+
+![上方展示 get_exchange_clipped_blocks 裁剪 SWA 窗口外零块与 SSM 投机槽，并展示 P 块 16 token 平铺进 D 块 32 token 时的尾槽置零保护；下方展示 KVOutputAggregator 统计 TP0 与 TP1 完成计数并只在归零时通知 Scheduler](./diagrams/07-hma-block-mapping-and-aggregator.drawio '图 4：HMA 分组块裁剪、异构块平铺与 KVOutputAggregator 多卡聚合屏障')
+
+发送端在导出 `block_ids` 前，先调用 `get_exchange_clipped_blocks()`（`vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py:280-305`）。对于 SWA 滑窗组，仅按窗口容量 `blocks_per_sw` 截取末尾有效块；对于 SSM 状态组，调用 `clip_ssm_state_blocks()` 剥离历史过期块和尾部投机暂存槽，避免传输无效空块。
+
+接收端遇到非 MLA 模型且 P 块小于 D 块时（例如 $16$ 对 $32$，即 `block_size_ratio = 2`），`NixlBaseConnectorWorker` 默认采用 `LBHNC` 布局并在 `_pair_blocks_by_last_token()` 中把本地大块展开成远端粒度子块配对写入（`base_worker.py:3900-4006`）。写入完成后，`get_transfer_results()` 调用 `post_process_device_kv_on_receive()`（`base_worker.py:3570-3612`），把末尾未能被远端覆盖到的子块显式清零，彻底阻断残余显存数据污染注意力归约。
+
+> [!WARNING] 多卡聚合屏障防止慢卡被提前覆写
+> 张量并行下各卡传输结束时间不一致；`Executor` 在调度侧挂载 `KVOutputAggregator`（`vllm/v1/executor/abstract.py:375-379`、`utils.py:129-260`），把 `expected_finished_count` 初始化为预期 Worker 数，只有全部卡的完成信号都到达并扣减归零后，才允许 `Scheduler` 回收 P 块或晋升 D 请求。
+
+下面切片来自 `KVOutputAggregator` 与 `MultiConnector`（多连接器串联场景详见[第 14 章](../14-kv-offloading-and-external-pools/)），展示多 Worker 倒数归零与多子路异步保存聚合逻辑[^vllm-multi]：
+
+```python
+# vllm/distributed/kv_transfer/kv_connector/utils.py:155-168 (KVOutputAggregator 计数扣减)
+def update_finished_set(
+    req_ids: set[str] | None,
+    remaining_count_dict: dict[str, int],
+    finished_set: set[str],
+) -> None:
+    for req_id in req_ids or ():
+        remaining_count = remaining_count_dict.get(req_id, self._expected_finished_count)
+        remaining_count_dict[req_id] = remaining_count - 1
+        if remaining_count_dict[req_id] == 0:
+            finished_set.add(req_id)
+            del remaining_count_dict[req_id]
+
+# vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py:437-447 (多子路完成合并)
+for req_id in child_results.finished_sending:
+    extra_pending = self._extra_async_saves.get(req_id)
+    if extra_pending is None:
+        results.finished_sending.add(req_id)
+    elif extra_pending == 1:
+        del self._extra_async_saves[req_id]
+    else:
+        self._extra_async_saves[req_id] = extra_pending - 1
+```
+
+图 5 交互演示了 Pull 与 Push 两种模式在四阶段中的握手方向、`Agg_cnt` 倒数计数器变化以及物理块释放时机。你可以切换模式或分步观察 Rank 0 先完成时屏障如何保护尚未读完的 P 端共享块。
+
+<DpKvTransferInteractive
+  client:visible
+  title="图 5：Pull 与 Push 模式 KV 传输及 KVOutputAggregator 释放交互图解"
+/>
+
+## 运行边界、源码导航与测试入口
+
+<details>
+<summary>展开 PD 分离与 NIXL 传输源码目录树</summary>
+
+```text
+vllm/
+├── config/
+│   ├── kv_transfer.py                            # KVTransferConfig 与 KVCacheAccess 标志
+│   └── vllm.py                                   # 分段图自动降级判定
+├── v1/core/sched/
+│   └── scheduler.py                              # WAITING_FOR_REMOTE_KVS、delay_free 与保活
+├── v1/worker/gpu/
+│   ├── kv_connector.py                           # ActiveKVConnector pre/post_forward 钩子
+│   └── model_runner.py                           # _dummy_run 禁用连接器与采样后提交传输
+├── model_executor/layers/attention/
+│   └── kv_transfer_utils.py                      # @maybe_transfer_kv_layer 逐层加载保存
+└── distributed/kv_transfer/kv_connector/
+    ├── factory.py / utils.py                     # KVConnectorFactory 与 KVOutputAggregator
+    └── v1/
+        ├── base.py                               # KVConnectorBase_V1 与 SupportsHMA 契约
+        ├── mooncake/                             # MooncakeConnector P2P 批量传输
+        └── nixl/                                 # connector / base_* / pull_* / push_*
+```
+
+</details>
+
+| 修改目标               | 核心源码文件                                         | 重点联动校验或关注符号                                 |
+| :--------------------- | :--------------------------------------------------- | :----------------------------------------------------- |
+| 改动租约时长或释放条件 | `core/sched/scheduler.py`、`nixl/pull_scheduler.py`  | 校验 `has_requests` 保活条件与安全余量时钟换算         |
+| 调整传输提交流水线时机 | `worker/gpu/kv_connector.py`、`kv_transfer_utils.py` | 核对 `has_sync_kv_loads` 与 `@maybe_transfer_kv_layer` |
+| 扩展 HMA 裁剪或异构块  | `nixl/base_scheduler.py`、`nixl/base_worker.py`      | 实现 `SupportsHMA`、裁剪 SWA/SSM 槽与尾槽置零          |
+| 调整多卡完成聚合计数   | `kv_connector/utils.py`、`v1/executor/abstract.py`   | 保持 `expected_finished_count` 与实际 Worker 数量一致  |
+
+> [!NOTE] 运行互斥、拓扑限制与原生传输边界
+>
+> 1. **PP 与 DCP 拓扑边界**：`NixlBaseConnector` 在 `pipeline_parallel_size` 大于 $1$ 时仅支持 `kv_role="kv_producer"` 且禁用双向传输；`NixlPushConnector` 强制要求 `decode_context_parallel_size == 1` 且 P/D 两端物理块大小完全一致[^vllm-nixl-facade][^vllm-nixl-push-worker]。
+> 2. **内存注册与休眠冲突**：声明 `KVCacheAccess.REGISTERS` 的连接器要求显存由单次物理分配支撑[^vllm-kv-cfg]。`NixlPullConnector` 仅在 `UCX` 后端支持休眠重映射，而 `NixlPushConnector` 因对端长期持有写注册表直接禁止休眠模式[^vllm-nixl-facade]。
+> 3. **原生组件核验边界**：`nixl` 底层 C++ Agent、UCX `cuda_ipc` 与 Mooncake C++ `TransferEngine` 属外部原生扩展或二进制库，本文核验止步于 Python 封装调用边界。
+
+在具备多卡与 RDMA 环境的 `vllm` 仓库根目录下，可运行下列上游单测验证 NIXL 租约与多路连接器契约（本地无 GPU 与 RDMA 环境，以下命令均**未实测**）：
+
+```bash
+pytest tests/v1/kv_connector/unit/test_nixl_connector.py \
+       tests/v1/kv_connector/unit/test_nixl_remote_read_expiry.py \
+       tests/v1/kv_connector/unit/test_nixl_push_connector.py \
+       tests/v1/kv_connector/unit/test_mooncake_connector.py \
+       tests/v1/kv_connector/unit/test_multi_connector.py
+```
+
+理清 P/D 节点间的点对点 KV 交接与租约保活后，下一章[14 多级 KV 卸载与外部缓存池](../14-kv-offloading-and-external-pools/)将进入原生分层卸载栈。该章同时覆盖外部共享缓存池与 `MultiConnector` 编排。昇腾 NPU 上的 PD 传输实现见[05 昇腾 PD 分离与 P2P 传输](../../vllm-ascend/05-ascend-pd-p2p-transfer/)。
+
+[^vllm-cfg]: `vllm/config/vllm.py:2086-2110`（Apache-2.0），基于 `requires_piecewise_for_cudagraph` 的分段图自动降级。
+
+[^vllm-kv-cfg]: `vllm/config/kv_transfer.py:50-219`（Apache-2.0），`KVCacheAccess` 显存分配权限标志、`KVTransferConfig` 默认配置与角色判定。
+
+[^vllm-factory]: `vllm/distributed/kv_transfer/kv_connector/factory.py:27-179, 185-286`（Apache-2.0），`KVConnectorFactory` 按 `transfer_mode` 分派与 `SupportsHMA` 校验。
+
+[^vllm-mr]: `vllm/v1/worker/gpu/model_runner.py:971-1007`（Apache-2.0），`_dummy_run` 调用 `kv_connector.set_disabled(True)` 跳过垫片连接器操作。
+
+[^vllm-sched-hook]: `vllm/v1/core/sched/scheduler.py:3347-3373, 3765-3793`（Apache-2.0），`has_finished_requests`、`has_requests` 保活与 `_update_from_kv_xfer_finished`。
+
+[^vllm-nixl-lease]: `docs/design/nixl_kv_cache_lease.md:1-120`（Apache-2.0），$30$ 秒初始租约、$5$ 秒批量心跳续约 $20$ 秒与防陈旧读取安全余量模型。
+
+[^vllm-nixl-facade]: `vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py:79-464`（Apache-2.0），`NixlBaseConnector` PP/DCP/休眠约束、`NixlPullConnector` 与 `NixlPushConnector` 门面。
+
+[^vllm-nixl-base-sched]: `vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py:53-393`（Apache-2.0），`on_new_request` 心跳追踪、`get_exchange_clipped_blocks` SWA/SSM 裁剪与 `zmq.ROUTER` 握手监听。
+
+[^vllm-nixl-pull-sched]: `vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py:220-301`（Apache-2.0），`NixlPullConnectorScheduler` `request_finished` 裁剪块并导出租约。
+
+[^vllm-nixl-pull-worker]: `vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py:100-190`（Apache-2.0），`NixlPullConnectorWorker` 时钟偏差重检与过期读取拦截。
+
+[^vllm-nixl-base-worker]: `vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py:3570-3683, 3900-4006`（Apache-2.0），异构块平铺尾槽置零、`get_transfer_results` 与 `_reap_expired_send_leases`。
+
+[^vllm-nixl-push-worker]: `vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_worker.py:85-260`（Apache-2.0），`NixlPushConnectorWorker` 双表配对与 `nixl-push-writer` 写线程。
+
+[^vllm-gpu-kv]: `vllm/v1/worker/gpu/kv_connector.py:65-199`（Apache-2.0），`ActiveKVConnector` 分离同步/异步 `_start_load_kv`、`post_forward` 汇聚与 `set_disabled`。
+
+[^vllm-kv-utils]: `vllm/model_executor/layers/attention/kv_transfer_utils.py:15-61`（Apache-2.0），`@maybe_transfer_kv_layer` 装饰器。
+
+[^vllm-multi]: `vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py:142-454`（Apache-2.0），`MultiConnector` 与 `_extra_async_saves` 多路完成计数扣减。

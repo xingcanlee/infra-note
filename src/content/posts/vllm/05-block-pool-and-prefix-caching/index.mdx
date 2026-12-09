@@ -1,0 +1,295 @@
+---
+title: '05 BlockPool 与 Prefix Caching 引擎'
+description: '高并发调度每步要在微秒级分配并匹配数百个物理块，Python 对象创建与循环 GC 会直接卡死主循环。本文深入 BlockPool、无 GC 嵌入式双向链表、链式前缀哈希与惰性驱逐机制。'
+series: { id: vllm, order: 6 }
+pubDate: 2026-10-27
+draft: false
+tags: [vLLM, BlockPool, Prefix Caching, LRU, KV Cache]
+toc: true
+---
+
+import { PrefixCacheLruInteractive } from './interactive/prefix-cache-lru';
+
+> 源码基准：`vllm@99b0b0b0`
+
+[第 04 章](../04-kv-cache-memory-vmm-and-block-tables/)在 GPU 上切分好 `num_blocks` 个物理块视图后，问题随之转入 CPU 控制面。该层负责落实在[第 03 章](../03-paged-attention-and-block-kv-cache/)与[《硬件、算子与分布式基础》第 04 章](../../foundations/04-kv-cache-and-gqa/)介绍的前缀缓存与块共享设计。当上百条请求并发进入调度循环时，引擎每步都要在微秒级完成块申请、前缀命中查表、引用摘除与逆序归还。如果在热路径上频繁创建销毁 Python 对象，或者让全局哈希字典不断被循环 **GC（Garbage Collection，垃圾回收）** 扫描，调度主线程就会出现不可控的停顿。
+
+`vLLM` V1 的应对方式是把全部底层物理块状态集中到零堆分配的 `BlockPool`（`vllm/v1/core/block_pool.py:38-936`）与工具模块 `kv_cache_utils.py:115-1239`。本文聚焦 `BlockPool` 与 **APC（Automatic Prefix Caching，自动前缀缓存）** 引擎本身。请求级多步调度事务与 `KVConnectorBase_V1` 协议见[第 06 章](../06-kv-cache-manager-and-scheduler-protocol/)，多注意力组协调算法见[第 07 章](../07-hybrid-kv-cache-and-hma/)。
+
+## 无 GC 物理块池：`KVCacheBlock` 与 `FreeKVCacheBlockQueue`
+
+把物理显存管理转到 CPU 控制面后，第一个要解决的难题是：如何在微秒级完成块申请、释放和队列中段摘除，同时不在热路径上反复创建销毁 Python 对象？为此，控制面只操纵整数 `block_id` 与预建元数据对象，图 1 汇总了 `BlockPool` 内部的核心类关系：
+
+```mermaid caption="图 1：BlockPool、嵌入式空闲链表、前缀哈希索引与 KV 事件核心类图"
+classDiagram
+    direction TB
+    class BlockPool {
+        +int num_gpu_blocks
+        +list~KVCacheBlock~ blocks
+        +KVCacheBlock null_block
+        +FreeKVCacheBlockQueue free_block_queue
+        +BlockHashToBlockMap cached_block_hash_to_block
+        +dict _reuse_watchers
+        +list kv_event_queue
+        +get_new_blocks(num_blocks) list
+        +touch(blocks) void
+        +free_blocks(ordered_blocks, evict_first) void
+        +unpin_blocks(blocks, on_reuse) void
+        +cache_full_blocks(...) void
+        +reset_prefix_cache() bool
+    }
+    class KVCacheBlock {
+        +int block_id
+        +int ref_cnt
+        +weakref pool
+        +BlockHashWithGroupId block_hash
+        +int block_hash_num_tokens
+        +KVCacheBlock prev_free_block
+        +KVCacheBlock next_free_block
+        +bool is_null
+    }
+    class FreeKVCacheBlockQueue {
+        +int num_free_blocks
+        +KVCacheBlock fake_free_list_head
+        +KVCacheBlock fake_free_list_tail
+        +popleft_n(n) list
+        +remove(block) void
+        +prepend_n(blocks) void
+        +append_n(blocks) void
+    }
+    class BlockHashToBlockMap {
+        +dict _cache
+        +dict _dup_ids
+        +get_one_block(key) KVCacheBlock
+        +insert(key, block) void
+        +pop(key, block_id) KVCacheBlock
+    }
+    class BlockStored
+    class BlockRemoved
+    class AllBlocksCleared
+
+    BlockPool *-- KVCacheBlock : 启动预建全部对象
+    BlockPool *-- FreeKVCacheBlockQueue : 嵌入式 O(1) 链表
+    BlockPool *-- BlockHashToBlockMap : 前缀哈希字典
+    FreeKVCacheBlockQueue o-- KVCacheBlock : prev/next 原地串联
+    BlockPool ..> BlockStored : enable_kv_cache_events
+    BlockPool ..> BlockRemoved : 驱逐或覆盖发事件
+    BlockPool ..> AllBlocksCleared : reset_prefix_cache
+```
+
+为了彻底消除运行期的链表节点堆分配，`BlockPool.__init__` 在启动时一次性构造好所有 `KVCacheBlock` 实例（`slots=True` 省去 `__dict__` 字典开销），并立刻调用 `popleft()` 摘出 `block_id = 0` 标记为 `null_block`（`is_null = True`）[^block-pool-core]。`null_block` 既不参与空闲链表调度，也不维护 `ref_cnt`，专供滑窗缺省占位和越界读保护。
+
+`FreeKVCacheBlockQueue`（`vllm/v1/core/kv_cache_utils.py:248-430`）不使用 Python 标准库 `collections.deque`，因为 `deque` 无法在 $O(1)$ 时间内从队列中间摘除一个刚刚被前缀命中的节点。它直接把双向链表指针 `prev_free_block` 与 `next_free_block` 嵌入 `KVCacheBlock` 自身，并在首尾各挂一个 `block_id = -1` 的头尾哨兵节点（dummy head / tail）以消除空队列边界分支：
+
+```python
+# vllm/v1/core/kv_cache_utils.py:160-185, 287-335, 381-403（嵌入式双向链表与 -1 哨兵）
+@dataclass(slots=True)
+class KVCacheBlock:
+    block_id: int
+    ref_cnt: int = 0
+    pool: "weakref.ref[BlockPool] | None" = field(default=None, repr=False, compare=False, kw_only=True)
+    block_hash: BlockHashWithGroupId | None = None
+    block_hash_num_tokens: int | None = None
+    prev_free_block: "KVCacheBlock | None" = None
+    next_free_block: "KVCacheBlock | None" = None
+    is_null: bool = False
+
+# FreeKVCacheBlockQueue.__init__ 用 block_id=-1 的头尾哨兵节点消除边界分支
+self.fake_free_list_head = KVCacheBlock(block_id=-1)
+self.fake_free_list_tail = KVCacheBlock(block_id=-1)
+
+def remove(self, block: KVCacheBlock) -> None:
+    prev_block, next_block = block.prev_free_block, block.next_free_block
+    if prev_block is None or next_block is None:
+        raise RuntimeError(f"remove() called on an invalid block: {block}")
+    prev_block.next_free_block = next_block
+    next_block.prev_free_block = prev_block
+    block.prev_free_block = block.next_free_block = None
+    self.num_free_blocks -= 1
+```
+
+这里还有两处容易被忽略的精巧设计[^kv-utils-ds]：第一，`KVCacheBlock.pool` 持有所属池的 `weakref.ref`，既防止了引用环，又让跨池混用块在 `free_blocks()` 时按归属路由回原池。第二，面对滑窗前段大量 `null_block`，`null_head_len()`（`kv_cache_utils.py:217-232`）先用二分查找定位非空块边界，再用 C 速度的 `count()` 校验连续性，比线性扫描快一个数量级。图 2 展示了该嵌入式链表在队头驱逐、中间摘除与逆序挂尾时的指针拓扑：
+
+![上方展示 B0 作为 null_block 独立于链表之外，B4/B2/B7 通过 prev/next 指针挂在两个 block_id=-1 哨兵节点之间；下方展示未满块归还队头与已哈希满块逆序挂入队尾的 LRU 分流](./diagrams/04-intrusive-free-queue.drawio '图 2：FreeKVCacheBlockQueue 嵌入式双向链表结构与逆序入队分流')
+
+## Merkle 链式前缀哈希与跨块大小视图复用
+
+有了零堆分配的物理块对象与 $O(1)$ 空闲队列，控制面接下来要解决第二个核心问题：**如何唯一识别两段历史前缀完全相同，从而安全复用物理块**？在因果注意力下，第 $i$ 个块算出的 KV 状态取决于前面第 $0 \dots i$ 块全部输入与上下文配置。为让哈希值唯一标识整段历史前缀，`vLLM` V1 把上一块的摘要当作本块输入拼成链式 Merkle 哈希（仅对填满的整块计算）[^prefix-design][^kv-utils-hash]：
+
+$$
+\begin{aligned}
+h_0 &= H(\text{NONE\_HASH},\; \text{tok}_{0..B_h-1},\; \text{extra}_0) \\
+h_i &= H(h_{i-1},\; \text{tok}_{iB_h..(i+1)B_h-1},\; \text{extra}_i)
+\end{aligned}
+$$
+
+图 3 对比了两条请求沿 `NONE_HASH` 逐块比对的链式哈希路径，以及隔离不同注意力组的键尾拼接方式：
+
+![上方展示 Req A 与 Req B 沿 NONE_HASH 逐块链式哈希比对，前两块 HIT 复用 B2/B5 而第 2 块分叉新配 B12 并重算末位 token；左下展示 BlockHashWithGroupId 4B 分组隔离键；右下展示 Append-Only 页表下 _dup_ids 去重](./diagrams/04-chained-prefix-hash.drawio '图 3：Prefix Cache 链式前缀哈希对比、分组隔离键与重复物理块映射')
+
+围绕哈希生成、安全隔离与混合模型多块长适配，`kv_cache_utils.py:88-157, 627-728, 918-1205` 落地了四项关键机制：
+
+- **`NONE_HASH` 种子与四种算法**：支持 `sha256`、`sha256_cbor`、`xxhash` 与 `xxhash_cbor`。`resolve_none_hash_seed()` 为加密算法配固定种子便于多实例共享，而 `xxhash` 系列默认生成随机种子防预计算碰撞。
+- **`extra_keys` 附加隔离键**：`generate_block_hash_extra_keys()`（`L627-666`）将 LoRA、多模态 `(mm_identifier, offset)`、首块 `cache_salt`、`prompt_embeds` 与前瞻 token 一并混入块摘要，隔离多租户与图文边界。
+- **`BlockHashWithGroupId` 4 字节分组后缀**：混合模型中同一段 token 在 Full 组和 SWA 组拥有完全不同的 KV 张量，因此入表时在摘要末尾拼入 $4\text{ B}$ 大端 `group_id`；在循环缓存热路径中，源码提前算好 `group_suffix` 直接字节拼接，省去重复打包开销。
+- **`BlockHashListWithBlockSize` 免重算哈希视图**：当混合组采用不同块长（如 $16$ 与 $32$）时，细粒度链式哈希天然覆盖前缀，粗粒度第 `idx` 块直接取细粒度第 `(idx + 1) * scale_factor - 1` 块摘要即可：
+
+```python
+# vllm/v1/core/kv_cache_utils.py:697-727, 1173-1204（链式哈希构造与跨块大小的块视图复用）
+def hash_block_tokens(hash_function, parent_block_hash, curr_block_token_ids, extra_keys=None) -> BlockHash:
+    if not parent_block_hash:
+        parent_block_hash = NONE_HASH
+    return BlockHash(hash_function((parent_block_hash, tuple(curr_block_token_ids), extra_keys)))
+
+class BlockHashListWithBlockSize:
+    def __init__(self, block_hashes: list[BlockHash], hash_block_size: int, target_block_size: int):
+        self.block_hashes = block_hashes
+        assert target_block_size % hash_block_size == 0
+        self.scale_factor = target_block_size // hash_block_size
+
+    def _get_value_at(self, idx: int) -> BlockHash:
+        return self.block_hashes[(idx + 1) * self.scale_factor - 1]
+```
+
+## `BlockHashToBlockMap`：`gc_untrack` 与重复块映射 `_dup_ids`
+
+算出每个满块的 `BlockHashWithGroupId` 之后，要把数十万条“哈希键 → 物理块”映射存进内存字典以支持 $O(1)$ 查找，会立刻遇到两项工程难题。
+
+第一，若按常规写法把 `KVCacheBlock` 对象直接当成字典值，Python 周期性执行循环垃圾回收时必须遍历整张大表检查引用关系。即便只存整数 `block_id`，Python 3.14 起也不再自动免除纯原子值字典的追踪。因此 `BlockHashToBlockMap`（`vllm/v1/core/block_pool.py:38-105`）选择在 `_cache` 中只存 `int` 物理块号，并在初始化时显式套用 `gc_untrack({})` 摘除 GC 扫描[^block-pool-core]：
+
+```python
+# vllm/v1/core/block_pool.py:56-98（gc_untrack 原子值主表与 _dup_ids 重复块追踪）
+class BlockHashToBlockMap:
+    def __init__(self, blocks: list[KVCacheBlock]):
+        self._blocks = blocks
+        self._cache: dict[BlockHashWithGroupId, int] = gc_untrack({})
+        self._dup_ids: dict[BlockHashWithGroupId, dict[int, None]] = {}
+
+    def insert(self, key: BlockHashWithGroupId, block: KVCacheBlock) -> None:
+        block_id = self._cache.setdefault(key, block.block_id)
+        if block_id != block.block_id:
+            self._dup_ids.setdefault(key, {block_id: None})[block.block_id] = None
+
+    def pop(self, key: BlockHashWithGroupId, block_id: int) -> KVCacheBlock | None:
+        dup_ids = self._dup_ids.get(key)
+        if dup_ids is None:
+            if self._cache.get(key) != block_id:
+                return None
+            del self._cache[key]
+        else:
+            if dup_ids.pop(block_id, False) is False:
+                return None
+            self._cache[key] = next(iter(dup_ids))
+            if len(dup_ids) == 1:
+                del self._dup_ids[key]
+        return self._blocks[block_id]
+```
+
+第二，如上方图 3 右下角所示，为什么同一个前缀哈希键会同时对应多个物理块号，从而逼出 `_dup_ids`？以官方设计文档的贪心解码双请求例子说明[^prefix-design]：设 `block_size` 为 4，请求 1 的提示词是 ABCDEF（6 个 token），先填满 B0(ABCD)，解码出 G、H 后再填满 B1(EFGH) 入表。随后同样提示词的请求 2 抵达，前 4 个 token 命中 B0，但尾块 EF 尚未满块不能入表，引擎给它分配新块 B3；请求 2 同样贪心解码出 G、H，填满 B3(EFGH)。
+
+在旧版 v0 中，引擎发现 B3 与 B1 内容重复时，会释放 B3 并把请求 2 的页表从 `[B0, B3]` 原地改写为 `[B0, B1]`。但 `vLLM` V1 的设备侧 `BlockTables` 是**仅追加（Append-Only）**的，运行中途不能篡改已写入的逻辑块号。于是引擎放行 B3 入表并记录 `_dup_ids[key] = {B1: None, B3: None}`；无重复时 `_dup_ids` 保持为空，一旦某个副本被驱逐并退回只剩 1 块，`pop()` 立刻删除该条目。
+
+## 引用计数、惰性驱逐、`unpin_blocks` 与逆序 LRU
+
+至此，零堆分配队列、链式哈希算法与无 GC 索引字典全部就位。下面把三者串联起来，追踪物理块在申请、命中、写回解除固定与释放四条路径上的状态流转（`vllm/v1/core/block_pool.py:681-840`）[^block-pool-core]：
+
+```python
+# vllm/v1/core/block_pool.py:696-722, 742-837（惰性驱逐、unpin 监听与双端逆序归还）
+def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+    ret = self.free_block_queue.popleft_n(num_blocks)
+    if self._reuse_watchers:
+        self._notify_reuse(ret)
+    for block in ret:
+        if self.enable_caching and block.block_hash is not None:
+            self._maybe_evict_cached_block(block)
+        assert block.ref_cnt == 0
+        block.ref_cnt = 1
+    return ret
+
+def free_blocks(self, ordered_blocks: Iterable[KVCacheBlock], evict_first: bool = False) -> None:
+    blocks_to_evict_last, blocks_to_evict_first = [], []
+    for block in ordered_blocks:
+        if block.is_null:
+            continue
+        # ... 若 block 归属其他 pool（如 Host 池），则收集后转发回原池
+        block.ref_cnt -= 1
+        if block.ref_cnt == 0:
+            if block.block_hash is None or not self.enable_caching or evict_first:
+                blocks_to_evict_first.append(block)
+            else:
+                blocks_to_evict_last.append(block)
+    self.free_block_queue.prepend_n(blocks_to_evict_first)
+    self.free_block_queue.append_n(blocks_to_evict_last)
+```
+
+这组核心操作守住了四条反直觉的工程不变量：
+
+- **释放不等于清空缓存（惰性驱逐）**：`free_blocks()` 把 `ref_cnt` 减至 $0$ 后仍保留 `block_hash` 以便后续 `touch()` 命中摘除，直到 `get_new_blocks()` 弹出队头准备覆写时才触发 `_maybe_evict_cached_block()`。
+- **空块放队头（LIFO）、满块放队尾（FIFO/LRU）**：没有哈希的未满尾块或标记 `evict_first = True`（例如内容已写回二级存储）的块调用 `prepend_n()` 插回队头，供下一批新请求优先覆盖复用以提升 HBM 局部性；带着有效前缀哈希的满块则通过 `append_n()` 插回队尾接受 LRU 淘汰。
+- **为什么调用方传 `reversed(blocks)`**：链式前缀匹配必须从第 $0$ 块起步连续命中，越靠近请求末尾的块绑定了越长的前缀、被其他请求复用的概率越低。把请求持有的块按**逆序**送进 `free_blocks()`，会让尾块排在前面更靠近队头先被覆写，第 $0$ 块系统提示词则落在队列最尾端存活最久。
+- **`unpin_blocks()` 异步复用监听**：面向 `HiSparse` 这类备份到主机后再释放引用的场景，`unpin_blocks()`（`L730-749`）先把块放入队尾并挂载 `_reuse_watchers[block_id]`，直到 `get_new_blocks()` 真正覆写前才触发 `on_reuse` 回调。
+
+图 4 交互演示了引用计数归零后逆序入队、LRU 队头驱逐以及命中时从队列中段摘除的完整动态过程：
+
+<PrefixCacheLruInteractive
+  client:visible
+  title="图 4：BlockPool 引用计数、LRU 队尾入队复用与逆序释放推演"
+/>
+
+## 全量清空缓存、KV 事件与 RadixAttention 对照
+
+单机本地块池生命周期跑通后，`BlockPool` 还要配合全局运营动作与集群路由完成两项收尾工作：权重更新时的全量清空，以及面向分布式路由器的缓存变更事件播报。在 RLHF 训练更新权重后或压测基准切换前，引擎调用 `reset_prefix_cache()`（`block_pool.py:861-901`）。它先检查 `num_gpu_blocks - get_num_free_blocks() != 1`，确认场上除了 `null_block` 外没有任何活跃引用。随后触发全部 `_reuse_watchers` 回调，并对 `cached_block_hash_to_block` 原地执行 `clear()`，避免新建字典破坏启动期的 `gc.freeze()` 优化。
+
+开启 `enable_kv_cache_events = True` 时，`cache_full_blocks()`、`_maybe_evict_cached_block()` 与 `reset_prefix_cache()` 会向 `kv_event_queue` 写入 `BlockStored`、`BlockRemoved` 与 `AllBlocksCleared` 事件（`vllm/distributed/kv_events.py:56-120`）；若 `kv_cache_report_mode == "full"`，即使只是命中复用老块也会通过 `emit_cached_block_events()` 上报事件，帮助上游集群路由器（如 `llm-d`）实时感知各副本当前驻留了哪些前缀块。
+
+最后把 `vLLM` 的 **Hash-Based BlockPool** 与 `SGLang` 的 **RadixAttention** 前缀树放在同一张工程坐标下对照：
+
+| 对比维度           | `vLLM`（Hash-Based `BlockPool`）                   | `SGLang`（`RadixAttention` 基数树）                 |
+| :----------------- | :------------------------------------------------- | :-------------------------------------------------- |
+| 索引结构与匹配粒度 | 扁平哈希表，$O(1)$ 查定长块（最小粒度 $B_h$）      | 动态压缩前缀树（Trie），支持变长任意 token 边界分裂 |
+| 异构混合模型适配   | `BlockHashWithGroupId` 天然隔离不同层组与块长      | 需按组扩展树节点或单独维护多套生命周期              |
+| 物理表与内存释放   | Append-Only 块号 + 嵌入式双向链表 $O(1)$ 驱逐      | 树节点引用计数归零后递归剪枝叶子节点                |
+| 跨实例路由同步     | 异步发布 `BlockStored`/`BlockRemoved` 扁平摘要事件 | 同步前缀树子树结构与分裂事件相对更重                |
+
+可以看出，选定定长分块哈希表是 `vLLM` 为了兼顾 Append-Only 设备页表、$O(1)$ 无 GC 链表和混合多组统一物理显存池作出的核心权衡。不过，`BlockPool` 只提供单次块分配、命中与回收原语，还无法应对 Chunked Prefill、异步占位、投机回退与跨节点 PD 传输。下一章（[第 06 章](../06-kv-cache-manager-and-scheduler-protocol/)）我们将站到请求事务层，看 `KVCacheManager` 与 `Scheduler` 如何把 `BlockPool` 组织成多步增量调度协议。
+
+## 源码索引与验证入口
+
+<details>
+<summary>展开本章涉及的核心源码目录树与符号落点</summary>
+
+```text
+vllm/
+├── v1/core/
+│   ├── block_pool.py            # BlockHashToBlockMap (_dup_ids / gc_untrack)、BlockPool、unpin_blocks 与事件发射
+│   ├── kv_cache_utils.py        # KVCacheBlock、FreeKVCacheBlockQueue、hash_block_tokens 与 BlockHashListWithBlockSize
+│   └── kv_cache_metrics.py      # KVCacheMetricsCollector 块驻留时间与命中指标统计
+└── distributed/
+    └── kv_events.py             # BlockStored、BlockRemoved、AllBlocksCleared 与 EventBatch 消息定义
+```
+
+</details>
+
+表 2 汇总了控制面块池与前缀缓存引擎的核心源码对照：
+
+| 引擎子模块         | 关键源码路径                                      | 核心符号与不变量                                         |
+| :----------------- | :------------------------------------------------ | :------------------------------------------------------- |
+| 块对象与空闲链表   | `vllm/v1/core/kv_cache_utils.py:160-430`          | `KVCacheBlock`、`null_head_len`、`FreeKVCacheBlockQueue` |
+| 链式哈希与视图复用 | `vllm/v1/core/kv_cache_utils.py:88-157, 627-1205` | `NONE_HASH`、`extra_keys`、`BlockHashListWithBlockSize`  |
+| 哈希表与重复块映射 | `vllm/v1/core/block_pool.py:38-105`               | `BlockHashToBlockMap`、`gc_untrack`、`_dup_ids`          |
+| 块池生命周期管理   | `vllm/v1/core/block_pool.py:107-936`              | `get_new_blocks`、`touch`、`free_blocks`、`unpin_blocks` |
+| 分布式缓存事件     | `vllm/distributed/kv_events.py:31-120`            | `BlockStored`、`BlockRemoved`、`AllBlocksCleared`        |
+
+上游对应单元测试入口如下（本篇仅做静态源码对照，以下测试均**未实测**）：
+
+```bash
+pytest tests/v1/core/test_block_pool.py tests/v1/core/test_prefix_caching.py tests/v1/core/test_kv_cache_utils.py
+```
+
+[^block-pool-core]: vLLM 项目，`vllm/v1/core/block_pool.py:38-936`（Apache-2.0），包含 `BlockHashToBlockMap` 的 `gc_untrack` 与 `_dup_ids`、`null_block` 摘除、惰性驱逐、逆序挂尾、`unpin_blocks` 与 `reset_prefix_cache`。
+
+[^kv-utils-ds]: vLLM 项目，`vllm/v1/core/kv_cache_utils.py:160-430`（Apache-2.0），定义带 `slots=True` 与 `weakref` 所属池指针的 `KVCacheBlock`、二分计数 `null_head_len()` 及 `-1` 哨兵 `FreeKVCacheBlockQueue`。
+
+[^kv-utils-hash]: vLLM 项目，`vllm/v1/core/kv_cache_utils.py:88-157, 627-1205`（Apache-2.0），实现 `NONE_HASH` 安全种子策略、`extra_keys` 隔离键、前端预哈希校验及 `BlockHashListWithBlockSize` 跨块视图。
+
+[^prefix-design]: vLLM 官方设计文档，`vllm/docs/design/prefix_caching.md:1-236`（Apache-2.0），包含 Merkle 链式哈希定义、`cache_salt` 防侧信道攻击、`ABCDEF` 重复物理块产生过程与逆序 LRU 淘汰示例。

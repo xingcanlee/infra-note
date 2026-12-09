@@ -38,15 +38,16 @@
 
 - **Frontmatter 与标题**：`series` 必须使用单行 flow YAML（`series: { id: ..., order: N }`）；正文章节标题以两位数字开头（如 `05 MLA 的两个技巧`），主题会自动排成章节号，导览 `index.mdx` 置 `order: 1` 且不加编号前缀。
 - **视觉与样式**：颜色覆盖使用 `design/palette.json`（经 `wisp({ palette })` 生成 `--wisp-*` / `--wd-*` 令牌）；覆盖样式或写讲解组件遵守 `DESIGN.md`：颜色只用令牌，图标只用 Lucide，圆角仅 3px / 4px，CSS 包在 `@layer utilities` 内。
-- **静态图表**：控制流、状态机与类/时序图优先 Mermaid（不限节点数）；`.drawio` 仅用于二维空间/内存切片/矩阵/等比时间线（自然宽度 `640–700px`，上限 `<= 704px`），禁画“文字套壳 `.drawio`”，遵循 `design/diagram-workflow.md` 四选一路由。
+- **静态图表**：控制流、状态机与类/时序图优先 Mermaid（不限节点数）；`.drawio` 仅用于二维空间/内存切片/矩阵/等比时间线（推荐宽 `640–720px`，`lint` 上限 `<= 760px`）。`.drawio` 必须用几何结构（槽位、张量列、硬件域边界、流式单总线与循环回环）编码信息，禁画“文字装盒连箭头”伪流程图与廉价单字缩写（`占`/`闲`/`4 tok`）；含 `\(...\)` 公式的 `.drawio` 必须设置 `math="1"`，遵循 `design/diagram-workflow.md` 四选一路由。
 - **交互图解组件**：文章私有 `<*Interactive>` 放在文章目录 `interactive/` 下，复用 `src/interactive/kit/`（与 `astro-wisp/interactive`）画布优先原语，遵循 `design/diagram-workflow.md` §5 规范，架构流、状态机与多步调用路径统一用 Mermaid。
 - **双端源码与论文核验**：涉及 NVIDIA CUDA（`vLLM` / `FlashMLA` / `DeepEP`）与华为昇腾（`vllm-ascend` / `cann-runtime` / `torch_npu`）源码对照时，须先到 `../.tmp-research/repos/` 核实精确路径、符号与行为差异。
 - **自动质量门禁**：文风、术语、标题/句段长度、全站中文弯引号 `“”`、链接可达性与组件 SSR 规范均由 `src/style.test.ts`、`src/content.test.ts`、`src/interactive/__tests__/interactive.test.ts` 与 `check_post.py` 自动检验。
+- **读者理解优先（反机械迎合）**：绝不为迎合自动化门禁硬塞凑数脚本、多余代码块或压缩词；正文禁止写成跳过硬件约束与算法桥梁的“论文摘要体”；若发现某项机械门禁反伤可读性，先与用户确认调整，不得擅自绕过，也不得靠注水过关。
 
 ## Done means（验收与证据标准）
 
 - `pnpm format:check`、`pnpm check`、`uv run node_modules/astro-wisp/skills/wisp-writer/scripts/check_post.py --all --strict`（联调未发版 `astro-wisp` 规则时改用 `../astro-wisp/.../check_post.py`）、`pnpm build` 全部通过（`0 error / 0 warning`）。
-- 凡新增或修改静态图（`.drawio` / `.excalidraw`），须通过 `pnpm diagram lint --strict` 且导出明暗双主题 PNG 到系统临时目录**目视确认无文字重叠、无截断、无箭头穿盒**（临时 PNG 不入库）。
+- **图表与读者视角交付自审**：凡新增或修改静态图（`.drawio` / `.excalidraw`），须通过 `pnpm diagram lint --strict` 且导出明暗双主题 PNG 到系统临时目录目视确认无文字重叠、无截断、无箭头穿盒且 `\(...\)` 公式正常渲染（临时 PNG 不入库）；交付前还须以读者视角逐项核对公式括号与下标语义（如 $\exp(\cdot)\mathbf{1}$ 位置）、全篇符号零冲突、英文缩写仅首提按全称展开且不重复、连线箭头精准落到目标行或槽位。
 - 报告与源码核验结论每条均附**仓库相对路径 + 1-based 行号**（本仓或 `../.tmp-research/repos/` 实际读取结果）及命令输出；未实测数据或未执行命令必须明写 `未实测`。
 - `/swarm` 模式下：完成后向 `@verifier` 发送 `@verifier [done]`（≤ 15 行摘要：改动文件、执行命令及尾部输出、PNG 目视确认状态、标注 `未实测` 项）；连续受阻超过 2 次向 `@coordinator` 升级。
 

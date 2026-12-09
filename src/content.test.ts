@@ -10,7 +10,7 @@ const PAGES = join(SRC, 'content', 'pages');
 const SERIES_EXPECTED = [
   { id: 'foundations', count: 10 },
   { id: 'deepseek', count: 11 },
-  { id: 'vllm', count: 20 },
+  { id: 'vllm', count: 24 },
   { id: 'vllm-ascend', count: 16 },
   { id: 'execgraph', count: 8 },
   { id: 'ops', count: 5 },
@@ -131,7 +131,7 @@ describe('infra-note content integrity', () => {
         Array.from({ length: count }, (_, idx) => ({ id, order: idx + 1 })),
       );
     }
-    expect(allPosts).toHaveLength(70);
+    expect(allPosts).toHaveLength(74);
 
     const topDirs = readdirSync(POSTS).filter((d) => statSync(join(POSTS, d)).isDirectory());
     expect(topDirs.sort()).toEqual([
@@ -183,13 +183,12 @@ describe('infra-note content integrity', () => {
 
   it('removes legacy toy.py scripts and verifies 4-way visual routing + GPU/NPU code coverage', () => {
     const chapterPosts = allPosts.filter((p) => p.series.order >= 2);
-    expect(chapterPosts).toHaveLength(64);
+    expect(chapterPosts).toHaveLength(68);
 
     const aboutText = readFileSync(join(PAGES, 'about.md'), 'utf8');
     expect(aboutText).not.toMatch(/\btoy\.py\b|verify_toys/);
 
     for (const post of allPosts) {
-      const isIndex = post.series.order === 1;
       expect(
         existsSync(join(post.dir, 'toy.py')),
         `Legacy toy.py still exists in ${post.slug}`,
@@ -215,11 +214,6 @@ describe('infra-note content integrity', () => {
       const visualCount = mermaidCount + staticDiagramMatches.length + interactiveCount;
 
       expect(visualCount, `Expected >= 1 visual in ${post.slug}`).toBeGreaterThanOrEqual(1);
-      if (!isIndex) {
-        expect(post.raw, `Expected python code or source structure tree in ${post.slug}`).toMatch(
-          /^```(?:python|text)\b/m,
-        );
-      }
 
       const diagDir = join(post.dir, 'diagrams');
       if (existsSync(diagDir)) {

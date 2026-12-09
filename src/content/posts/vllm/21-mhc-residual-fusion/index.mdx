@@ -1,0 +1,171 @@
+---
+title: '21 mHC 四流残差与算子延迟融合'
+description: '四流超连接在层间边界的朴素实现会造成 20d 显存往返。本文聚焦 vLLM GPU 侧 mHC 实现，拆解 10-D 时移延迟融合、权重重排、SM 代际分流与 LL/BT Lamport 归约。'
+series: { id: vllm, order: 22 }
+pubDate: 2026-10-27
+draft: false
+tags: [vLLM, DeepSeek, mHC, CUDA]
+toc: true
+---
+
+> 源码基准：`vllm@99b0b0b0`
+
+DeepSeek-V4.1 将每层隐藏状态扩宽为 $4$ 条残差流（`hc_mult = 4`，`hidden_size = 5120`，BF16 张量形状 `[T, 4, 5120]`），通过 **mHC（Manifold Hyper-Connections，流形超连接）** 稳定深层梯度传递。残差通量翻四倍后，Attention 与 MoE 子层前后的混合、Sinkhorn 投影与归一化算子会成为显存带宽瓶颈。
+
+本文承接[07 mHC 多流残差与 Sinkhorn 投影](../../deepseek/07-mhc/)的数学推导，拆解 `vLLM` 在 NVIDIA GPU 上的实现。重点涵盖时移复用（单边界访存从 `20d` 压回 `10d`）、首层广播与 SM100 双 BF16 重排，以及三代 Lamport 邮箱跨卡归约。整网流编排与 `DBO` 互斥规则见[23 DeepSeek-V4.1 整网与 DBO 重叠](../23-deepseek-v41-and-dbo-overlap/)，昇腾侧成对自定义算子见[13 昇腾 mHC 四流残差融合][asc-mhc]。
+
+## 时移延迟融合：从 `20d` 访存下压到 `10d`
+
+### `MHCPreDelayedOp` 与 `mhc_shifted_post_pre` 边界
+
+取单 token 长度 $T = 1$、隐藏维 $d = 5120$ 手算一次边界访存。如果按朴素顺序拆为四个独立算子，Post 更新需读 `5d` 写 `4d`，混合系数投影重读 `4d`。接着 Pre 聚合读 `4d` 写 `1d`，最后 `RMSNorm` 读 `1d` 写 `1d`，单边界 **HBM（High Bandwidth Memory，高带宽显存）** 往返合计高达 `20d`[^vllm-mhc-layer]。
+
+为了把显存流量压回理论下界，`vLLM` 在通用层定义了延迟融合原语 `MHCPreDelayedOp` 与 `MHCFusedPostPreOp`（`vllm/model_executor/layers/mhc.py:313, 790`），并在 DeepSeek-V4.1 中由 `mhc_shifted_post_pre`（`vllm/models/deepseek_v41/nvidia/ops/mhc.py:553-870`）统一分派[^vllm-mhc-layer][^vllm-dsv41-mhc]。核心做法是让上一边界预先算好当前层所需的折叠系数 `pre_mix` 并顺延传给下一边界：
+
+- **片上单次合并读写**：本边界只需读入子层输出 `y_l`（`1d`）与旧四流 `X_l`（`4d`），在片上更新出新四流 `X_{l+1}`，立即用随身携带的 `pre_mix` 完成折叠与 `RMSNorm`，同时投影算出下一边界的混合系数与新 `pre_mix`。
+- **访存直接折半**：只需把新四流 `X_{l+1}`（`4d`）与下一子层输入 `h`（`1d`）写回 HBM，读 `5d` 加写 `5d` 总计 `10d`（图 1）。
+
+![上方展示朴素 4 算子边界往返 HBM 达 20d，左下展示 vLLM GPU 通过 mhc_shifted_post_pre 时移融合降至 10d，右下对照 vLLM-Ascend 成对自定义算子](./diagrams/12-mhc-delayed-10d-fusion.drawio '图 1：朴素 20d 边界与 vLLM GPU 时移 10d 融合方案对比')
+
+### 首层广播折叠、Engram 拆开边界与 SM100 权重重排
+
+时移融合在整网中存在两个特例边界以及一项针对 SM100 的权重重排优化[^vllm-dsv41-model][^vllm-mhc-boundary]：
+
+1. **第 0 层广播折叠**：入口 `hc_expand` 将嵌入复制为 $4$ 流。加载后 `finalize_mhc_broadcast_weights()`（`nvidia/model.py:1778-1792`）沿流维求和投影权重为 `hc_attn_fn_broadcast`，使首层仅读 `1d` 嵌入。
+2. **Engram 注入层显式拆开**：在 L1 与 L14 前，前驱 MoE 不延迟归约。`DeepseekV4DecoderLayer.forward`（`nvidia/model.py:680-735`）把边界拆为 `boundary_all_reduce` + `mhc_post_tilelang` → `self.engram` → `mhc_pre`。
+3. **SM100 边界权重双 BF16 重排**：`prepare_boundary_weight()`（`mhc_boundary.py:1061-1095`）先将权重舍入为 $19$ 位 TF32，再无损拆成高低两片 BF16 并重排为 `[16, 80, 3, 32, 4]` `int32` MMA 片段。
+
+图 2 展示了第 0 层广播求和与 SM100 `prepare_boundary_weight()` 的位宽拆分和片段布局。重排后每个 Warp 每步从 L2 直拉 $512\text{ B}$ 进入张量核心，免去 **SMEM（Shared Memory，共享内存）** 暂存。这也让双 CTA 得以常驻单 **SM（Streaming Multiprocessor，流式多处理器）** 运行[^vllm-mhc-boundary]。
+
+![上方展示第 0 层启动折叠 finalize_mhc_broadcast_weights 将 4 流投影权求和消去重复读；下方展示 SM100 prepare_boundary_weight 先舍入 TF32 再拆成双 BF16 高低分片并重排为 512 B MMA 片段](./diagrams/08-mhc-weight-repack.drawio '图 2：第 0 层广播权重折叠与 SM100 双 BF16 等价 TF32 权重重排')
+
+下面这段源码切片摘自 `nvidia/model.py` 与 `ops/mhc_boundary.py`，展示了 Engram 层显式拆开边界与双 BF16 精确拆分的真实实现[^vllm-dsv41-model][^vllm-mhc-boundary]：
+
+```python
+# vllm/models/deepseek_v41/nvidia/model.py:680-735 (Engram 层拆开 vs 常规时移融合)
+elif self.engram is not None and engram_hashes is not None:
+    if self.fuse_mhc_all_reduce:
+        x = boundary_all_reduce(x)
+    previous_post = mhc_post_tilelang(x, residual, post_mix, res_mix)
+    residual = self.engram(previous_post, engram_hashes[:, self.engram.layer_hash_index], engram_mask)
+    post_mix, res_mix, x, attn_pre = mhc_pre(
+        residual, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base,
+        self.rms_norm_eps, self.hc_eps, self.hc_eps, self.hc_post_alpha,
+        self.hc_sinkhorn_iters, pre_mix=pre_mix, norm_weight=self.attn_norm.weight, ...
+    )
+else:
+    residual, post_mix, res_mix, x, attn_pre, aux = mhc_shifted_post_pre(
+        x, residual, post_mix, res_mix, self.hc_attn_fn, ...
+    )
+
+# vllm/models/deepseek_v41/nvidia/ops/mhc_boundary.py:1075-1079 (TF32 舍入拆双 BF16)
+bits = fn.contiguous().view(torch.int32)
+rounded = ((bits + 0x1000) & -0x2000).view(torch.float32)
+hi = rounded.to(torch.bfloat16)
+lo = (rounded - hi.float()).to(torch.bfloat16)
+```
+
+## GPU 代际分流与三代 Lamport 邮箱归约
+
+### SM80 / SM90 / SM100 批行数分派树
+
+在 `mhc_shifted_post_pre` 中，`vLLM` 依据 GPU 架构能力与批行数 `M` 在多套后端间动态分流[^vllm-dsv41-mhc][^vllm-lamport-mhc]：
+
+- **SM80（Ampere，上限 $256$ 行）**：`M <= 256` 走 CuTe DSL 两跳 `AmpereAllReduce` 与 `CoefficientsMma`（$16$ 个 SM）；超出则切到 split-k 投影 `_mhc_pre_split` 与 TileLang 尾核。
+- **SM90（Hopper，$48$ / $12$ 行分叉）**：`M <= 48` 借用 CUDA Core 版 CuTe DSL 系数核，`M <= 12` 再融进 `AllReduceMHC`；更大批量回落 `mhc_fused_post_pre_delayed_tilelang`。
+- **SM100（Blackwell，$16$ 行侧流重叠与 `Mega mHC`）**：`FULL` 静态图且 `M <= 16` 走 `AllReduceMHC` 与 `mhc_pre_delayed_overlap`。否则路由到 `mhc_shifted_post_pre_boundary` 或 `DeepGEMM mega_mhc`。
+
+图 3 汇总了三代 GPU 在 `mhc_shifted_post_pre` 入口处的完整分支路由与底层邮箱阈值切换逻辑。
+
+```mermaid caption="图 3：DeepSeek-V4.1 GPU 侧 mHC 三代硬件分流与 CuTe DSL Lamport 64 行阈值"
+flowchart TB
+    IN["mhc_shifted_post_pre(x, residual, M行)"] --> ARCH{"GPU 架构能力"}
+    ARCH -->|"SM80 (Ampere)"| A_M{"M <= 256 ?"}
+    A_M -->|"是"| A_CUTE["CuTe DSL AmpereAllReduce + PostCollapse<br/>16 SM CoefficientsMma"]
+    A_M -->|"否（Prefill）"| A_SPL["_mhc_pre_split + mhc_post_tilelang"]
+    ARCH -->|"SM90 (Hopper)"| H_M{"M <= 48 ?"}
+    H_M -->|"是 (且 M <= 12 TP8)"| H_AR["AllReduceMHC + CUDA Core 系数核"]
+    H_M -->|"否"| TL["mhc_fused_post_pre_delayed_tilelang"]
+    ARCH -->|"SM100 (Blackwell)"| B_OV{"FULL图且 M <= 16 ?"}
+    B_OV -->|"是"| B_AR["AllReduceMHC + mhc_pre_delayed_overlap"]
+    B_OV -->|"否"| B_MEGA["CuTe DSL mhc_shifted_post_pre_boundary<br/>或 DeepGEMM mega_mhc"]
+    H_AR --> LAMP{"AllReduceMHC 批行数 M"}
+    B_AR --> LAMP
+    LAMP -->|"M < 64 (BT_MIN_ROWS)"| LL["LL 一跳多播：publish 多播 → consumer 归约"]
+    LAMP -->|"M >= 64"| BT["BT 两跳单播：按 t % tp 归约后再多播"]
+```
+
+### 三代 Lamport 邮箱与 `BT_MIN_ROWS = 64` 协议切换
+
+`AllReduceMHC`（`all_reduce_mhc.py:28-128, 1224-1255`）把跨卡 **TP（Tensor Parallelism，张量并行）** 归约与 mHC Post 混合、折叠及 `RMSNorm` 融为一体。它必须满足两项约束：不能在每次图重放前加全局栅栏清零，且需兼顾小批量延迟与中大批量 **NVLink（NVIDIA 高速卡间互连）** 带宽[^vllm-lamport-mhc]。
+
+为此，`all_reduce_mhc.py` 采用 $5$-CTA 集群（每 CTA $128$ 线程，共 $640$ 片段 × $8$ BF16 一趟覆盖 $5120$ 维）配合**三代 Lamport 邮箱**。邮箱预先填入 BF16 负零哨兵 `NEGATIVE_ZERO_BF16_BITS = 0x8000`；发送方把真实计算出的负零转写为正零后再发出，接收方轮询到非哨兵比特后原地归约并复位上一代槽位，保证连续三代静态图重放零竞争。
+
+在传输路径上，`BT_MIN_ROWS = 64`（MoE 延迟 Finalize 路径对应 `BT_MIN_FINALIZE_ROWS = 64`）划分了两种协议[^vllm-lamport-mhc]：
+
+- **`M < 64` 行（One-Shot LL 单跳多播）**：每个 Rank 将全部分片通过 NVLink 多播写往所有对端邮箱，Consumer 端只等待一次即读齐 `tp` 份贡献，有效抵抗小批量 Decode 到达时间倾斜。
+- **`M >= 64` 行（Two-Shot BT 两跳平衡）**：行数达到 $64$ 后，LL 多播流量按 `tp × M` 膨胀。BT 改为单播写给 `t % tp` Owner 卡归约后再多播单份和；SM80 无多播时，`AmpereAllReduce` 走点对点两跳 Lamport。
+
+图 4 直观对比了 $5$-CTA 集群下的三代哨兵轮转与 `LL` 单跳多播 vs `BT` 两跳主节点归约结构。
+
+![上方展示 5-CTA 集群映射与三代 Lamport 邮箱 -0.0 哨兵轮询；中段展示 T < 64 走 One-Shot LL 单跳多播；下方展示 T >= 64 走 Two-Shot BT 两跳单播归约及 SM80 点对点回退](./diagrams/08-mhc-allreduce-ll-vs-bt.drawio '图 4：三代 Lamport 邮箱与 LL/BT 64 行归约协议对照')
+
+## 源码导航与运行边界
+
+下表整理了 GPU 侧 mHC 四流残差延迟融合、权重重排与 Lamport 融合通信在 `vllm@99b0b0b0` 中的核心文件与联动校验面。
+
+<details>
+<summary>展开 vLLM GPU mHC 残差融合与 Lamport 归约源码目录树</summary>
+
+```text
+vllm/
+├── model_executor/layers/
+│   └── mhc.py                                           # MHCPreDelayedOp 与 MHCFusedPostPreOp 通用 CustomOp
+└── models/deepseek_v41/nvidia/
+    ├── model.py                                         # finalize_mhc_broadcast_weights 与 Engram 显式拆边界
+    ├── ops/
+    │   ├── mhc.py                                       # SM80/90/100 批行数分流与 mhc_pre_delayed_overlap
+    │   ├── mhc_boundary.py                              # SM100 prepare_boundary_weight 双 BF16 重排与 16-CTA 核
+    │   ├── mega_mhc.py                                  # DeepGEMM mega_mhc 派发条件与调用
+    │   └── cute_dsl/all_reduce_mhc.py                   # 5-CTA 集群、三代 Lamport 邮箱与 BT_MIN_ROWS=64
+    └── specialized_decode/ampere/
+        ├── mhc.py                                       # SM80 256 行以内 CuTe DSL 系数与融合边界核
+        └── all_reduce.py                                # AmpereAllReduce 点对点两跳 Lamport 归约
+```
+
+</details>
+
+| 修改目标                 | 核心源码文件                                                | 重点联动校验或关注符号                                      |
+| :----------------------- | :---------------------------------------------------------- | :---------------------------------------------------------- |
+| 调整代际批行数阈值       | `nvidia/ops/mhc.py`、`cute_dsl/all_reduce_mhc.py`           | 核对 `AMPERE_MHC_MAX_TOKENS`、`SM90_MHC_MAX_TOKENS` 与 $64$ |
+| 改动 SM100 权重重排片段  | `nvidia/ops/mhc_boundary.py`、`nvidia/model.py`             | 对齐 `prepare_boundary_weight` `[16, 80, 3, 32, 4]` 形状    |
+| 调整首层折叠或 Engram 层 | `nvidia/model.py`                                           | 同步 `finalize_mhc_broadcast_weights` 与显式拆开三段算子    |
+| 修改 Lamport 邮箱或量化  | `cute_dsl/all_reduce_mhc.py`、`common/ops/moe_tail_fusion/` | 守住 `NEGATIVE_ZERO_BF16_BITS` 清洗与 `128x4` UE8M0 对齐    |
+
+> [!NOTE] 运行约束与外部依赖边界
+>
+> 1. **侧流重叠条件**：`supports_mhc_overlap()` 要求处于 SM100、启用 `DeepGEMM`、`hidden_size % 64 == 0`、`mix_size` 为 $8$ 的倍数且未开启 `use_ubatching`（与 DBO 互斥的原因详见[23 DeepSeek-V4.1 整网与 DBO 重叠](../23-deepseek-v41-and-dbo-overlap/)）[^vllm-dsv41-mhc]。
+> 2. **外部算子黑盒范围**：`DeepGEMM` 的 `mega_mhc` / `tf32_hc_prenorm_gemm` 二进制算子属于外部依赖，本文源码核验止步于 `vLLM` 封装层与输入契约；CuTe DSL Lamport 邮箱（`all_reduce_mhc.py`）、SM100 边界核（`mhc_boundary.py`）与 SM80 核（`ampere/mhc.py`）均为仓内开源实现，且未在物理 GPU 上实测运行。
+
+在具备 NVIDIA GPU 的 `vllm` 仓库根目录下，可运行下列上游单测核对 mHC 算子、SM 代际路由与 Lamport 归约等价性（当前无本地 GPU 环境，以下命令均**未实测**）：
+
+```bash
+# mHC 算子、GPU 代际分派与 Lamport 邮箱归约单测（未实测）
+pytest tests/kernels/mhc/test_mhc_kernels.py \
+       tests/models/deepseek_v41/nvidia/test_mhc_dispatch.py \
+       tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_mhc_all_reduce.py
+```
+
+打通层间 $4$ 流残差边界后，L1 与 L14 挂载的 Engram 条件记忆模块需要将百亿级静态表卸载至主机内存并通过透明大页绕开 TLB 瓶颈。下一章[22 Engram 主机大表与异步 Prefetch](../22-engram-host-offload-and-prefetch/)将拆解这套主机查表与后台异步预拉链路。
+
+[asc-mhc]: ../../vllm-ascend/13-ascend-mhc-residual-fusion/
+
+[^vllm-mhc-layer]: `vllm/model_executor/layers/mhc.py:313-390, 790-845`（Apache-2.0），定义通用 `CustomOp` 原语 `MHCPreDelayedOp` 与 `MHCFusedPostPreOp`。
+
+[^vllm-dsv41-model]: `vllm/models/deepseek_v41/nvidia/model.py:587-590, 643, 680-738, 1778-1792`（Apache-2.0），实现 `hc_expand`、`finalize_mhc_broadcast_weights` 与 Engram 层显式边界拆分。
+
+[^vllm-dsv41-mhc]: `vllm/models/deepseek_v41/nvidia/ops/mhc.py:41-111, 159-310, 553-870` 与 `vllm/models/deepseek_v41/nvidia/ops/mega_mhc.py:17-102`（Apache-2.0），实现 `supports_mhc_overlap`、SM80/SM90/SM100 批行数分流及 `mhc_pre_delayed_overlap`。
+
+[^vllm-mhc-boundary]: `vllm/models/deepseek_v41/nvidia/ops/mhc_boundary.py:1-57, 1056-1165`（Apache-2.0），定义 SM100 16-CTA 集群边界核与 `prepare_boundary_weight` TF32 双 BF16 无损拆片。
+
+[^vllm-lamport-mhc]: `vllm/models/deepseek_v41/nvidia/ops/cute_dsl/all_reduce_mhc.py:28-128, 1224-1255` 与 `vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/{mhc.py,all_reduce.py}`（Apache-2.0），实现 $5$-CTA 集群、三代 Lamport 邮箱、`BT_MIN_ROWS = 64` LL/BT 分流及 SM80 两跳 `AmpereAllReduce`。
