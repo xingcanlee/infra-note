@@ -45,7 +45,7 @@ export function buildPrefixCacheLruSteps(): Step<PrefixCacheLruState>[] {
       state: {
         stepIndex: 0,
         formulaTex:
-          '$\\text{Req}_A(10\\text{ tok}) \\Rightarrow B_1(H_0) \\to B_2(H_1) \\to B_3(\\text{未满}),\\; Q_{\\text{free}} = [B_4, B_5, B_6]$',
+          '$\\text{Req}_A(10\\text{ tokens}) \\Rightarrow B_1(H_0) \\to B_2(H_1) \\to B_3(\\text{未满}),\\; Q_{\\text{free}} = [B_4, B_5, B_6]$',
         freeCount: 3,
         activeCount: 3,
         hitCount: 0,
@@ -132,8 +132,7 @@ export function buildPrefixCacheLruSteps(): Step<PrefixCacheLruState>[] {
           },
         ],
       },
-      caption:
-        '请求 A 携带 $10$ 个 token 抵达（每块 $4$ 个，物理块 $B_0$ 另作只读空块），从队头分配 $B_1$ 至 $B_3$；写满的 $B_1$ 与 $B_2$ 链式登记哈希 $H_0$ 与 $H_1$，未满尾块 $B_3$ 不入表。',
+      caption: 'A 用了三块。前两块已经写满，第三块只有两个位置写了 KV。',
     },
     {
       label: '逆序释放归入队列',
@@ -235,8 +234,7 @@ export function buildPrefixCacheLruSteps(): Step<PrefixCacheLruState>[] {
           { id: 'q-1', label: '队尾 B1', value: 'H0', sublabel: '浅前缀最后驱逐', tone: 'done' },
         ],
       },
-      caption:
-        '请求 A 结束后按逆序归还块表。无哈希的 $B_3$ 通过头插法置入队头优先复用；已缓存的 $B_2$ 与 $B_1$ 保留哈希摘要按逆序追加至队尾，让长后缀块更靠近淘汰侧。',
+      caption: 'A 归还了三块。没写满的 $B_3$ 排在队头，$B_2$ 和 $B_1$ 带着原来的索引排在队尾。',
     },
     {
       label: '链式命中与摘除',
@@ -330,15 +328,14 @@ export function buildPrefixCacheLruSteps(): Step<PrefixCacheLruState>[] {
           },
         ],
       },
-      caption:
-        '请求 B 的前 $8$ 个 token 连续命中 $H_0$ 与 $H_1$。调度器先调用 touch 将 $B_1$ 与 $B_2$ 的引用计数由 $0$ 升至 $1$ 并从双向链表摘除，避免后续分配误将其驱逐。',
+      caption: 'B 能复用前 8 个位置。块池把 $B_1$ 和 $B_2$ 从空闲队列里取出，引用计数各加 1。',
     },
     {
       label: '未命中分配与追加写',
       state: {
         stepIndex: 3,
         formulaTex:
-          "$\\text{get\\_new\\_blocks}(1) \\to B_3,\\; \\text{block\\_table}_B = [B_1, B_2, B_3],\\; H_2' = \\text{hash}(H_1, \\text{tok}_{8..11})$",
+          "$\\text{get\\_new\\_blocks}(1) \\to B_3,\\; \\text{block\\_table}_B = [B_1, B_2, B_3],\\; H_2' = \\text{hash}(H_1, t_{8..11})$",
         freeCount: 3,
         activeCount: 3,
         hitCount: 2,
@@ -424,7 +421,7 @@ export function buildPrefixCacheLruSteps(): Step<PrefixCacheLruState>[] {
         ],
       },
       caption:
-        "请求 B 的分叉后缀未命中缓存，从队头弹出 $B_3$ 追加写入第 8 至第 11 个 token。写满 $4$ 个槽位后，块池基于父哈希 $H_1$ 链式算出新摘要 $H_2'$ 并注册到缓存索引。",
+        'B 需要再算 4 个位置。它从队头取出 $B_3$，写入位置 8 到 11。这一块也可以登记到索引里了。',
     },
     {
       label: '全满块逆序挂入队尾',
@@ -526,8 +523,7 @@ export function buildPrefixCacheLruSteps(): Step<PrefixCacheLruState>[] {
           { id: 'q-1', label: '队尾 B1', value: 'H0', sublabel: '最浅前缀最耐久', tone: 'done' },
         ],
       },
-      caption:
-        '请求 B 结束并逆序释放 $[B_1, B_2, B_3]$，三块都带有满块哈希且引用计数归零，因此依次追加至空闲队列尾部。深层后缀 $B_3$ 位于 $B_2$ 与 $B_1$ 之前，优先承担淘汰压力。',
+      caption: 'B 结束了。三块都能复用，按 $B_3$、$B_2$、$B_1$ 的顺序回到队尾。',
     },
     {
       label: '池耗尽驱逐并作废索引',
@@ -592,7 +588,7 @@ export function buildPrefixCacheLruSteps(): Step<PrefixCacheLruState>[] {
         ],
       },
       caption:
-        "请求 C 需分配 $5$ 个新块，从队头依次弹出 $B_4$ 至 $B_6$ 后继续弹出带缓存的 $B_3$ 与 $B_2$。分配器对两者触发驱逐，删除哈希索引 $H_2'$ 与 $H_1$ 并清空块摘要，仅保留 $B_1$ 的 $H_0$。",
+        'C 要 5 块。先取走三个没有缓存的块，再用掉 $B_3$ 和 $B_2$。只有 $B_1$ 还保留原来的索引。',
     },
   ];
 }

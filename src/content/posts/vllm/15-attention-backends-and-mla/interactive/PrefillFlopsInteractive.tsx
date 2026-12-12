@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { KvStepper, useKvPlayback } from '../../interactive/KvPlayback';
 import { type Step } from '@/interactive/kit';
 import {
   InteractiveFigure,
@@ -15,13 +16,14 @@ import {
 } from '@/interactive/kit';
 
 const SEQ_OPTIONS = [
-  { id: '1024', label: '1K (1024)' },
-  { id: '4096', label: '4K (4096)' },
-  { id: '8192', label: '8K (8192)' },
-  { id: '16384', label: '16K (16384)' },
+  { id: '1024', label: '1K' },
+  { id: '4096', label: '4K' },
+  { id: '8192', label: '8K' },
+  { id: '16384', label: '16K' },
 ] as const;
 
-const HIT_STOPS = [0, 10, 20, 30, 40, 50, 60, 70, 75, 80, 90] as const;
+const HIT_STEP = 5;
+const MAX_HIT = 90;
 
 const D_MODEL = 7168;
 const N_HEADS = 128;
@@ -51,7 +53,7 @@ interface FlopsBreakdown {
   total: number;
 }
 
-function computeDsv3LayerBreakdown(totalLen: number, cacheLen: number): FlopsBreakdown {
+export function computeDsv3LayerBreakdown(totalLen: number, cacheLen: number): FlopsBreakdown {
   const qLen = totalLen - cacheLen;
   const qDown = 2 * qLen * D_MODEL * Q_RANK;
   const qUp = 2 * qLen * Q_RANK * N_HEADS * (D_NOPE + D_ROPE);
@@ -95,28 +97,29 @@ export function buildPrefillFlopsSteps(): Step<PrefillFlopsState>[] {
     {
       label: '短序列基线',
       state: buildState(1024, 75),
-      caption: '1K 上下文命中 75% 前缀时，单层算力从 1241.6 降至 344.2 GFLOPs，省去 897.4 GFLOPs。',
+      caption:
+        '1K 上下文命中 75% 前缀时，单层计算量从 1241.6 降至 344.2 GFLOPs，省去 897.4 GFLOPs。',
     },
     {
       label: '长序列放大',
       state: buildState(16384, 75),
       caption:
-        '16K 上下文命中 75% 前缀时，单层算力从 30174.3 降至 10017.5 GFLOPs，绝对节省放大至 22.5 倍。',
+        '16K 上下文命中 75% 前缀时，单层计算量从 30174.3 降至 10017.5 GFLOPs，绝对节省放大至 22.5 倍。',
     },
   ];
 }
 
 export default function PrefillFlopsInteractive({
-  title = '图 2：DeepSeek-V3 单层 Prefill 算力随 Prefix Cache 命中率变化',
+  title = '图 4：前缀命中率对 DeepSeek-V3 单层 Prefill 计算量的影响',
 }: {
   title?: string;
 }) {
   assertMaxHues(['active', 'activation', 'highlight']);
   const [seqId, setSeqId] = useState('4096');
-  const [hitIdx, setHitIdx] = useState(8);
+  const player = useKvPlayback(MAX_HIT / HIT_STEP + 1, 75 / HIT_STEP, 950);
 
   const seqLen = Number(seqId);
-  const hitPct = HIT_STOPS[hitIdx] ?? 75;
+  const hitPct = player.frame * HIT_STEP;
   const cacheLen = Math.floor((seqLen * hitPct) / 100);
   const base = useMemo(() => computeDsv3LayerBreakdown(seqLen, 0), [seqLen]);
   const cached = useMemo(() => computeDsv3LayerBreakdown(seqLen, cacheLen), [seqLen, cacheLen]);
@@ -125,7 +128,7 @@ export default function PrefillFlopsInteractive({
 
   const curvePoints = useMemo(() => {
     const pts: Array<{ hit: number; gflops: number }> = [];
-    for (let p = 0; p <= 90; p += 5) {
+    for (let p = 0; p <= MAX_HIT; p += HIT_STEP) {
       pts.push({
         hit: p,
         gflops: computeDsv3LayerBreakdown(seqLen, Math.floor((seqLen * p) / 100)).total,
@@ -134,44 +137,76 @@ export default function PrefillFlopsInteractive({
     return pts;
   }, [seqLen]);
 
-  const caption = `总长 $S=${seqLen}$、Prefix Cache 命中率 $p=${hitPct}\\%$（命中 ${cacheLen} 个 token，新算 $q=${seqLen - cacheLen}$）：单层算力由 ${base.total.toFixed(1)} 降至 ${cached.total.toFixed(1)} GFLOPs（省 ${savePct.toFixed(1)}%）。非吸收 MLA 仍须对全长 $S$ 展开键上投影，点积配对随 $0.5(1-p^2)S^2$ 衰减。`;
+  const caption =
+    hitPct === 0
+      ? `未命中缓存，全部 ${seqLen} 个位置都需要计算。单层计算量约为 ${base.total.toFixed(1)} GFLOPs。`
+      : `模型计算 ${seqLen - cacheLen} 个新查询，仍需展开 ${seqLen} 个位置的 KV。单层计算量从 ${base.total.toFixed(1)} 降至 ${cached.total.toFixed(1)} GFLOPs。`;
 
   return (
     <InteractiveFigure
       title={title}
-      label="Prefix Cache 对 DeepSeek-V3 单层 Prefill 算力的影响"
+      label="Prefix Cache 对 DeepSeek-V3 单层 Prefill 计算量的影响"
       caption={caption}
+      figureRef={player.figureRef}
+      demo={player.demo}
       onReset={() => {
         setSeqId('4096');
-        setHitIdx(8);
+        player.reset();
       }}
       headerExtra={
         <Segmented
           ariaLabel="切换总序列长度"
           value={seqId}
-          onChange={setSeqId}
+          onChange={(next) => {
+            player.pause();
+            setSeqId(next);
+          }}
           options={SEQ_OPTIONS.map((o) => ({ id: o.id, label: o.label }))}
         />
       }
       controls={
-        <div className="wisp-step-meta" style={{ width: '100%' }}>
-          <div className="wisp-step-meta__controls">
-            <Slider
-              label="命中率 $p$"
-              min={0}
-              max={HIT_STOPS.length - 1}
-              step={1}
-              value={hitIdx}
-              valueText={`${hitPct}%`}
-              onChange={setHitIdx}
-            />
+        <>
+          <div className="wisp-step-meta" style={{ width: '100%' }}>
+            <div className="wisp-step-meta__controls">
+              <Slider
+                label="命中率 $p$"
+                min={0}
+                max={MAX_HIT}
+                step={HIT_STEP}
+                value={hitPct}
+                valueText={`${hitPct}%`}
+                onChange={(p) => player.seek(p / HIT_STEP)}
+              />
+            </div>
+            <span className="wisp-stage-hint">
+              {`命中 ${cacheLen} / ${seqLen} token · 省 ${savedGflops.toFixed(1)} GFLOPs`}
+            </span>
           </div>
-          <span className="wisp-stage-hint">
-            {`命中 ${cacheLen} / ${seqLen} token · 省 ${savedGflops.toFixed(1)} GFLOPs`}
-          </span>
-        </div>
+          <KvStepper player={player}>
+            {hitPct ? '计算量减少 ' + savePct.toFixed(1) + '%' : '未命中缓存'}
+          </KvStepper>
+        </>
       }
     >
+      <div className="kv-compact">
+        <div className="kv-compact__heading">
+          <b>各项剩余计算量</b>
+          <span>无缓存时为 100%</span>
+        </div>
+        {(['proj', 'attn', 'moe'] as const).map((key) => (
+          <div key={key}>
+            <div className="kv-compact__heading">
+              <b>{{ proj: 'Q/KV 投影', attn: '注意力', moe: 'MoE 前馈' }[key]}</b>
+              <span>
+                {((cached[key] / base[key]) * 100).toFixed(1)}% · {cached[key].toFixed(1)} GFLOPs
+              </span>
+            </div>
+            <div className="kv-flops-bar">
+              <span style={{ transform: 'scaleX(' + cached[key] / base[key] + ')' }} />
+            </div>
+          </div>
+        ))}
+      </div>
       <PrefillFlopsSvg
         seqLen={seqLen}
         hitPct={hitPct}
@@ -210,7 +245,7 @@ function PrefillFlopsSvg({
   const py1 = 246;
   const maxY = base.total * 1.1;
 
-  const toX = (p: number) => px0 + (p / 90) * (px1 - px0);
+  const toX = (p: number) => px0 + (p / MAX_HIT) * (px1 - px0);
   const toY = (g: number) => py1 - (g / maxY) * (py1 - py0);
 
   const curvePath = curvePoints
@@ -243,7 +278,7 @@ function PrefillFlopsSvg({
     <SvgStage
       width={700}
       height={295}
-      ariaLabel="DeepSeek-V3 单层 Prefill 算力曲线与 Q/KV 投影、Attention、MoE 分项堆叠对比"
+      ariaLabel="DeepSeek-V3 单层 Prefill 计算量曲线与 Q/KV 投影、Attention、MoE 分项堆叠对比"
     >
       {/* Left: Inline SVG FLOPs Curve */}
       <SvgTex
@@ -252,7 +287,7 @@ function PrefillFlopsSvg({
         width={210}
         anchor="start"
         size={12.5}
-        text={`单层算力 ($S=${seqLen}$)`}
+        text={`单层计算量 ($S=${seqLen}$)`}
       />
 
       {yTicks.map((val, i) => {
@@ -389,15 +424,6 @@ function PrefillFlopsSvg({
           strokeWidth={2.4}
         />
       </g>
-      <SvgTex
-        x={hitPct >= 70 ? activeX - 10 : activeX + 10}
-        y={hitPct >= 70 ? activeY + 15 : activeY - 10}
-        width={96}
-        anchor={hitPct >= 70 ? 'end' : 'start'}
-        tone="active"
-        size={12}
-        tex={`${cached.total.toFixed(1)}\\,\\text{G}`}
-      />
 
       {/* Vertical divider */}
       <line x1={356} y1={12} x2={356} y2={282} stroke="var(--wisp-border)" strokeWidth={1} />
@@ -425,7 +451,7 @@ function PrefillFlopsSvg({
           y={55}
           width={baseProjW}
           height={barH}
-          rx={2}
+          rx={3}
           fill={toneFillVar('active')}
           stroke={toneStrokeVar('active')}
           strokeWidth={1.15}
@@ -444,7 +470,7 @@ function PrefillFlopsSvg({
           y={55}
           width={baseMoeW}
           height={barH}
-          rx={2}
+          rx={3}
           fill={toneFillVar('highlight')}
           stroke={toneStrokeVar('highlight')}
           strokeWidth={1.15}
@@ -467,7 +493,9 @@ function PrefillFlopsSvg({
         className="wisp-svg-mono"
         fill={toneStrokeVar('active')}
       >
-        {`${cached.total.toFixed(1)}G (-${savePct.toFixed(1)}%)`}
+        {hitPct
+          ? `${cached.total.toFixed(1)}G (-${savePct.toFixed(1)}%)`
+          : `${base.total.toFixed(1)} GFLOPs`}
       </text>
       <g>
         {cachedProjW > 0 && (
@@ -476,7 +504,7 @@ function PrefillFlopsSvg({
             y={109}
             width={cachedProjW}
             height={barH}
-            rx={2}
+            rx={3}
             fill={toneFillVar('active')}
             stroke={toneStrokeVar('active')}
             strokeWidth={1.15}
@@ -505,7 +533,7 @@ function PrefillFlopsSvg({
               y={109}
               width={cachedMoeW}
               height={barH}
-              rx={2}
+              rx={3}
               fill={toneFillVar('highlight')}
               stroke={toneStrokeVar('highlight')}
               strokeWidth={1.15}
@@ -522,7 +550,7 @@ function PrefillFlopsSvg({
               y={109}
               width={savedW}
               height={barH}
-              rx={2}
+              rx={3}
               fill={hatch('neutral')}
               stroke="var(--wisp-border)"
               strokeWidth={1}
@@ -550,7 +578,7 @@ function PrefillFlopsSvg({
         width={250}
         anchor="start"
         size={12}
-        text="分项保留比（新算 $q = (1-p)S$）"
+        text="剩余计算量（新查询 $q = (1-p)S$）"
       />
       <VisualBar
         x={bx0}
@@ -560,7 +588,7 @@ function PrefillFlopsSvg({
         height={15}
         ratio={cached.proj / base.proj}
         label="Q/KV 投影"
-        valueText={`${cached.proj.toFixed(1)} / ${base.proj.toFixed(1)}G`}
+        valueText={`${((cached.proj / base.proj) * 100).toFixed(1)}% · ${cached.proj.toFixed(1)}G`}
         tone="active"
       />
       <VisualBar
@@ -571,7 +599,7 @@ function PrefillFlopsSvg({
         height={15}
         ratio={cached.attn / base.attn}
         label="Attention"
-        valueText={`${cached.attn.toFixed(1)} / ${base.attn.toFixed(1)}G`}
+        valueText={`${((cached.attn / base.attn) * 100).toFixed(1)}% · ${cached.attn.toFixed(1)}G`}
         tone="activation"
       />
       <VisualBar
@@ -582,7 +610,7 @@ function PrefillFlopsSvg({
         height={15}
         ratio={cached.moe / base.moe}
         label="MoE 前馈"
-        valueText={`${cached.moe.toFixed(1)} / ${base.moe.toFixed(1)}G`}
+        valueText={`${((cached.moe / base.moe) * 100).toFixed(1)}% · ${cached.moe.toFixed(1)}G`}
         tone="highlight"
       />
       <SvgTex
@@ -592,7 +620,7 @@ function PrefillFlopsSvg({
         anchor="start"
         muted
         size={11.5}
-        text={'点积 $\\propto (1-p^2)S^2$，键上投影随全长 $S$ 保留'}
+        text={'点积 $\\propto (1-p^2)S^2$，KV 展开仍覆盖 $S$ 个位置'}
       />
     </SvgStage>
   );

@@ -1,6 +1,6 @@
 ---
-title: '04 KV Cache 显存规划、VMM 与设备页表'
-description: '进入 vLLM V1 数据面工程落地：拆解三种粒度 block_size 解耦、KVCacheSpec 启动期显存规划、5D stride 视图切分、CUDA VMM 可扩展显存池与设备端 BlockTables。'
+title: '04 KV Cache 页表、槽位与显存规划'
+description: '页表将逻辑位置映射到物理块，槽号决定新 KV 的写入位置。vLLM 在启动时估算缓存容量，再按注意力算子要求的布局组织各层的显存。'
 series: { id: vllm, order: 5 }
 pubDate: 2026-10-26
 draft: false
@@ -10,165 +10,182 @@ toc: true
 
 > 源码基准：`vllm@99b0b0b0`
 
-[第 03 章](../03-paged-attention-and-block-kv-cache/)从显存碎片问题出发，讲清了 PagedAttention 的分页思想与分块注意力算法。不过在生产级的 `vLLM` V1 中，从逻辑块到真实 HBM 显存之间，还需要一整套**数据面工程管线**。
+[第 03 章](../03-paged-attention-and-block-kv-cache/)里，请求 A 的页表是 `[7, 1, 3]`。每块能放 4 个位置。现在要写位置 8 的 KV。把 8 当作槽号，就会写进物理块 P2 的第一格。P2 甚至可能属于另一条请求。
 
-`vLLM` V1 把分页缓存拆成控制面与数据面两条主线。控制面只操作整数 `block_id` 与前缀哈希，不触碰 GPU 显存。数据面则负责启动期显存规划、张量视图切分、物理显存管理与设备端页表同步。本文专注这条数据面主线，[第 05 章](../05-block-pool-and-prefix-caching/)至[第 07 章](../07-hybrid-kv-cache-and-hma/)则依次拆解控制面块池、调度事务与混合注意力协调。上下文并行（PCP/DCP）见[第 11 章](../11-context-parallel-pcp-and-dcp/)，昇腾 `PA_NZ` 排布见[昇腾第 03 章](../../vllm-ascend/03-npu-worker-runner-and-kv-layout/)。
+## 页表寻址与物理槽号计算
 
-## 三种粒度 `block_size` 解耦
+逻辑位置表示 token 在请求中的顺序，物理槽号表示它的 KV 在显存池中的存储位置。两者都从 0 开始编号。用逻辑位置除以块长，商是逻辑块号，余数是块内偏移。再用逻辑块号查页表，就能找到物理块。
 
-在原论文的单一模型场景下，哈希、分配与算子共用一个块大小 $B$ 即可。但 `vLLM` V1 面对前缀缓存、混合注意力与多后端算子时，单一的 `block_size` 无法兼顾所有环节。前缀哈希希望分块尽量细，以提高跨请求命中率。混合模型调度需要对齐多组块长，底层算子则受限于 Warp 与张量核指令。因此，`vLLM` V1 在前缀哈希、调度分配与算子执行环节拆分出三种粒度的 `block_size`：
+以位置 8 为例，8 除以 4 得到商 2、余数 0。页表的第 3 项是 P3，因此 KV 写入 P3 的第一格，槽号为 $3 \times 4 + 0 = 12$。位置 5 则映射到 P1 的第二格，槽号恰好也是 5。
 
-| 块大小粒度                        | 源码字段与所属环节                             | 作用与整除约束                                                                    |
-| :-------------------------------- | :--------------------------------------------- | :-------------------------------------------------------------------------------- |
-| `hash_block_size`（$B_h$）        | `KVCacheConfig.hash_block_size`（前缀哈希）    | 取各可缓存组块长的最大公约数，按最细粒度计算前缀哈希（满足 $B_s \bmod B_h = 0$）  |
-| 调度 `block_size`（$B_s$）        | `KVCacheGroup.block_size`（块池与页表）        | 物理显存池分配与页表映射单位，混合模型按等页分组规则对齐                          |
-| 算子 `kernel_block_size`（$B_k$） | `AttentionGroup.kernel_block_size`（算子执行） | 适配底层注意力算子块宽，按 $B_s / B_k$ 零拷贝拆分子块（满足 $B_s \bmod B_k = 0$） |
+`block_table` 记录整条请求用了哪些物理块，注意力算子靠它读历史数据。`slot_mapping` 只列出这轮新算的 KV 往哪里写。假设这一轮只处理位置 8，读历史需要知道 P7、P1 和 P3，写入只需要一个槽号 12[^vllm-block-table]。
 
-这三种粒度以**调度 `block_size`（$B_s$）为中心锚点**，通过两道整除关系向前后两端解耦（图 1）。常规单组模型下，三者相等（$B_h = B_s = B_k$）。遇到混合架构或多算子后端时，$B_s$ 负责物理显存池分配与页表记录，向上将 $B_s / B_h$ 个最细粒度哈希直接取尾聚合成整块摘要，向下则通过 `LBHNC` 视图把每块零拷贝拆为 $B_s / B_k$ 个算子子块。需要留意的是，$B_h$ 与 $B_k$ 之间没有直接转换关系，两者各自只对调度块 $B_s$ 保持整除约束。
+对于任意逻辑位置 $t$，逻辑块号 $k$、块内偏移 $o$ 和物理槽号的计算公式如下。
 
-![三层纵向对照图以 64 个 token 和物理块 block_id=5 为例，展示上层 4 个 B_h=16 前缀哈希块 h0..h3 取尾聚合对应中层调度块 B_s=64，中层再向下零拷贝拆分为底层 4 个 B_k=16 算子子块](./diagrams/04-three-block-sizes.drawio '图 1：三种粒度 block_size 以调度块 B_s 为中心的上下整除映射关系')
+$$
+k = \lfloor t / B_s \rfloor, \qquad o = t \bmod B_s, \qquad \text{slot} = \text{block\_table}[\text{req\_index},\, k] \cdot B_s + o
+$$
 
-## `KVCacheSpec` 类层次与启动期显存规划
+这里 $B_s$ 是每块的位置数，`req_index` 是这条请求在批里的行号。图 1 选中位置 5。右侧的 0 和 −1 用途不同，前者是读页表时用的空块号，后者提醒写入算子跳过填充位置。
 
-确定三种粒度的块长后，引擎冷启动时必须立刻回答两个问题。单个物理块到底占多少字节，整张 GPU 剩余显存最多能划出多少个块（`num_blocks`）？由于标准 GQA、MLA 与 Mamba 状态层每块存储的张量形状和精度各不相同，控制面无法用单一公式硬算，因此必须由各层通过 `KVCacheSpec` 上报自身规格。随后 `EngineCore._initialize_kv_caches()`（`vllm/v1/engine/core.py:289-422`）协调控制面与 Worker 完成跨进程显存探测、布局分组与显存池初始化（图 2）：
+![四层六级映射图展示 Req A 的 t5 经由 req_index=2 与 k=1 查得物理块 b=1，算得槽位 5 并落入连续 int8 HBM 字节池；右侧并行标出写入端哨兵 -1 与滑窗读取哨兵 B0](./diagrams/04-request-to-slot-mapping.drawio '图 1：页表寻址与读写时的特殊标记')
 
-```mermaid caption="图 2：EngineCore._initialize_kv_caches() 跨进程显存探测、容量规划与初始化时序"
+如果请求 B 的页表也从 P7、P1 开始，哪些位置可以跳过计算？[第 05 章](../05-block-pool-and-prefix-caching/)接着这个例子讨论前缀复用。本章后续几节介绍显存容量、算子布局和页表实现。
+
+## 哈希块、调度块与算子块
+
+同一段 64 个 token，负责判断前缀是否相同的代码可以每 16 个算一次哈希，分配显存时可以一次给 64 个位置，注意力算子又可以每次处理 32 个位置。这三个长度分别是哈希粒度、分配粒度和算子读取粒度。
+
+| 块大小粒度                   | 源码字段与所属环节                             | 作用与整除约束                                                                    |
+| :--------------------------- | :--------------------------------------------- | :-------------------------------------------------------------------------------- |
+| `hash_block_size`（$B_h$）   | `KVCacheConfig.hash_block_size`（前缀哈希）    | 取各可缓存组块长的最大公约数，按最细粒度计算前缀哈希（满足 $B_s \bmod B_h = 0$）  |
+| `block_size`（$B_s$）        | `KVCacheGroup.block_size`（显存分配与页表）    | 物理显存池分配与页表映射单位，混合模型按等页分组规则对齐                          |
+| `kernel_block_size`（$B_k$） | `AttentionGroup.kernel_block_size`（算子执行） | 适配底层注意力算子块宽，按 $B_s / B_k$ 零拷贝拆分子块（满足 $B_s \bmod B_k = 0$） |
+
+以图 2 为例。已知前面 48 个位置相同，块长为 16 的组已经凑够 3 块，块长为 64 的组还差 16 个位置。等到前 64 个都匹配时，第 4 个哈希 $h_3$ 已经包含前面所有位置的信息。大块可以直接用它查到 P5，无须再算一遍。
+
+P5 包含 64 个位置，算子每次读 32 个。把物理块号 5 乘以 2，得到起点 10。于是算子使用的块号是 `[10, 11]`。这里只改变索引，数据仍在原地。对应实现见 `AttentionGroup.map_to_kernel_block_table()`（`vllm/v1/worker/utils.py:373-388`）。
+
+![三层纵向对照图以 4 到 1 到 2 的单一主线展示 64-token 逻辑序列经 4 个 B_h=16 链式哈希块算得尾摘要 h3 并查 BlockPool._cache 映射到 B_s=64 整块物理块 P5，再由 LBHNC 视图仅减半 block_stride 零拷贝拆分为 2 个 B_k=32 算子子块](./diagrams/04-three-block-sizes.drawio '图 2：哈希块、调度块与算子块的大小关系')
+
+在源码中，求取 $B_h$ 最大公约数与按 $B_s / B_k$ 展开算子页表分别落在 `resolve_kv_cache_block_sizes()` 与 `AttentionGroup.map_to_kernel_block_table()` 中：
+
+```python
+# 1) 向上定 B_h：vllm/v1/core/kv_cache_utils.py:857-865
+hashing_sizes = [bs for g, bs in zip(groups, group_block_sizes) if g.prefix_cacheable] or group_block_sizes
+hash_block_size = requested if requested is not None else math.gcd(*hashing_sizes)
+if any(bs % hash_block_size != 0 for bs in hashing_sizes):
+    raise ValueError(...)
+
+# 2) 向下展开 kernel_block_table：vllm/v1/worker/utils.py:373-388
+def map_to_kernel_block_table(self, block_table: torch.Tensor, ubatch_idx: int = 0) -> torch.Tensor:
+    blocks_per_kv_block = self.kv_cache_spec.block_size // self.kernel_block_size
+    rows, cols = block_table.shape
+    out = self.kernel_block_table[ubatch_idx, :rows, : cols * blocks_per_kv_block]
+    torch.add(
+        self.kernel_block_offsets,  # [0, 1, ..., ratio - 1]
+        block_table.unsqueeze(-1),  # 调度块号 b
+        alpha=self.kernel_block_stride or blocks_per_kv_block,
+        out=out.unflatten(1, (cols, -1)),  # 原地写入预分配缓冲，兼容 CUDA Graph
+    )
+    return out
+```
+
+其中 `out` 原地写入预分配的 `self.kernel_block_table` 持久缓冲，展开后的张量地址在步间保持不变，也兼容后续的 CUDA Graph 捕获。
+
+## `KVCacheSpec` 与显存容量估算
+
+模型加载后，vLLM 要确定每个物理块占多少字节，以及当前 GPU 能容纳多少块（`num_blocks`）。不同层保存的内容和精度可能不同。**GQA（Grouped-Query Attention，分组查询注意力）** 保存各个 KV 头的键和值。**MLA（Multi-Head Latent Attention，多头潜变量注意力）** 可以保存压缩表示，Mamba 层还要保存循环状态。
+
+因此，各层在启动时分别上报 `KVCacheSpec`。vLLM 根据这些规格、显存探测结果和算子要求确定 $B_h$、$B_s$、$B_k$。
+
+缓存初始化由 `EngineCore._initialize_kv_caches()`（`vllm/v1/engine/core.py:289-422`）协调（图 3）：
+
+```mermaid caption="图 3：启动时的 KV Cache 容量估算"
 sequenceDiagram
     autonumber
     participant EC as EngineCore
     participant P as kv_cache_planning
     participant W as Executor / Worker
 
-    EC->>W: get_kv_cache_layer_configs()
-    W-->>EC: 返回各层 KVCacheLayerConfig (含 KVCacheSpec)
-    EC->>P: resolve_kv_cache_layout() 与 get_global_kv_cache_groups()
-    P-->>EC: 确定 LBHNC / BLHNC 排布与全局分组
-    EC->>W: set_kv_cache_layout() 与 determine_available_memory()
-    W-->>EC: 虚拟前向压测返回 available_gpu_memory
-    EC->>P: get_kv_cache_configs() 与 generate_scheduler_kv_cache_config()
-    P-->>EC: 返回双端 KVCacheConfig (含 num_blocks、B_s 与 B_h)
-    EC->>W: initialize_from_config(kv_cache_configs) 申请物理显存池
-    EC->>W: compile_or_warm_up_model() 热身与 CUDA Graph 捕获
-    opt 启用 ExtensibleKVCache (CUDA VMM)
-        EC->>W: finalize_extensible_kv_cache() 与 extend_kv_cache(num_blocks)
-    end
+    EC->>W: 1. get_kv_cache_layer_configs()
+    W-->>EC: 返回各层 KVCacheSpec（块长、头数、精度）
+    EC->>W: 2. determine_available_memory()
+    W-->>EC: 探测返回 available_gpu_memory
+    EC->>P: 3. get_kv_cache_configs()
+    P-->>EC: 算出 num_blocks，生成 KVCacheConfig
+    EC->>W: 4. initialize_from_config() 与 compile_or_warm_up_model()
+    W-->>EC: 申请底层显存池并完成热身
 ```
 
-这套跨进程握手依赖 `vllm/v1/kv_cache_interface.py:40-885` 定义的配置对象体系（图 3）。每层注意力或状态算子向引擎上报各自的 `KVCacheSpec` 子类与 `ManagerConfig`；同类层聚合成 `KVCacheGroup`，再由 `DefaultKVCacheConfigBuilder`（OOT 插件可替换为如 `AscendKVCacheConfigBuilder`）生成物理字节切片 `KVCacheTensor` 与最终的 `KVCacheConfig`。
+图 3 中的四个阶段分别对应以下操作。
 
-```mermaid caption="图 3：KV Cache 规格描述与字节切片规划核心类图"
+1. **各层上报规格**：Worker 遍历模型所有层，收集每层的 `KVCacheSpec`（含块大小、KV 头数、数据类型），回答“不同注意力层 1 个块占多大”。
+2. **空负载前向探测（Dummy Run）**：仅靠“总显存减权重”算不准可用空间，因为 PyTorch 分配器开销与峰值激活难以静态估算。Worker 因此用最大并发预算执行一次空负载前向，再结合 `gpu_memory_utilization` 算出安全可用的 `available_gpu_memory`。
+3. **换算块数并生成清单**：规划模块把规格相同的层归为一组，结合剩余显存敲定各组调度块大小 $B_s$、全局哈希块大小 $B_h$ 与总块数 `num_blocks`，打包为配置清单 `KVCacheConfig`。
+4. **下发配置申请显存**：Worker 按清单申请底层物理显存池，在绑定注意力后端时确定算子块大小 $B_k$，随后执行编译热身与 CUDA Graph 捕获（后文介绍如何按需提交显存）。
+
+第 2 步中，`determine_available_memory()`（`vllm/v1/worker/gpu_worker.py:843-847`）按下式算出可分给 KV Cache 的安全显存配额：
+
+$$
+\begin{aligned}
+M_{\text{budget}} &= \lceil M_{\text{total}} \cdot \text{gpu\_memory\_utilization} \rceil \\
+\text{available\_gpu\_memory} &= M_{\text{budget}} - (M_{\text{consumed}} + M_{\text{peak\_headroom}}) - M_{\text{cudagraph}}
+\end{aligned}
+$$
+
+其中 $M_{\text{consumed}}$ 是探测后仍驻留的显存（以模型权重和框架常驻缓冲为主），$M_{\text{peak\_headroom}}$ 是峰值相对驻留态的瞬态激活增量，两者合称 `non_kv_cache_memory`。若开启静态图捕获，还会额外扣除估算的 `cudagraph_memory_estimate`（即 $M_{\text{cudagraph}}$）。
+
+`KVCacheSpec.page_size_bytes` 表示单层一个块的字节数。调度器分配一个 `block_id` 时，同组的每一层都需要对应的空间。估算总容量时，要把组内各层的字节数加起来[^kv-interface]。
+
+$$
+\begin{aligned}
+\text{page\_size\_bytes} &= B_s \cdot \bigl(2 \cdot n_{\text{kv}} \cdot d_{\text{head}} \cdot \text{sizeof}(\text{dtype})\bigr) \\
+\text{page\_size}_{\text{group}} &= n_{\text{layers\_in\_group}} \cdot \text{page\_size\_bytes}, \qquad \text{num\_blocks} = \left\lfloor \frac{\text{available\_gpu\_memory}}{\text{page\_size}_{\text{group}}} \right\rfloor
+\end{aligned}
+$$
+
+拿一台 80 GiB 显卡部署 **Llama-3-8B**（FP16、$32$ 层、GQA $8$ 个 KV 头、头维 $128$、$B_s = 16$）带入算一遍就很直观。单层单个 token 占 $2 \times 8 \times 128 \times 2\text{ B} = 4\text{ KiB}$，因此单层单块 `page_size_bytes` 为 $16 \times 4\text{ KiB} = 64\text{ KiB}$。乘上全部 $32$ 层后，整组每分配 1 个物理块实际消耗 $\text{page\_size}_{\text{group}} = 32 \times 64\text{ KiB} = 2\text{ MiB}$。假设 `gpu_memory_utilization = 0.9` 给出 $M_{\text{budget}} = 72\text{ GiB}$，权重、瞬态激活与静态图预算合占约 $20\text{ GiB}$，$\text{available\_gpu\_memory} = 52\text{ GiB}$（$53248\text{ MiB}$）就能划出 $\lfloor 53248 / 2 \rfloor = 26624$ 个物理块，总共可容纳约 $42.6$ 万个并发 token。
+
+上述规划数据在 `vllm/v1/kv_cache_interface.py:40-885` 中由四个核心对象逐层汇总（图 4）：
+
+```mermaid caption="图 4：各层缓存规格与显存分配清单"
 classDiagram
     direction TB
-    class KVCacheConfig {
-        +int num_blocks
-        +list~KVCacheTensor~ kv_cache_tensors
-        +list~KVCacheGroup~ kv_cache_groups
-        +str kv_cache_layout
-        +int hash_block_size
-        +int cache_hit_alignment_tokens
-    }
-    class KVCacheGroup {
-        +dict kv_cache_specs
-        +ManagerConfig manager_config
-        +int block_size
-        +bool dcp_sharded
-    }
-    class KVCacheLayerConfig {
-        +ManagerConfig manager_config
-        +KVCacheSpec spec
-    }
-    class KVCacheTensor {
-        +int size
-        +list~str~ layers
-        +int layer_stride
-        +int block_stride
-        +int offset
-        +bool host_resident
-    }
     class KVCacheSpec {
         <<abstract>>
         +int block_size
         +int num_heads
         +int page_size_bytes
-        +int state_content_size_bytes
-        +KVQuantMode kv_quant_mode
     }
     class AttentionSpec
     class MLAAttentionSpec
     class MambaSpec
-    class HiddenStateCacheSpec
-    class HiSparsePageSpec
+    class KVCacheGroup {
+        +dict kv_cache_specs
+        +int block_size
+    }
+    class KVCacheTensor {
+        +int size
+        +list~str~ layers
+        +int offset
+    }
+    class KVCacheConfig {
+        +int num_blocks
+        +list~KVCacheGroup~ kv_cache_groups
+        +list~KVCacheTensor~ kv_cache_tensors
+        +int hash_block_size
+    }
 
-    KVCacheConfig *-- KVCacheGroup : 按策略与块长分组
-    KVCacheConfig *-- KVCacheTensor : 规划底层显存切片
-    KVCacheGroup o-- KVCacheSpec : 包含组内每层规格
-    KVCacheLayerConfig --> KVCacheSpec : 单层上报规格
     KVCacheSpec <|-- AttentionSpec
     AttentionSpec <|-- MLAAttentionSpec
-    MLAAttentionSpec <|-- HiddenStateCacheSpec
     KVCacheSpec <|-- MambaSpec
-    KVCacheSpec <|-- HiSparsePageSpec
+    KVCacheGroup o-- KVCacheSpec : 同规格层归组
+    KVCacheConfig *-- KVCacheGroup : 逻辑分组与块长
+    KVCacheConfig *-- KVCacheTensor : 底层显存切片
 ```
 
-阅读显存规划源码时需分清两个“页大小”概念[^kv-interface]：`KVCacheSpec.page_size_bytes` 只计算**单层单块**的字节开销，而控制面调度与算子内存核算时的分组页大小则是同组所有层之和：
+- **`KVCacheSpec`（单层规格）**：回答“这一层 1 个块占多少字节”，标准注意力、MLA 与 Mamba 通过各自子类实现。
+- **`KVCacheGroup`（同构分组）**：把规格相同的层聚成一组，分配物理块时整组同步申请同一 `block_id`。
+- **`KVCacheTensor`（字节切片）**：记录底层显存大缓冲的总字节数、覆盖层列表与起始偏移 `offset`。
+- **`KVCacheConfig`（全局清单）**：汇总最终算出的 `num_blocks`、`hash_block_size` 与上述分组和切片，同时发给控制面与 Worker。
 
-$$
-\begin{aligned}
-\text{page\_size}_{\text{group}} &= n_{\text{layers\_in\_group}} \cdot B_s \cdot \text{kv\_hidden\_size} \\
-\text{kv\_hidden\_size} &= 2 \cdot n_{\text{kv}} \cdot d_{\text{head}} \cdot \text{sizeof}(\text{dtype})
-\end{aligned}
-$$
+<details>
+<summary>展开工程边界：上下文自动降级、KV 量化缩放因子与硬件插件扩展</summary>
 
-显存规划阶段若 `max_model_len` 超出可用物理显存，`kv_cache_planning.py:1283-1418` 会触发 `_auto_fit_max_model_len()` 自动下调最大上下文长度而不是直接冷启动崩溃；遇到量化缓存时，`KVQuantMode`（`kv_cache_interface.py:40-109`）则在状态内容字节数中计入逐 token 逐头缩放因子所需的额外空间。
+- **超长上下文自动降级**：若 `max_model_len` 超出可用物理显存，`kv_cache_planning.py:1283-1418` 会触发 `_auto_fit_max_model_len()` 自动下调最大上下文长度，避免启动初始化时直接崩溃。
+- **KV 量化额外开销**：开启量化缓存时，`KVQuantMode`（`kv_cache_interface.py:40-109`）会在每块字节数中计入逐 token 逐头缩放因子所需的额外空间。
+- **硬件插件自定义构建**：清单组装默认由 `DefaultKVCacheConfigBuilder` 完成，**OOT（Out-of-Tree，树外硬件插件）** 可替换为自定义实现（如昇腾 `AscendKVCacheConfigBuilder`）以适配特定对齐约束。
 
-## 5D `[L, B, H, N, C]` 的 `stride` 计算与视图切分
+</details>
 
-启动期算清 `num_blocks` 与每块字节数后，一个直观问题是如何创建实际显存张量。如果为模型几十层分别调用 `torch.zeros`，不仅会产生大量零散分配，还无法让混合模型共享显存池或向 PD 引擎注册整段连续缓冲。因此，Worker 改为申请一块扁平 `int8` 大缓冲，再按统一的 5D 逻辑坐标 **`[L, B, H, N, C]`** 切出各层的 4D 张量视图（`vllm/v1/kv_cache_layout.py:11-28`、`vllm/v1/kv_cache_interface.py:298-423`）[^kv-interface]：
+## 连续分配与 CUDA VMM 按需映射
 
-- **`L`（Layer）**：同张量覆盖的层数 `num_layers`；**`B`（Block）**：物理块数维度（按 `B_s // B_k` 缩放）。
-- **`H`（Head）**：键值头数 `num_heads`；**`N`（Num states）**：单块内的 token 或状态数 `get_num_kernel_states(bs)`。
-- **`C`（Content）**：单个状态占用的内容字节数 `state_content_size_bytes`（例如标准注意力为 `2 * head_size * dtype_bytes`）。
-
-`compute_layout_strides()` 与 `create_kv_cache_views()` 把不同布局统一抽象为 `order = layout.stride_order` 的排列差异：
-
-```python
-# vllm/v1/kv_cache_interface.py:347-423（按布局排列推算 5D stride 并切出每层 4D 视图）
-strides = [0] * 5
-current_stride = 1
-for physical_idx, dim in reversed(tuple(enumerate(order))):
-    if padded_page_size is not None and physical_idx == page_grid_end - 1:
-        current_stride = max(current_stride, padded_page_size)
-        assert current_stride % padded_page_size == 0
-    strides[dim] = fixed_strides[dim] or current_stride
-    current_stride = strides[dim] * shape[dim]
-# ... create_kv_cache_views() 处理 B_s -> B_k 子块拆分约束：
-if ratio > 1:
-    page_size = getattr(spec, "page_size_padded", None) or prod(
-        compute_layer_kv_cache_shape_bytes(spec, 1)[1:]
-    )
-    if block_stride != page_size:
-        raise ValueError(...)  # 非按层优先的块紧凑布局不可拆分为 B_k 子块
-    block_stride //= ratio
-view_5d = torch.as_strided(
-    raw, size=logical_shape, stride=strides,
-    storage_offset=raw.storage_offset() + kv_cache_tensor.offset,
-)
-views = [view_5d[i].view(dtype) if dtype is not None else view_5d[i] for i in range(num_layers)]
-```
-
-这段 20 行的 `stride` 计算揭示了一道重要硬件约束。**`LBHNC`（Layer-major，按层优先）**把 `L` 放最外层，同一层的所有物理块在内存中紧邻存放（`block_stride == page_size`），因此支持将调度块 $B_s$ 零拷贝拆分为多个算子子块 $B_k$（`ratio = B_s // B_k > 1`）。相反，**`BLHNC`（Block-major，按块优先）**把 `B` 放最外层，同一物理块内的各层切片彼此紧挨，方便混合注意力按块号整体搬运或打包。但因为同层相邻物理块被其他层隔开（`block_stride != page_size`），强行按 $B_k < B_s$ 拆分会让子块跨入其他层内存，因此源码在 `L384-393` 直接抛出 `ValueError`。
-
-![上方对比同一 int8 大缓冲在 LBHNC 按层优先与 BLHNC 按块优先下的 stride 视图排布；下方展示 10 层 Full 与 20 层 SWA 复用统一页大小并借助 ExtensibleKVCache 原地按需提交物理页](./diagrams/04-single-buffer-hybrid-layout.drawio '图 4：单一大缓冲的 5D 视图切分、Hybrid 分组共享与 CUDA VMM 按需物理提交')
-
-图 4 上半部分对照了同一底层 `int8` 大缓冲在 `LBHNC` 与 `BLHNC` 下的 `stride` 排布方向。下半部分则展示混合模型共享页大小后，如何借助 **CUDA VMM（Virtual Memory Management，虚拟内存管理）** 按需提交物理页。
-
-## 物理显存池双路线：连续缓冲与 `ExtensibleKVCache`
-
-切分视图之前，Worker 还要先完成底层大缓冲的物理内存申请。这里存在一个启动顺序冲突：CUDA Graph 热身与编译会消耗不确定的临时激活显存。如果在热身前就按最大配额占满物理 HBM，热身阶段可能直接 OOM；如果在热身后才重新 `cudaMalloc` 申请缓冲，视图基址变化又会让已捕获 CUDA Graph 失效。
+确定 `num_blocks` 与每块字节数后，Worker 需要先在 GPU 上申请底层物理显存池。但CUDA Graph 热身与编译会消耗额外的激活显存，具体用量在启动前很难确定。如果在热身前就按最大配额占满物理 HBM，热身阶段可能直接 **OOM（Out-of-Memory，显存溢出）**。如果在热身后才重新 `cudaMalloc` 申请缓冲，视图基址变化又会让已捕获 CUDA Graph 失效。**CUDA VMM（Virtual Memory Management，虚拟内存管理）**的思路是把“预留固定虚拟地址”与“提交物理显存页”拆成两步，扩容时仍可保留原有的虚拟地址。
 
 围绕这一冲突，`GPUWorker` 沿着 `attn_utils.init_kv_cache()` 与 `worker/utils.py:596-680` 分出两条物理显存池构造路径（图 5）：
 
-```mermaid caption="图 5：数据面 Worker 显存分配、视图切分与算子绑定调用时序"
+```mermaid caption="图 5：Worker 分配显存与绑定注意力算子的顺序"
 sequenceDiagram
     autonumber
     participant W as GPUWorker
@@ -215,27 +232,62 @@ def commit(self, num_blocks: int, defragment: bool = False, shrink: bool = False
     self.num_committed_blocks = num_blocks
 ```
 
-对比 `torch.zeros` 的一次性分配，`ExtensibleKVCache`（`vllm/v1/worker/extensible_kv_cache.py:77-230, 724-808`）[^extensible-vmm]借助驱动层虚拟内存接口直接化解了上述热身冲突，并顺带支撑了 RLHF 休眠与权重热更新两项生产能力：
+与 `torch.zeros` 一次性分配全部空间的方式不同，`ExtensibleKVCache`（`vllm/v1/worker/extensible_kv_cache.py:77-230, 724-808`）[^extensible-vmm]通过驱动接口按需映射物理页。这种机制也适用于 **RLHF（Reinforcement Learning from Human Feedback，基于人类反馈的强化学习）** 训练中的休眠和权重热更新。
 
-- **虚拟地址保持与 `min_committed_blocks`**：构造期先为 `capacity_blocks` 预留虚拟地址，`allocate()` 只提交最小块（`LBHNC` 为 $1$ 块，`BLHNC` 为 $2$ 块），热身期再通过 `extend_kv_cache()` 原地补提交物理页，保持已捕获 CUDA Graph 有效。
-- **`defragment=True` 单块重映射**：多次增量 `commit()` 会让单段虚拟地址背后对应多块不连续的物理驱动分配，而 UCX 等 RDMA 引擎要求一段连续注册区间必须由同一驱动物理分配支撑，因此在开启 KV 传输时需要传 `defragment=True` 将分段重映射为整块物理分配。
+- **虚拟地址保持与 `min_committed_blocks`**：构造期先为 `capacity_blocks` 预留虚拟地址，`allocate()` 只提交最小块（按层优先排布取 $1$ 块，按块优先排布取 $2$ 块，详见下一节），热身期再通过 `extend_kv_cache()` 原地补提交物理页，保持已捕获 CUDA Graph 有效。
+- **`defragment=True` 单块重映射**：多次增量 `commit()` 会让单段虚拟地址背后对应多块不连续的物理驱动分配，而 UCX 等 **RDMA（Remote Direct Memory Access，远程直接内存访问）** 引擎要求注册区间由同一驱动物理分配支撑，因此在开启 KV 传输时需要传 `defragment=True` 重映射为整块物理分配。
 - **分级休眠与权重借用**：`GPUWorker.sleep()` 在 `level=1` 下只卸载物理页并保留虚拟地址，`wake_up()` 时原地恢复；在线权重更新期间，`kv_cache_lent_for_weight_update()` 在显存不足时按单层重载需求临时借出 KV 物理页。
 
-## 设备端 `BlockTables`、Triton 槽位算子与前向衔接
+## `LBHNC` 与 `BLHNC` 的显存布局
 
-物理显存池切分并绑定到各注意力层后，启动阶段的内存准备工作全部落定。进入在线推理的每一步前向时，Attention Kernel 必须实时知道两件事：新算出的 KV 写入哪个一维槽位（`slot_mapping`），以及读取历史上下文时访问哪些物理块（`block_table`）。控制面每步只向设备发送新增块号 `diff`，把这些增量同步进 GPU 并展开为算子输入的工作，就落在设备端页表 `BlockTables`（`vllm/v1/worker/gpu/block_table.py:34-432`）上[^vllm-block-table]。
+Worker 先分配一段虚拟地址连续的 `int8` 缓冲区，供多层共享。混合模型由此可以共用物理块池，跨节点 **PD 分离（Prefill/Decode Disaggregation，预填充与解码分离）** 也可以一次注册整段地址。随后，数据面按统一的 5D 逻辑坐标 **`[L, B, H, N, C]`** 从这块大缓冲上切出各层的 4D 张量视图（`vllm/v1/kv_cache_layout.py:11-28`、`vllm/v1/kv_cache_interface.py:298-423`）[^kv-interface]：
 
-为避免每步把整张 `[max_num_reqs, max_num_blocks]` 二维页表从 CPU 全量拷入 GPU，每组页表均封装为 `StagedWriteTensor`。新增块号先由 `append_block_ids()` 暂存进脏写缓冲，再通过 `apply_staged_writes()` 一次性提交（单组直接拷贝；多组调用 `FusedStagedWriter` 合并进单个 Kernel 发射）。同步地，各请求当前块数 `num_blocks` 存放在 `UvaBackedTensor` 中，供设备直接读取。
+- **`L`（Layer）**：同张量覆盖的层数 `num_layers`；**`B`（Block）**：物理块数维度（按 `B_s // B_k` 缩放）。
+- **`H`（Head）**：键值头数 `num_heads`；**`N`（Num states）**：单块内的 token 或状态数 `get_num_kernel_states(bs)`。
+- **`C`（Content）**：单个状态占用的内容字节数 `state_content_size_bytes`（例如标准注意力为 `2 * head_size * dtype_bytes`）。
 
-进入算子消费时，任意一维序列下标 $t$ 都经两级页表换算为全局显存槽位：
+`compute_layout_strides()` 与 `create_kv_cache_views()` 把不同布局统一抽象为 `order = layout.stride_order` 的排列差异：
 
-$$
-k = \lfloor t / B_s \rfloor, \qquad o = t \bmod B_s, \qquad \text{slot} = \text{block\_table}[\text{req\_index},\, k] \cdot B_s + o
-$$
+```python
+# vllm/v1/kv_cache_interface.py:347-423（按布局排列推算 5D stride 并切出每层 4D 视图）
+strides = [0] * 5
+current_stride = 1
+for physical_idx, dim in reversed(tuple(enumerate(order))):
+    if padded_page_size is not None and physical_idx == page_grid_end - 1:
+        current_stride = max(current_stride, padded_page_size)
+        assert current_stride % padded_page_size == 0
+    strides[dim] = fixed_strides[dim] or current_stride
+    current_stride = strides[dim] * shape[dim]
+# ... create_kv_cache_views() 处理 B_s -> B_k 子块拆分约束：
+if ratio > 1:
+    page_size = getattr(spec, "page_size_padded", None) or prod(
+        compute_layer_kv_cache_shape_bytes(spec, 1)[1:]
+    )
+    if block_stride != page_size:
+        raise ValueError(...)  # 非按层优先的块紧凑布局不可拆分为 B_k 子块
+    block_stride //= ratio
+view_5d = torch.as_strided(
+    raw, size=logical_shape, stride=strides,
+    storage_offset=raw.storage_offset() + kv_cache_tensor.offset,
+)
+views = [view_5d[i].view(dtype) if dtype is not None else view_5d[i] for i in range(num_layers)]
+```
 
-其中 `req_index` 是请求在 `GPUModelRunner` 常驻批中的行号，全局 $0$ 号块保留为 `null_block`。写入端则用哨兵 `PAD_SLOT_ID = -1` 跳过填充位。图 6 以一条具体样本（`Req A` 位于 `req_index = 2`，页表 `[7, 1, 3]`，调度块大小 $B_s = 4$，追踪位置 $t = 5$）串联出逻辑序列到设备页表、`slot_mapping` 与 HBM 字节槽位的完整转换链：
+两种布局的区别在于，同一层相邻两个块之间是否夹着其他层的数据。
 
-![四层六级映射图展示 Req A 的 t5 经由 req_index=2 与 k=1 查得物理块 b=1，算得槽位 5 并落入连续 int8 HBM 字节池；右侧并行标出写入端哨兵 -1 与滑窗读取哨兵 B0](./diagrams/04-request-to-slot-mapping.drawio '图 6：从 Request 逻辑序列到 HBM 槽位的映射关系与哨兵边界')
+在 **`LBHNC`（Layer-major，按层优先）** 下，`L` 维放在最外层，同一层的所有物理块在内存中紧邻存放（`block_stride == page_size`）。把 $B_s = 64$ 拆成 2 个 $B_k = 32$ 子块，只需把 `block_stride` 除以 $2$ 并把块数维乘以 $2$，即可零拷贝完成视图切分。
+
+**`BLHNC`（Block-major，按块优先）** 把 `B` 维放在最外层，同一物理块内各层切片紧邻排布，方便混合注意力按块号整体搬运。但同一层前后两个物理块中间隔着其他全部层（`block_stride != page_size`），直接把 `block_stride` 除以 `ratio` 会跨入其他层显存，因此源码在 `L384-393` 直接抛出 `ValueError`。
+
+![上方把 LBHNC 与 BLHNC 的物理排布拆成具体内存格子：LBHNC 下同层 B0..B3 紧邻存放故 block_stride 等于 page_size，BLHNC 下每块内 L0 与 L1 交错存放故同层块被隔开；下方展示 10 层 Full 与 20 层 SWA 共用统一页大小并由 ExtensibleKVCache 按需提交物理页](./diagrams/04-single-buffer-hybrid-layout.drawio '图 6：共享缓冲区的张量布局与按需映射')
+
+图 6 上半部分画出了同一 `int8` 大缓冲在两种视图下的物理格排布差异。下半部分则展示混合模型把 10 层 Full 与 20 层 **SWA（Sliding Window Attention，滑动窗口注意力）** 对齐到统一页大小后的共享布局。这正与上一节的 CUDA VMM 虚拟地址分段提交衔接：上层只需切出 5D 视图，底层物理页按需到位。
+
+## GPU 页表的增量更新
+
+回到图 1 中的请求 A。处理位置 7 时页表没变，写入槽号是 7。处理位置 8 时只要把新增块号 3 发给 Worker，设备端就在原来的 `[7, 1]` 后面追加一项。更新页表和展开本轮写入位置的代码在 `vllm/v1/worker/gpu/block_table.py:34-432`。
+
+当并发请求数与上下文长度拉高后，`[max_num_reqs, max_num_blocks]` 二维页表本身会达到数 MiB，每步全量从 CPU 拷入 GPU 会明显浪费 PCIe 带宽。为此，每组页表均封装为 `StagedWriteTensor`：新增块号先由 `append_block_ids()` 暂存进脏写缓冲，再通过 `apply_staged_writes()` 一次性提交增量（单组直接拷贝；多组调用 `FusedStagedWriter` 合并进单个 Kernel 发射）。同步地，各请求当前块数 `num_blocks` 存放在 `UvaBackedTensor` 中，供设备直接读取。
 
 在进入注意力前向算子前，GPU 侧还要连续运行两个 Triton Kernel 完成页表重排与槽位展开：
 
@@ -260,14 +312,14 @@ if batch_idx == tl.num_programs(1) - 1:
 slot_ids = tl.where(mapping_enabled & is_real_req, slot_ids, PAD_ID)
 ```
 
-这两段不足 30 行的 Triton 逻辑同时守住了四道运行时安全边界：
+页表重排和槽号计算还要处理以下情况。
 
 - **滑窗越界前导块置零**：`_gather_block_tables_kernel` 在开启 `MASK_SLIDING_WINDOW` 时，把距离当前起始位置超过 `sliding_window_reach` 的前导页表项直接替换成 $0$（`null_block`），防止越界读。
 - **CUDA Graph 尾部填充保护**：静态图填充批下，`batch_idx == tl.num_programs(1) - 1` 的尾程序把 `[actual_num_tokens, max_num_tokens)` 全写为 `PAD_SLOT_ID = -1`，拦截上一轮遗留槽位。
 - **虚拟请求拦截**：遇到 `idx_mapping[batch_idx] == -1`（Dummy 请求或填充行），直接置 `is_real_req = False` 跳过读取页表并输出 `-1`。
 - **与注意力算子衔接**：`FlashAttentionImpl`（`vllm/v1/attention/backends/flash_attn.py:1359-1558`）写入端先拆出 `(key_cache, value_cache)` 并调 `reshape_and_cache_flash`，读取端校完 $16\text{ B}$ 对齐后交给 FlashAttention Kernel[^vllm-fa]。
 
-至此，数据面已完成物理显存池申请、5D 视图切分与 GPU 页表核绑定，接下来问题交还给 CPU 控制面：引擎每步如何在微秒级完成块申请、前缀命中查表与 LRU 释放回收？这正是[第 05 章 BlockPool 与 Prefix Caching 引擎](../05-block-pool-and-prefix-caching/)的主题；如果你关注昇腾 NPU 在 `PA_NZ` 分形排布与 `int32` 槽位上的差异，可直接对照[昇腾第 03 章](../../vllm-ascend/03-npu-worker-runner-and-kv-layout/)。
+页表只记录块号。哪些请求可以共享同一块、何时能把块分配给其他请求，由[第 05 章的前缀缓存和块池](../05-block-pool-and-prefix-caching/)决定。昇腾 NPU 的 `PA_NZ` 布局见[昇腾第 03 章](../../vllm-ascend/03-npu-worker-runner-and-kv-layout/)。
 
 ## 源码索引与验证入口
 
@@ -279,9 +331,10 @@ vllm/v1/
 ├── engine/core.py                     # _initialize_kv_caches() 启动期跨进程显存探测与规划
 ├── kv_cache_interface.py              # KVCacheSpec 类层次、compute_layout_strides 与 create_kv_cache_views
 ├── kv_cache_layout.py                 # [L, B, H, N, C] 轴顺序与 LBHNC / BLHNC 枚举
+├── core/kv_cache_utils.py             # resolve_kv_cache_block_sizes() 计算 B_s 与 B_h 最大公约数
 ├── core/kv_cache_planning.py          # _auto_fit_max_model_len、get_kv_cache_configs 与 finalize_extensible_kv_cache
 ├── worker/
-│   ├── utils.py                       # _allocate_kv_cache_buffer、allocate_kv_cache 与 bind_kv_caches
+│   ├── utils.py                       # AttentionGroup.map_to_kernel_block_table、_allocate_kv_cache_buffer 与 bind_kv_caches
 │   ├── extensible_kv_cache.py         # ExtensibleKVCache、commit/sleep 与 kv_cache_lent_for_weight_update
 │   ├── gpu_worker.py                  # determine_available_memory、sleep() 与 wake_up()
 │   └── gpu/block_table.py             # BlockTables、StagedWriteTensor 与双 Triton Kernel
@@ -290,21 +343,22 @@ vllm/v1/
 
 </details>
 
-表 2 汇总了数据面各层次的源码对照与改动影响面：
+表 2 列出显存规划、布局与页表更新的实现位置：
 
-| 数据面层次    | 关键源码路径                                         | 核心符号与不变量                                                                    |
-| :------------ | :--------------------------------------------------- | :---------------------------------------------------------------------------------- |
-| 规格与 stride | `vllm/v1/kv_cache_interface.py:40-423`               | `KVCacheSpec`、`compute_layout_strides`、`create_kv_cache_views`                    |
-| 显存容量规划  | `vllm/v1/core/kv_cache_planning.py:1283-1837`        | `_auto_fit_max_model_len`、`DefaultKVCacheConfigBuilder`                            |
-| 连续显存池    | `vllm/v1/worker/utils.py:596-680`                    | `_allocate_kv_cache_buffer`、`allocate_kv_cache`                                    |
-| VMM 显存池    | `vllm/v1/worker/extensible_kv_cache.py:77-808`       | `ExtensibleKVCache`、`min_committed_blocks`、`kv_cache_lent_for_weight_update`      |
-| 设备页表算子  | `vllm/v1/worker/gpu/block_table.py:34-432`           | `StagedWriteTensor`、`_gather_block_tables_kernel`、`_compute_slot_mappings_kernel` |
-| 注意力读写    | `vllm/v1/attention/backends/flash_attn.py:1359-1558` | `canonicalize_singleton_dim_strides`、`reshape_and_cache_flash`                     |
+| 数据面层次       | 关键源码路径                                                                | 核心符号与不变量                                                                    |
+| :--------------- | :-------------------------------------------------------------------------- | :---------------------------------------------------------------------------------- |
+| 三粒度解耦       | `vllm/v1/core/kv_cache_utils.py:791-889`、`vllm/v1/worker/utils.py:261-445` | `resolve_kv_cache_block_sizes`、`AttentionGroup.map_to_kernel_block_table`          |
+| 显存容量规划     | `vllm/v1/core/kv_cache_planning.py:1283-1837`                               | `_auto_fit_max_model_len`、`DefaultKVCacheConfigBuilder`                            |
+| 连续显存池       | `vllm/v1/worker/utils.py:596-680`                                           | `_allocate_kv_cache_buffer`、`allocate_kv_cache`                                    |
+| VMM 显存池       | `vllm/v1/worker/extensible_kv_cache.py:77-808`                              | `ExtensibleKVCache`、`min_committed_blocks`、`kv_cache_lent_for_weight_update`      |
+| 5D 视图与 stride | `vllm/v1/kv_cache_interface.py:40-423`                                      | `KVCacheSpec`、`compute_layout_strides`、`create_kv_cache_views`                    |
+| 设备页表算子     | `vllm/v1/worker/gpu/block_table.py:34-432`                                  | `StagedWriteTensor`、`_gather_block_tables_kernel`、`_compute_slot_mappings_kernel` |
+| 注意力读写       | `vllm/v1/attention/backends/flash_attn.py:1359-1558`                        | `canonicalize_singleton_dim_strides`、`reshape_and_cache_flash`                     |
 
-上游对应单元测试入口如下（本篇仅做静态源码对照，以下测试均**未实测**）：
+以下是 vLLM 仓库中的相关测试，本文**未实测**。
 
 ```bash
-pytest tests/v1/worker/test_block_table.py tests/v1/worker/test_extensible_kv_cache.py tests/v1/kv_cache/test_kv_cache_interface.py
+pytest tests/v1/worker/test_gpu_block_table.py tests/v1/worker/test_extensible_kv_cache.py tests/v1/core/test_kv_cache_config_builder.py
 ```
 
 [^kv-interface]: vLLM 项目，`vllm/v1/kv_cache_interface.py:40-885` 与 `vllm/v1/kv_cache_layout.py:11-58`（Apache-2.0），定义 `KVQuantMode`、`KVCacheSpec` 子类、5D stride 计算与 `ratio > 1` 下的 `block_stride == page_size` 校验。

@@ -1,6 +1,6 @@
 ---
 title: '10 运行拓扑、并行映射与集合通信'
-description: '多卡混合并行下，进程数量、五维群组与共享内存广播极易错位。本文从 ParallelConfig 启动建组出发，拆解执行器握手、ShmRingBuffer 无锁环与多级 AllReduce 派发链。'
+description: '一组并行参数既决定要启动多少个进程，也决定哪些 GPU 需要相互通信。以双节点 16 卡部署为例，计算进程数，列出各通信组的成员，再看调度广播和 AllReduce 各走哪条路径。'
 series: { id: vllm, order: 11 }
 pubDate: 2026-10-16
 draft: false
@@ -12,11 +12,11 @@ import ParallelTopologyInteractive from './interactive/ParallelTopologyInteracti
 
 > 源码基准：`vllm@99b0b0b0`
 
-把在线推理扩展到多机多卡时，部署者常在三个问题上失去直觉。一台节点究竟拉起多少个操作系统进程？五维并行参数如何映射到高速互联与跨机网络？控制面指令与模型前向激活又怎样穿过共享内存与多级归约通道？
+同样是 16 张 GPU，增加数据并行副本数和增加张量并行度，对进程数和通信量的影响不同。前者会改变独立调度的副本数，后者会改变每层计算中需要交换数据的 GPU 集合。
 
-本文承接[01 vLLM V1 总体架构与请求生命周期](../01-vllm-v1-architecture/)的进程边界，以及[04 KV Cache 显存规划、VMM 与设备页表](../04-kv-cache-memory-vmm-and-block-tables/)的物理显存池。正文剥离上下文并行（见[第 11 章](../11-context-parallel-pcp-and-dcp/)）、DP 共识（见[第 12 章](../12-dp-coordination-and-wave-sync/)）与昇腾 HCCL 覆写细节。我们将专注拆解 vLLM GPU 运行时拓扑与集合通信底座。图 1 串起配置建组、广播环与通信路由的协同主干。
+可以先按[01 vLLM V1 总体架构与请求生命周期](../01-vllm-v1-architecture/)和[04 KV Cache 页表、槽位与显存规划](../04-kv-cache-memory-vmm-and-block-tables/)区分进程与显存的归属，再看图 1 中的两条通信路径。一条把调度结果广播给 Worker，另一条在模型前向计算时传递张量。上下文并行和 DP 副本间的同步分别见[第 11 章](../11-context-parallel-pcp-and-dcp/)和[第 12 章](../12-dp-coordination-and-wave-sync/)。
 
-```mermaid caption="图 1：vLLM 运行时拓扑初始化、五维建组、共享内存环与集合通信总览"
+```mermaid caption="图 1：进程启动、通信组划分与调度广播"
 flowchart TB
   CFG["ParallelConfig 校验<br/>计算卡数 N 与拓扑整除约束"] --> EX{"选择执行器后端<br/>mp / ray / uni / ext"}
   EX --> GRID["all_ranks 五维网格切分<br/>TP · PCP · PP · DP · EP"]
@@ -24,9 +24,9 @@ flowchart TB
   GRID --> COMM["集合通信后端路由<br/>CustomAR / NCCL SymmMem / PyNccl"]
 ```
 
-## 启动期：配置校验、执行器握手与群组切分
+## 并行参数与进程启动
 
-### 配置字段与进程总数推导
+### 进程数的计算
 
 在线服务的进程总数由 `ParallelConfig` 与服务入口参数联合决定[^vllm-cfg][^vllm-serve]。物理加速卡与 `Worker` 进程保持 $1:1$ 绑定，只有 **DP（Data Parallelism，数据并行）** 会复制 `EngineCore` 与调度器，其余并行维度共享同一套调度循环[^vllm-arch]。
 
@@ -62,13 +62,13 @@ $$
 
 配置校验器在启动初期就会拦截跨维度非法组合[^vllm-cfg][^vllm-vllmcfg]。当开启 `enable_elastic_ep` 时，必须同时打开 `enable_eplb`，且禁止混用 `PP > 1` 与外部计算负载。
 
-### 执行器与设备通信器类体系
+### 执行器与设备通信器的分工
 
 拿到合法配置后，vLLM 不让模型层直接调用裸 PyTorch `ProcessGroup`，而是通过 `GroupCoordinator` 统一封装 CPU 控制组、设备通信组与共享内存广播队列[^vllm-pstate]。开启弹性 EP 后，动态组改由子类 `StatelessGroupCoordinator` 托管[^vllm-stateless]。
 
 如图 2 所示，`Executor` 抽象基类按部署规模派生四类执行器，各并行群组再按平台插件钩子装配 `CudaCommunicator`[^vllm-exec-abs][^vllm-comm]。
 
-```mermaid caption="图 2：Executor、GroupCoordinator 与 CudaCommunicator 核心类关系"
+```mermaid caption="图 2：执行器、通信组与设备通信器"
 classDiagram
   direction TB
   class Executor {
@@ -120,7 +120,7 @@ classDiagram
 | `MultiprocExecutor`            | 单机多卡及主从   | 子进程 `WorkerProc`        | 同机走共享内存环，跨节点走 TCP 订阅 |
 | `RayExecutorV2`                | Ray 弹性集群调度 | Placement Group 投递 Actor | 延迟发现物理卡，同机 SHM 跨机 TCP   |
 
-### 多进程拉起与 Ray 两阶段设备绑定
+### 多进程启动与 Ray 的两阶段设备绑定
 
 执行器选定后，进程拉起和分布式建组必须按固定顺序握手，避免死锁或设备可见性错乱。在多进程上下文选择上，`system_utils.py` 一旦检测到 CUDA 或 XPU 已初始化，或处于 Ray Actor、WSL 与 NUMA 绑定环境，就会强制切为 `spawn`，避开 `fork` 复制驱动上下文导致崩溃[^vllm-sys]。嵌入脚本入口须保留 `if __name__ == "__main__":` 保护。
 
@@ -146,7 +146,7 @@ for i, (node_id, _) in enumerate(worker_node_and_physical_gpu_ids):
 
 同时，同节点内的 Ray Actor 仍走 `MessageQueue` 共享内存通道，跨节点响应队列则将 `n_local_reader` 设为 $0$ 并自动切换 TCP 通道[^vllm-ray]。图 3 串起了两种后端从进程拉起到五维通信群组就绪的握手时序[^vllm-mp][^vllm-ray][^vllm-worker]。
 
-```mermaid caption="图 3：MultiprocExecutor 与 RayExecutorV2 拉起 Worker 并初始化五维群组的握手时序"
+```mermaid caption="图 3：多进程与 Ray 后端的 Worker 启动顺序"
 sequenceDiagram
   autonumber
   participant EC as EngineCore / Executor
@@ -170,9 +170,9 @@ sequenceDiagram
   EC->>Wi: rpc_broadcast_mq.wait_until_ready() 完成订阅
 ```
 
-## 五维并行映射：从八卡交互模型到十六卡集群网格
+## 全局 rank 与并行通信组
 
-各 Worker 对齐从 $0$ 到 `world_size_across_dp - 1` 的全局编号后，进入 `initialize_model_parallel` 完成拓扑切分[^vllm-pstate]。框架将所有全局编号重塑为一个五维张量，维度从外到内按互联带宽递增排列：
+各 Worker 对齐从 $0$ 到 `world_size_across_dp - 1` 的全局编号后，进入 `initialize_model_parallel` 完成拓扑切分[^vllm-pstate]。框架将所有全局编号重塑为一个五维张量，从外到内的维度依次为：
 
 $$
 \text{all\_ranks} = \operatorname{arange}(W).\operatorname{reshape}(\text{ExternalDP},\; \text{DP},\; \text{PP},\; \text{PCP},\; \text{TP})
@@ -180,12 +180,9 @@ $$
 
 要切分任意并行维度的通信群组，只需把目标维度转置到最后一维，将其余维度展平后沿末维 `unbind(0)` 拆成列表[^vllm-pstate]。图 4 先用 $8$ 卡模型演示这一重塑与转置过程，点击或悬停任意卡格可切换 `EngineCore` 归属及 TP、PP、DP 三条正交通信环。
 
-<ParallelTopologyInteractive
-  client:visible
-  title="图 4：8 卡并行拓扑映射与 TP / PP / DP 集合通信环交互图解"
-/>
+<ParallelTopologyInteractive client:visible title="图 4：8 张 GPU 上的 TP、PP 与 DP 通信组" />
 
-### 十六卡混合并行实例与网格切分
+### 双节点 16 卡的分组示例
 
 再看一套双节点 $16$ 卡 MoE 集群：两台 $8$ 卡节点共 $W = 16$ 张卡，采用内部负载均衡模式。配置为 `ExternalDP=1`、`DP=2`、`PP=2`、`PCP=1`、`TP=4`、`DCP=2` 且启用 `enable_expert_parallel=True`。
 
@@ -211,16 +208,16 @@ $$
 
 ![16 卡两节点 DP=2、PP=2、TP=4、EP=8 与 DCP=2 混合并行拓扑中 21 个进程的控制面连线及五维群组映射](./diagrams/06-process-topology-grid.drawio '图 5：16 卡两节点混合并行拓扑与五维群组映射')
 
-### 群组隔离细节与弹性无状态建组
+### 通信组隔离与弹性扩缩容
 
-切出上述群组时，源码通过三处设计防止成员错位、后台通信死锁或 `torch.compile` 拦截[^vllm-pstate]：
+组内成员的顺序会影响集合通信。下面三处实现分别处理成员排序、后台通信和 `torch.compile` 的调用限制[^vllm-pstate]。
 
 - **DCP 升序对齐**：`DCP` 跨越 `PCP` 与 `TP` 时，先转置并调用 `sorted(x.tolist())`，保证成员序与 `torch.distributed` 升序约定一致。
 - **EP 与 EPLB 隔离**：转置 `DP` 与 `PP` 合并同阶段卡组；启用 `enable_eplb` 时另建独立 `_EPLB` 组隔离后台权重迁移通信。
 - **自定义算子包装**：`GroupCoordinator` 将集合通信注册为 `torch.ops.vllm.all_reduce` 等算子，仅传字符串 `group_name` 绕过图捕获限制。
 
 <details>
-<summary>展开 initialize_model_parallel 核心群组清单（10 项）与切分源码切片（26 行）</summary>
+<summary>展开 initialize_model_parallel 核心群组清单（10 项）与切分代码片段（26 行）</summary>
 
 | 群组名 / 全局变量  | 创建条件                       | 是否建设备通信器 | 是否建共享队列 | 核心职责                                 |
 | :----------------- | :----------------------------- | :--------------- | :------------- | :--------------------------------------- |
@@ -268,7 +265,7 @@ _EP = init_model_parallel_group(
 
 默认模式下所有组都绑在全局 `_WORLD` 上，一旦扩缩容就必须重建全局组。开启 `enable_elastic_ep` 后，框架只在同节点内建 `local_all_ranks` 基组，跨副本的 `_DP`、`_EP` 与 `_EPLB` 全部切换为 `StatelessGroupCoordinator`[^vllm-pstate][^vllm-stateless]。如图 6 所示，每个无状态组向协调存储 `coord_store` 申请三个独立端口分别承载设备通信、CPU 控制组与握手存储，从而在不打断本地 TP 组的前提下热重建 DP 与 EP 群组。
 
-```mermaid caption="图 6：静态 GroupCoordinator 与弹性 EP StatelessGroupCoordinator 建组隔离对照"
+```mermaid caption="图 6：固定通信组与弹性 EP 通信组"
 flowchart TB
   subgraph ST["静态 GroupCoordinator（绑定全局 _WORLD）"]
     direction LR
@@ -284,15 +281,15 @@ flowchart TB
   end
 ```
 
-## 控制面共享内存环与前向多级通信分派
+## 调度广播与模型前向通信
 
-### 无锁共享内存环与零拷贝分流
+### 共享内存环与大消息传输
 
 五维群组建好后，`EngineCore` 每步产出的 `SchedulerOutput` 须送达所辖全部 `WorkerProc`。前端 `API Server` 与 `EngineCore` 间走 ZMQ 与 `msgspec.Struct`，而同一 DP 副本的本地 Worker 间使用 `shm_broadcast.MessageQueue` 托管的共享内存环[^vllm-shm][^vllm-core-client]。
 
 如图 7 所示，`ShmRingBuffer` 在 `/dev/shm` 开辟连续数据块（默认 `max_chunks = 10` 槽位、每槽 `24 MiB`），尾部紧接每槽 `1 + n_reader` 字节的元数据区[^vllm-shm]。首字节 `written_flag` 标记槽位就绪，后续字节记录各本地读者的消费标记。
 
-![ShmRingBuffer 分为数据区与元数据区，四态状态机依靠清零 reader_flags 与 memory_fence 避免暴露中间态，底部按 24 MiB 溢出与 Arena 8 MiB 阈值分流](./diagrams/06-shm-ringbuffer.drawio '图 7：ShmRingBuffer 原子状态机与溢出、Arena 零拷贝分流')
+![ShmRingBuffer 分为数据区与元数据区，四态状态机依靠清零 reader_flags 与 memory_fence 避免暴露中间态，底部按 24 MiB 溢出与 Arena 8 MiB 阈值分流](./diagrams/06-shm-ringbuffer.drawio '图 7：共享内存环的读写状态与大消息处理')
 
 写者与读者之间无锁同步，全靠严格写序与内存屏障防竞态[^vllm-shm]。写完数据后必须先将所有读者标记置 $0$、执行 `memory_fence()`，最后才置 `written_flag = 1`。若反序执行，读者会撞见未清零的 `Case 3` 中间态而漏读数据。当单帧达到或超过 `24 MiB` 时，写者置溢出位改走 ZMQ `XPUB`；若开启 `enable_shm_tensor_arena` 且全员同机，大于等于 `8 MiB` 的连续 CPU 张量转入 8 槽 × 256 MiB 的 `ShmTensorArena`，仅在环内传极小句柄存根[^vllm-shm][^vllm-arena]：
 
@@ -309,11 +306,11 @@ memory_fence()
 self.current_idx = (self.current_idx + 1) % self.buffer.max_chunks
 ```
 
-### 前向多群组调用与 AllReduce 代际分派
+### 前向计算中的 AllReduce 实现选择
 
 调度指令经共享内存环抵达卡上后，一次模型前向会按顺序穿越 `PP`、`DCP`、`TP` 与 `EP` 四个正交群组（图 8）[^vllm-worker][^vllm-dcp][^vllm-ep]。
 
-```mermaid caption="图 8：单步前向穿越 PP、DCP、TP 与 EP 多个通信群组的代码级调用时序"
+```mermaid caption="图 8：一次前向计算中的 PP、DCP、TP 与 EP 通信"
 sequenceDiagram
   autonumber
   participant EX as MultiprocExecutor
@@ -332,11 +329,11 @@ sequenceDiagram
   WK-->>EX: PP 末阶段采样并写回 worker_response_mq
 ```
 
-在图 8 所有集合通信中，`TP` 组每层至少执行两次 `AllReduce`。为此 `CudaCommunicator.all_reduce` 按 `unique_name` 过滤，只对 `tp` 群组开启多级快速分派链，依次尝试 NCCL 对称内存、QuickReduce、FlashInfer、CustomAllreduce 与 PyNccl[^vllm-comm][^vllm-ar-utils]（图 9）。
+在图 8 的示例中，`TP` 组每层至少执行两次 `AllReduce`。为此 `CudaCommunicator.all_reduce` 按 `unique_name` 过滤，只对 `tp` 群组启用以下优化路径，依次尝试 NCCL 对称内存、QuickReduce、FlashInfer、CustomAllreduce 与 PyNccl[^vllm-comm][^vllm-ar-utils]（图 9）。
 
-![上方 CudaCommunicator 按 FlashInfer、NCCL SymmMem、CustomAllreduce、PyTorch SymmMem 与 PyNccl 顺序尝试；下方展示 SM90、SM100 MNNVL 与非全互联 PCIe 的字节区间分流](./diagrams/06-allreduce-dispatch-and-sm-gates.drawio '图 9：CudaCommunicator.all_reduce 多级分派链与字节阈值区间')
+![上方 CudaCommunicator 按 FlashInfer、NCCL SymmMem、CustomAllreduce、PyTorch SymmMem 与 PyNccl 顺序尝试；下方展示 SM90、SM100 MNNVL 与非全互联 PCIe 的字节区间分流](./diagrams/06-allreduce-dispatch-and-sm-gates.drawio '图 9：消息大小与 AllReduce 实现的选择')
 
-这套区间分派随硬件代际与字节规模自动切换[^vllm-ar-utils][^vllm-car]：
+具体使用哪种实现，还取决于 GPU 型号和消息大小[^vllm-ar-utils][^vllm-car]。
 
 - **SM90（Hopper）8 卡**：开对称内存时 `<= 16 KiB` 与 `>= 128 KiB` 走 NCCL 对称内存；中间 `32–64 KiB` 留给 `CustomAllreduce` 通过 CUDA **IPC（Inter-Process Communication，进程间通信）** 直接 P2P 归约。
 - **SM100 / SM103（Blackwell）**：`CustomAllreduce` 上限 1–8 MiB，跨节点 NVLink 域 **MNNVL（Multi-Node NVLink，多节点 NVLink 域）** 多播最高覆盖 `128 MiB`，并支持单边通信。
@@ -360,7 +357,7 @@ if ca_comm is not None and not ca_comm.disabled and ca_comm.should_custom_ar(inp
     return out
 ```
 
-## 附录：目录树、影响面与互斥边界
+## 源码索引与配置限制
 
 <details>
 <summary>展开源码目录树与核心入口（vLLM 拓扑、共享内存与集合通信）</summary>
@@ -397,13 +394,13 @@ vllm/
 | 修改共享内存广播或溢出   | `device_communicators/shm_broadcast.py`、`shm_tensor_arena.py`     | `memory_fence` 写序、`max_chunk_bytes` 溢出标记  |
 | 变更 AllReduce 分派阈值  | `device_communicators/cuda_communicator.py`、`all_reduce_utils.py` | `VLLM_BATCH_INVARIANT` 屏蔽与 MNNVL 多播探针     |
 
-> [!NOTE] 拓扑互斥护栏、确定性降级与核验边界
+> [!NOTE] 配置互斥与确定性要求
 >
 > 1. **拓扑与特性互斥**：`external_launcher` 禁止 `PP > 1` 且关闭 V1 多进程[^vllm-cfg][^vllm-vllmcfg]；`enable_elastic_ep` 须开启 `enable_eplb` 且互斥 `PP > 1` 与混合负载[^vllm-cfg]；`enable_dbo` 互斥 `PP > 1`、`PCP > 1` 与分段图[^vllm-vllmcfg]。
 > 2. **确定性降级**：设置 `VLLM_BATCH_INVARIANT` 会禁用 `CustomAllreduce`、`FlashInfer` 与 `NCCL SymmMem` 非确定性归约路径[^vllm-comm][^vllm-ar-utils]。
-> 3. **开闭源核验边界**：`vllm/csrc/` 自定义 AllReduce 算子开源可查；`libnccl.so`、驱动 P2P 与 Linux 操作系统内核 `/dev/shm` 页管理属闭源或系统底层组件，核验止步于 Python 包装层。
+> 3. **源码范围**：`vllm/csrc/` 自定义 AllReduce 算子开源可查；`libnccl.so`、驱动 P2P 与 Linux 操作系统内核 `/dev/shm` 页管理属闭源或系统底层组件，本文只检查了 Python 包装层。
 
-在具备多卡 GPU 与 Ray 环境的仓库根目录下，可运行下列上游单测核验进程握手、共享内存环、五维群组与弹性 EP（本地无多卡环境，以下命令均**未实测**）：
+以下测试用于检查进程握手、共享内存环、五维群组与弹性 EP。命令在 vLLM 仓库根目录执行，本文**未实测**。
 
 ```bash
 # 进程执行器与共享内存环形队列单测（未实测）
@@ -414,7 +411,7 @@ pytest tests/distributed/test_comm_ops.py tests/distributed/test_custom_all_redu
        tests/distributed/test_elastic_ep.py
 ```
 
-梳理清五维并行拓扑、共享内存环与多级集合通信路由后，下一章[11 上下文并行：PCP 与 DCP](../11-context-parallel-pcp-and-dcp/)将聚焦长序列下的 `DualChunkSwap` 负载均衡与交错槽位归并。跨副本波次共识见[12 多卡 DP 协同与静态图波次共识](../12-dp-coordination-and-wave-sync/)。PD 分离传输见[13 PD 分离传输与 NIXL 租约机制](../13-pd-disaggregation-and-nixl/)，昇腾 NPU 的 HCCL 通信域适配见[04 HCCL 并行通信组与设备通信器](../../vllm-ascend/04-hccl-parallel-groups-and-comm/)。
+长序列推理还需要在组内分配 token，详见[11 上下文并行：PCP 与 DCP](../11-context-parallel-pcp-and-dcp/)。跨副本同步见[12 DP 副本协调与静态图同步](../12-dp-coordination-and-wave-sync/)。PD 分离传输见[13 PD 分离传输与 NIXL 租约机制](../13-pd-disaggregation-and-nixl/)，昇腾 NPU 的 HCCL 通信域适配见[04 HCCL 并行通信组与设备通信器](../../vllm-ascend/04-hccl-parallel-groups-and-comm/)。
 
 [^vllm-cfg]: `vllm/config/parallel.py:248-606, 681-771, 1182-1338`（Apache-2.0），`ParallelConfig` 字段定义、`world_size` 计算与弹性 EP 校验。
 

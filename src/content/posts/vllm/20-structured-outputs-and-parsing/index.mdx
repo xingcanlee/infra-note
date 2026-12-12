@@ -1,6 +1,6 @@
 ---
 title: '20 结构化输出、采样与工具解析'
-description: '智能体推理须严守 JSON Schema，同时兼顾思考预算与流式工具解析。本文沿一条带思考链与投机解码的请求，拆解 vLLM V1 异步 FSM、位掩码、MRV2 采样与增量解析。'
+description: '生成符合 JSON Schema 的工具调用时，语法状态决定下一步允许哪些 token。vLLM 异步编译语法，在采样前应用位掩码，并在流式返回时区分思考内容、工具名和参数。'
 series: { id: vllm, order: 21 }
 pubDate: 2026-10-26
 draft: false
@@ -10,11 +10,11 @@ toc: true
 
 > 源码基准：`vllm@99b0b0b0`
 
-智能体（Agent）与函数调用服务要求模型输出符合规范的 JSON 或专用通道协议，多出一个非法逗号或漏掉闭合括号都会让下游解析器报错。模型单步前向只吐出覆盖全词表的原始 `logits` 向量，推理引擎还需要在同一条生成链路中叠加思考预算控制、重复惩罚、对数概率回传以及流式工具拆分。
+模型生成工具参数时，多一个逗号就可能使整段 JSON 无法解析。模型前向计算给出的是词表中各 token 的 `logits`，下一个 token 能否出现在这里，还取决于已经生成的内容和工具的 JSON Schema。
 
-如果把语法编译、状态推进与词表过滤全部塞进调度主线程，几十毫秒的状态机构建会直接阻塞同批请求。同样，高频 **HBM（High Bandwidth Memory，高带宽显存）** 读写也会拖垮高并发吞吐。本篇先建立控制面异步编译与调度延迟采样的心智模型，再沿数据面逐层拆解设备端位掩码写入、不可交换采样顺序与前端增量解析（图 1）。
+图 1 把一次工具调用分成三个阶段。调度器等待语法编译完成，根据当前状态生成位掩码。GPU 在采样前排除不合法的 token，应用惩罚项和思考预算。前端收到结果后，再从文本流里识别工具名和参数。
 
-```mermaid caption="图 1：结构化输出、MRV2 采样与前端流式解析跨进程主线"
+```mermaid caption="图 1：结构化输出的语法编译、采样与流式解析"
 flowchart TB
     subgraph API["API Server 前端进程"]
         direction LR
@@ -39,9 +39,9 @@ flowchart TB
     E3 -->|"accept_tokens 推进 FSM"| A3
 ```
 
-## 控制面：配置校验、类体系与异步编译
+## 语法后端与异步编译
 
-### 配置开关与四大语法后端
+### 后端选择与参数校验
 
 vLLM 通过 `StructuredOutputsConfig`（`vllm/config/structured_outputs.py:18-76`）与一组环境变量统一管理语法后端、正则超时保护、融合采样开关和工具调用校验[^vllm-cfg][^vllm-envs]。
 
@@ -63,7 +63,7 @@ vLLM 通过 `StructuredOutputsConfig`（`vllm/config/structured_outputs.py:18-76
 
 </details>
 
-参数校验阶段会拒绝跨后端混用专属字段。开启 `disable_any_whitespace` 时后端只能选 `xgrammar` 或 `guidance`；开启 `disable_additional_properties` 时只允许 `guidance`，否则配置器直接抛出 `ValueError`[^vllm-cfg]。同时，当正则超时阈值大于 0 时，`compile_regex_with_timeout` 会在独立线程限时编译，防止类似 `(a+)+b` 的指数级 DFA 状态爆炸拖死主进程[^vllm-struct-utils]。
+参数校验阶段会拒绝跨后端混用专属字段。开启 `disable_any_whitespace` 时后端只能选 `xgrammar` 或 `guidance`；开启 `disable_additional_properties` 时只允许 `guidance`，否则配置器直接抛出 `ValueError`[^vllm-cfg]。同时，当正则超时阈值大于 0 时，`compile_regex_with_timeout` 会在独立线程限时编译，避免复杂表达式的编译长时间阻塞主进程[^vllm-struct-utils]。
 
 `StructuredOutputManager`（`vllm/v1/structured_output/__init__.py:52`）支持在同一引擎实例中按请求混用多种语法后端，按后端名称懒加载到 `self.backends` 字典。四套内置后端的分工与支持边界如下表所示[^vllm-struct-backends]：
 
@@ -78,7 +78,7 @@ vLLM 通过 `StructuredOutputsConfig`（`vllm/config/structured_outputs.py:18-76
 
 图 2 总结了控制面管理器、四大语法后端、请求状态对象与设备端执行器之间的静态类关系：
 
-```mermaid caption="图 2：StructuredOutputManager 与四大语法后端及设备采样核心类关系"
+```mermaid caption="图 2：语法管理器、四种后端与采样器"
 classDiagram
   direction TB
   class StructuredOutputManager {
@@ -124,15 +124,15 @@ classDiagram
   StructuredOutputsWorker ..> Sampler : 写负无穷后采样
 ```
 
-### 异步编译等待与 `external_launcher` 同步退回
+### 异步编译与 `external_launcher` 的同步要求
 
-复杂 JSON Schema 首次编译成 **FSM（Finite State Machine，有限状态机）** 可能耗费几十毫秒。若在 `EngineCore` 主循环中同步等待编译，同批正在解码的其他请求就会出现停顿。请求抵达 `EngineCore.add_request` 时，只要带有结构化参数，状态直接设为 `WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR`[^vllm-core][^vllm-req]。
+复杂 JSON Schema 首次编译成 **FSM（Finite State Machine，有限状态机）** 需要时间。若在 `EngineCore` 主循环中同步等待编译，同批正在解码的其他请求就会出现停顿。请求抵达 `EngineCore.add_request` 时，只要带有结构化参数，状态直接设为 `WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR`[^vllm-core][^vllm-req]。
 
 随后控制面调用 `StructuredOutputManager.grammar_init`，向线程池提交异步编译任务（线程数上限为 `(cpu_count + 1) // 2`）并将 `Future` 挂在 `StructuredOutputRequest` 上[^vllm-struct-mgr]。调度器每步检查等待队列时轮询 `Future` 状态：仍在编译则跳过该请求继续调度其他请求；编译抛出异常则登记进错误表单独失败该请求[^vllm-sched]。
 
 当分布式执行后端为 `external_launcher` 时，异步编译必须退回同步编译[^vllm-struct-mgr]。该模式下每张 **TP（Tensor Parallelism，张量并行）** 卡运行独立调度进程，假设各进程每步做出相同调度裁决。异步线程完成编译的微小时间差会让不同卡在不同步数放行请求，导致集合通信死锁。图 3 展示了两条编译路径的控制流：
 
-```mermaid caption="图 3：语法异步编译、阻塞等待与 external_launcher 同步回退时序"
+```mermaid caption="图 3：语法编译的异步和同步执行顺序"
 sequenceDiagram
   autonumber
   participant CORE as EngineCore
@@ -156,7 +156,7 @@ sequenceDiagram
   end
 ```
 
-下面这段源码切片对照了异步与同步分支切换点，以及调度器轮询 `Future` 并隔离单个请求异常的具体逻辑：
+下面的代码对照了异步与同步分支切换点，以及调度器轮询 `Future` 并隔离单个请求异常的具体逻辑：
 
 ```python
 # vllm/v1/structured_output/__init__.py:186-194 (异步线程池编译与同步退回)
@@ -184,15 +184,15 @@ elif request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
     request.status = RequestStatus.WAITING
 ```
 
-## 调度与执行交接：位掩码构建、异步退避与设备覆写
+## 语法位掩码的生成与应用
 
-### 贯穿样本：位掩码张量布局与投机回滚
+### 天气查询示例中的位掩码与状态回滚
 
-为了算清调度面与执行面交接时的内存布局，我们跟踪同一条贯穿请求。该请求词表规模 `vocab_size = 128000`，要求按天气查询 JSON Schema 输出。同时开启[19 投机解码、MTP 与 DSpark](../19-speculative-decoding-and-mtp/)的 $K = 3$ 投机（校验 3 个 Draft 与 1 个 Bonus token），并设思考预算为 512。
+以一次天气查询为例。设模型的词表大小为 `vocab_size = 128000`，输出必须符合天气查询工具的 JSON Schema。同时开启[19 投机解码、MTP 与 DSpark](../19-speculative-decoding-and-mtp/)的 $K = 3$ 投机（校验 3 个 Draft 与 1 个 Bonus token），并设思考预算为 512 个 token。
 
 因为每个 token 仅需 1 比特表示当前状态是否合法，vLLM 按小端序 `int32`（每元素 32 比特）打包位掩码。单行掩码需要 $\lceil 128000 / 32 \rceil = 4000$ 个 `int32` 元素，占 16000 字节。开启投机解码后，调度器固定按步长 `mask_stride` $= 1 + K = 4$ 分配连续行块，该请求每步共占 $4 \times 16000 = 64000$ 字节。
 
-> [!TIP] 按需分配常规主机内存避免钉死物理页
+> [!TIP] 位掩码按需分配主机内存
 > `allocate_token_bitmask`（`vllm/v1/structured_output/utils.py:45`）显式使用常规 CPU 张量而非 `pin_memory=True`[^vllm-struct-utils]，避免高并发下整块 `max_batch_size * (1 + K)` 掩码缓冲长期锁定主机物理页，只在 Worker 端异步拷贝活跃切片。
 
 如图 4 所示，假设本步投机验证送入第 0 位的 `</think>`、第 1 位的合法 JSON 首 token 以及第 2 位的 `-1` Padding 占位符，主机与设备两侧按以下流程协作：
@@ -202,7 +202,7 @@ elif request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
 - Row 2 调用 `accept_tokens` 试探推进 Draft token，写入下一状态位掩码并递增状态回滚计数。
 - Row 3 遇到 `-1` 占位符后提前退出试推，剩余行全部填 `-1`，步末调用 `grammar.rollback` 复原状态机。
 
-![上方主机侧构建贯穿样本的 4 行 4000 列位掩码并在步末回滚状态，下方设备侧利用 cu_num_logits 跳过被裁剪的 Draft 位置并用 BLOCK_SIZE=8192 分块解包置 -inf](./diagrams/09-struct-bitmask-layout.drawio '图 4：贯穿样本的步长位掩码构建、状态回滚与设备端 8192 分块置 -inf 过程')
+![上方主机侧构建天气查询示例的 4 行 4000 列位掩码并在步末回滚状态，下方设备侧利用 cu_num_logits 跳过被裁剪的 Draft 位置并用 BLOCK_SIZE=8192 分块解包置 -inf](./diagrams/09-struct-bitmask-layout.drawio '图 4：天气查询的语法掩码与状态回滚')
 
 在非投机解码场景下，当批内并发结构化请求超过 128 条时，`StructuredOutputManager` 会把填表循环按每批 16 条拆给线程池 `executor_for_fillmask` 并行执行，避免阻塞主调度线程[^vllm-struct-mgr]。
 
@@ -216,15 +216,15 @@ elif request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
 | `needs_logits_processing` | `[max_num_reqs]`，`bool`                     | 请求入槽时置位；常驻 Host 数组                           | 决定 `Sampler` 是否跳过预处理快路径        |
 | `thinking_token_budget`   | `[max_num_reqs]`，`int32`                    | **UVA（Unified Virtual Addressing，统一虚拟寻址）** 分配 | 记录每条请求的思考 token 上限（-1 为关闭） |
 
-### 异步调度退避与 `deferred_step` 延迟采样
+### 等待上一步结果时推迟采样
 
 vLLM V1 开启异步调度（`batch_queue_size >= 2`）时，`EngineCore` 会趁 GPU 还在计算 `Step N` 时提前调度 `Step N+1`，并依靠 `AsyncScheduler` 先写入输出占位符 `num_output_placeholders`（异步调度机制见[09 异步执行模型与 CPU 发射瓶颈](../09-async-execution-and-launch-wall/)）。
 
-结构化输出与这种乐观提前调度存在根本矛盾：CPU 侧的 FSM 必须先知道 `Step N` 采中了哪个 token，才能推进状态机并算出 `Step N+1` 的 `grammar_bitmask`。若 `Step N` 尚未回传结果，`Step N+1` 强行生成位掩码就会使用过期状态。
+生成 `Step N+1` 的 `grammar_bitmask` 有一个前提。CPU 必须拿到 `Step N` 采样得到的 token，才能将 FSM 更新到正确的状态。若结果尚未返回，按旧状态生成的掩码就可能放行非法 token。
 
 为了同时保住前向计算的跨步重叠与位掩码正确性，vLLM 在 `AsyncScheduler` 与 `EngineCore` 之间加入了 `deferred_step` 延迟采样门控机制[^vllm-async-sched][^vllm-core]，如图 5 所示：
 
-![上方常规异步调度下相邻两步前向与采样连续重叠；下方含结构化输出请求时，execute_model 仍照常提前发射重叠，仅把 sample_tokens 挂起至 Step N 推进 FSM 之后执行](./diagrams/09-struct-async-defer.drawio '图 5：常规异步调度与结构化输出触发 deferred_step 延迟采样的时序对照')
+![上方常规异步调度下相邻两步前向与采样连续重叠；下方含结构化输出请求时，execute_model 仍照常提前发射重叠，仅把 sample_tokens 挂起至 Step N 推进 FSM 之后执行](./diagrams/09-struct-async-defer.drawio '图 5：结构化约束对采样时间的影响')
 
 当 `AsyncScheduler._update_after_schedule` 发现结构化请求仍有占位符在途（`num_output_placeholders > 0`）时，会置位 `pending_structured_output_tokens`；若同时启用了投机解码，还会同步置位 `has_structured_output_spec_decode`[^vllm-async-sched]。`EngineCore.step_with_batch_queue` 看到上述标记后，依然立即异步发射 `execute_model` 让模型前向照常重叠，同时把本步挂入 `self.deferred_step` 暂缓发射 `sample_tokens`[^vllm-core]。
 
@@ -233,7 +233,7 @@ vLLM V1 开启异步调度（`batch_queue_size >= 2`）时，`EngineCore` 会趁
 
 图 6 沿着代码调用链串联了单步前向中位掩码生成、`deferred_step` 挂起唤醒与状态推进的完整时序：
 
-```mermaid caption="图 6：单步前向中位掩码生成、deferred_step 延迟采样与状态推进调用时序"
+```mermaid caption="图 6：位掩码生成、采样与状态更新"
 sequenceDiagram
   autonumber
   participant EC as EngineCore
@@ -254,7 +254,7 @@ sequenceDiagram
   MR-->>EC: 返回 sampled_token_ids 并更新 FSM
 ```
 
-### GPU 设备端位掩码写入与自适应裁剪保护
+### GPU 上的掩码写入与行裁剪
 
 在 GPU Worker 侧拿到位掩码后，`StructuredOutputsWorker`（`vllm/v1/worker/gpu/structured_outputs.py:15-92`）不会在主计算流上阻塞拷贝[^vllm-gpu-struct]。它先切换到独立 `copy_stream` 异步搬运 `grammar_bitmask` 与 `logits_indices`，通过 `wait_stream` 同步后启动 Triton 算子 `_apply_grammar_bitmask_kernel`，并在算子返回后让 `copy_stream` 反向等待主计算流，防止下次复用缓冲时发生竞态覆盖。
 
@@ -278,21 +278,21 @@ tl.store(
 )
 ```
 
-当合法位掩码已将非法 token 概率清零后，原始 `logits` 随即进入 **MRV2（ModelRunner V2，第二代模型执行器）** 的设备端采样管线。
+应用位掩码后，**MRV2（ModelRunner V2，第二代模型执行器）** 继续处理过滤后的 `logits`，再从允许的 token 中采样。
 
-## MRV2 采样管线：不可交换顺序与思考预算
+## MRV2 的采样顺序与思考预算
 
-### 不可交换的预处理链路与采样路由
+### 采样前的 `logits` 处理顺序
 
 进入 `GPUModelRunner.sample()`（`vllm/v1/worker/gpu/model_runner.py:1739`）后，若启用了 `batch_sharded_sampling`，各 TP 卡会先按请求下标 `req_idx % TP_SIZE` 分片计算局部采样输入，再经 `AllGather` 汇合全词表行并施加上述位掩码[^vllm-mr][^vllm-batch-shard]。随后 `Sampler` 按照图 7 所示的不可交换顺序处理 `logits` 并路由到最终选词算子[^vllm-gpu-sampler]：
 
-![raw logits 经可选 BatchShard 与语法位掩码置 -inf 后，经过前置 NaN 检查与快路径判断，再按不可交换顺序执行 Bias、Penalties、BadWords、ThinkingBudget、Temperature 与 Min-P，最后路由至 FlashInfer/XPU 融合采样或 Murmur3 Gumbel 采样](./diagrams/09-struct-sampler-pipeline.drawio '图 7：MRV2 Sampler 有序 logits 预处理管线与融合/Gumbel 采样路由')
+![raw logits 经可选 BatchShard 与语法位掩码置 -inf 后，经过前置 NaN 检查与快路径判断，再按不可交换顺序执行 Bias、Penalties、BadWords、ThinkingBudget、Temperature 与 Min-P，最后路由至 FlashInfer/XPU 融合采样或 Murmur3 Gumbel 采样](./diagrams/09-struct-sampler-pipeline.drawio '图 7：MRV2 的 logits 处理顺序与采样分支')
 
-这条预处理管线守住四项不可违背的顺序与快路径不变量[^vllm-gpu-sampler][^vllm-logit-bias]：
+阅读采样代码时，需要注意以下四处执行顺序和跳过条件[^vllm-gpu-sampler][^vllm-logit-bias]。
 
 1. 若开启 NaN 统计，`get_num_nans` 必须在缩放和惩罚前采集原始 `logits`，防止把后续数值变换产生的异常归因到模型前向[^vllm-gpu-sampler]。
 2. `Sampler.apply_sampling_params` 先查主机数组 `needs_logits_processing`；批内全部请求均无约束时跳过 FP32 拷贝与预处理链[^vllm-gpu-sampler]。
-3. 加法与乘法不可交换：`LogitBiasState` 必须先叠加偏置再进入 `PenaltiesState` 乘除缩放，调换顺序会改变正负号分界[^vllm-gpu-sampler]。
+3. 偏置与惩罚的顺序：`LogitBiasState` 必须先叠加偏置再进入 `PenaltiesState` 乘除缩放，调换顺序会改变正负号分界[^vllm-gpu-sampler]。
 4. `ThinkingBudgetState` 必须排在全部 `logits_processors` 之后，防止自定义处理器或偏置逻辑覆写强制闭合值 `1.0e9`[^vllm-gpu-sampler]。
 
 展开来看，`LogitBiasState` 会在 `min_tokens` 未达标时屏蔽停止词；若语法位掩码已经屏蔽其余全部 token，还会按 `restore_when_all_masked` 恢复停止词，避免整行变成全 `-inf`[^vllm-logit-bias]。随后 `PenaltiesState` 对正分数除以 `repetition_penalty`、对负分数乘以该系数，并在投机验证行累加前缀 Draft 频次[^vllm-penalties]。
@@ -303,13 +303,13 @@ tl.store(
 
 深度推理模型在遇到复杂问题时容易在 `<think>` 区间陷入长推理死循环，耗尽整个 `max_tokens` 仍未吐出有效答案。`ThinkingBudgetState`（`vllm/v1/worker/gpu/sample/thinking_budget.py:22`）在设备端用两段 Triton Kernel 强制闭合思考区间（图 8）[^vllm-think-budget]：
 
-![上方将已提交序列 all_token_ids 与在途 Draft 前缀 input_ids 拼接为有效视图；中段第一阶段按 BLOCK=1024 扫描缓存最新思考起止标签，第二阶段判定超出预算 512 后比对末尾部分闭合前缀；下方将下一目标闭合 token 的 logit 设为 1.0e9](./diagrams/09-struct-thinking-budget.drawio '图 8：ThinkingBudgetState 双核扫描、跨 Draft 拼接与多 token 闭合强制注入')
+![上方将已提交序列 all_token_ids 与在途 Draft 前缀 input_ids 拼接为有效视图；中段第一阶段按 BLOCK=1024 扫描缓存最新思考起止标签，第二阶段判定超出预算 512 后比对末尾部分闭合前缀；下方将下一目标闭合 token 的 logit 设为 1.0e9](./diagrams/09-struct-thinking-budget.drawio '图 8：思考预算的统计与结束标记的写入')
 
 第一阶段负责更新已提交区间的思考标记缓存。冷启动时以 `BLOCK=1024` 从 `total_len` 逆向分块扫描 `all_token_ids`，记录最近一对 `<think>` 与 `</think>` 位置并写入缓存游标。后续步仅从 `cached_scan_pos` 向前增量扫描新提交区间，避免开销随上下文长度线性退化[^vllm-think-budget]。
 
 第二阶段按行判定思考预算并续接闭合标签：算子将已提交区与当前 `input_ids` 中的在途 Draft 前缀拼接为 `effective_len`。一旦确认当前仍处于未闭合思考区且 `effective_len - reasoning_start >= budget`，算子会比对末尾是否已吐出部分多 token 闭合标签前缀，随后仅把下一目标闭合 token 的 logit 写入 `1.0e9`[^vllm-think-budget]。
 
-下面这段源码切片对比了 `Sampler.apply_sampling_params` 的不可交换调用顺序与思考预算超限写入的最后一步：
+下面的代码对比了 `Sampler.apply_sampling_params` 的不可交换调用顺序与思考预算超限写入的最后一步：
 
 ```python
 # vllm/v1/worker/gpu/sample/sampler.py:252-265 (不可交换的预处理链顺序)
@@ -334,9 +334,9 @@ tl.store(logits_ptr + token_idx * logits_stride + force_token_id, 1.0e9)
 
 设备端 `Sampler` 产出 `sampled_token_ids` 并由 `EngineCore` 更新词表状态机后，增量文本还原与结构化字段分流交由前端 `API Server` 进程完成。
 
-## 前端状态机：思考链、结构化标签与流式工具解析
+## 思考内容与工具调用的流式解析
 
-### 思考链与结构化约束的双阶段门控
+### 从思考阶段切换到结构化输出
 
 当模型同时开启 `<think>` 思考链与 JSON Schema 约束时，如果从第 0 个生成 token 就施加 JSON 位掩码，模型就无法先写出自然语言思考过程。为此，`StructuredOutputManager` 联动 `ReasoningParser` 维护了一套双阶段门控状态机（图 9），仅在 `enable_in_reasoning=True` 时才跳过自由思考阶段直接全程约束[^vllm-struct-mgr]。
 
@@ -356,11 +356,11 @@ stateDiagram-v2
 
 当投机解码的 Draft 序列跨越 `</think>` 边界时，`trim_spec_tokens` 先剥去 `-1` 占位符并由 `_get_constraint_bounds` 定位 `grammar_start` 偏移，再仅对内容段执行语法校验并截断非法后缀[^vllm-struct-mgr]。
 
-### 前端流式解析与 `KimiK3ToolParser` 增量协议
+### `KimiK3ToolParser` 的增量解析
 
 在前端 `API Server` 进程中，`OutputProcessor` 负责将新采样的 token 经 `IncrementalDetokenizer` 还原为增量文本并执行停用词裁剪[^vllm-outproc]，随后服务层的 `Parser.parse_delta` 统一编排推理提取与工具调用提取两阶段（图 10）[^vllm-parser]。
 
-```mermaid caption="图 10：前端增量解词、ParserEngine 适配器与 KimiK3ToolParser 流式分流"
+```mermaid caption="图 10：前端增量解码与工具调用解析"
 flowchart TB
     IN["sampled_token_ids 到达 API Server"] --> DET["Detokenizer：关 skip_special 与 spaces_between"]
     DET --> OUTP["OutputProcessor 还原增量文本与停用词裁剪"]
@@ -380,10 +380,10 @@ flowchart TB
 专用协议的增量切片则以 `KimiK3ToolParser`（`vllm/tool_parsers/kimi_k3_tool_parser.py:84-562`）为典型代表[^vllm-kimi-parser]。Kimi K3 采用嵌套 XTML 通道格式，其流式解析落地了三项关键约束[^vllm-kimi-parser][^vllm-detok]：
 
 - **抑制特殊词间空格注入**：`detokenizer.py` 对 `skip_special_tokens` 与 `spaces_between_special_tokens` 取逻辑或，因此 `adjust_request` 必须同时关闭两者防止正则失配[^vllm-kimi-parser][^vllm-detok]。
-- **半截标签阻断**：流式扫描器使用带 `partial=True` 的正则匹配，一旦在缓冲区末尾遇到半截标签立即停在匹配起点，防止控制符提前泄露给客户端[^vllm-kimi-parser]。
+- **暂存不完整的标签**：流式扫描器使用带 `partial=True` 的正则匹配，一旦在缓冲区末尾遇到半截标签立即停在匹配起点，防止控制符提前泄露给客户端[^vllm-kimi-parser]。
 - **按参数类型分流与提前闭合补全**：`string` 字段按帧做 JSON 转义切片实时吐出，数字与对象等强类型字段等到闭合标签到达后再 `json.loads`；若工具调用提前闭合，则按 `arg_type` 自动补齐 `"}` 或 `}`[^vllm-kimi-parser]。
 
-下面这段源码切片展示了 `KimiK3ToolParser` 如何通过 `partial=True` 正则游标实现字符串实时切片与强类型缓冲：
+下面的代码展示了 `KimiK3ToolParser` 如何通过 `partial=True` 正则游标实现字符串实时切片与强类型缓冲：
 
 ```python
 # vllm/tool_parsers/kimi_k3_tool_parser.py:432-485 (partial=True 防半截泄露与按类型增量吐出)
@@ -408,11 +408,11 @@ else:
     # ... json.loads 后连同 arg_prefix 一次性发出
 ```
 
-## 源码导航、影响面与兼容边界
+## 源码索引与兼容性
 
-### 核心源码目录树与改码影响面
+### 语法编译、采样与解析模块
 
-下列目录树与改码影响面表供定位具体源码入口与改动联动边界时速查：
+以下目录和表格按处理阶段列出相关文件。
 
 <details>
 <summary>展开 vLLM 结构化输出、采样与解析源码目录树</summary>
@@ -460,15 +460,15 @@ vllm/
 | 修改思考预算或闭合阈值     | `sample/thinking_budget.py`                             | 兼容多 token 闭合前缀与在途 Draft 拼接视图 |
 | 扩展模型工具流式解析协议   | `tool_parsers/*.py`、`parser/engine/adapters.py`        | 控制 `spaces_between_special_tokens` 开关  |
 
-### 运行互斥、黑盒边界与上游单测
+### 分布式执行限制与上游测试
 
-> [!NOTE] 运行互斥与第三方库边界
+> [!NOTE] 编译模式与外部依赖
 >
 > 1. **分布式 `external_launcher` 互斥**：当分布式后端为 `external_launcher` 时，vLLM 强制关闭异步语法编译线程并退回同步编译，确保各 TP 卡上的 `Scheduler` 在相同步数放行请求，避免集合通信挂起[^vllm-struct-mgr]。
-> 2. **外部编译与采样库边界**：`xgrammar`、`llguidance`（Rust）、`outlines_core`（Rust）内部的自动机构建与 `fill_next_token_bitmask` 实现，以及 FlashInfer JIT 采样算子属于外部二进制或三方库组件，本文源码核验止步于 vLLM 封装层与入参契约。
-> 3. **与后续章节及关联系列的衔接**：完成通用采样与解析栈后，后续[21 mHC 四流残差与算子延迟融合](../21-mhc-residual-fusion/)、[22 Engram 主机大表与异步 Prefetch](../22-engram-host-offload-and-prefetch/)与[23 DeepSeek-V4.1 整网与 DBO 重叠](../23-deepseek-v41-and-dbo-overlap/)将聚焦前沿模型优化；若需对照昇腾 NPU 上的对等实现，请见[《vLLM-Ascend 插件底座与昇腾实现》](../../vllm-ascend/)，静态图与排障配置分别见[《推理执行图：CUDA Graph 与 ACL Graph》](../../execgraph/)与[《部署配置与故障排查手册》](../../ops/)。
+> 2. **外部依赖**：`xgrammar`、`llguidance`（Rust）、`outlines_core`（Rust）内部的自动机构建与 `fill_next_token_bitmask` 实现，以及 FlashInfer JIT 采样算子属于外部二进制或三方库组件，本文只检查了 vLLM 的封装和调用参数。
+> 3. **延伸阅读**：[21 mHC 四流残差与算子延迟融合](../21-mhc-residual-fusion/)、[22 Engram 查表与异步 Prefetch](../22-engram-host-offload-and-prefetch/)与[23 DeepSeek-V4.1 前向计算与 DBO 调度](../23-deepseek-v41-and-dbo-overlap/)分别介绍残差计算、主机查表和微批调度。昇腾实现见[《vLLM-Ascend 插件底座与昇腾实现》](../../vllm-ascend/)，静态图与排障配置分别见[《推理执行图：CUDA Graph 与 ACL Graph》](../../execgraph/)与[《部署配置与故障排查手册》](../../ops/)。
 
-在配备对应环境的仓库根目录下，可运行下列上游单测核对语法编译、异步延迟门控、思考预算与流式解析契约（受本地无加速卡环境限制，以下命令均**未实测**）：
+以下测试用于检查语法编译、延迟采样、思考预算与流式解析。命令在 vLLM 仓库根目录执行，本文**未实测**。
 
 ```bash
 # 控制面、异步调度门控、思考预算与 Kimi K3 流式解析单测（未实测）

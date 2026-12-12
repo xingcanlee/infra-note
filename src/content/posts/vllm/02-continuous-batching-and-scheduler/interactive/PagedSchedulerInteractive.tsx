@@ -1,4 +1,5 @@
-import { useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
+import { KvStepper, useKvPlayback } from '../../interactive/KvPlayback';
 import { type Step } from '@/interactive/kit';
 import {
   FlowPath,
@@ -12,7 +13,6 @@ import {
   assertMaxHues,
   toneFillVar,
   toneStrokeVar,
-  usePhaseSequence,
   useSvgDefs,
   type AnyTone,
 } from '@/interactive/kit';
@@ -92,742 +92,188 @@ function makeBatch(runs: SlotRun[]): BatchSlot[] {
   return out;
 }
 
-const BG_POOL: Record<number, BlockPatch> = {
-  1: ['0x9a', 'r=2', 'done'],
-  2: ['A[4..7]', 'r=1', 'active'],
-  3: ['A[8..11]', 'r=1', 'active'],
-  4: ['B[4..7]', 'r=1', 'active'],
-  9: ['D[0..3]', 'r=1', 'neutral'],
-  10: ['D[4..7]', 'r=1', 'neutral'],
-  11: ['D[8..11]', 'r=1', 'neutral'],
-  12: ['D12-15', 'r=1', 'neutral'],
-  13: ['E[0..3]', 'r=1', 'neutral'],
-  14: ['E[4..7]', 'r=1', 'neutral'],
-  15: ['E[8..11]', 'r=1', 'neutral'],
-};
+const PAGE_SIZE = 4;
+const BUDGET = 16;
 
-function getScenarioSteps(scenario: ScenarioKey): SimStep[] {
-  if (scenario === 'normal') {
-    return [
-      {
-        label: 'S0',
-        used: 0,
-        free: 15,
-        formulaTex: '\\text{waiting}=[A(9)],\\quad |\\text{free}|=15',
-        caption:
-          'S0：Req A（9 token）进入 WAITING 队列，15 个可用物理块 $B_1\\text{–}B_{15}$ 待分配。',
-        reqs: [
-          { id: 'A', label: 'Req A', phase: 'Prefill 9', status: 'waiting', sched: 0, blocks: [] },
-        ],
-        blocks: makeBlocks({}),
-        slots: makeBatch([]),
-      },
-      {
-        label: 'S1',
-        used: 9,
-        free: 12,
-        formulaTex: '\\text{sched}(A)=9,\\quad B_1\\text{–}B_3 \\leftarrow A',
-        caption: 'S1：Req A 准入 RUNNING，扣减 $9/16$ token 预算并分配 $B_1\\text{–}B_3$。',
-        reqs: [
-          {
-            id: 'A',
-            label: 'Req A',
-            phase: 'Prefill 9',
-            status: 'running',
-            sched: 9,
-            blocks: [1, 2, 3],
-          },
-        ],
-        blocks: makeBlocks({
-          1: ['A[0..3]', 'r=1', 'active'],
-          2: ['A[4..7]', 'r=1', 'active'],
-          3: ['A[8]', 'r=1', 'active'],
-        }),
-        slots: makeBatch([['A', 'P', 9, 'active']]),
-      },
-      {
-        label: 'S2',
-        used: 7,
-        free: 10,
-        formulaTex: '\\text{sched}=1_A + 6_B = 7,\\quad B_4\\text{–}B_5 \\leftarrow B',
-        caption:
-          'S2：Req A 转入 Decode（+1），新请求 Req B（6 token）直接混入同一步批处理，占用 $B_4\\text{–}B_5$。',
-        reqs: [
-          {
-            id: 'A',
-            label: 'Req A',
-            phase: 'Decode +1',
-            status: 'running',
-            sched: 1,
-            blocks: [1, 2, 3],
-          },
-          {
-            id: 'B',
-            label: 'Req B',
-            phase: 'Prefill 6',
-            status: 'running',
-            sched: 6,
-            blocks: [4, 5],
-          },
-        ],
-        blocks: makeBlocks({
-          1: ['A[0..3]', 'r=1', 'done'],
-          2: ['A[4..7]', 'r=1', 'done'],
-          3: ['A[8..9]', 'r=1', 'done'],
-          4: ['B[0..3]', 'r=1', 'active'],
-          5: ['B[4..5]', 'r=1', 'active'],
-        }),
-        slots: makeBatch([
-          ['A', 'Dec', 1, 'done'],
-          ['B', 'P', 6, 'active'],
-        ]),
-      },
-      {
-        label: 'S3',
-        used: 16,
-        free: 6,
-        formulaTex: '\\sum \\text{sched} = 1_A + 1_B + 14_C = 16\\;(\\text{满额})',
-        caption:
-          'S3：Req C（20 tok）抵达，统一配额先保 Req A/B 各 $1$ 槽 Decode，再切出剩余 $14$ 槽给 Req C 做分块计算。',
-        reqs: [
-          {
-            id: 'A',
-            label: 'Req A',
-            phase: 'Decode +1',
-            status: 'running',
-            sched: 1,
-            blocks: [1, 2, 3],
-          },
-          {
-            id: 'B',
-            label: 'Req B',
-            phase: 'Decode +1',
-            status: 'running',
-            sched: 1,
-            blocks: [4, 5],
-          },
-          {
-            id: 'C',
-            label: 'Req C',
-            phase: 'Chunk 14/20',
-            status: 'running',
-            sched: 14,
-            blocks: [6, 7, 8, 9],
-          },
-        ],
-        blocks: makeBlocks({
-          1: ['A[0..3]', 'r=1', 'done'],
-          2: ['A[4..7]', 'r=1', 'done'],
-          3: ['A[8..10]', 'r=1', 'done'],
-          4: ['B[0..3]', 'r=1', 'done'],
-          5: ['B[4..6]', 'r=1', 'done'],
-          6: ['C[0..3]', 'r=1', 'active'],
-          7: ['C[4..7]', 'r=1', 'active'],
-          8: ['C[8..11]', 'r=1', 'active'],
-          9: ['C[12..13]', 'r=1', 'active'],
-        }),
-        slots: makeBatch([
-          ['A', 'Dec', 1, 'done'],
-          ['B', 'Dec', 1, 'done'],
-          ['C', 'P', 14, 'active'],
-        ]),
-      },
-      {
-        label: 'S4',
-        used: 8,
-        free: 5,
-        formulaTex: '\\text{sched} = 1_A + 1_B + 6_C = 8,\\quad B_{10} \\leftarrow C',
-        caption:
-          'S4：Req C 完成末尾 $6$ 个提示词分块并追加 $B_{10}$，Req A 与 B 全程未受长提示阻塞。',
-        reqs: [
-          {
-            id: 'A',
-            label: 'Req A',
-            phase: 'Decode +1',
-            status: 'running',
-            sched: 1,
-            blocks: [1, 2, 3],
-          },
-          {
-            id: 'B',
-            label: 'Req B',
-            phase: 'Decode +1',
-            status: 'running',
-            sched: 1,
-            blocks: [4, 5],
-          },
-          {
-            id: 'C',
-            label: 'Req C',
-            phase: 'Chunk 6/20',
-            status: 'running',
-            sched: 6,
-            blocks: [6, 7, 8, 9, 10],
-          },
-        ],
-        blocks: makeBlocks({
-          1: ['A[0..3]', 'r=1', 'done'],
-          2: ['A[4..7]', 'r=1', 'done'],
-          3: ['A[8..11]', 'r=1', 'done'],
-          4: ['B[0..3]', 'r=1', 'done'],
-          5: ['B[4..7]', 'r=1', 'done'],
-          6: ['C[0..3]', 'r=1', 'active'],
-          7: ['C[4..7]', 'r=1', 'active'],
-          8: ['C[8..11]', 'r=1', 'active'],
-          9: ['C[12..15]', 'r=1', 'active'],
-          10: ['C[16..19]', 'r=1', 'active'],
-        }),
-        slots: makeBatch([
-          ['A', 'Dec', 1, 'done'],
-          ['B', 'Dec', 1, 'done'],
-          ['C', 'P', 6, 'active'],
-        ]),
-      },
-      {
-        label: 'S5',
-        used: 2,
-        free: 8,
-        formulaTex: '\\text{free}(A) \\Rightarrow +3\\text{ blocks},\\quad |\\text{free}| = 8',
-        caption:
-          'S5：Req A 完结并立即释放 $B_1, B_2, B_3$（空闲回升至 $8$ 块），Req B 与 Req C 无缝续跑解码。',
-        reqs: [
-          {
-            id: 'B',
-            label: 'Req B',
-            phase: 'Decode +1',
-            status: 'running',
-            sched: 1,
-            blocks: [4, 5],
-          },
-          {
-            id: 'C',
-            label: 'Req C',
-            phase: 'Decode +1',
-            status: 'running',
-            sched: 1,
-            blocks: [6, 7, 8, 9, 10],
-          },
-        ],
-        blocks: makeBlocks({
-          4: ['B[0..3]', 'r=1', 'done'],
-          5: ['B[4..7]', 'r=1', 'done'],
-          6: ['C[0..3]', 'r=1', 'done'],
-          7: ['C[4..7]', 'r=1', 'done'],
-          8: ['C[8..11]', 'r=1', 'done'],
-          9: ['C[12..15]', 'r=1', 'done'],
-          10: ['C[16..19]', 'r=1', 'done'],
-        }),
-        slots: makeBatch([
-          ['B', 'Dec', 1, 'done'],
-          ['C', 'Dec', 1, 'done'],
-        ]),
-      },
-    ];
+interface Allocation {
+  length: number;
+  pages: number[];
+}
+
+function rangeLabel(owner: string, start: number, end: number) {
+  return `${owner}[${start === end ? start : start + '..' + end}]`;
+}
+
+// Script just the arrivals and work per round. Derive page ownership, token
+// ranges, shared references and the batch grid from the same allocation state.
+export function getScenarioSteps(scenario: ScenarioKey): SimStep[] {
+  const preempt = scenario === 'preempt';
+  const pool = Array.from({ length: preempt ? 8 : 15 }, (_, i) => i + 1);
+  const active = new Map<string, Allocation>();
+  const steps: SimStep[] = [];
+  const background = new Map<string, number[]>();
+  if (preempt) {
+    background.set('D', [9, 10, 11, 12]);
+    background.set('E', [13, 14, 15]);
+  }
+  function append(id: string, count: number, shared: number[] = []) {
+    const request = active.get(id) ?? { length: shared.length * PAGE_SIZE, pages: [...shared] };
+    request.length += count;
+    const needed = Math.ceil(request.length / PAGE_SIZE) - request.pages.length;
+    if (needed > pool.length) throw new Error('Not enough free KV blocks for ' + id);
+    request.pages.push(...pool.splice(0, needed));
+    active.set(id, request);
+    return [...request.pages];
+  }
+  function release(id: string) {
+    const pages = active.get(id)?.pages ?? background.get(id) ?? [];
+    active.delete(id);
+    background.delete(id);
+    const retained = new Set([...active.values()].flatMap((a) => a.pages));
+    pool.push(...pages.filter((p) => !retained.has(p)).reverse());
+    return pages;
+  }
+  function run(id: string, count = 1, hit = false): SchedulerReq {
+    const shared = hit ? active.get('A')!.pages.slice(0, 1) : [];
+    const phase = count === 1 ? 'Decode +1' : hit ? '复用 4，算 ' + count : 'Prefill ' + count;
+    return {
+      id,
+      label: 'Req ' + id,
+      phase,
+      status: 'running',
+      sched: count,
+      blocks: append(id, count, shared),
+    };
+  }
+  function wait(id: string, paused = false): SchedulerReq {
+    return {
+      id,
+      label: 'Req ' + id,
+      phase: paused ? '已暂停' : '等待',
+      status: paused ? 'preempted' : 'waiting',
+      sched: 0,
+      blocks: [],
+    };
+  }
+  function record(reqs: SchedulerReq[], text: string, evicted: number[] = [], pad = false) {
+    const patches: Record<number, BlockPatch> = {};
+    const runs: SlotRun[] = [];
+    const refs = new Map<number, number>();
+    for (const { pages } of active.values())
+      for (const p of pages) refs.set(p, (refs.get(p) ?? 0) + 1);
+    for (const [owner, pages] of background) {
+      pages.forEach((p, i) => {
+        patches[p] = [rangeLabel(owner, i * PAGE_SIZE, (i + 1) * PAGE_SIZE - 1), 'r=1', 'neutral'];
+      });
+    }
+    for (const p of evicted) patches[p] = ['EVICT', 'free', 'error', true];
+    let used = 0;
+    for (const req of reqs) {
+      if (req.status !== 'running') continue;
+      used += req.sched;
+      const decoding = req.phase.startsWith('Decode');
+      runs.push([req.id, decoding ? 'Dec' : 'P', req.sched, decoding ? 'done' : 'active']);
+      const { length, pages } = active.get(req.id)!;
+      pages.forEach((p, i) => {
+        const start = i * PAGE_SIZE;
+        const shared = scenario !== 'normal' && p === 1;
+        const tag = shared
+          ? '0x9a'
+          : rangeLabel(req.id, start, Math.min(start + PAGE_SIZE, length) - 1);
+        patches[p] = [tag, 'r=' + refs.get(p), shared ? 'done' : 'active'];
+      });
+    }
+    if (pad) {
+      patches[0] = ['SAFE', 'slot=-1', 'error', true];
+      runs.push(['PAD', '-1', BUDGET - used, 'error', true]);
+    }
+    const label = 'S' + steps.length;
+    const terms = reqs
+      .filter((req) => req.sched)
+      .map((req) => req.sched + '_' + req.id)
+      .join('+');
+    const formulaTex =
+      (terms ? terms + '=' + used + ',\\quad ' : '') + '|\\text{free}|=' + pool.length;
+    steps.push({
+      label,
+      reqs,
+      used,
+      free: pool.length,
+      caption: label + '：' + text,
+      formulaTex,
+      blocks: makeBlocks(patches),
+      slots: makeBatch(runs),
+    });
   }
 
-  if (scenario === 'prefix') {
-    return [
-      {
-        label: 'S0',
-        used: 0,
-        free: 15,
-        formulaTex: '\\text{hash}(A_{0..3})=\\text{0x9a},\\quad |\\text{free}|=15',
-        caption: 'S0：携带公共系统前缀（hash 0x9a）的 Req A 等待准入，物理池全空。',
-        reqs: [
-          {
-            id: 'A',
-            label: 'Req A',
-            phase: 'Prefill 9',
-            status: 'waiting',
-            sched: 0,
-            blocks: [],
-            note: '0x9a',
-          },
-        ],
-        blocks: makeBlocks({}),
-        slots: makeBatch([]),
-      },
-      {
-        label: 'S1',
-        used: 9,
-        free: 12,
-        formulaTex: 'B_1 \\leftarrow \\text{0x9a}\\;(\\text{ref}=1)',
-        caption:
-          'S1：Req A 执行 $9$ token Prefill，将写满的 $B_1$ 按哈希 0x9a 登记进 Prefix Cache（ref=1）。',
-        reqs: [
-          {
-            id: 'A',
-            label: 'Req A',
-            phase: 'Prefill 9',
-            status: 'running',
-            sched: 9,
-            blocks: [1, 2, 3],
-          },
-        ],
-        blocks: makeBlocks({
-          1: ['0x9a', 'r=1', 'done'],
-          2: ['A[4..7]', 'r=1', 'active'],
-          3: ['A[8]', 'r=1', 'active'],
-        }),
-        slots: makeBatch([['A', 'P', 9, 'active']]),
-      },
-      {
-        label: 'S2',
-        used: 3,
-        free: 11,
-        formulaTex: '\\text{hit}_B(B_1) \\Rightarrow \\text{ref}(B_1): 1\\to 2',
-        caption:
-          'S2：Req B（6 tok）前 $4$ 个 token 命中 $B_1$（ref 升至 $2$），仅需算 $2$ 个后缀 token 并分配 $B_4$。',
-        reqs: [
-          {
-            id: 'A',
-            label: 'Req A',
-            phase: 'Decode +1',
-            status: 'running',
-            sched: 1,
-            blocks: [1, 2, 3],
-          },
-          {
-            id: 'B',
-            label: 'Req B',
-            phase: '4 hit+2',
-            status: 'running',
-            sched: 2,
-            blocks: [1, 4],
-            note: 'hit B1',
-          },
-        ],
-        blocks: makeBlocks({
-          1: ['0x9a', 'r=2', 'done'],
-          2: ['A[4..7]', 'r=1', 'active'],
-          3: ['A[8..9]', 'r=1', 'active'],
-          4: ['B[4..5]', 'r=1', 'active'],
-        }),
-        slots: makeBatch([
-          ['A', 'Dec', 1, 'done'],
-          ['B', 'P', 2, 'active'],
-        ]),
-      },
-      {
-        label: 'S3',
-        used: 16,
-        free: 7,
-        formulaTex: '\\text{hit}_C(B_1) \\Rightarrow \\text{ref}(B_1): 2\\to 3',
-        caption:
-          'S3：Req C（20 tok）同样命中 $B_1$（ref 升至 $3$），跳过前 $4$ tok 后以 $14$ 槽分块打满预算。',
-        reqs: [
-          {
-            id: 'A',
-            label: 'Req A',
-            phase: 'Decode +1',
-            status: 'running',
-            sched: 1,
-            blocks: [1, 2, 3],
-          },
-          {
-            id: 'B',
-            label: 'Req B',
-            phase: 'Decode +1',
-            status: 'running',
-            sched: 1,
-            blocks: [1, 4],
-          },
-          {
-            id: 'C',
-            label: 'Req C',
-            phase: '4 hit+14',
-            status: 'running',
-            sched: 14,
-            blocks: [1, 5, 6, 7, 8],
-            note: 'hit B1',
-          },
-        ],
-        blocks: makeBlocks({
-          1: ['0x9a', 'r=3', 'done'],
-          2: ['A[4..7]', 'r=1', 'active'],
-          3: ['A[8..10]', 'r=1', 'active'],
-          4: ['B[4..6]', 'r=1', 'active'],
-          5: ['C[4..7]', 'r=1', 'active'],
-          6: ['C[8..11]', 'r=1', 'active'],
-          7: ['C[12..15]', 'r=1', 'active'],
-          8: ['C[16..17]', 'r=1', 'active'],
-        }),
-        slots: makeBatch([
-          ['A', 'Dec', 1, 'done'],
-          ['B', 'Dec', 1, 'done'],
-          ['C', 'P', 14, 'active'],
-        ]),
-      },
-      {
-        label: 'S4',
-        used: 4,
-        free: 6,
-        formulaTex: '\\text{sched} = 1_A + 1_B + 2_C = 4,\\quad B_9 \\leftarrow C',
-        caption:
-          'S4：受前缀命中减负，Req C 尾步仅剩 $2$ 个提示词要算，总调度只耗 $4/16$ 预算并追加 $B_9$。',
-        reqs: [
-          {
-            id: 'A',
-            label: 'Req A',
-            phase: 'Decode +1',
-            status: 'running',
-            sched: 1,
-            blocks: [1, 2, 3],
-          },
-          {
-            id: 'B',
-            label: 'Req B',
-            phase: 'Decode +1',
-            status: 'running',
-            sched: 1,
-            blocks: [1, 4],
-          },
-          {
-            id: 'C',
-            label: 'Req C',
-            phase: 'Chunk 2/16',
-            status: 'running',
-            sched: 2,
-            blocks: [1, 5, 6, 7, 8, 9],
-          },
-        ],
-        blocks: makeBlocks({
-          1: ['0x9a', 'r=3', 'done'],
-          2: ['A[4..7]', 'r=1', 'active'],
-          3: ['A[8..11]', 'r=1', 'active'],
-          4: ['B[4..7]', 'r=1', 'active'],
-          5: ['C[4..7]', 'r=1', 'active'],
-          6: ['C[8..11]', 'r=1', 'active'],
-          7: ['C[12..15]', 'r=1', 'active'],
-          8: ['C[16..19]', 'r=1', 'active'],
-          9: ['C[20]', 'r=1', 'active'],
-        }),
-        slots: makeBatch([
-          ['A', 'Dec', 1, 'done'],
-          ['B', 'Dec', 1, 'done'],
-          ['C', 'P', 2, 'active'],
-        ]),
-      },
-      {
-        label: 'S5',
-        used: 2,
-        free: 8,
-        formulaTex: '\\text{free}(A) \\Rightarrow \\text{ref}(B_1): 3\\to 2',
-        caption:
-          'S5：Req A 完结仅释放私有块 $B_2, B_3$，共享前缀块 $B_1$ 引用计数由 $3$ 降至 $2$，继续安全供 B/C 只读复用。',
-        reqs: [
-          {
-            id: 'B',
-            label: 'Req B',
-            phase: 'Decode +1',
-            status: 'running',
-            sched: 1,
-            blocks: [1, 4],
-          },
-          {
-            id: 'C',
-            label: 'Req C',
-            phase: 'Decode +1',
-            status: 'running',
-            sched: 1,
-            blocks: [1, 5, 6, 7, 8, 9],
-          },
-        ],
-        blocks: makeBlocks({
-          1: ['0x9a', 'r=2', 'done'],
-          4: ['B[4..7]', 'r=1', 'done'],
-          5: ['C[4..7]', 'r=1', 'done'],
-          6: ['C[8..11]', 'r=1', 'done'],
-          7: ['C[12..15]', 'r=1', 'done'],
-          8: ['C[16..19]', 'r=1', 'done'],
-          9: ['C[20..22]', 'r=1', 'done'],
-        }),
-        slots: makeBatch([
-          ['B', 'Dec', 1, 'done'],
-          ['C', 'Dec', 1, 'done'],
-        ]),
-      },
-    ];
+  if (!preempt) {
+    const hit = scenario === 'prefix';
+    record([wait('A')], '请求 A 包含 9 个输入。除保留块外，15 个物理块都空着。');
+    record(
+      [run('A', 9)],
+      hit
+        ? 'A 写入 9 个位置，前两块已满。后面的请求只和 A 共享第一块，图中用 0x9a 标出它的哈希。'
+        : 'A 写入 9 个位置。前两块写满，第三块只用了一格。',
+    );
+    record(
+      [run('A'), run('B', hit ? 2 : 6, hit)],
+      hit
+        ? 'B 的前 4 个输入和 A 相同，只算后 2 个。共享块现在有两条请求在用。'
+        : 'A 算 1 个，B 算 6 个。B 的 6 个位置需要两块。',
+    );
+    record(
+      [run('A'), run('B'), run('C', 14, hit)],
+      hit
+        ? 'C 的 20 个输入里有 4 个可以复用。A、B 各算 1 个，C 本轮算 14 个，还剩 2 个。'
+        : 'A、B 各算 1 个，剩下的 14 个位置都给 C。C 还有 6 个输入要算。',
+    );
+    record(
+      [run('A'), run('B'), run('C', hit ? 2 : 6)],
+      hit
+        ? 'C 把位置 18、19 写进 $B_8$ 剩下的两格。A、B 也各填一格。这轮算了 4 个 token，没有申请新块。'
+        : 'C 先填满原来那块的两格，再把剩下 4 个位置写进新块。',
+    );
+    release('A');
+    record(
+      [run('B'), run('C')],
+      hit
+        ? 'A 归还了两个私有块。B 和 C 各申请一块，分别写位置 8 和 20。共享块 $B_1$ 还有两条请求在用。'
+        : 'A 归还 3 块。B 和 C 各拿一块，分别写位置 8 和 20。空闲块从 5 个变成 6 个。',
+    );
+  } else {
+    // A and B are already decoding and share their first page. C does not
+    // read the prefix cache in this example, including on re-admission.
+    append('A', 9);
+    append('B', 1, [1]);
+    record(
+      [run('A'), run('B'), wait('C')],
+      'A、B 正在生成。D、E 在后台占了 7 块，池里只剩 4 块。新请求 C 包含 20 个输入。',
+    );
+    record(
+      [run('A'), run('B'), run('C', 14)],
+      '请求 C 先处理 14 个输入，分配剩下的 4 块。若要求一次预留全部输入所需的空间，C 就需要排队。',
+    );
+    const evicted = release('C');
+    record(
+      [run('A'), run('B'), wait('C', true)],
+      'C 还要算 6 个位置，尾块却只剩两格。没有空闲块，调度器暂停 C，归还它的 4 块。',
+      evicted,
+    );
+    const continuing = [run('A'), run('B'), wait('C')];
+    release('D');
+    record(continuing, '请求 A、B 各分配 1 块。本轮结束时，D 释放 4 块，空闲块数增至 6。');
+    record(
+      [run('A'), run('B'), run('C', 14)],
+      'C 重新开始。这里假设 C 不读前缀缓存，所以从位置 0 重新算 14 个输入。',
+    );
+    record(
+      [run('A'), run('B'), run('C', 6)],
+      'C 写完最后 6 个位置。多出的 8 个格子只用来对齐批次，槽号为 −1，不写 KV。',
+      [],
+      true,
+    );
   }
-
-  return [
-    {
-      label: 'S0',
-      used: 2,
-      free: 4,
-      formulaTex: '|\\text{free}|=4\\;(B_5\\text{–}B_8),\\quad C \\in \\text{waiting}',
-      caption:
-        'S0：后台请求 D、E 已占满 $B_9\\text{–}B_{15}$，池内仅余 $B_5\\text{–}B_8$ 共 $4$ 块可用，Req C 在队头待准入（按非整段预留路径演示抢占）。',
-      reqs: [
-        {
-          id: 'A',
-          label: 'Req A',
-          phase: 'Decode +1',
-          status: 'running',
-          sched: 1,
-          blocks: [1, 2, 3],
-        },
-        {
-          id: 'B',
-          label: 'Req B',
-          phase: 'Decode +1',
-          status: 'running',
-          sched: 1,
-          blocks: [1, 4],
-        },
-        { id: 'C', label: 'Req C', phase: 'Prefill 20', status: 'waiting', sched: 0, blocks: [] },
-      ],
-      blocks: makeBlocks(BG_POOL),
-      slots: makeBatch([
-        ['A', 'Dec', 1, 'done'],
-        ['B', 'Dec', 1, 'done'],
-      ]),
-    },
-    {
-      label: 'S1',
-      used: 16,
-      free: 0,
-      formulaTex: '\\sum \\text{sched}=16,\\quad |\\text{free}| = 0',
-      caption:
-        'S1：不预留整段输入时，Req C 先分块准入 $14$ 槽并吃光最后 $4$ 块 $B_5\\text{–}B_8$（若开启默认整段预留则会在准入前拦下）。',
-      reqs: [
-        {
-          id: 'A',
-          label: 'Req A',
-          phase: 'Decode +1',
-          status: 'running',
-          sched: 1,
-          blocks: [1, 2, 3],
-        },
-        {
-          id: 'B',
-          label: 'Req B',
-          phase: 'Decode +1',
-          status: 'running',
-          sched: 1,
-          blocks: [1, 4],
-        },
-        {
-          id: 'C',
-          label: 'Req C',
-          phase: 'Chunk 14/20',
-          status: 'running',
-          sched: 14,
-          blocks: [5, 6, 7, 8],
-        },
-      ],
-      blocks: makeBlocks({
-        ...BG_POOL,
-        5: ['C[0..3]', 'r=1', 'active'],
-        6: ['C[4..7]', 'r=1', 'active'],
-        7: ['C[8..11]', 'r=1', 'active'],
-        8: ['C[12..13]', 'r=1', 'active'],
-      }),
-      slots: makeBatch([
-        ['A', 'Dec', 1, 'done'],
-        ['B', 'Dec', 1, 'done'],
-        ['C', 'P', 14, 'active'],
-      ]),
-    },
-    {
-      label: 'S2',
-      used: 2,
-      free: 4,
-      formulaTex:
-        '\\text{alloc} = \\text{None} \\;\\xrightarrow{\\text{LIFO}}\\text{Evict}(C) \\Rightarrow +4\\text{ free}',
-      caption:
-        'S2：Req C 申请新块失败触发 LIFO 抢占，回收 $B_5\\text{–}B_8$ 并将 C 置零插回 WAITING 队头。',
-      reqs: [
-        {
-          id: 'A',
-          label: 'Req A',
-          phase: 'Decode +1',
-          status: 'running',
-          sched: 1,
-          blocks: [1, 2, 3],
-        },
-        {
-          id: 'B',
-          label: 'Req B',
-          phase: 'Decode +1',
-          status: 'running',
-          sched: 1,
-          blocks: [1, 4],
-        },
-        {
-          id: 'C',
-          label: 'Req C',
-          phase: 'PREEMPTED',
-          status: 'preempted',
-          sched: 0,
-          blocks: [],
-          note: 'freed B5..8',
-        },
-      ],
-      blocks: makeBlocks({
-        ...BG_POOL,
-        5: ['EVICT', 'free', 'error', true],
-        6: ['EVICT', 'free', 'error', true],
-        7: ['EVICT', 'free', 'error', true],
-        8: ['EVICT', 'free', 'error', true],
-      }),
-      slots: makeBatch([
-        ['A', 'Dec', 1, 'done'],
-        ['B', 'Dec', 1, 'done'],
-      ]),
-    },
-    {
-      label: 'S3',
-      used: 2,
-      free: 8,
-      formulaTex: 'B_5 \\leftarrow A,\\quad \\text{free}(D) \\Rightarrow |\\text{free}| = 8',
-      caption:
-        'S3：Req A 申请回收块 $B_5$ 延续解码，后台 Req D 完结释放 $B_9\\text{–}B_{12}$，空闲块回暖至 $8$ 块。',
-      reqs: [
-        {
-          id: 'A',
-          label: 'Req A',
-          phase: 'Decode +1',
-          status: 'running',
-          sched: 1,
-          blocks: [1, 2, 3, 5],
-        },
-        {
-          id: 'B',
-          label: 'Req B',
-          phase: 'Decode +1',
-          status: 'running',
-          sched: 1,
-          blocks: [1, 4],
-        },
-        { id: 'C', label: 'Req C', phase: 'Waiting 恢复', status: 'waiting', sched: 0, blocks: [] },
-      ],
-      blocks: makeBlocks({
-        1: BG_POOL[1],
-        2: BG_POOL[2],
-        3: BG_POOL[3],
-        4: BG_POOL[4],
-        5: ['A[12]', 'r=1', 'active'],
-        13: BG_POOL[13],
-        14: BG_POOL[14],
-        15: BG_POOL[15],
-      }),
-      slots: makeBatch([
-        ['A', 'Dec', 1, 'done'],
-        ['B', 'Dec', 1, 'done'],
-      ]),
-    },
-    {
-      label: 'S4',
-      used: 16,
-      free: 4,
-      formulaTex: '\\text{Recompute}(C) \\Rightarrow 1_A+1_B+14_C=16',
-      caption:
-        'S4：池余量充足，队列前端的 Req C 重新准入并以 Recomputation 恢复分块 Prefill（$1+1+14=16$）。',
-      reqs: [
-        {
-          id: 'A',
-          label: 'Req A',
-          phase: 'Decode +1',
-          status: 'running',
-          sched: 1,
-          blocks: [1, 2, 3, 5],
-        },
-        {
-          id: 'B',
-          label: 'Req B',
-          phase: 'Decode +1',
-          status: 'running',
-          sched: 1,
-          blocks: [1, 4],
-        },
-        {
-          id: 'C',
-          label: 'Req C',
-          phase: 'Recomp 14/20',
-          status: 'running',
-          sched: 14,
-          blocks: [6, 7, 8, 9],
-        },
-      ],
-      blocks: makeBlocks({
-        1: BG_POOL[1],
-        2: BG_POOL[2],
-        3: BG_POOL[3],
-        4: BG_POOL[4],
-        5: ['A[12]', 'r=1', 'done'],
-        6: ['C[0..3]', 'r=1', 'active'],
-        7: ['C[4..7]', 'r=1', 'active'],
-        8: ['C[8..11]', 'r=1', 'active'],
-        9: ['C[12..13]', 'r=1', 'active'],
-        13: BG_POOL[13],
-        14: BG_POOL[14],
-        15: BG_POOL[15],
-      }),
-      slots: makeBatch([
-        ['A', 'Dec', 1, 'done'],
-        ['B', 'Dec', 1, 'done'],
-        ['C', 'P', 14, 'active'],
-      ]),
-    },
-    {
-      label: 'S5',
-      used: 8,
-      free: 2,
-      formulaTex: '\\text{Dummy/PAD} \\to B_0\\;(\\text{slot\\_mapping}=-1)',
-      caption:
-        'S5：Req C 补齐尾块，静态图对齐的 Dummy 槽位全部定向至 $B_0$（null_block）并置为 $-1$ 跳过写回。',
-      reqs: [
-        {
-          id: 'A',
-          label: 'Req A',
-          phase: 'Decode +1',
-          status: 'running',
-          sched: 1,
-          blocks: [1, 2, 3, 5],
-        },
-        {
-          id: 'B',
-          label: 'Req B',
-          phase: 'Decode +1',
-          status: 'running',
-          sched: 1,
-          blocks: [1, 4],
-        },
-        {
-          id: 'C',
-          label: 'Req C',
-          phase: 'Chunk 6/20',
-          status: 'running',
-          sched: 6,
-          blocks: [6, 7, 8, 9, 10, 11],
-        },
-      ],
-      blocks: makeBlocks({
-        0: ['SAFE', 'slot=-1', 'error', true],
-        1: BG_POOL[1],
-        2: BG_POOL[2],
-        3: BG_POOL[3],
-        4: BG_POOL[4],
-        5: ['A[12]', 'r=1', 'done'],
-        6: ['C[0..3]', 'r=1', 'active'],
-        7: ['C[4..7]', 'r=1', 'active'],
-        8: ['C[8..11]', 'r=1', 'active'],
-        9: ['C[12..15]', 'r=1', 'active'],
-        10: ['C[16..19]', 'r=1', 'active'],
-        11: ['C[20]', 'r=1', 'active'],
-        13: BG_POOL[13],
-        14: BG_POOL[14],
-        15: BG_POOL[15],
-      }),
-      slots: makeBatch([
-        ['A', 'Dec', 1, 'done'],
-        ['B', 'Dec', 1, 'done'],
-        ['C', 'P', 6, 'active'],
-        ['PAD', '-1', 8, 'error', true],
-      ]),
-    },
-  ];
+  return steps;
 }
 
 export function buildPagedSchedulerSteps(): Step<PagedSchedulerState>[] {
@@ -836,7 +282,7 @@ export function buildPagedSchedulerSteps(): Step<PagedSchedulerState>[] {
   const preempt = getScenarioSteps('preempt');
   return [
     {
-      label: '前缀入池映射',
+      label: '写入第一条请求',
       caption: prefix[1].caption,
       state: {
         stepTag: 'Prefix',
@@ -856,7 +302,7 @@ export function buildPagedSchedulerSteps(): Step<PagedSchedulerState>[] {
       },
     },
     {
-      label: '混批打满配额',
+      label: '混批用完预算',
       caption: normal[3].caption,
       state: {
         stepTag: 'Mix',
@@ -866,7 +312,7 @@ export function buildPagedSchedulerSteps(): Step<PagedSchedulerState>[] {
       },
     },
     {
-      label: '抢占与零块防护',
+      label: '暂停并归还块',
       caption: preempt[2].caption,
       state: {
         stepTag: 'Preempt',
@@ -879,45 +325,57 @@ export function buildPagedSchedulerSteps(): Step<PagedSchedulerState>[] {
 }
 
 export default function PagedSchedulerInteractive({
-  title = '图 5：V1 调度器、Prefix Caching 与抢占交互演示',
+  title = '图 2：各请求的计算预算和物理块分配',
 }: {
   title?: string;
 }) {
   assertMaxHues(['active', 'done', 'error']);
 
-  const figureRef = useRef<HTMLElement>(null);
-  const [scenario, setScenario] = useState<ScenarioKey>('normal');
-  const [stepIdx, setStepIdx] = useState<number>(3);
-  const [tourPlaying, setTourPlaying] = useState<boolean>(false);
-  const [manualReqId, setManualReqId] = useState<string | null>(null);
+  const [scenario, setScenario] = useState<ScenarioKey>('prefix');
+  const [selectedBlock, setSelectedBlock] = useState<number | null>(null);
   const [hoveredReqId, setHoveredReqId] = useState<string | null>(null);
-  const [hoveredBlkId, setHoveredBlkId] = useState<number | null>(null);
-
+  const [hoveredBlock, setHoveredBlock] = useState<number | null>(null);
   const steps = useMemo(() => getScenarioSteps(scenario), [scenario]);
-  const sim = steps[stepIdx] ?? steps[0];
-  const inspectReqId = hoveredReqId ?? manualReqId;
-  const isPinned = inspectReqId !== null || hoveredBlkId !== null;
-
-  const seq = usePhaseSequence({
-    beats: Math.max(1, sim.reqs.length),
-    beatMs: 1100,
-    holdMs: 2200,
-    resetKey: `${scenario}-${stepIdx}`,
-    autoPlay: true,
-    paused: isPinned,
-    observeRef: figureRef,
-    onCycleEnd: tourPlaying
-      ? () => {
-          setStepIdx((prev) => (prev + 1) % steps.length);
-          setManualReqId(null);
-          setHoveredReqId(null);
-          setHoveredBlkId(null);
-        }
-      : undefined,
-  });
-
+  const frames = steps.flatMap((step, stepIdx) =>
+    step.reqs.map((req, index) => ({ stepIdx, req, index })),
+  );
+  function clearSelection() {
+    setSelectedBlock(null);
+    setHoveredBlock(null);
+    setHoveredReqId(null);
+  }
+  const player = useKvPlayback(frames.length, 1, 1900, clearSelection);
+  const { stepIdx, req, index } = frames[player.frame];
+  const sim = steps[stepIdx];
+  const hoveredBlkId = hoveredBlock ?? selectedBlock;
+  const owners = sim.reqs.filter((r) => hoveredBlkId !== null && r.blocks.includes(hoveredBlkId));
+  const inspectReqId = hoveredReqId ?? (hoveredBlkId !== null ? (owners[0]?.id ?? null) : req.id);
   const activeReq = sim.reqs.find((r) => r.id === inspectReqId);
-
+  function selectRequest(id: string) {
+    player.seek(frames.findIndex((f) => f.stepIdx === stepIdx && f.req.id === id));
+  }
+  function selectBlock(id: number) {
+    player.pause();
+    setSelectedBlock((prev) => (prev === id ? null : id));
+  }
+  const operation =
+    hoveredBlkId !== null
+      ? 'B' +
+        hoveredBlkId +
+        ' · ' +
+        (owners.length
+          ? '请求 ' + owners.map((r) => r.id).join('、') + ' 使用'
+          : hoveredBlkId === 0
+            ? '保留块'
+            : sim.blocks[hoveredBlkId].dashed || sim.blocks[hoveredBlkId].tag === 'EVICT'
+              ? '空闲块'
+              : '后台请求占用')
+      : '请求 ' +
+        (activeReq ?? req).id +
+        ' · ' +
+        ((activeReq ?? req).sched
+          ? '计算 ' + (activeReq ?? req).sched + ' 个位置'
+          : (activeReq ?? req).phase);
   const highlightBlocks = useMemo(() => {
     const set = new Set<number>();
     if (hoveredBlkId !== null) set.add(hoveredBlkId);
@@ -929,83 +387,127 @@ export default function PagedSchedulerInteractive({
     <InteractiveFigure
       title={title}
       label="vLLM V1 统一预算调度、4x4 物理块池与混批槽位网格交互图"
-      figureRef={figureRef}
-      demo={{
-        playing: tourPlaying,
-        onToggle: () => {
-          setTourPlaying((prev) => {
-            const next = !prev;
-            if (next) seq.restart();
-            return next;
-          });
-        },
-        label: tourPlaying ? '停止跨阶段连播' : '跨阶段全程连播',
-      }}
+      figureRef={player.figureRef}
+      demo={player.demo}
       onReset={() => {
-        setTourPlaying(false);
-        setScenario('normal');
-        setStepIdx(3);
-        setManualReqId(null);
-        setHoveredReqId(null);
-        setHoveredBlkId(null);
-        seq.restart();
+        setScenario('prefix');
+        player.reset();
       }}
       headerExtra={
         <Segmented
           ariaLabel="切换调度情景"
           value={scenario}
           onChange={(next) => {
-            setTourPlaying(false);
-            setManualReqId(null);
-            setHoveredReqId(null);
-            setHoveredBlkId(null);
-            if (next === scenario) seq.restart();
-            else setScenario(next);
+            setScenario(next);
+            player.seek(next === 'prefix' ? 1 : 0);
           }}
           options={[
             { id: 'normal', label: '正常混批' },
-            { id: 'prefix', label: 'Prefix 命中' },
+            { id: 'prefix', label: '前缀命中' },
             { id: 'preempt', label: 'KV 不足抢占' },
           ]}
         />
       }
       controls={
-        <div className="wisp-tl-bar">
-          <div className="wisp-tl-bar__left">
-            <Segmented
-              ariaLabel="选择调度步进"
-              value={String(stepIdx)}
-              onChange={(val) => {
-                const nextIdx = Number(val);
-                setTourPlaying(false);
-                setManualReqId(null);
-                setHoveredReqId(null);
-                setHoveredBlkId(null);
-                if (nextIdx === stepIdx) seq.restart();
-                else setStepIdx(nextIdx);
-              }}
-              options={steps.map((st, idx) => ({ id: String(idx), label: st.label }))}
-            />
+        <>
+          <div className="wisp-tl-bar">
+            <div className="wisp-tl-bar__left">
+              <Segmented
+                ariaLabel="选择调度步进"
+                value={String(stepIdx)}
+                onChange={(val) => {
+                  const i = Number(val);
+                  const first = frames.findIndex((f) => f.stepIdx === i);
+                  player.preview(first, first + steps[i].reqs.length - 1);
+                }}
+                options={steps.map((st, idx) => ({ id: String(idx), label: st.label }))}
+              />
+            </div>
+            <span className="wisp-tl-bar__hint">选择请求或物理块查看映射</span>
           </div>
-          <span className="wisp-tl-bar__hint">
-            自动巡检当前步请求队列 · 悬停或点击请求卡定格追踪（再点恢复）
-          </span>
-        </div>
+          <KvStepper player={player}>{operation}</KvStepper>
+        </>
       }
       caption={sim.caption}
     >
+      <div className="kv-compact">
+        <div className="kv-compact__heading">
+          <b>本轮计算</b>
+          <span>
+            用掉 {sim.used} / {BUDGET} 个位置
+          </span>
+        </div>
+        <div className="kv-compact__grid" data-cols="8">
+          {sim.slots.map((slot, i) => (
+            <span
+              key={i}
+              className="kv-compact__cell"
+              data-kind={slot.owner === '-' ? 'empty' : slot.tone}
+              data-selected={slot.owner === inspectReqId || undefined}
+            >
+              {slot.owner === '-' ? '空' : slot.owner === 'PAD' ? '补' : slot.owner}
+            </span>
+          ))}
+        </div>
+        {sim.reqs.map((req) => (
+          <button
+            key={req.id}
+            type="button"
+            className="kv-compact__row"
+            aria-pressed={inspectReqId === req.id}
+            onClick={() => selectRequest(req.id)}
+          >
+            <b>{req.id}</b>
+            <span className="kv-compact__blocks">
+              {req.blocks.map((p) => 'B' + p).join('  ') || '还没分配'}
+            </span>
+            <span>{req.sched ? '算 ' + req.sched + ' 个' : req.phase}</span>
+          </button>
+        ))}
+        <div className="kv-compact__heading">
+          <b>物理块</b>
+          <span>空闲 {sim.free} / 15 块</span>
+        </div>
+        <div className="kv-compact__grid">
+          {sim.blocks.map((block) => {
+            const shared = block.tag === '0x9a';
+            const name =
+              block.id === 0
+                ? '保留'
+                : block.tag === 'free'
+                  ? '空闲'
+                  : block.tag === 'EVICT'
+                    ? '刚归还'
+                    : shared
+                      ? '引用 ' + block.sub.slice(2)
+                      : block.tag;
+            return (
+              <button
+                type="button"
+                aria-pressed={selectedBlock === block.id}
+                onClick={() => selectBlock(block.id)}
+                className="kv-compact__cell"
+                key={block.id}
+                data-kind={block.dashed ? 'empty' : block.tone}
+                data-selected={highlightBlocks.has(block.id) || undefined}
+              >
+                <b>B{block.id}</b>
+                <span>{name}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
       <SchedulerSvg
         sim={sim}
-        beat={seq.beat}
+        beat={index}
         inspectReqId={inspectReqId}
         hoveredBlkId={hoveredBlkId}
         highlightBlocks={highlightBlocks}
-        onSelectReq={(id) => {
-          setTourPlaying(false);
-          setManualReqId((p) => (p === id ? null : id));
-        }}
+        onSelectReq={selectRequest}
         onHoverReq={setHoveredReqId}
-        onHoverBlk={setHoveredBlkId}
+        onHoverBlk={setHoveredBlock}
+        onSelectBlock={selectBlock}
       />
     </InteractiveFigure>
   );
@@ -1020,6 +522,7 @@ function SchedulerSvg({
   onSelectReq,
   onHoverReq,
   onHoverBlk,
+  onSelectBlock,
 }: {
   sim: SimStep;
   beat: number;
@@ -1028,6 +531,7 @@ function SchedulerSvg({
   highlightBlocks: Set<number>;
   onSelectReq: (id: string) => void;
   onHoverReq: (id: string | null) => void;
+  onSelectBlock: (bid: number) => void;
   onHoverBlk: (bid: number | null) => void;
 }) {
   const { hatch } = useSvgDefs();
@@ -1068,8 +572,8 @@ function SchedulerSvg({
         y={8}
         itemGap={176}
         items={[
-          { label: 'Chunked Prefill / 新分配', tone: 'active' },
-          { label: 'Decode / Prefix 命中', tone: 'done' },
+          { label: '处理输入 / 新分配', tone: 'active' },
+          { label: '生成 / 前缀命中', tone: 'done' },
           { label: '抢占驱逐 / B0 哨兵', tone: 'error', hatched: true },
         ]}
       />
@@ -1103,7 +607,7 @@ function SchedulerSvg({
                 y={ry - 3}
                 width={192}
                 height={48}
-                rx={5}
+                rx={4}
                 fill="none"
                 stroke={toneStrokeVar(tone)}
                 strokeWidth={1.9}
@@ -1201,7 +705,7 @@ function SchedulerSvg({
               key={blk.id}
               label={`物理块 B${blk.id} ${blk.tag}`}
               active={isHi}
-              onActivate={() => onHoverBlk(blk.id)}
+              onActivate={() => onSelectBlock(blk.id)}
               onHover={(h) => onHoverBlk(h ? blk.id : null)}
             >
               <g className="wisp-svg-fade" opacity={blk.dashed && !isHi ? 0.52 : 1}>

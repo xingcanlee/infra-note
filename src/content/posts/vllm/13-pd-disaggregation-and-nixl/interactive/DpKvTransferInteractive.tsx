@@ -1,718 +1,401 @@
-import { useRef, useState } from 'react';
-import { type Step } from '@/interactive/kit';
+import { useState } from 'react';
+import { KvStepper, useKvPlayback } from '../../interactive/KvPlayback';
 import {
   FlowPath,
   InteractiveFigure,
   Segmented,
-  SvgLegend,
   SvgStage,
-  SvgTex,
   assertMaxHues,
   toneFillVar,
   toneStrokeVar,
-  usePhaseSequence,
   type AnyTone,
+  type Step,
 } from '@/interactive/kit';
 
 export type KvTransferMode = 'pull' | 'push';
-
-export interface DpKvPhaseSpec {
-  id: number;
-  label: string;
-}
-
-const PHASES: readonly DpKvPhaseSpec[] = [
-  { id: 0, label: 'P 计算完成' },
-  { id: 1, label: 'PUSH_REG / 握手' },
-  { id: 2, label: 'RDMA 传输' },
-  { id: 3, label: '计数器归零释放' },
-];
+const phases = ['P 计算完成', '交换地址', 'RDMA 传输', '释放与调度'] as const;
 
 export interface DpKvStepState {
   mode: KvTransferMode;
   phase: number;
-  formulaTex: string;
+  sending: number;
+  receiving: number;
+  released: boolean;
+  ready: boolean;
 }
 
-export function buildDpKvTransferSteps(): Step<DpKvStepState>[] {
-  assertMaxHues(['active', 'done', 'highlight']);
+// Each side aggregates its own reports. This example shows the sender
+// reporting the last completion before the receiver does.
+export function buildDpKvTransferSteps(mode: KvTransferMode = 'pull'): Step<DpKvStepState>[] {
+  const pull = mode === 'pull';
+  function step(
+    phase: number,
+    label: string,
+    caption: string,
+    sending = 2,
+    receiving = 2,
+    released = false,
+    ready = false,
+  ) {
+    return { label, caption, state: { mode, phase, sending, receiving, released, ready } };
+  }
   return [
-    {
-      label: 'P 计算完成',
-      state: {
-        mode: 'pull',
-        phase: 0,
-        formulaTex:
-          '$\\text{delay\\_free}=\\text{True},\\;\\text{P\\_ref}=1,\\;\\text{Agg\\_cnt}=2$',
-      },
-      caption: 'P 端算完退出 running 队列却锁定物理块，Agg 计数器初始化为 2。',
-    },
-    {
-      label: '握手换址',
-      state: {
-        mode: 'push',
-        phase: 1,
-        formulaTex: '$\\text{PUSH\\_REG}:\\;D[d_0,d_1] \\to P,\\;\\text{Agg\\_cnt}=2$',
-      },
-      caption: 'D 端分配目标块并挂入等待队列，Push 模式下行预发 PUSH_REG 注册地址。',
-    },
-    {
-      label: '异步传输中',
-      state: {
-        mode: 'pull',
-        phase: 2,
-        formulaTex: '$\\text{Rank}_0\\text{ 完成} \\Rightarrow \\text{Agg\\_cnt}: 2 \\to 1 > 0$',
-      },
-      caption: 'Rank 0 先完成传输使计数降至 1，因 Rank 1 仍在途，屏障阻止提前释放 P 块。',
-    },
-    {
-      label: '归零释放',
-      state: {
-        mode: 'pull',
-        phase: 3,
-        formulaTex:
-          '$\\text{Rank}_1\\text{ 完成} \\Rightarrow \\text{Agg\\_cnt}=0 \\Rightarrow \\text{P\\_ref}=0$',
-      },
-      caption: '全卡到齐使计数器归零，P 端正式调用 _free_blocks 回收块，D 端晋升解码。',
-    },
+    step(
+      0,
+      'P 端保留源块',
+      'P 端完成 Prefill。请求已退出运行队列，但传输还要读取源块，调度器暂不归还。',
+    ),
+    step(1, 'D 端分配目标块', 'D 端分配 d0 和 d1。请求进入 WAITING_FOR_REMOTE_KVS，等待 KV 传输。'),
+    step(
+      1,
+      pull ? 'D 端获取源地址' : 'D 端注册目标地址',
+      pull
+        ? 'D 端通过握手获取 P 端的内存信息，准备从源块读取 KV。'
+        : 'D 端通过 PUSH_REG 把目标地址发给 P 端，供 P 端写入 KV。',
+    ),
+    step(
+      2,
+      pull ? 'D 端发起读取' : 'P 端发起写入',
+      pull
+        ? 'D 端发起 NIXL READ。两个 Rank 都在读取 P 端的 KV。'
+        : 'P 端发起 NIXL WRITE。两个 Rank 都在向 D 端写入 KV。',
+    ),
+    step(
+      2,
+      'Rank 0 完成传输',
+      '两端都已收到 Rank 0 的完成信号。Rank 1 仍在传输，P 端必须保留源块。',
+      1,
+      1,
+    ),
+    step(
+      3,
+      'P 端收到最后一个发送完成信号',
+      'P 端的发送计数归零，调度器收到 finished_sending。D 端还在等待自己的接收完成信号。',
+      0,
+      1,
+    ),
+    step(
+      3,
+      'P 端归还源块',
+      'P 端调用 _free_blocks()。在这个例子中，源块没有其他引用，可以重新分配。',
+      0,
+      1,
+      true,
+    ),
+    step(
+      3,
+      'D 端收到最后一个接收完成信号',
+      'D 端的接收计数归零。调度器收到 finished_recving，记下已经收齐 KV 的请求。',
+      0,
+      0,
+      true,
+    ),
+    step(
+      3,
+      'D 端恢复调度',
+      '下一轮调度时，这条请求从 WAITING_FOR_REMOTE_KVS 回到 WAITING，等待分配计算预算。',
+      0,
+      0,
+      true,
+      true,
+    ),
   ];
 }
 
-function RankCard({
+function BlockPair({
   x,
   y,
-  title,
-  blocksText,
-  refCnt,
-  statusText,
+  ids,
   tone,
-  dimmed = false,
-  pulse = false,
+  status,
 }: {
   x: number;
   y: number;
-  title: string;
-  blocksText: string;
-  refCnt: number;
-  statusText: string;
+  ids: string[];
   tone: AnyTone;
-  dimmed?: boolean;
-  pulse?: boolean;
+  status: string;
 }) {
   return (
-    <g className="wisp-svg-fade" opacity={dimmed ? 0.42 : 1}>
-      {pulse && (
-        <rect
-          x={x - 3}
-          y={y - 3}
-          width={196}
-          height={72}
-          rx={5}
-          fill="none"
-          stroke={toneStrokeVar(tone)}
-          strokeWidth={1.9}
-          className="wisp-svg-pulse"
-          pointerEvents="none"
-        />
-      )}
-      <rect
-        x={x}
-        y={y}
-        width={190}
-        height={66}
-        rx={4}
-        fill={toneFillVar(tone)}
-        stroke={toneStrokeVar(tone)}
-        strokeWidth={1.35}
-      />
-      <text x={x + 10} y={y + 18} className="wisp-svg-mono" fill={toneStrokeVar(tone)}>
-        {title}
-      </text>
-      <SvgTex
-        x={x + 180}
-        y={y + 16}
-        width={82}
-        height={18}
-        anchor="end"
-        size={11}
-        tone={tone}
-        tex={`\\text{ref}=${refCnt}`}
-      />
-      <text x={x + 10} y={y + 38} className="wisp-svg-mono" fill="var(--wisp-fg)">
-        {blocksText}
-      </text>
-      <text x={x + 10} y={y + 55} className="wisp-svg-note" fill={toneStrokeVar(tone)}>
-        {statusText}
+    <g>
+      {ids.map((id, i) => (
+        <g key={id} className="wisp-svg-fade">
+          <rect
+            x={x + i * 92}
+            y={y}
+            width={86}
+            height={34}
+            rx={3}
+            fill={toneFillVar(tone)}
+            stroke={toneStrokeVar(tone)}
+            strokeDasharray={tone === 'neutral' ? '4 3' : undefined}
+          />
+          <text
+            x={x + i * 92 + 43}
+            y={y + 22}
+            textAnchor="middle"
+            className="wisp-svg-mono"
+            fill={toneStrokeVar(tone)}
+          >
+            {id}
+          </text>
+        </g>
+      ))}
+      <text x={x + 89} y={y + 54} textAnchor="middle" className="wisp-svg-note">
+        {status}
       </text>
     </g>
   );
 }
 
-function DpKvStage({ mode, phase, beat }: { mode: KvTransferMode; phase: number; beat: number }) {
-  const isPull = mode === 'pull';
-  const pRef = phase < 3 ? 1 : 0;
-  const dRef = phase >= 1 ? 1 : 0;
-  const aggPending = phase < 2 ? 2 : phase === 2 ? 1 : 0;
-
-  const pTone: AnyTone = phase < 3 ? 'active' : 'neutral';
-  const dTone0: AnyTone = phase >= 2 ? 'done' : phase === 1 ? 'highlight' : 'neutral';
-  const dTone1: AnyTone = phase === 3 ? 'done' : phase >= 1 ? 'highlight' : 'neutral';
-  const aggTone: AnyTone = aggPending === 0 ? 'done' : 'highlight';
-
-  const pStatus0 =
-    phase < 2
-      ? 'Prefill 锁定 [b4,b5]'
-      : phase === 2
-        ? 'Rank 0 读完，因屏障仍锁定'
-        : '已回收 [b4,b5] 回空闲池';
-  const pStatus1 =
-    phase < 2
-      ? 'Prefill 锁定 [b4,b5]'
-      : phase === 2
-        ? isPull
-          ? '被 D Rank 1 NIXL READ 中'
-          : 'nixl-push-writer 写入中'
-        : '已回收 [b4,b5] 回空闲池';
-
-  const dStatus0 =
-    phase === 0
-      ? '尚未分配目标槽'
-      : phase === 1
-        ? '已配块，WAITING_FOR_REMOTE_KVS'
-        : phase === 2
-          ? 'KV 已到位，等 Rank 1 对齐'
-          : '晋升 Decode RUNNING';
-  const dStatus1 =
-    phase === 0
-      ? '尚未分配目标槽'
-      : phase === 1
-        ? '已配块，WAITING_FOR_REMOTE_KVS'
-        : phase === 2
-          ? isPull
-            ? '发起 NIXL READ 拉取中'
-            : '接收 NIXL WRITE 写入中'
-          : '晋升 Decode RUNNING';
-
-  const aggTex =
-    phase < 2
-      ? '\\text{pending} = 2'
-      : phase === 2
-        ? '\\text{pending}:\\; 2 \\to 1'
-        : '\\text{pending}:\\; 1 \\to 0';
-
-  const bottomTex = isPull
-    ? phase === 0
-      ? '\\text{Pull}:\\; P \\text{ 设 } \\text{delay\\_free}=\\text{True},\\;\\text{维持 } \\text{has\\_requests}=\\text{True}'
-      : phase === 1
-        ? '\\text{Pull}:\\; D \\xrightarrow{\\text{zmq.REQ}} P \\text{ 获取基址与 } 30\\text{s 租约}'
-        : phase === 2
-          ? '\\text{Pull}:\\; \\text{Rank}_0\\text{ 完 }(\\text{cnt}=1) \\land \\text{Rank}_1\\text{ 在途} \\Rightarrow \\text{P 块续锁}'
-          : '\\text{Pull}:\\; \\text{Agg\\_cnt}=0 \\Rightarrow P\\;\\text{\\_free\\_blocks}(r_1),\\; D\\text{ 晋升解码}'
-    : phase === 0
-      ? '\\text{Push}:\\; P \\text{ 完成计算并锁定 } [b_4,b_5],\\;\\text{等待 } \\text{PUSH\\_REG}'
-      : phase === 1
-        ? '\\text{Push}:\\; D \\xrightarrow{\\text{PUSH\\_REG}} P \\text{ 预注册 } [d_0,d_1] \\text{ 接收地址}'
-        : phase === 2
-          ? '\\text{Push}:\\; \\text{nixl-push-writer} \\text{ 直写 } \\text{Rank}_0\\text{ 完 }(\\text{cnt}=1),\\;\\text{Rank}_1\\text{ 在途}'
-          : '\\text{Push}:\\; \\text{Agg\\_cnt}=0 \\Rightarrow P \\text{ 早释物理块},\\; D \\text{ 晋升解码}';
-
+function TransferStage({ state, exchanging }: { state: DpKvStepState; exchanging: boolean }) {
+  const { mode, phase, sending, receiving, released, ready } = state;
+  const pull = mode === 'pull';
+  const sendingStatus = released ? '源块已归还' : sending ? '保留源块' : '可以归还源块';
+  const receivingStatus = ready
+    ? '等待调度'
+    : !phase
+      ? '尚未分配'
+      : receiving
+        ? '等待接收完成'
+        : '已收齐 KV';
   return (
-    <SvgStage
-      width={700}
-      height={320}
-      ariaLabel="Pull 与 Push 模式 PD 分离 KV 传输及 KVOutputAggregator 计数器释放交互舞台"
-    >
-      <SvgLegend
-        x={16}
-        y={10}
-        itemGap={114}
-        items={[
-          { label: 'P 端锁块与传出', tone: 'active' },
-          { label: 'D 端就绪与晋升', tone: 'done' },
-          { label: '握手 / 聚合屏障', tone: 'highlight' },
-        ]}
-      />
-      <SvgTex
-        x={684}
-        y={16}
-        width={210}
-        anchor="end"
-        size={11.5}
-        tone={aggTone}
-        tex={`\\text{Agg\\_cnt}=${aggPending}/2,\\;\\text{P\\_ref}=${pRef}`}
-      />
-
-      {/* Column Headers */}
-      <text
-        x={111}
-        y={44}
-        textAnchor="middle"
-        className="wisp-svg-title"
-        fill={toneStrokeVar('active')}
+    <>
+      <div className="kv-compact">
+        <div className="kv-compact__heading">
+          <b>{pull ? 'Pull · D 端读取' : 'Push · P 端写入'}</b>
+          <span>KV 从 P 端传到 D 端</span>
+        </div>
+        <div className="kv-compact__grid" data-cols="3">
+          <b>进程</b>
+          <b>P 端源块</b>
+          <b>D 端目标块</b>
+          {[0, 1].map((rank) => (
+            <div key={rank} className="kv-transfer-row">
+              <span className="kv-compact__cell">Rank {rank}</span>
+              <span
+                className="kv-compact__cell"
+                data-kind={released ? 'empty' : rank < 2 - sending ? 'done' : 'active'}
+              >
+                {released ? '已归还' : rank < 2 - sending ? '发送完成' : '保留'}
+              </span>
+              <span
+                className="kv-compact__cell"
+                data-kind={rank < 2 - receiving ? 'done' : phase ? 'active' : 'empty'}
+              >
+                {rank < 2 - receiving
+                  ? '接收完成'
+                  : !phase
+                    ? '待分配'
+                    : phase === 1
+                      ? '已分配'
+                      : phase === 2
+                        ? '传输中'
+                        : '待确认'}
+              </span>
+            </div>
+          ))}
+        </div>
+        <div className="kv-compact__heading">
+          <b>发送待确认 {sending} / 2</b>
+          <span>{sendingStatus}</span>
+        </div>
+        <div className="kv-compact__heading">
+          <b>接收待确认 {receiving} / 2</b>
+          <span>{receivingStatus}</span>
+        </div>
+      </div>
+      <SvgStage
+        width={700}
+        height={304}
+        ariaLabel="从 P 端到 D 端的两路 KV 传输，发送和接收分别统计完成信号"
       >
-        P 实例 (Producer · TP=2)
-      </text>
-      <text
-        x={589}
-        y={44}
-        textAnchor="middle"
-        className="wisp-svg-title"
-        fill={toneStrokeVar('done')}
-      >
-        D 实例 (Consumer · TP=2)
-      </text>
-
-      {/* P Ranks */}
-      <RankCard
-        x={16}
-        y={56}
-        title="P Rank 0"
-        blocksText="KV: [b4, b5]"
-        refCnt={pRef}
-        statusText={pStatus0}
-        tone={pTone}
-        dimmed={phase === 3 && beat < 1}
-        pulse={beat === 0 && (phase === 0 || phase === 2)}
-      />
-      <RankCard
-        x={16}
-        y={140}
-        title="P Rank 1"
-        blocksText="KV: [b4, b5]"
-        refCnt={pRef}
-        statusText={pStatus1}
-        tone={pTone}
-        dimmed={phase === 3 && beat < 1}
-        pulse={beat === 0 && (phase === 0 || phase === 2)}
-      />
-
-      {/* P Scheduler State Pill */}
-      <g className="wisp-svg-fade" opacity={phase === 3 && beat < 3 ? 0.55 : 1}>
-        {phase === 3 && beat === 3 && (
-          <rect
-            x={13}
-            y={221}
-            width={196}
-            height={38}
-            rx={5}
-            fill="none"
-            stroke={toneStrokeVar('done')}
-            strokeWidth={1.8}
-            className="wisp-svg-pulse"
-            pointerEvents="none"
-          />
-        )}
-        <rect
-          x={16}
-          y={224}
-          width={190}
-          height={32}
-          rx={4}
-          fill={phase < 3 ? toneFillVar('highlight') : toneFillVar('neutral')}
-          stroke={phase < 3 ? toneStrokeVar('highlight') : toneStrokeVar('neutral')}
-          strokeWidth={1.2}
-        />
-        <text
-          x={111}
-          y={244}
-          textAnchor="middle"
-          className="wisp-svg-mono"
-          fill={phase < 3 ? toneStrokeVar('highlight') : 'var(--wisp-muted)'}
-        >
-          {phase < 3
-            ? isPull
-              ? 'P Sched: delay_free=True'
-              : 'P Sched: pending_push'
-            : 'P Sched: _free_blocks()'}
+        <text x={107} y={26} textAnchor="middle" className="wisp-svg-title">
+          P 端 · 源块
         </text>
-      </g>
-
-      {/* D Ranks */}
-      <RankCard
-        x={494}
-        y={56}
-        title="D Rank 0"
-        blocksText="KV: [d0, d1]"
-        refCnt={dRef}
-        statusText={dStatus0}
-        tone={dTone0}
-        dimmed={phase === 0 || (phase === 1 && beat < 2)}
-        pulse={(beat === 0 && phase === 1) || (beat === 2 && (phase === 1 || phase === 2))}
-      />
-      <RankCard
-        x={494}
-        y={140}
-        title="D Rank 1"
-        blocksText="KV: [d0, d1]"
-        refCnt={dRef}
-        statusText={dStatus1}
-        tone={dTone1}
-        dimmed={phase === 0 || (phase === 1 && beat < 2)}
-        pulse={(beat === 0 && (phase === 1 || phase === 3)) || (beat === 2 && phase === 1)}
-      />
-
-      {/* D Scheduler State Pill */}
-      <g
-        className="wisp-svg-fade"
-        opacity={phase === 0 ? 0.55 : phase === 3 && beat < 3 ? 0.65 : 1}
-      >
-        {phase === 3 && beat === 3 && (
-          <rect
-            x={491}
-            y={221}
-            width={196}
-            height={38}
-            rx={5}
-            fill="none"
-            stroke={toneStrokeVar('done')}
-            strokeWidth={1.8}
-            className="wisp-svg-pulse"
-            pointerEvents="none"
-          />
-        )}
-        <rect
-          x={494}
-          y={224}
-          width={190}
-          height={32}
-          rx={4}
-          fill={
-            phase === 3
-              ? toneFillVar('done')
-              : phase >= 1
-                ? toneFillVar('highlight')
-                : 'var(--wisp-surface)'
-          }
-          stroke={
-            phase === 3
-              ? toneStrokeVar('done')
-              : phase >= 1
-                ? toneStrokeVar('highlight')
-                : 'var(--wisp-border)'
-          }
-          strokeWidth={1.2}
-        />
-        <text
-          x={589}
-          y={244}
-          textAnchor="middle"
-          className="wisp-svg-mono"
-          fill={
-            phase === 3
-              ? toneStrokeVar('done')
-              : phase >= 1
-                ? toneStrokeVar('highlight')
-                : 'var(--wisp-muted)'
-          }
-        >
-          {phase === 0
-            ? 'D Sched: 待入队'
-            : phase < 3
-              ? 'WAITING_FOR_REMOTE_KVS'
-              : 'D Sched: 晋升 Decode'}
+        <text x={593} y={26} textAnchor="middle" className="wisp-svg-title">
+          D 端 · 目标块
         </text>
-      </g>
-
-      {/* Center Control Handshake Path (D -> P) */}
-      <text
-        x={350}
-        y={56}
-        textAnchor="middle"
-        className="wisp-svg-note"
-        fill={phase === 1 && beat >= 1 ? toneStrokeVar('highlight') : 'var(--wisp-muted)'}
-      >
-        {isPull ? 'zmq.REQ/ROUTER 握手 + 30s 租约' : 'PUSH_REG 预注册目标 [d0,d1]'}
-      </text>
-      <FlowPath
-        d="M 492 67 L 208 67"
-        tone="highlight"
-        active={phase > 1 || (phase === 1 && beat >= 1)}
-        dimmed={phase === 0 || (phase === 1 && beat === 0)}
-        flow={phase === 1 && beat >= 1}
-        dashed={phase !== 1 || beat === 0}
-        strokeWidth={phase === 1 && beat >= 1 ? 2.1 : 1.3}
-      />
-
-      {/* Center RDMA Data Path 0 (P Rank 0 -> D Rank 0) */}
-      <text
-        x={350}
-        y={96}
-        textAnchor="middle"
-        className="wisp-svg-mono"
-        fill={phase > 2 || (phase === 2 && beat >= 1) ? toneStrokeVar('done') : 'var(--wisp-muted)'}
-      >
-        {phase < 2
-          ? isPull
-            ? 'Rank 0: 待 NIXL READ'
-            : 'Rank 0: 待 NIXL WRITE'
-          : 'Rank 0 传输完成 (cnt -1)'}
-      </text>
-      <FlowPath
-        d="M 208 106 L 492 106"
-        tone={phase > 2 || (phase === 2 && beat >= 1) ? 'done' : 'neutral'}
-        active={phase > 2 || (phase === 2 && beat >= 1)}
-        dimmed={phase < 2 || (phase === 2 && beat === 0)}
-        flow={phase === 2 && beat === 1}
-        dashed={phase < 2 || (phase === 2 && beat === 0)}
-        strokeWidth={phase > 2 || (phase === 2 && beat >= 1) ? 2.0 : 1.2}
-      />
-
-      {/* Center RDMA Data Path 1 (P Rank 1 -> D Rank 1) */}
-      <text
-        x={350}
-        y={166}
-        textAnchor="middle"
-        className="wisp-svg-mono"
-        fill={
-          phase === 2 && beat >= 1
-            ? toneStrokeVar('active')
-            : phase === 3 && beat >= 1
-              ? toneStrokeVar('done')
-              : 'var(--wisp-muted)'
-        }
-      >
-        {phase < 2
-          ? isPull
-            ? 'Rank 1: 待 NIXL READ'
-            : 'Rank 1: 待 NIXL WRITE'
-          : phase === 2
-            ? isPull
-              ? 'Rank 1: NIXL READ 传输中'
-              : 'Rank 1: NIXL WRITE 传输中'
-            : 'Rank 1 传输完成 (cnt -1)'}
-      </text>
-      <FlowPath
-        d="M 208 176 L 492 176"
-        tone={phase === 3 && beat >= 1 ? 'done' : phase === 2 && beat >= 1 ? 'active' : 'neutral'}
-        active={(phase === 2 || phase === 3) && beat >= 1}
-        dimmed={phase < 2 || beat === 0}
-        flow={(phase === 2 || phase === 3) && beat >= 1}
-        dashed={phase < 2 || beat === 0}
-        speed="fast"
-        strokeWidth={phase >= 2 && beat >= 1 ? 2.1 : 1.2}
-      />
-
-      {/* Signals from Ranks down into KVOutputAggregator */}
-      <line
-        x1={322}
-        y1={106}
-        x2={322}
-        y2={212}
-        stroke={
-          phase > 2 || (phase === 2 && beat >= 2) ? toneStrokeVar('done') : 'var(--wisp-border)'
-        }
-        strokeWidth={phase > 2 || (phase === 2 && beat >= 2) ? 1.4 : 1}
-        strokeDasharray={phase > 2 || (phase === 2 && beat >= 2) ? undefined : '3 3'}
-      />
-      <line
-        x1={378}
-        y1={176}
-        x2={378}
-        y2={212}
-        stroke={phase === 3 && beat >= 1 ? toneStrokeVar('done') : 'var(--wisp-border)'}
-        strokeWidth={phase === 3 && beat >= 1 ? 1.4 : 1}
-        strokeDasharray={phase === 3 && beat >= 1 ? undefined : '3 3'}
-      />
-
-      {/* KVOutputAggregator Barrier Card */}
-      <g className="wisp-svg-fade" opacity={phase === 0 && beat === 0 ? 0.45 : 1}>
-        {((phase === 0 && beat >= 1) ||
-          (phase === 2 && beat === 2) ||
-          (phase === 3 && beat === 1)) && (
-          <rect
-            x={247}
-            y={209}
-            width={206}
-            height={66}
-            rx={5}
-            fill="none"
-            stroke={toneStrokeVar(aggTone)}
-            strokeWidth={1.9}
-            className="wisp-svg-pulse"
-            pointerEvents="none"
-          />
-        )}
-        <rect
-          x={250}
-          y={212}
-          width={200}
-          height={60}
-          rx={4}
-          fill={toneFillVar(aggTone)}
-          stroke={toneStrokeVar(aggTone)}
-          strokeWidth={aggPending === 0 ? 2.0 : 1.4}
-        />
         <text
           x={350}
-          y={229}
-          textAnchor="middle"
-          className="wisp-svg-mono"
-          fill={toneStrokeVar(aggTone)}
-        >
-          KVOutputAggregator
-        </text>
-        <SvgTex x={350} y={247} width={180} size={11.5} tone={aggTone} tex={aggTex} />
-        <text
-          x={350}
-          y={264}
+          y={22}
           textAnchor="middle"
           className="wisp-svg-note"
-          fill={toneStrokeVar(aggTone)}
+          fill={exchanging ? toneStrokeVar('highlight') : 'var(--wisp-muted)'}
         >
-          {aggPending > 0 ? 'cnt > 0: 阻止提前释放 P 块' : 'cnt = 0: 通知两侧放行'}
+          {pull ? 'D 端请求源地址' : 'D 端发送 PUSH_REG'}
         </text>
-      </g>
-
-      {/* Release / Promotion Arrows from Aggregator to P & D Schedulers */}
-      <FlowPath
-        d="M 250 240 L 208 240"
-        tone={phase === 3 && beat >= 2 ? 'done' : 'highlight'}
-        active={phase === 3 && beat >= 2}
-        dimmed={phase < 3 || beat < 2}
-        flow={phase === 3 && beat >= 2}
-        dashed={phase < 3 || beat < 2}
-        strokeWidth={phase === 3 && beat >= 2 ? 2.0 : 1.1}
-      />
-      <FlowPath
-        d="M 450 240 L 492 240"
-        tone={phase === 3 && beat >= 2 ? 'done' : 'highlight'}
-        active={phase === 3 && beat >= 2}
-        dimmed={phase < 3 || beat < 2}
-        flow={phase === 3 && beat >= 2}
-        dashed={phase < 3 || beat < 2}
-        strokeWidth={phase === 3 && beat >= 2 ? 2.0 : 1.1}
-      />
-
-      {/* Bottom Formula Summary */}
-      <line x1={16} y1={288} x2={684} y2={288} stroke="var(--wisp-border)" strokeWidth={0.8} />
-      <g className="wisp-svg-fade" opacity={beat === 0 ? 0.35 : 1}>
-        <SvgTex x={350} y={304} width={660} size={11.5} tex={bottomTex} />
-      </g>
-    </SvgStage>
+        <FlowPath
+          d="M 494 34 L 206 34"
+          tone="highlight"
+          active={exchanging}
+          flow={exchanging}
+          dashed={!exchanging}
+          dimmed={!exchanging}
+        />
+        {[0, 1].map((rank) => {
+          const y = 56 + rank * 82;
+          const sent = rank < 2 - sending;
+          const received = rank < 2 - receiving;
+          const moving = phase === 2 && !sent;
+          const tone = sent ? 'done' : moving ? 'active' : 'neutral';
+          const action = sent
+            ? '传输完成'
+            : moving
+              ? pull
+                ? 'NIXL READ'
+                : 'NIXL WRITE'
+              : '等待传输';
+          return (
+            <g key={rank}>
+              <BlockPair
+                x={18}
+                y={y}
+                ids={['b4', 'b5']}
+                tone={released ? 'neutral' : 'active'}
+                status={released ? '已归还' : sent ? '发送完成，仍有引用' : '保留源块'}
+              />
+              <text
+                x={350}
+                y={y + 10}
+                textAnchor="middle"
+                className="wisp-svg-mono"
+                fill={toneStrokeVar(tone)}
+              >
+                Rank {rank} · {action}
+              </text>
+              <FlowPath
+                d={'M 206 ' + (y + 26) + ' L 494 ' + (y + 26)}
+                tone={tone}
+                active={sent || moving}
+                flow={moving}
+                dashed={!sent && !moving}
+                strokeWidth={moving ? 2.4 : 1.5}
+              />
+              <BlockPair
+                x={504}
+                y={y}
+                ids={phase ? ['d0', 'd1'] : ['—', '—']}
+                tone={received ? 'done' : phase ? 'highlight' : 'neutral'}
+                status={
+                  received
+                    ? '接收完成'
+                    : sent
+                      ? '等待接收确认'
+                      : moving
+                        ? '正在接收'
+                        : phase
+                          ? '已分配'
+                          : '未分配'
+                }
+              />
+            </g>
+          );
+        })}
+        <line x1={18} x2={682} y1={212} y2={212} stroke="var(--wisp-border)" />
+        {[sending, receiving].map((pending, i) => {
+          const x = 18 + i * 346;
+          const tone = pending ? 'highlight' : 'done';
+          return (
+            <g key={i}>
+              <text x={x} y={238} className="wisp-svg-title">
+                {i ? '接收' : '发送'}待确认 {pending} / 2
+              </text>
+              <text x={x + 318} y={238} textAnchor="end" className="wisp-svg-note">
+                {i ? receivingStatus : sendingStatus}
+              </text>
+              {[0, 1].map((rank) => (
+                <rect
+                  key={rank}
+                  x={x + rank * 162}
+                  y={250}
+                  width={156}
+                  height={10}
+                  rx={3}
+                  className="wisp-svg-fade"
+                  fill={rank < 2 - pending ? toneStrokeVar('done') : toneFillVar(tone)}
+                  stroke={rank < 2 - pending ? toneStrokeVar('done') : toneStrokeVar(tone)}
+                />
+              ))}
+              <text
+                x={x}
+                y={284}
+                className="wisp-svg-mono"
+                fill={pending ? 'var(--wisp-muted)' : toneStrokeVar('done')}
+              >
+                {i
+                  ? ready
+                    ? 'WAITING'
+                    : !phase
+                      ? '尚未入队'
+                      : receiving
+                        ? 'WAITING_FOR_REMOTE_KVS'
+                        : 'finished_recving'
+                  : released
+                    ? '_free_blocks()'
+                    : sending
+                      ? 'ref_cnt = 1'
+                      : 'finished_sending'}
+              </text>
+            </g>
+          );
+        })}
+      </SvgStage>
+    </>
   );
 }
 
-export function DpKvTransferInteractive({
-  title = '图 10：Pull 与 Push 模式 KV 传输及 KVOutputAggregator 释放交互图解',
-}: {
-  title?: string;
-}) {
+export function DpKvTransferInteractive({ title = '图 5：KV 传输与源块释放' }: { title?: string }) {
   assertMaxHues(['active', 'done', 'highlight']);
-
-  const figureRef = useRef<HTMLElement>(null);
   const [mode, setMode] = useState<KvTransferMode>('pull');
-  const [phase, setPhase] = useState<number>(2);
-  const [tourPlaying, setTourPlaying] = useState<boolean>(false);
-
-  const seq = usePhaseSequence({
-    beats: 4,
-    beatMs: 1200,
-    holdMs: 2400,
-    resetKey: `${mode}-${phase}`,
-    autoPlay: true,
-    observeRef: figureRef,
-    onCycleEnd: tourPlaying
-      ? () => {
-          setPhase((prev) => (prev + 1) % PHASES.length);
-        }
-      : undefined,
-  });
-
-  const isPull = mode === 'pull';
-  const captionByPhase = [
-    `P 端完成 Prefill 后将请求移出计算队列，但保留在 requests 字典中锁定物理块（$\\text{ref\\_cnt}=1$），并将 $\\text{KVOutputAggregator}$ 预期完成数设为 $2$。`,
-    isPull
-      ? 'Pull 模式下 D 端先分配目标块并挂起请求，随后通过握手通道向 P 端换取远端内存基址与 30 秒初始租约。'
-      : 'Push 模式下 D 端分配目标块后立即主动发送 PUSH_REG，把接收地址描述符预注册给 P 端后台写线程。',
-    isPull
-      ? 'D 端发起 NIXL READ 拉取 KV 块；Rank 0 先完成使聚合计数器从 2 降至 1，因 Rank 1 仍在读取，屏障阻止 P 端释放共享块。'
-      : 'P 端 nixl-push-writer 线程发起 NIXL WRITE 直写 D 端显存；Rank 0 先完成使计数降至 1，P 端仍维持在途写保护。',
-    isPull
-      ? 'Rank 1 完成读取后，KVOutputAggregator 计数器归零并上报调度器，P 端调用 _free_blocks 归还物理块，D 端晋升进入解码。'
-      : 'Rank 1 完成写入后聚合计数器归零，P 端无须等待 D 端回执排队即可尽早释放物理块，D 端同步晋升进入解码。',
-  ];
-
+  const steps = buildDpKvTransferSteps(mode);
+  const player = useKvPlayback(steps.length, 4, 2000);
+  const { state, label, caption } = steps[player.frame];
   return (
     <InteractiveFigure
       title={title}
-      label="Pull 与 Push 模式 PD 分离 KV 传输及 KVOutputAggregator 释放交互图"
-      caption={captionByPhase[phase]}
-      figureRef={figureRef}
-      demo={{
-        playing: tourPlaying,
-        onToggle: () => {
-          setTourPlaying((prev) => {
-            const next = !prev;
-            if (next) seq.restart();
-            return next;
-          });
-        },
-        label: tourPlaying ? '停止跨阶段连播' : '跨阶段全程连播',
-      }}
+      label="Pull 与 Push 模式下的 KV 传输与源块释放"
+      caption={caption}
+      figureRef={player.figureRef}
+      demo={player.demo}
       onReset={() => {
-        setTourPlaying(false);
         setMode('pull');
-        setPhase(2);
-        seq.restart();
+        player.reset();
       }}
       headerExtra={
         <Segmented
-          ariaLabel="切换 PD 分离 KV 传输模式"
+          ariaLabel="切换 KV 传输方式"
           value={mode}
           onChange={(next) => {
-            setTourPlaying(false);
-            if (next === mode) seq.restart();
-            else setMode(next);
+            player.pause();
+            setMode(next);
           }}
           options={[
-            { id: 'pull', label: 'Pull (D 拉 P)' },
-            { id: 'push', label: 'Push (P 推 D)' },
+            { id: 'pull', label: 'Pull（D 读）' },
+            { id: 'push', label: 'Push（P 写）' },
           ]}
         />
       }
       controls={
-        <div className="wisp-tl-bar">
-          <div className="wisp-tl-bar__left">
-            <Segmented
-              ariaLabel="选择传输生命周期阶段"
-              value={String(phase)}
-              onChange={(v) => {
-                const nextPhase = Number(v);
-                setTourPlaying(false);
-                if (nextPhase === phase) seq.restart();
-                else setPhase(nextPhase);
-              }}
-              options={PHASES.map((p) => ({ id: String(p.id), label: p.label }))}
-            />
+        <>
+          <div className="wisp-tl-bar">
+            <div className="wisp-tl-bar__left">
+              <Segmented
+                ariaLabel="选择传输阶段"
+                value={String(state.phase)}
+                onChange={(v) => {
+                  const first = steps.findIndex((s) => s.state.phase === Number(v));
+                  const next = steps.findIndex((s) => s.state.phase > Number(v));
+                  player.preview(first, (next < 0 ? steps.length : next) - 1);
+                }}
+                options={phases.map((label, i) => ({ id: String(i), label }))}
+              />
+            </div>
           </div>
-          <div className="wisp-tl-bar__right">
-            <button
-              type="button"
-              className="wisp-play-btn"
-              disabled={phase <= 0}
-              onClick={() => {
-                setTourPlaying(false);
-                setPhase((p) => Math.max(0, p - 1));
-              }}
-            >
-              上一步
-            </button>
-            <button
-              type="button"
-              className="wisp-play-btn"
-              disabled={phase >= PHASES.length - 1}
-              onClick={() => {
-                setTourPlaying(false);
-                setPhase((p) => Math.min(PHASES.length - 1, p + 1));
-              }}
-            >
-              下一步
-            </button>
-          </div>
-        </div>
+          <KvStepper player={player}>{label}</KvStepper>
+        </>
       }
     >
-      <DpKvStage mode={mode} phase={phase} beat={seq.beat} />
+      <TransferStage state={state} exchanging={player.frame === 2} />
     </InteractiveFigure>
   );
 }

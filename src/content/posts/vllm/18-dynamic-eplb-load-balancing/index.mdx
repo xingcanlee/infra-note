@@ -1,6 +1,6 @@
 ---
 title: '18 动态 EPLB 负载均衡与热迁移'
-description: '热点专家倾斜会拖慢整组 EP 同步屏障。本文聚焦 vLLM GPU 侧动态 EPLB，拆解窗口热点统计、冷态物理槽位布局、边着色无冲突分批与逐层双槽原子切换。'
+description: '热点专家所在的 GPU 可能拖慢整组推理。EPLB 按时间窗口统计各专家的负载，重新安排副本位置，再分批传输权重、逐层切换映射。'
 series: { id: vllm, order: 19 }
 pubDate: 2026-10-24
 draft: false
@@ -10,13 +10,13 @@ toc: true
 
 > 源码基准：`vllm@99b0b0b0`
 
-在[17 MoE 路由、模块化核与 DeepEP](../17-moe-routing-and-deepep/)中，即便路由器支持动态偏置，特定领域的集中请求仍会让少数热门专家吸纳过半 `token`。这种倾斜会直接拖慢整组 **EP（Expert Parallelism，专家并行）** 通信屏障。
+在[17 MoE 路由、模块化算子与 DeepEP](../17-moe-routing-and-deepep/)中，路由器为每个 token 选择逻辑专家。即使有动态偏置，内容相似的请求也可能集中选中少数专家。如果这些专家恰好在同一张卡上，整个 **EP（Expert Parallelism，专家并行）** 组都要等它算完。
 
-为在不中断推理且不重新编译 **CUDA Graph** 的前提下抹平负载倾斜，`vLLM` 在 `vllm/distributed/eplb/` 下实现了动态 **EPLB（Expert Parallel Load Balancing，专家并行负载均衡）**。整条链路将热点采集、物理槽位规划、无冲突权重搬运与逐层切换解耦为四道异步阶段（昇腾侧 `HIXL`/`Gloo` 实现见[11 昇腾动态 EPLB][asc-eplb]）。
+**EPLB（Expert Parallel Load Balancing，专家并行负载均衡）** 调整的是专家的物理位置和副本数量。`vllm/distributed/eplb/` 中的实现先统计一段时间内的路由结果，规划新的槽位布局，再逐层搬运权重并更新映射。这样可以保留 CUDA Graph 捕获时使用的张量地址。昇腾侧的 `HIXL` 和 `Gloo` 实现见[11 昇腾动态 EPLB][asc-eplb]。
 
-## 热点窗口统计与静态图稳定指针
+## 专家负载统计与静态图复用
 
-### `EplbController` 注入与固定地址视图
+### `EplbController` 与固定地址的计数张量
 
 开启 `enable_eplb` 后，`EplbController`（`vllm/v1/worker/gpu/eplb_utils.py:89-209`）在模型加载期创建 `EplbState`，并将三个共享状态视图注入每一层 MoE 的 `EplbLayerState`[^vllm-eplb-state][^vllm-eplb-utils]：
 
@@ -26,7 +26,7 @@ toc: true
 
 每次前向开始前，`prepare_forward()` 原地更新 `num_unpadded_tokens_tensors`。步末 `EplbState.step()` 按重排周期判定是否已进入距离下次调度的 `window_size` 观测窗；只有落入窗口时才将 `should_record_tensor` 翻为 `True`，避开早期无效步里的多余原子操作[^vllm-eplb-state]。
 
-### Knuth 哈希副本分散与窗口聚合
+### 副本选择与滑动窗口统计
 
 在路由阶段，当启用 `EPLB` 时，`BaseRouter._apply_eplb_mapping()` 调用 Triton 算子 `eplb_map_and_record`（`vllm/model_executor/layers/fused_moe/eplb_triton.py:8-47`）完成两件事[^vllm-base-router][^vllm-eplb-triton]：
 
@@ -35,9 +35,9 @@ toc: true
 
 触发重排 `rearrange()` 时，框架用 `scatter_add_` 按 `physical_to_logical_map` 将多卡物理负载聚合为全局逻辑专家直方图，再经 `all_reduce` 汇总到全集群一致的需求视图[^vllm-eplb-state]。
 
-## 冷态槽位布局与层次化重排规划
+## 专家副本的初始布局与重排
 
-### 初始物理槽位冷态分布
+### 启动时的冗余槽位分配
 
 服务刚启动尚未积累真实流量时，必须先按 `num_routed_experts` 与 `num_redundant_experts` 初始化全集群的物理槽位表。`EplbState.build_initial_global_physical_to_logical_map()`（`vllm/distributed/eplb/eplb_state.py:409-426`）采用顺序尾部追加策略[^vllm-eplb-state]：
 
@@ -55,11 +55,11 @@ def build_initial_global_physical_to_logical_map(
     return global_physical_to_logical_map
 ```
 
-如图 1 所示，以 $8$ 个逻辑专家、$4$ 个冗余槽位分布到 $4$ 张卡为例。`vLLM` GPU 侧生成 `[0..7, 0, 1, 2, 3]`，把冗余副本集中在尾部 Rank 2 与 Rank 3；而 `vllm-ascend` 则采用按 EP 卡轮询均摊的 `[0, 1, 2, 2, 3, 4, 4, 5, 6, 6, 7, 0]`，让冷态每张卡均持 $1$ 份冗余。两者的均衡表现强依赖于真实流量斜率：当热点集中在尾部未覆盖的专家时，轮询策略的最大均值比也可能升至 $1.900$，都需要随后交由动态窗口重排收敛。
+如图 1 所示，以 $8$ 个逻辑专家、$4$ 个冗余槽位分布到 $4$ 张卡为例。`vLLM` GPU 侧生成 `[0..7, 0, 1, 2, 3]`，把冗余副本集中在尾部 Rank 2 与 Rank 3；而 `vllm-ascend` 则采用按 EP 卡轮询均摊的 `[0, 1, 2, 2, 3, 4, 4, 5, 6, 6, 7, 0]`，启动时每张卡都有 $1$ 份冗余。每张卡的副本数相同，并不保证计算量相同。图中如果流量集中在没有额外副本的专家上，最忙的卡与平均负载之比仍可能达到 $1.900$。有了实际负载统计，EPLB 才能调整副本分布。
 
-![上方展示 vLLM GPU 顺序尾部追加 [0..7, 0, 1, 2, 3] 在 Rank 0..3 上的槽位分布；下方对照 vLLM-Ascend 按 EP 卡轮询均摊 [0, 1, 2, 2, 3, 4, 4, 5, 6, 6, 7, 0] 与偏斜热点下的最大均值比差异](./diagrams/07-eplb-init-slot-layout.drawio '图 1：GPU 顺序尾部追加与 Ascend 按卡轮询的初始冗余槽位分布对照')
+![上方展示 vLLM GPU 顺序尾部追加 [0..7, 0, 1, 2, 3] 在 Rank 0..3 上的槽位分布；下方对照 vLLM-Ascend 按 EP 卡轮询均摊 [0, 1, 2, 2, 3, 4, 4, 5, 6, 6, 7, 0] 与偏斜热点下的最大均值比差异](./diagrams/07-eplb-init-slot-layout.drawio '图 1：GPU 与昇腾的初始专家副本分布')
 
-### `DefaultEplbPolicy` 三步均衡与本地槽位保留
+### `DefaultEplbPolicy` 的分层均衡策略
 
 后台工作线程拿到全局逻辑负载直方图后，调用 `DefaultEplbPolicy.rebalance_experts()`（`vllm/distributed/eplb/policy/default.py:140-189`）分三步输出新的物理映射[^vllm-eplb-policy]：
 
@@ -69,25 +69,25 @@ def build_initial_global_physical_to_logical_map(
 
 若直接按新分布整表覆写槽位下标，仍在同一张卡上的专家也会被无谓搬迁。为此，`preserve_intragpu_slots()`（`default.py:191-260`）会先扫描新旧映射：凡是保留在同一张 GPU 上的逻辑专家，强制沿用其原有的本地槽位行号，仅把新迁入的专家填入剩余空槽[^vllm-eplb-policy]。
 
-## 边着色无端口冲突分批与逐层双槽切换
+## 权重迁移与逐层切换
 
-### `schedule_migration_batches()` 端点位掩码边着色
+### 用边着色划分迁移批次
 
 后台线程会通过 `EplbCommunicator` 向对端拉取新专家权重（CUDA 上支持 `nixl`、`symm_mem`、`pynccl`、`torch_nccl` 与 `torch_gloo`）。若全集群拷贝同时并发，网卡或 **NVLink（NVIDIA 高速卡间互连）** 端口会因多对一拥塞而挤占在线推理通信带宽[^vllm-parallel-cfg][^vllm-eplb-comm]。
 
-开启 `enable_migration_batching` 后，`schedule_migration_batches()`（`vllm/distributed/eplb/migration_scheduler.py:10-122`）先把同源同宿专家迁移合并为有向流 `MigrationFlow`，再用确定性首次适应边着色算法划分批次[^vllm-eplb-mig]。它通过位掩码 `(1 << src_rank) | (1 << dst_rank)` 跟踪每批已占用的发送与接收端点，保证同一迁移批次内每张 GPU 至多与一个对端通信。
+开启 `enable_migration_batching` 后，`schedule_migration_batches()`（`vllm/distributed/eplb/migration_scheduler.py:10-122`）先把源卡和目标卡都相同的迁移任务合并为有向流 `MigrationFlow`，再用确定性首次适应边着色算法划分批次[^vllm-eplb-mig]。它通过位掩码 `(1 << src_rank) | (1 << dst_rank)` 跟踪每批已占用的发送与接收端点，保证同一迁移批次内每张 GPU 至多与一个对端通信。
 
 ![上方展示 schedule_migration_batches 通过端点位掩码将跨卡传输切分为互不冲突的 Batch 1..4；下方对照后台线程与主前向流如何围绕 expert_buffer 与 CpuGpuEvent 完成逐层双槽搬运、权重覆写、映射切换与释放](./diagrams/09-eplb-migration-batch-and-commit.drawio '图 2：边着色无端口冲突分批迁移与逐层双缓冲原子切换')
 
-### 逐层 `expert_buffer` 接力与 `CpuGpuEvent` 同步
+### 逐层复用 `expert_buffer` 与事件同步
 
-为了避免一次申请全模型大小的冗余权重缓冲区导致显存不足，异步模式只为单层 MoE 分配一份 `expert_buffer` 中转槽，逐层接力完成迁移与映射提交（图 2 下方与图 3）[^vllm-eplb-async][^vllm-eplb-exec]：
+异步迁移只分配一份能容纳单层 MoE 权重的 `expert_buffer`。每迁完一层就更新映射，下一层可以复用同一块缓冲区（图 2 下方与图 3）[^vllm-eplb-async][^vllm-eplb-exec]：
 
 1. **后台流写入中转槽**：后台线程在独立 CUDA 流上执行 `transfer_layer()`，分批把新权重写入 `expert_buffer` 后调用 `stream.synchronize()`，挂出 `AsyncEplbLayerResult` 并阻塞等待 `consumed_event.wait()`。
 2. **主前向流步间集体校验**：主线程每执行完一次前向，就在 `EplbState.step()` 中通过 `cpu_all_reduce_` 确认全部 EP 卡均已产出当前层的 `pending_result`，避免跨卡步调不一时提前切换映射。
 3. **原子覆写与事件释放**：主前向流调用 `_move_to_workspace()`，经 `_copy_rows_kernel` 将中转权重覆写进 `expert_weights[l]` 并原地更新物理逻辑映射表，随后调用 `consumed_event.record()` 唤醒后台搬运第 $l + 1$ 层。
 
-```mermaid caption="图 3：GPU 异步 EPLB 后台分批搬运与主前向流逐层原子切换时序"
+```mermaid caption="图 3：EPLB 后台迁移与逐层切换"
 sequenceDiagram
     participant Main as 主前向线程与主流
     participant EP as EP CPU 屏障
@@ -104,9 +104,9 @@ sequenceDiagram
     end
 ```
 
-## 源码导航与运行边界
+## 源码索引与通信限制
 
-下表整理了动态 EPLB 在 `vllm@99b0b0b0` 中的核心源码分布与跨模块影响面。
+下表列出负载统计、布局规划和权重迁移分别涉及的模块。
 
 <details>
 <summary>展开 vLLM GPU 动态 EPLB 源码目录树</summary>
@@ -137,13 +137,13 @@ vllm/
 | 调整边着色或异步切换   | `eplb/migration_scheduler.py`、`rebalance_execute.py` | 核验 `CpuGpuEvent` 同步顺序与 `_copy_rows_kernel` 步幅 |
 | 扩展热迁移通信器后端   | `eplb/eplb_communicator.py`、`eplb/eplb_utils.py`     | 检查 `NCCL_MAX_CTAS = 8` 防死锁限制                    |
 
-> [!NOTE] 运行约束与硬件核验边界
+> [!NOTE] 并发通信与共享专家
 >
 > 1. **并发通信器 SM 限幅**：当 `DeepGEMM MegaMoE` 与 `NCCL` 类 EPLB 通信器并发运行时，`override_envs_for_eplb()` 会强制将 `NCCL_MAX_CTAS` 限幅至 $8$，防止合作发射争抢 SM 触发死锁[^vllm-eplb-utils]。
 > 2. **静态图与共享专家约束**：开启 EPLB 后，只有通信后端属于 `allgather_reducescatter`、`deepep_v2` 或 `flashinfer_nvlink_one_sided` 之一时，才允许继续开启共享专家异步重叠[^vllm-shared]。
-> 3. **核验边界声明**：文中全部文件路径、类名与行号均已在本地 `vllm@99b0b0b0` 仓库实读核验，未在物理 GPU 集群上运行实测压测。
+> 3. **验证范围**：本文依据 `vllm@99b0b0b0` 源码，迁移期间的吞吐和延迟未实测。
 
-在配备 NVIDIA GPU 的 `vllm` 仓库根目录下，可运行下列上游单测核验负载均衡策略、边着色调度与异步热迁移提交（当前无本地 GPU，以下命令均**未实测**）：
+以下测试用于检查负载均衡策略、边着色调度与异步热迁移提交。命令在 vLLM 仓库根目录执行，本文**未实测**。
 
 ```bash
 # EPLB 策略规划、边着色分批与异步热迁移单测（未实测）
@@ -152,7 +152,7 @@ pytest tests/distributed/eplb/test_eplb_policy.py \
        tests/distributed/eplb/test_async_eplb.py
 ```
 
-至此，GPU 侧 MoE 路由、三代 `DeepEP` 通信与在线 `EPLB` 热迁移已完整接通。下一章[19 投机解码、MTP 与 DSpark](../19-speculative-decoding-and-mtp/)将回到整批解码吞吐优化，拆解 `vLLM` V1 如何在多步候选提议下同步维护前瞻槽位、非因果滑窗与融合多步图。
+EPLB 解决的是同一步内各 GPU 负载不均的问题。要让目标模型一次前向验证多个候选 token，还需要为候选位置分配 KV 槽位，详见[19 投机解码、MTP 与 DSpark](../19-speculative-decoding-and-mtp/)。
 
 [asc-eplb]: ../../vllm-ascend/11-ascend-dynamic-eplb/
 

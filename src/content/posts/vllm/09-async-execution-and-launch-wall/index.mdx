@@ -1,6 +1,6 @@
 ---
 title: '09 异步执行模型与 CPU 发射瓶颈'
-description: '小批量解码时 GPU 算子仅运行数微秒，CPU 分发与步间回读却频频制造空闲气泡。本文沿双请求解码流水线，拆解 vLLM 异步队列递推、跨步占位状态机、UvaBufferPool 无锁隔离与 AsyncOutput 延迟同步。'
+description: 'GPU 完成采样前，调度器就可以为下一步分配额度。两个并发请求的时间线展示了占位符、轮转缓冲区和延迟回传如何配合，以及结构化输出何时需要等待。'
 series: { id: vllm, order: 10 }
 pubDate: 2026-10-29
 draft: false
@@ -12,13 +12,13 @@ import { AsyncStepOverlapInteractive } from './interactive/async-step-overlap';
 
 > 源码基准：`vllm@99b0b0b0`
 
-[Worker 启动与 ModelRunner V2](../08-worker-and-model-runner-v2/)把请求状态常驻显存，省去了跨步组装输入时的张量重排开销。但在小批量 **Decode（解码）** 场景下，执行时间线仍存在两类空闲间隙。单步前向内部，Python 通过 C++ **Dispatcher（算子分发器）** 下发一个轻量算子约需 $5\text{–}15\text{ }\mu\text{s}$，而硬件执行只跑 $2\text{–}3\text{ }\mu\text{s}$。
+[Worker 启动与 ModelRunner V2](../08-worker-and-model-runner-v2/)介绍了如何把请求状态保留在显存中，省去了跨步组装输入时的张量重排开销。但在小批量 **Decode（解码）** 场景下，执行时间线仍存在两类空闲间隙。以一组假设的耗时为例。单步前向内部，Python 通过 C++ **Dispatcher（算子分发器）** 下发一个轻量算子约需 $5\text{–}15\text{ }\mu\text{s}$，而GPU 执行它只需 $2\text{–}3\text{ }\mu\text{s}$。
 
-$60$ 层网络数百次下发累计耗时可达 $2\text{–}5\text{ ms}$。跨步之间如果每轮都要等待 **D2H（Device-to-Host，设备到主机）** 传回采样结果，计算流还会再次停顿。
+按这个量级估算，$60$ 层网络中数百次算子下发的总耗时可能达到 $2\text{–}5\text{ ms}$。跨步之间如果每轮都要等待 **D2H（Device-to-Host，设备到主机）** 传回采样结果，计算流还会再次停顿。
 
-单步内部的下发开销由 `torch.compile` 与静态图压缩，详见[《推理执行图：CUDA Graph 与 ACL Graph》第 2 章](../../execgraph/02-torch-compile-fundamentals/)。本文沿一条 `EngineCore` 到 `GPUModelRunner` 的调用边界，剥离多模态编码器、池化模型与 ROCm 分支，拆解连续解码步骤间的等待消除机制。图 1 展示 `vLLM` 开启异步调度后的三路协同主干。
+单步内部的下发开销由 `torch.compile` 与静态图压缩，详见[《推理执行图：CUDA Graph 与 ACL Graph》第 2 章](../../execgraph/02-torch-compile-fundamentals/)。这里看相邻两步之间的等待。图 1 把 `EngineCore` 的调度、`GPUModelRunner` 的计算和结果回传画在同一条时间轴上，便于对照哪些操作可以重叠。
 
-```mermaid caption="图 1：vLLM 异步调度的配置门禁、三流重叠主路径与退化分支总览"
+```mermaid caption="图 1：异步调度的启用条件与执行顺序"
 flowchart TB
   CFG["VllmConfig 门禁推导<br/>depth 默认 2 · pooling 与不兼容执行器关闭"] --> SCH["AsyncScheduler 占位调度<br/>占位加 1 · Draft 预填负 1"]
   SCH --> GATE{"存在结构化输出<br/>且 placeholder 大于 0?"}
@@ -28,7 +28,7 @@ flowchart TB
   QUE --> COPY["output_copy_stream 异步 D2H<br/>copy_event 延后同步与裁剪"]
 ```
 
-## 异步队列递推与发射瓶颈模型
+## CPU 发射开销与 GPU 队列等待
 
 要量化计算流何时吃满算力、何时被主机拖慢，我们先看单步内的命令下发模型。设一次前向包含 $N$ 个顺序算子，第 $i$ 个算子的主机下发耗时为 $t_{\text{cpu}, i}$，设备执行耗时为 $t_{\text{dev}, i}$。若采用同步发射（例如设置 `CUDA_LAUNCH_BLOCKING=1` 强制每次下发等待完成），总耗时等于两侧耗时累加：
 
@@ -51,7 +51,7 @@ $$
 
 相反，在 **Launch-bound（发射主导，$t_{\text{cpu}} > t_{\text{dev}}$）** 场景下，取 $t_{\text{cpu}} = 0.8\text{ ms}$、$t_{\text{dev}} = 0.6\text{ ms}$。队列始终没有积压，每对算子之间都会出现 $(t_{\text{cpu}} - t_{\text{dev}})$ 空泡，总耗时退化为 $4.60\text{ ms}$。对于连续 $N$ 个发射受限算子，总耗时化简为 $T_{\text{launch\_bound}} = \sum_{i=1}^{N} t_{\text{cpu}, i} + t_{\text{dev}, N}$，设备利用率上限受制于 $t_{\text{dev}} / t_{\text{cpu}}$（上例为 $75.0\%$，实机 $3\text{ }\mu\text{s}$ 对 $10\text{ }\mu\text{s}$ 仅约 $30\%$）。图 2 按等比尺度对比这四种执行形态。
 
-![同步串行耗时 7.0 ms 且利用率为 42.9%，Compute-bound 异步 FIFO 降至 4.6 ms，op3 调用 .item() 同步排空后反弹至 5.2 ms，Launch-bound 下设备端出现规律性算子间歇气泡](./diagrams/05-async-launch-timeline.drawio '图 2：同步串行、Compute-bound 异步 FIFO、隐式同步排空与发射受限对比')
+![同步串行耗时 7.0 ms 且利用率为 42.9%，Compute-bound 异步 FIFO 降至 4.6 ms，op3 调用 .item() 同步排空后反弹至 5.2 ms，Launch-bound 下设备端出现规律性算子间歇气泡](./diagrams/05-async-launch-timeline.drawio '图 2：CPU 发射速度和隐式同步对 GPU 队列的影响')
 
 为防止热路径混入隐式同步，vLLM 在 `GPUWorker` 的执行与采样入口挂载 `@with_gpu_sync_check` 装饰器[^vllm-sync-debug]。当设置 `VLLM_GPU_SYNC_CHECK` 为 `"warn"` 或 `"error"` 时，预热结束后开启 `torch.cuda.set_sync_debug_mode("warn")`。框架同时包装张量传输方法，拦截未固定物理页的异步拷贝：
 
@@ -73,9 +73,9 @@ def _cpu_copy_stall_reason(
 
 即使传入 `non_blocking=True`，若主机张量未经 `pin_memory()` 固定物理页或内存跨步不稠密，CUDA 驱动仍会同步复制到临时分页缓冲再发起 **DMA（Direct Memory Access，直接内存访问）**，导致主线程阻塞。
 
-## 跨步调度流水与占位符状态机
+## 跨步调度与输出占位符
 
-单步内部靠静态图压平后，自回归解码还面临步间数据依赖：Step $n+1$ 的输入 token 正是 Step $n$ 刚采样的输出。如果 `EngineCore` 每轮都阻塞等待结果回传再调度下一轮，GPU 在步间仍会空转。
+静态图可以减少单步内的发射开销，但相邻解码步骤之间仍有数据依赖：Step $n+1$ 的输入 token 正是 Step $n$ 刚采样的输出。如果 `EngineCore` 每轮都阻塞等待结果回传再调度下一轮，GPU 在步间仍会空转。
 
 vLLM V1 通过 `async_scheduling`（默认启用）与 `async_scheduling_depth`（默认值 $2$）打破这层串行耦合[^vllm-cfg]。其中 `VllmConfig.max_concurrent_batches` 计算式为 $\text{pp\_size} + \text{async\_scheduling\_depth} - 1$。当流水线并行 `PP=1` 且深度为 $2$ 时，引擎允许最多 $2$ 个批在途重叠，核心类协作关系如图 3 所示。
 
@@ -116,14 +116,11 @@ classDiagram
   AsyncOutputFuture --> AsyncModelRunnerOutput : 延迟兑现
 ```
 
-下面锁定一组贯穿全文的双请求并发解码样本追踪调度状态：设流水线并行 `PP=1`、`async_scheduling_depth` 为 $2$（即在途队列上限 `batch_queue_size` 为 $2$）。
+以两个同时解码的请求为例。设流水线并行 `PP=1`、`async_scheduling_depth` 为 $2$（即在途队列上限 `batch_queue_size` 为 $2$）。
 
-样本包含两个请求：普通解码请求 `req_0`（带 $K=2$ 步投机解码，提示词长 $6$、输出上限 `max_tokens` 为 $4$）与开启结构化 JSON 输出的请求 `req_1`。图 4 对比同步 `step()` 与异步 `step_with_batch_queue()` 在五个阶段的跨步重叠与门控退化，拖动进度条或切换场景可观察各泳道瞬态。
+两个请求分别是 `req_0`（带 $K=2$ 步投机解码，提示词长 $6$、输出上限 `max_tokens` 为 $4$）与开启结构化 JSON 输出的请求 `req_1`。图 4 对比同步 `step()` 与异步 `step_with_batch_queue()` 的执行顺序。切换到结构化输出场景，可以看到采样在哪一步需要等待。
 
-<AsyncStepOverlapInteractive
-  client:visible
-  title="图 4：EngineCore 同步步进与 step_with_batch_queue 异步流水推演"
-/>
+<AsyncStepOverlapInteractive client:visible title="图 4：EngineCore 的同步与异步调度" />
 
 同步模式下，`EngineCore.step()` 发起 `execute_model` 后在 `_wait_for_output(future)` 处阻塞[^vllm-core]。主线程必须等本轮结果回传落地，才能进入下一轮 `schedule()`。切换到 `step_with_batch_queue()` 后，控制循环优先填满在途队列[^vllm-core]：
 
@@ -154,11 +151,11 @@ model_output = self._wait_for_output(future)
 
 只要队列 `batch_queue` 尚未装满，调度循环就在提交 Step $n$ 后直接返回 `None`。下一轮循环立刻规划 Step $n+1$，把 CPU 调度与组装隐藏进 Step $n$ 的 GPU 计算窗。队列达到上限 $2$ 时，再弹出队尾最老的 `future` 并等待结果。
 
-因为 Step $n$ 尚未完成采样，CPU 调度器不知新生成的 token ID 和投机 Draft token。`AsyncScheduler` 因此跳过未完成的 `is_prefill_chunk`，累加 `num_output_placeholders += self.num_sampled_tokens_per_step + cur_num_spec_tokens`，并将 `spec_token_ids` 预填为 `-1` 数组[^vllm-async-sched]。调度器校验 `max_tokens` 时扣除未兑现占位并加上在途最少保证产出数，越界即跳过调度[^vllm-sched]。
+因为 Step $n$ 尚未完成采样，调度器还拿不到新生成的 token ID 和投机 Draft token。`AsyncScheduler` 因此跳过未完成的 `is_prefill_chunk`，累加 `num_output_placeholders += self.num_sampled_tokens_per_step + cur_num_spec_tokens`，并将 `spec_token_ids` 预填为 `-1` 数组[^vllm-async-sched]。调度器校验 `max_tokens` 时扣除尚未返回的占位数，再加上在途步骤至少会生成的 token 数，越界即跳过调度[^vllm-sched]。
 
-当 `update_from_output` 收到真实输出时，若 `req_0` 拒绝了 $1$ 个投机 token，调度器先按 `num_output_placeholders -= num_rejected` 与 `num_computed_tokens` 回滚拒绝偏移，再从 `num_output_placeholders` 减去实际返回的 `num_new_tokens`[^vllm-sched]。图 5 与图 6 分别从状态流转和槽位条带拆解占位生命周期与 `deferred_step` 门控。
+当 `update_from_output` 收到真实输出时，若 `req_0` 拒绝了 $1$ 个投机 token，调度器先按 `num_output_placeholders -= num_rejected` 与 `num_computed_tokens` 回滚拒绝偏移，再从 `num_output_placeholders` 减去实际返回的 `num_new_tokens`[^vllm-sched]。图 5 和图 6 标出了何时增加或扣除占位，以及何时需要用 `deferred_step` 推迟采样。
 
-```mermaid caption="图 5：AsyncScheduler 占位累加、拒绝回滚、抢占隔离与 deferred_step 状态流转"
+```mermaid caption="图 5：异步调度中的占位、回退与延迟采样"
 stateDiagram-v2
   [*] --> Scheduled : schedule() 下发 Step n
   Scheduled --> Queued : 无未兑现结构化占位，入队 batch_queue
@@ -170,23 +167,23 @@ stateDiagram-v2
   Reconciled --> [*] : 扣除拒收位并核销占位，满足 defer_block_free 栅栏后释放块
 ```
 
-![req_0 在 Step n 写入 +1 采样位与两个 -1 投机位，output 兑现拒收 1 个时回退 computed -= 1 并核销 3 个占位；底部受 defer_block_free 栅栏校验 last_sched_seq 不大于 processed_step_seq 后才回收物理块](./diagrams/05-async-placeholder-state.drawio '图 6：2 请求样本下的 -1 占位计数、拒绝回退与延迟物理块释放栅栏')
+![req_0 在 Step n 写入 +1 采样位与两个 -1 投机位，output 兑现拒收 1 个时回退 computed -= 1 并核销 3 个占位；底部受 defer_block_free 栅栏校验 last_sched_seq 不大于 processed_step_seq 后才回收物理块](./diagrams/05-async-placeholder-state.drawio '图 6：两个请求的占位计数与块释放时机')
 
-> [!WARNING] 抢占陈旧输出与物理块保护
+> [!WARNING] 抢占后如何处理尚未返回的结果
 >
 > 若请求在途期间被抢占，调度器将未完成数转存至 `num_stale_output_tokens` 并清零占位，滞后结果仅扣减计数而不污染新状态。配合异步 KV 传输时，须启用 `defer_block_free` 栅栏拦截未写完的物理块回收[^vllm-sched]。
 
 对于 `req_1` 这类带结构化约束的请求，语法 **FSM（Finite State Machine，有限状态机）** 必须拿到 Step $n$ 的真实 token 才能计算 Step $n+1$ 的词表掩码。只要 `req_1` 存在未兑现占位，`AsyncScheduler` 就将 `pending_structured_output_tokens` 设为 `True`[^vllm-async-sched]。`EngineCore` 仍先下发 `execute_model` 跑完前向，但将采样挂起在 `deferred_step`，直到队列里不再有与它共享请求的在途批，再取回 `take_draft_token_ids()`、计算 `get_grammar_bitmask()` 并补发 `sample_tokens()`[^vllm-core]。
 
-## 设备端原地衔接、无锁隔离与延迟同步
+## GPU 端的状态更新与结果回传
 
-调度器解决了控制面的提前编排，Worker 执行器仍要打通两条设备数据通路。一条让 Step $n+1$ 在设备端不经 CPU 读回直接拿到上步采样 token；另一条保证 CPU 准备下轮元数据时不覆写 DMA 正在读取的缓冲。
+调度器可以提前安排下一步，Worker 还要处理两处数据依赖。Step $n+1$ 需要在 GPU 上直接读取上一步的采样结果。CPU 准备下一轮元数据时，也要避开 DMA 仍在读取的缓冲区。
 
-### 显存原地衔接消除输入端 D2H
+### 下一步直接读取上一步的采样结果
 
 自回归生成时，Step $n$ 采样的 token 只供 Step $n+1$ 的嵌入层查表消费，外层客户端只需要异步拷贝一份备份。如图 7 所示，`GPUModelRunner.sample_tokens()` 先构造 `AsyncOutput` 记录拷贝流，再在主计算流调用 `postprocess_sampled()` 把新 token 原地写入常驻张量 `last_sampled_tokens`，并同步推进 `all_token_ids` 与 `num_computed_tokens`[^vllm-mrv2][^vllm-input-batch]。
 
-![主计算流通过 postprocess_sampled 将新 token 写入 HBM 的 last_sampled_tokens，下一轮 prepare_inputs 同流直读覆盖 input_ids；同时 output_copy_stream 在 postprocess 之前分叉执行 AsyncOutput 拷贝并记录阻塞型 copy_event](./diagrams/05-hbm-inplace-handoff.drawio '图 7：HBM 原地衔接与 AsyncOutput 独立拷贝流分叉机制')
+![主计算流通过 postprocess_sampled 将新 token 写入 HBM 的 last_sampled_tokens，下一轮 prepare_inputs 同流直读覆盖 input_ids；同时 output_copy_stream 在 postprocess 之前分叉执行 AsyncOutput 拷贝并记录阻塞型 copy_event](./diagrams/05-hbm-inplace-handoff.drawio '图 7：GPU 上的采样结果复用与异步回传')
 
 紧接着 Step $n+1$ 的 `prepare_inputs()` 在同一条 `main_stream` 上发射 `combine_sampled_and_draft_tokens`，直接从 `last_sampled_tokens` 和 `draft_tokens` 读出真实 token ID，覆盖本轮 `input_ids` 末端输入槽位[^vllm-mrv2][^vllm-input-batch]。同一计算流的 FIFO 语义天然保证了写后读可见性，无需任何 CPU-GPU 同步（多卡常驻行更新机制参见[02 连续批处理、Chunked Prefill 与统一调度](../02-continuous-batching-and-scheduler/)）：
 
@@ -202,13 +199,13 @@ stateDiagram-v2
         tl.store(input_ids_ptr + logits_start, last_token_id)
 ```
 
-### 环形双缓冲实现主机无锁隔离
+### 在途批次轮流使用缓冲槽
 
 解决输出 token 衔接后，CPU 组装下一轮元数据时还会遇到主机与设备内存竞态。早期 V1 维护单份共享 **Pinned Memory（锁页内存）** 缓冲并加异步屏障锁，防止 CPU 在 DMA 读取 Step $n$ 时覆写数据，但既容易漏加又限制了重叠空间[^vllm-mrv2-doc]。
 
-ModelRunner V2 改用“非固定真值加环形槽位池”消除了屏障锁[^vllm-buf]。`UvaBackedTensor` 把主机真值 `self.np` 留在常规可分页内存上，CPU 可随时写入。`UvaBufferPool` 则按 `max_concurrent_batches` 预分配多份独立 Pinned **UVA（Unified Virtual Addressing，统一虚拟寻址）** 槽位。每次拷贝按 `_curr = (_curr + 1) % max_concurrency` 轮转槽位（图 8），块表等大矩阵再由 `StagedWriteTensor` 打包稀疏差量原地提交[^vllm-buf]。
+ModelRunner V2 为每个在途批次保留独立的数据副本[^vllm-buf]。`UvaBackedTensor` 把主机端数据 `self.np` 留在常规可分页内存上，CPU 可随时写入。`UvaBufferPool` 则按 `max_concurrent_batches` 预分配多份独立 Pinned **UVA（Unified Virtual Addressing，统一虚拟寻址）** 槽位。每次拷贝按 `_curr = (_curr + 1) % max_concurrency` 轮转槽位（图 8），块表等大矩阵再由 `StagedWriteTensor` 合并提交改动过的部分[^vllm-buf]。
 
-![旧版单一共享 Pinned 缓冲会触发 CPU 写入与 DMA 读取冲突；MRV2 将真值留在非 Pinned 的 self.np，UvaBufferPool 按 max_concurrent_batches 轮转多份独立 Pinned UVA 槽位，配合 StagedWriteTensor 消除异步屏障锁](./diagrams/05-mrv2-lockfree-pool.drawio '图 8：V1 共享缓冲竞态屏障与 MRV2 UvaBufferPool 环形隔离对照')
+![旧版单一共享 Pinned 缓冲会触发 CPU 写入与 DMA 读取冲突；MRV2 将主机副本保留在非 Pinned 的 self.np，UvaBufferPool 按 max_concurrent_batches 轮转多份独立 Pinned UVA 槽位，配合 StagedWriteTensor 消除异步屏障锁](./diagrams/05-mrv2-lockfree-pool.drawio '图 8：共享单个缓冲区与轮转多个缓冲区的区别')
 
 此外，注意力元数据建表往往需要 CPU 侧序列长度。MRV2 在 `prepare_inputs()` 里直接按 `num_computed_tokens_np + num_scheduled_tokens_upper_bound` 算出上界 `seq_lens_cpu_upper_bound`，替代同步回读设备 `seq_lens.cpu()`[^vllm-mrv2]。开启 `async_scheduling` 且部署多副本数据并行（`DP > 1`）时，图模式协商也自动切到主机 `cpu_all_reduce_`，不阻塞设备计算流[^vllm-cfg][^vllm-dp]。
 
@@ -235,7 +232,7 @@ for token_ids, num_tokens in zip(sampled_token_ids, num_sampled_tokens):
 
 构造 `torch.Event(blocking=True)` 可以让等待线程休眠让出 CPU，避免自旋轮询抢占 CUDA 驱动锁[^vllm-async-out]。单进程 `UniProcExecutor` 返回 `AsyncOutputFuture`，延迟到 `future.result()` 时调用 `get_output()`[^vllm-uni]；多进程 `MultiprocExecutor` 则由 Worker 侧 `WorkerAsyncOutputCopy` 后台线程绑定设备上下文后执行 `get_output()`，完成同步裁剪再写入 `worker_response_mq`[^vllm-mp]。图 9 串起从 `step_with_batch_queue()` 到核销占位的端到端时序。
 
-```mermaid caption="图 9：异步调度从 step_with_batch_queue 到 AsyncOutput.get_output 的端到端时序"
+```mermaid caption="图 9：提交批次与取回采样结果的调用顺序"
 sequenceDiagram
   autonumber
   participant EC as EngineCore
@@ -256,7 +253,7 @@ sequenceDiagram
   EC->>AS: update_from_output() 核销占位与释放到期块
 ```
 
-## 退化条件、目录入口与排查边界
+## 异步调度的限制与排查方法
 
 异步调度能在大部分解码稳态下隐藏主机调度与 D2H 拷贝延迟，遇到下列五类明确边界时会自动关闭或局部退化：
 
@@ -300,7 +297,7 @@ vllm/
 | 变更 D2H 输出或拷贝流  | `vllm/v1/worker/gpu/async_utils.py`、`vllm/v1/worker/gpu/model_runner.py`   | 保证 `AsyncOutput` 先于 `postprocess_sampled` 构造并延迟裁剪        |
 | 排查热路径隐式主机阻塞 | `vllm/utils/gpu_sync_debug.py`、`vllm/v1/worker/gpu_worker.py`              | 用 `VLLM_GPU_SYNC_CHECK=error` 验证 `@with_gpu_sync_check` 路径     |
 
-在对应 GPU 或 CPU 测试环境下，可运行下列上游单测核验占位计数、队列排空与同步诊断（本地无加速卡环境，以下命令均**未实测**）：
+以下测试用于检查占位计数、队列排空与同步诊断。命令在 vLLM 仓库根目录执行，本文**未实测**。
 
 ```bash
 # CPU 侧验证 AsyncScheduler 占位上限、抢占回退与队列行为（未实测）
@@ -312,7 +309,7 @@ VLLM_GPU_SYNC_CHECK=error pytest tests/v1/e2e/general/test_async_scheduling.py
 
 排查步间气泡或隐式同步时，导出 `VLLM_GPU_SYNC_CHECK=error` 可直接报错定位 `.item()` 或分页拷贝位置；传入 `--no-async-scheduling` 可回退到同步基线，调大 `--async-scheduling-depth` 则用于观察跨节点低批量解码下的额外掩盖收益。
 
-跨步异步调度隐藏了单实例内的控制面编排与 D2H 延迟。把推理扩展到多卡多节点后，集群还必须处理跨进程拓扑切分、共享内存广播与长上下文跨卡分片。下一篇[10 运行拓扑、并行映射与集合通信](../10-runtime-topology-and-collectives/)与[11 上下文并行：PCP 与 DCP](../11-context-parallel-pcp-and-dcp/)接着拆解这些集群协同边界。
+单个实例可以让调度和结果回传与 GPU 计算重叠。多卡部署还需要协调各进程的通信顺序，并决定如何切分长序列。两部分分别见[10 运行拓扑、并行映射与集合通信](../10-runtime-topology-and-collectives/)与[11 上下文并行：PCP 与 DCP](../11-context-parallel-pcp-and-dcp/)。
 
 [^vllm-sync-debug]: `vllm/utils/gpu_sync_debug.py:42-83, 268-309, 386-403` 与 `vllm/v1/worker/gpu_worker.py:1285-1287, 1507-1515`（Apache-2.0），`VLLM_GPU_SYNC_CHECK` 启用 `torch.cuda.set_sync_debug_mode("warn")`，拦截显式同步与非固定页或非稠密 `non_blocking` 拷贝。
 

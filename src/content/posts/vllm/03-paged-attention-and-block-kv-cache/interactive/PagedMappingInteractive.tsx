@@ -1,4 +1,6 @@
-import { useMemo, useRef, useState } from 'react';
+import { useState } from 'react';
+import './paged-mapping.css';
+import { KvStepper, useKvPlayback } from '../../interactive/KvPlayback';
 import { type Step } from '@/interactive/kit';
 import {
   FlowPath,
@@ -12,7 +14,6 @@ import {
   assertMaxHues,
   toneFillVar,
   toneStrokeVar,
-  usePlaybackSequence,
   useSvgDefs,
   type AnyTone,
 } from '@/interactive/kit';
@@ -33,28 +34,28 @@ export function buildPagedMappingSteps(): Step<PagedMappingStepState>[] {
   assertMaxHues(['active', 'done', 'highlight']);
   return [
     {
-      label: 'Prefill (t0..t6)',
+      label: '写入 7 个',
       state: {
         phase: 'prefill',
         formulaTex: '$k=\\lfloor 6/4 \\rfloor=1,\\; p=\\text{bt}[1]=1,\\; o=2,\\; \\text{slot}=6$',
       },
-      caption: '按需申请 2 个离散物理块，消除连续预留槽位浪费。',
+      caption: '7 个位置分两块存。P7 存前 4 个，P1 存后 3 个。',
     },
     {
-      label: 'Decode 步 1 (写入 t7)',
+      label: '填满 P1',
       state: {
         phase: 'decode1',
         formulaTex: '$k=\\lfloor 7/4 \\rfloor=1,\\; p=\\text{bt}[1]=1,\\; o=3,\\; \\text{slot}=7$',
       },
-      caption: '优先填满未满尾块空槽，无需申请新物理块。',
+      caption: 'P1 还剩最后一格，可以直接写位置 7。',
     },
     {
-      label: 'Decode 步 2 (分配 P3)',
+      label: '申请 P3',
       state: {
         phase: 'decode2',
         formulaTex: '$k=\\lfloor 8/4 \\rfloor=2,\\; p=\\text{bt}[2]=3,\\; o=0,\\; \\text{slot}=12$',
       },
-      caption: '尾块写满后按需挂入 P3，跨过已被其他请求占用的 P2，实现零外部碎片扩张。',
+      caption: 'P1 已满。位置 8 写进 P3 的第一格，槽号是 12。',
     },
   ];
 }
@@ -131,6 +132,25 @@ function tokX(idx: number): number {
   return 76 + blk * 200 + off * 46;
 }
 
+function AddressPath({ d, phase }: { d: string; phase: number }) {
+  return (
+    <g>
+      <FlowPath d={d} tone="done" strokeWidth={1.7} />
+      <path
+        className="kv-address-trace"
+        d={d}
+        pathLength={1}
+        stroke={toneStrokeVar('done')}
+        style={{ animationDelay: phase * 300 + 'ms' }}
+        strokeWidth={4}
+        strokeLinecap="round"
+        fill="none"
+        pointerEvents="none"
+      />
+    </g>
+  );
+}
+
 function StageContent({
   effPos,
   filledCount,
@@ -205,7 +225,9 @@ function StageContent({
       </g>
 
       <text x={684} y={20} textAnchor="end" className="wisp-svg-mono" fill="var(--wisp-muted)">
-        {isPinned ? `检视 t${effPos} · 显存 32 槽` : `当前序列：${filledCount} tokens · 显存 32 槽`}
+        {isPinned
+          ? `查看位置 ${effPos} · 显存 32 槽`
+          : `当前序列：${filledCount} tokens · 显存 32 槽`}
       </text>
 
       {/* Zone 1: Logical Token Sequence L0, L1, L2 (4 slots per logical block) */}
@@ -316,7 +338,7 @@ function StageContent({
       })}
 
       {/* Z-Flow Step 1: Token -> Formula Calculation Box */}
-      <FlowPath d={arrow1Path} tone="done" flow speed="fast" strokeWidth={1.9} />
+      <AddressPath key={'query-' + effPos} d={arrow1Path} phase={0} />
 
       {/* Zone 2 Left: Structured OS-Style Page Table (block_table) */}
       <rect
@@ -406,12 +428,10 @@ function StageContent({
       })}
 
       {/* Z-Flow Step 2: Formula Card Left -> Active Page Table Row Right */}
-      <FlowPath
+      <AddressPath
+        key={'table-' + effPos}
         d={`M 343 ${rowCenterY} L 313 ${rowCenterY}`}
-        tone="done"
-        flow
-        speed="fast"
-        strokeWidth={1.9}
+        phase={1}
       />
 
       {/* Zone 2 Right: Address Translation Card */}
@@ -460,12 +480,10 @@ function StageContent({
       />
 
       {/* Z-Flow Step 3: Active Page Table Row Bottom -> Exact Physical Slot in 1D HBM Strip */}
-      <FlowPath
+      <AddressPath
+        key={'slot-' + effPos}
         d={`M 164 207 C 164 226, ${hitSlotCenterX} 226, ${hitSlotCenterX} 245`}
-        tone="done"
-        flow
-        speed="fast"
-        strokeWidth={2.0}
+        phase={2}
       />
 
       {/* Zone 3: 1D Linear Physical HBM Strip (8 Physical Blocks P0..P7 = 32 Slots) */}
@@ -482,7 +500,7 @@ function StageContent({
                 y={by - 2}
                 width={82}
                 height={78}
-                rx={5}
+                rx={4}
                 fill="none"
                 stroke={toneStrokeVar('done')}
                 strokeWidth={1.8}
@@ -617,88 +635,119 @@ export function PagedMappingInteractive({
 }) {
   assertMaxHues(['active', 'done', 'highlight']);
 
-  const figureRef = useRef<HTMLElement>(null);
   const [manualPos, setManualPos] = useState<number | null>(null);
   const [hoveredPos, setHoveredPos] = useState<number | null>(null);
-
-  const isPinned = hoveredPos !== null || manualPos !== null;
-
-  const seq = usePlaybackSequence({
-    beats: TOTAL_TOKENS,
-    beatMs: 850,
-    holdMs: 2400,
-    resetKey: 0,
-    paused: isPinned,
-    observeRef: figureRef,
+  const player = useKvPlayback(TOTAL_TOKENS, 6, 1350, () => {
+    setManualPos(null);
+    setHoveredPos(null);
   });
-  const { playing } = seq;
-
-  const effPos = isPinned ? (hoveredPos ?? manualPos!) : seq.beat;
-  const filledCount = isPinned
-    ? Math.max(7, effPos + 1)
-    : Math.max(7, Math.min(TOTAL_TOKENS, effPos + 1));
-  const activePhase: StepPhase = effPos <= 6 ? 'prefill' : effPos === 7 ? 'decode1' : 'decode2';
-
-  const caption = useMemo(() => {
-    if (effPos <= 6) {
-      return '按需申请 2 个离散物理块，消除连续预留槽位浪费。';
-    }
-    if (effPos === 7) {
-      return '优先填满未满尾块空槽，无需申请新物理块。';
-    }
-    return '尾块写满后按需挂入 P3，跨过已被其他请求占用的 P2，实现零外部碎片扩张。';
-  }, [effPos]);
+  // Reading a previous slot should leave every allocated page intact.
+  const filledCount = Math.max(7, player.frame + 1);
+  const isPinned = manualPos !== null || hoveredPos !== null;
+  const effPos = hoveredPos ?? manualPos ?? player.frame;
+  const activePhase: StepPhase =
+    filledCount === 7 ? 'prefill' : filledCount === 8 ? 'decode1' : 'decode2';
+  const page = LOGICAL_BLOCKS_A[Math.floor(effPos / BLOCK_SIZE)];
+  const slot = page * BLOCK_SIZE + (effPos % BLOCK_SIZE);
+  function selectPosition(pos: number) {
+    if (pos >= filledCount) return;
+    player.pause();
+    setManualPos((prev) => (prev === pos ? null : pos));
+  }
+  const caption = isPinned
+    ? `位置 ${effPos} 在 P${page} 的第 ${(effPos % BLOCK_SIZE) + 1} 格，对应槽号 ${slot}。请求 A 已写入 ${filledCount} 个位置。`
+    : filledCount === 7
+      ? '前 7 个位置放在 P7 和 P1。P1 还空一格，下一轮可以直接写。'
+      : filledCount === 8
+        ? '位置 7 填满了 P1。页表还是 [7, 1]，这一轮没有申请新块。'
+        : '位置 8 写进了 P3 的第一格。页表变成 [7, 1, 3]，读历史时仍按这个顺序找。';
 
   return (
     <InteractiveFigure
       title={title}
       label="PagedAttention 逻辑块、页表与一维物理槽位映射交互图"
-      figureRef={figureRef}
-      demo={{
-        playing: playing && !isPinned,
-        onToggle: () => {
-          setManualPos(null);
-          setHoveredPos(null);
-          seq.setPlaying(isPinned || !playing);
-        },
-        label: playing && !isPinned ? '暂停推演' : '继续推演',
-      }}
-      onReset={() => {
-        setManualPos(null);
-        setHoveredPos(null);
-        seq.setPlaying(true);
-        seq.restart();
-      }}
+      figureRef={player.figureRef}
+      demo={player.demo}
+      onReset={player.reset}
       controls={
-        <div className="wisp-tl-bar">
-          <div className="wisp-tl-bar__left">
-            <Segmented
-              ariaLabel="切换推理阶段"
-              value={activePhase}
-              onChange={(nextPhase) => {
-                setManualPos(null);
-                setHoveredPos(null);
-                seq.jumpTo(nextPhase === 'prefill' ? 6 : nextPhase === 'decode1' ? 7 : 8);
-              }}
-              options={[
-                { id: 'prefill', label: 'Prefill (t0..t6)' },
-                { id: 'decode1', label: 'Decode 步 1 (写入 t7)' },
-                { id: 'decode2', label: 'Decode 步 2 (分配 P3)' },
-              ]}
-            />
+        <>
+          <div className="wisp-tl-bar">
+            <div className="wisp-tl-bar__left">
+              <Segmented
+                ariaLabel="切换推理阶段"
+                value={activePhase}
+                onChange={(nextPhase) =>
+                  player.seek(nextPhase === 'prefill' ? 6 : nextPhase === 'decode1' ? 7 : 8)
+                }
+                options={[
+                  { id: 'prefill', label: '写入 7 个' },
+                  { id: 'decode1', label: '填满 P1' },
+                  { id: 'decode2', label: '申请 P3' },
+                ]}
+              />
+            </div>
           </div>
-        </div>
+          <KvStepper player={player}>
+            位置 {effPos} · P{page} · 槽号 {slot}
+          </KvStepper>
+        </>
       }
       caption={caption}
     >
+      <div className="kv-compact">
+        <div className="kv-compact__heading">
+          <b>请求 A 已写入 {filledCount} 个位置</b>
+          <span>
+            页表 [{LOGICAL_BLOCKS_A.slice(0, Math.ceil(filledCount / BLOCK_SIZE)).join(', ')}]
+          </span>
+        </div>
+        {LOGICAL_BLOCKS_A.map((physical, logical) => {
+          const allocated = logical * BLOCK_SIZE < filledCount;
+          return (
+            <div key={physical} className="kv-compact__pages">
+              <span>
+                L{logical}
+                <br />
+                {allocated ? 'P' + physical : '未分配'}
+              </span>
+              <div className="kv-compact__grid">
+                {Array.from({ length: BLOCK_SIZE }, (_, offset) => {
+                  const position = logical * BLOCK_SIZE + offset;
+                  const address = physical * BLOCK_SIZE + offset;
+                  return position < filledCount ? (
+                    <button
+                      type="button"
+                      key={offset}
+                      className="kv-compact__cell"
+                      data-kind={position === effPos ? 'done' : 'active'}
+                      aria-pressed={position === manualPos}
+                      data-selected={position === effPos || undefined}
+                      onClick={() => selectPosition(position)}
+                    >
+                      <b>位置 {position}</b>
+                      <span>槽 {address}</span>
+                    </button>
+                  ) : (
+                    <span key={offset} className="kv-compact__cell" data-kind="empty">
+                      {allocated ? '空槽 ' + address : '未分配'}
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })}
+        <div className="kv-compact__status">
+          位置 {effPos} 在 P{page}，块内偏移为 {effPos % BLOCK_SIZE}，所以槽号是 {page} ×{' '}
+          {BLOCK_SIZE} + {effPos % BLOCK_SIZE} = {slot}。
+        </div>
+      </div>
       <StageContent
         effPos={effPos}
         filledCount={filledCount}
         isPinned={isPinned}
-        onSelectPos={(pos) => {
-          setManualPos((prev) => (prev === pos ? null : pos));
-        }}
-        onHoverPos={setHoveredPos}
+        onSelectPos={selectPosition}
+        onHoverPos={(pos) => setHoveredPos(pos !== null && pos < filledCount ? pos : null)}
       />
     </InteractiveFigure>
   );

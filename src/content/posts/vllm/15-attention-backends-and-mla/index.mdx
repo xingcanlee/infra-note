@@ -1,6 +1,6 @@
 ---
-title: '15 注意力后端契约与 MLA 实现'
-description: 'GPU 注意力在标准 Paged 与潜空间 MLA 两条路线上面对截然不同的访存特征。本文沿 SM80 至 SM120 分派主线，拆解 AttentionBackend 契约、权重吸收、Hopper Seesaw 调度与 SWA 置零防护。'
+title: '15 注意力后端选择与 MLA 实现'
+description: 'vLLM 根据 GPU 架构、数据类型和缓存布局选择注意力后端。以 MLA 为例，Prefill 和 Decode对计算量与显存带宽的要求不同，权重吸收改变了每一步需要读取的数据。'
 series: { id: vllm, order: 16 }
 pubDate: 2026-10-21
 draft: false
@@ -12,11 +12,11 @@ import PrefillFlopsInteractive from './interactive/PrefillFlopsInteractive';
 
 > 源码基准：`vllm@99b0b0b0`
 
-同一套推理框架进入注意力层前向时，必须同时应对标准与潜空间两条访存路线。传统 **GQA（Grouped-Query Attention，分组查询注意力）** 读写全宽 KV 物理块。与之不同，**MLA（Multi-Head Latent Attention，多头潜在注意力）** 在 Prefill 展开与 Decode 吸收之间切换。滑窗模型还会在物理块回收复用后暴露出跨 Tile 读入 `NaN` 的数值隐患。
+注意力算子读取 KV Cache 时，首先要知道每个位置存了什么。**GQA（Grouped-Query Attention，分组查询注意力）** 存储各 KV 头的键和值。**MLA（Multi-Head Latent Attention，多头潜变量注意力）** 存储压缩后的潜向量和位置编码部分。后端既要能读取这种布局，也要适应Prefill 和 Decode两种计算方式。
 
-本文承接[03 PagedAttention 与 KV 缓存池](../03-paged-attention-and-block-kv-cache/)建立的物理块池与双哨兵，聚焦 `vLLM` 在 NVIDIA GPU 上的 `AttentionBackend` 契约、代际分派、MLA 双路执行与 SWA 置零防护。MLA 矩阵吸收推导见[01 MLA 矩阵吸收推导](../../deepseek/01-mla/)，稀疏索引与压缩状态留待[16 稀疏注意力：DSA、CSA 与 CED](../16-sparse-attention-dsa-csa-ced/)展开。图 1 先给出标准注意力与稠密 MLA 后端的继承关系。
+[第 03 章](../03-paged-attention-and-block-kv-cache/)介绍了分页缓存。这里从 NVIDIA GPU 上的 `AttentionBackend` 接口入手，先看后端选择，再看 MLA 的计算和滑动窗口的越界读取问题。MLA 矩阵吸收推导见[01 MLA 矩阵吸收推导](../../deepseek/01-mla/)，稀疏索引与压缩状态留待[16 稀疏注意力：DSA、CSA 与 CED](../16-sparse-attention-dsa-csa-ced/)展开。图 1 先给出标准注意力与稠密 MLA 后端的继承关系。
 
-```mermaid caption="图 1：AttentionBackend、MLAAttentionImpl 与稠密 MLA 后端核心类图"
+```mermaid caption="图 1：注意力后端接口与稠密 MLA 实现"
 classDiagram
   direction TB
   class AttentionBackend {
@@ -58,19 +58,19 @@ classDiagram
   MLACommonImpl <|-- FlashMLAImpl
 ```
 
-## 后端基类契约与 GPU 代际分派
+## 注意力后端接口与选择规则
 
-### `AttentionBackend` 接口与 `MLAAttention` 宿主层
+### `AttentionBackend` 与 `MLAAttention` 的分工
 
 `vLLM` 把“物理内存怎么排布”和“算子如何计算”隔离在两层抽象之中。`AttentionBackend`（`vllm/v1/attention/backend.py:57-250`）作为静态描述符，向规划器申报受支持的 `block_size`、`head_size`、量化 KV 格式与图捕获能力，并在启动时提供 `get_builder_cls()` 和 `get_impl_cls()`[^vllm-attn-base]。
 
-到了 MLA 模型，前向逻辑不再直接裸调后端，而是由 `MLAAttention` 宿主层（`vllm/model_executor/layers/attention/mla_attention.py:447-735`）统一托管[^vllm-mla-layer]。在构造阶段，`MLAAttention` 同时绑定负责 Decode 吸收路径的 `self.impl`（继承自 `MLAAttentionImpl`）与负责 Prefill 展开路径的 `self.prefill_backend`，统一对外暴露单层前向契约。
+在 MLA 模型中，`MLAAttention` 宿主层（`vllm/model_executor/layers/attention/mla_attention.py:447-735`）统一调用后端[^vllm-mla-layer]。在构造阶段，`MLAAttention` 同时绑定负责 Decode 吸收路径的 `self.impl`（继承自 `MLAAttentionImpl`）与负责 Prefill 展开路径的 `self.prefill_backend`，对外提供同一个前向计算接口。
 
-### `vllm/platforms/cuda.py` 代际优先序与编译校验
+### 不同 GPU 架构的后端优先级
 
 每层在初始化时通过 `get_attn_backend`（`vllm/v1/attention/selector.py:111-233`）组装 `AttentionSelectorConfig`，随后交给 `CudaPlatform.get_attn_backend_cls` 决定最终落点的后端类名[^vllm-selector][^vllm-cuda]。分派器并不硬编码单一后端，而是先由 `_get_backend_priorities` 按模型形态与硬件算力生成候选列表，再逐一调用 `validate_configuration` 过滤不兼容项[^vllm-cuda]。
 
-```mermaid caption="图 2：CudaPlatform.get_attn_backend_cls GPU 代际注意力路由流"
+```mermaid caption="图 2：不同 GPU 架构的注意力后端选择"
 flowchart TB
   START["get_attn_backend()<br/>组装 AttentionSelectorConfig"] --> CHK{"显式指定<br/>--attention-backend ?"}
   CHK -- "是" --> VAL1["调用 validate_configuration()"]
@@ -87,7 +87,7 @@ flowchart TB
   SM89 --> FILT
 ```
 
-结合图 2 与 `vllm/platforms/cuda.py:82-180` 源码，NVIDIA 五代 GPU 在标准注意力与稠密 MLA 两条路径上的默认优先序与硬件门禁对照如下[^vllm-cuda][^vllm-fa][^vllm-fi]：
+图 2 中的选择顺序来自 `vllm/platforms/cuda.py:82-180`。下表列出不同 GPU 架构上标准注意力和稠密 MLA 的优先级与限制[^vllm-cuda][^vllm-fa][^vllm-fi]。
 
 | GPU 架构代际         | 标准 Paged 注意力优先序                | 稠密 MLA 优先序                                     | 关键代际能力约束                                   |
 | :------------------- | :------------------------------------- | :-------------------------------------------------- | :------------------------------------------------- |
@@ -96,11 +96,11 @@ flowchart TB
 | SM100（Blackwell）   | 因果 `FLASHINFER`；非因果 `FLASH_ATTN` | `FLASHINFER_MLA` → `TOKENSPEED_MLA` → `CUTLASS_MLA` | 开放 `CutlassMLA` 与原生 FP8 / FP4 张量核心路径    |
 | SM120（消费级 B）    | `FLASH_ATTN` → `FLASHINFER`            | `TRITON_MLA`                                        | 缺少集群多播与数据中心专用指令，稠密 MLA 走 Triton |
 
-## MLA 双路执行与 Hopper Seesaw 调度
+## MLA 的 Prefill 与 Decode
 
-### `split_kv_b_proj` 权重吸收与 `forward_impl` 分流
+### 权重吸收与前向计算分支
 
-从算法上看，MLA 将键值压成长度为 $d_c = 512$ 的潜向量，使单 token 缓存由潜空间与 $64$ 维 **RoPE（Rotary Position Embedding，旋转位置编码）** 拼成 $576$ 维。但在工程实现中，Prefill 与 Decode 的算力访存特征截然相反[^vllm-mla-layer]。
+以 $d_c = 512$ 的 MLA 为例。每个 token 缓存一个 $512$ 维的潜向量和一个 $64$ 维的 **RoPE（Rotary Position Embedding，旋转位置编码）** 分量，共 $576$ 维。Prefill 时有多个查询可以复用展开后的键和值，单步解码时则要尽量减少历史 KV 的读取量[^vllm-mla-layer]。
 
 为此，`MLAAttention.process_weights_after_loading` 在权重加载完毕后调用 `split_kv_b_proj`（`mla_attention.py:429-445, 1603-1683`），把原本合并的升维权重 `kv_b_proj` 反量化并切分为键吸收矩阵 `W_UK_T`（`[N, P, L]`）与值投影矩阵 `W_UV`（`[N, L, V]`）[^vllm-mla-layer]：
 
@@ -121,7 +121,7 @@ replace_parameter(self, "W_UK_T", W_UK.permute(1, 2, 0))
 
 进入前向阶段时，图 3 展示了单步执行从 `GPUModelRunner` 前置块置零、页表收集到 `MLAAttention.forward_impl` 按 `num_mha_tokens` 与 `num_mqa_tokens` 拆流处理的完整调用链[^vllm-mla-layer][^vllm-zeroer][^vllm-bt]。
 
-```mermaid caption="图 3：GPU 前向期块保护、MLA Prefill/Decode 分流与融合输出时序"
+```mermaid caption="图 3：MLA 的 Prefill 与 Decode 计算路径"
 sequenceDiagram
   participant MR as GPUModelRunner
   participant BT as BlockTables
@@ -147,20 +147,22 @@ sequenceDiagram
   end
 ```
 
-### Prefix Cache 命中下的 MLA Prefill 算力剪刀差
+### 前缀命中后的 MLA 计算量
 
-在纯计算密集型的长上下文 Prefill 中，`forward_mha`（`mla_attention.py:3520-3603`）会调用 `self.kv_b_proj` 把当前步 `kv_c_normed` 展开成多头 `k_nope` 与 `v`。这使它能直接走标准 **MHA（Multi-Head Attention，多头注意力）** 的 FlashAttention 算子，避免在潜空间直接算宽点积。
+[第 05 章](../05-block-pool-and-prefix-caching/)的请求 B 有 13 个输入，其中 12 个命中前缀缓存。模型只需为位置 12 计算新的查询向量，但这个查询仍要和前面 12 个位置的键做点积，再用注意力权重对值求和。MLA 缓存的是压缩表示。在非吸收的 Prefill 路径上，把缓存展开成各个头的键和值也需要计算。
 
-一旦开启 **Prefix Cache（前缀缓存）** 且命中率 $p > 0$，`forward_mha` 与 `_compute_prefill_context`（`mla_attention.py:3450-3518`）会引发算力剪刀差。新算查询长度虽缩短为 $q = (1 - p)S$、核心点积随 $0.5(1 - p^2)S^2$ 衰减，缓存池里存的却是未展开的 $576$ 维压缩条目。运行器仍须从显存拉取全长 $S$ 的历史压缩向量，并在每块上下文循环中再次运行 `self.kv_b_proj(kv_c_normed)` 展开全量键值，最后由 `merge_attn_states` 合并前缀与后缀状态。
+设输入长度为 $S$，前缀命中率为 $p$。新查询的数量是 $q = (1-p)S$。每个新查询都能看到 $pS$ 个历史位置，还能看到新输入中截至当前位置的部分。忽略对角线的修正项，每个头要计算的查询和键的配对数约为 $q pS + q^2/2 = (1-p^2)S^2/2$。
 
-图 4 交互演示了 DeepSeek-V3 生产维度（$D = 7168$、$n_h = 128$、$d_c = 512$）下，随着 Prefix Cache 命中率 $p$ 从 $0\%$ 升至 $90\%$ 的分项算力变化。可以看到 Attention 核心与 MoE 投影急剧缩小，非吸收 `kv_b_proj` 展开开销却随总长 $S$ 顽固保留。你可以切换总长或拖动滑块对比分项占比。
+`forward_mha` 调用 `kv_b_proj` 展开本轮新增的 $q$ 个位置。`_compute_prefill_context` 分块读取并展开命中的 $pS$ 个位置（`mla_attention.py:3241-3329, 3520-3589`）。两部分加起来仍有 $S$ 个位置。
+
+图 4 用 DeepSeek-V3 的参数（$D = 7168$、$n_h = 128$、$d_c = 512$）估算一个 MoE 层的计算量。选择 **4K**，把命中率调到 **75%**。这时只需计算 1024 个新查询，MoE 的计算量降到原来的四分之一。再看 Q/KV 投影，KV 展开仍要处理 4096 个位置，所以这一项保留的计算量超过四分之一。
 
 <PrefillFlopsInteractive
   client:visible
-  title="图 4：DeepSeek-V3 单层 Prefill 算力随 Prefix Cache 命中率变化"
+  title="图 4：前缀命中率对 DeepSeek-V3 单层 Prefill 计算量的影响"
 />
 
-### `FlashMLABackend` Decode 与 Hopper Seesaw 调度
+### Hopper 上的 FlashMLA 解码与 Seesaw 调度
 
 进入 Decode 路径（`num_mqa_tokens > 0`）后，`MLAAttention` 通过 `_prepare_mqa_query` 将 `W_UK_T` 吸收进查询侧，把特征维转为 $576$（$512$ 维 NoPE 潜空间加 $64$ 维 RoPE）。随后，全部物理块按 `num_kv_heads = 1` 的 **MQA（Multi-Query Attention，多查询注意力）** 语义交给 `FlashMLABackend`（`vllm/v1/attention/backends/mla/flashmla.py:46-351`）[^vllm-flashmla]。
 
@@ -193,29 +195,29 @@ else:
     )
 ```
 
-为什么 `FlashMLA` 在 SM90 上需要一套专用的 **Seesaw 调度**，而不能沿用 FlashAttention-3 的双缓冲乒乓调度？根因在于 Hopper SM 的寄存器物理上限[^flashmla-doc]。
+在 SM90 上，能否沿用 FlashAttention-3 的双缓冲调度，取决于一个 SM 的寄存器能否同时容纳两组中间结果。这也是 `FlashMLA` 采用 **Seesaw 调度** 的原因[^flashmla-doc]。
 
 每个 Hopper **SM（Streaming Multiprocessor，流式多处理器）** 共有 $65{,}536$ 个 $32$ 位寄存器。WGMMA 矩阵指令要求输出累加器常驻寄存器，而 MLA 单块 $64 \times 512$（FP32）输出就独占 $32{,}768$ 个寄存器。单个 SM 只能放下一份输出矩阵，无法像 FA3 那样用两套输出交替执行 CUDA Core 与 Tensor Core[^flashmla-doc]。
 
-![上方对比 Hopper SM 65536 个寄存器容量被单个 64×512 输出占用一半后拆分为 WG0 OL 与 WG1 OR 各占 16384 个寄存器；下方展示 K 块 576 维拆分为 9 块 64×64 细粒度 TMA 配合 EVICT_FIRST 与 WG0/WG1 Seesaw 交错计算](./diagrams/08-mla-hopper-seesaw.drawio '图 5：Hopper FlashMLA 寄存器预算、O_L/O_R 拆分与 9 块 TMA 细粒度流水')
+![上方对比 Hopper SM 65536 个寄存器容量被单个 64×512 输出占用一半后拆分为 WG0 OL 与 WG1 OR 各占 16384 个寄存器；下方展示 K 块 576 维拆分为 9 块 64×64 细粒度 TMA 配合 EVICT_FIRST 与 WG0/WG1 Seesaw 交错计算](./diagrams/08-mla-hopper-seesaw.drawio '图 5：Hopper 上 FlashMLA 的寄存器分配与交错执行')
 
 如图 5 所示，FlashMLA 将单个输出矩阵纵切为 `O_L`（$64 \times 256$，Warpgroup 0）与 `O_R`（$64 \times 256$，Warpgroup 1）。每轮主循环同时拉取两块 KV（$K_0, K_1$）实现双组交错计算[^flashmla-doc]：
 
 - **Tensor Core 与 CUDA Core 错峰重叠**：WG0 先用 Tensor Core 算完 $\vec{p}_0 = \vec{q}K_0^\top$ 后转入 CUDA Core 做 Online Softmax 并更新 `O_L`；同一时刻 WG1 接手 Tensor Core 算 $\vec{p}_1$ 并更新 `O_R`，随后再交叉补算 $\vec{p}_0 V_{0R}$ 与 $\vec{p}_1 V_{1L}$。
 - **9 块细粒度 TMA 与缓存提示**：每个 $64 \times 576$ 键块被拆成 $9$ 组 $64 \times 64$ 异步 **TMA（Tensor Memory Accelerator，张量内存加速器）** 拷贝，第一块拷贝一落地就立刻起算对应 GEMM，同时为流式 KV 挂上 `EVICT_FIRST` 提示以保住热点权重，在 H800 SXM5 上跑出 $660\text{ TFLOPS}$ 计算峰值与 $3\text{ TB/s}$ 访存带宽[^flashmla-doc]。
 
-## SWA 越界 `NaN` Tile 污染与前向置零防护
+## 滑动窗口边界的 `NaN` 与块清零
 
 在所有运行 **SWA（Sliding-Window Attention，滑动窗口注意力）** 的 GPU 后端中，还藏着一道极隐蔽的数值故障。调度器按窗口滑过后，过期物理块会被归还 `BlockPool` 并立刻被新请求抢占写入；如果新请求尚未算完或写出了未初始化数据，旧块内存里就可能残存 `NaN`。
 
-当 GPU 注意力算子以整块 Tile（例如 $64$ token）加载窗口左边界时，跨起点的 Tile 会把窗外已释放复用的物理块一并读入寄存器。哪怕 Softmax 权重掩码已置 $0$，在 IEEE 754 规则下 $0 \times \text{NaN}$ 仍等于 $\text{NaN}$，导致整行隐状态被污染[^vllm-bt]。
+当 GPU 注意力算子以整块 Tile（例如 $64$ token）加载窗口左边界时，跨起点的 Tile 可能把窗外已释放复用的物理块一并读入寄存器。哪怕 Softmax 权重掩码已置 $0$，在 IEEE 754 规则下 $0 \times \text{NaN}$ 仍等于 $\text{NaN}$，结果中仍可能出现 `NaN`[^vllm-bt]。
 
-![上方展示调度器仅释放块时，跨越左边界的 Tile 一并读入已复用块 5 中的 NaN，导致 0 乘 NaN 污染整行；下方展示 gather_block_tables 二次防护把窗外槽位强制指回全 0 只读物理块 0](./diagrams/08-swa-nan-tile-leak.drawio '图 6：SWA 滑窗左边界 Tile NaN 污染成因与二次零块防护')
+![上方展示调度器仅释放块时，跨越左边界的 Tile 一并读入已复用块 5 中的 NaN，导致 0 乘 NaN 污染整行；下方展示 gather_block_tables 二次防护把窗外槽位强制指回全 0 只读物理块 0](./diagrams/08-swa-nan-tile-leak.drawio '图 6：滑窗左边界的 NaN 来源与零块映射')
 
-如图 6 所示，`vLLM` 在 GPU 侧用两道联防机制彻底阻断这颗定时炸弹：
+图 6 中的两处处理分别针对新分配的块和窗口外的块。
 
 1. **步前强制置零 (`new_block_ids_to_zero`)**：`SingleTypeKVCacheManager` 默认追踪新分配块号并随 `SchedulerOutput` 下发[^vllm-zeroer]。`GPUModelRunner` 在前向与 CoW 拷贝前调用 `KVBlockZeroer.zero_block_ids()` 执行 Triton 整块清零。
-2. **聚表期滑窗掩码 (`MASK_SLIDING_WINDOW`)**：`BlockTables.gather_block_tables` 依据 `first_pos` 与 `reach` 算出 `num_null`[^vllm-bt]。`_gather_block_tables_kernel` 把窗外槽位强制覆写为全 $0$ 的 `null_block`（$0$ 号块），让乘积恒等于 $0 \times 0 = 0$。
+2. **收集块表时应用滑窗掩码 (`MASK_SLIDING_WINDOW`)**：`BlockTables.gather_block_tables` 依据 `first_pos` 与 `reach` 算出 `num_null`[^vllm-bt]。`_gather_block_tables_kernel` 把窗外槽位强制覆写为全 $0$ 的 `null_block`（$0$ 号块），让乘积恒等于 $0 \times 0 = 0$。
 
 ```python
 # vllm/v1/worker/gpu/model_runner.py:1399-1401 (步前整块清零)
@@ -241,9 +243,9 @@ for i in tl.range(0, num_blocks, BLOCK_SIZE):
     tl.store(dst_row_ptr + offset, block_ids, mask=offset < num_blocks)
 ```
 
-## 兼容边界、源码导航与测试入口
+## 后端兼容性与测试入口
 
-下表对比本文拆解的几类 GPU 注意力后端路径，汇总其调度特征、显存布局与硬件门槛。
+下表对比几类 GPU 注意力后端路径，汇总其调度特征、显存布局与硬件门槛。
 
 | 注意力路径与后端           | 典型模型与阶段      | 块大小与缓存布局          | 核心加速或安全机制                            |
 | :------------------------- | :------------------ | :------------------------ | :-------------------------------------------- |
@@ -252,7 +254,7 @@ for i in tl.range(0, num_blocks, BLOCK_SIZE):
 | `FlashMLABackend`          | DeepSeek-V2/V3 稠密 | $64$；`[B, 64, 1, 576]`   | `split_kv_b_proj` 吸收、SM90 Seesaw           |
 | `CutlassMLA` / `TritonMLA` | SM100 / SM120 稠密  | 按代际选择 `block_size`   | SM100 Tensor Core 吸收；SM120 Triton 回退     |
 
-### 源码目录树与改码影响面
+### 源码目录与相关模块
 
 <details>
 <summary>展开 GPU 注意力后端与稠密 MLA 源码目录树</summary>
@@ -287,12 +289,12 @@ vllm/
 | 改动 MLA 吸收或 Prefill | `layers/attention/mla_attention.py`、`mla/flashmla.py` | 对齐 `W_UK_T`/`W_UV` 转置轴与 `cg_buf_*` 图缓冲       |
 | 调整 SWA 步前置零与掩码 | `gpu/block_table.py`、`gpu/model_runner.py`            | 验证 `MASK_SLIDING_WINDOW` 与 `new_block_ids_to_zero` |
 
-> [!NOTE] 硬件约束与开闭源核验边界
+> [!NOTE] 硬件限制与源码范围
 >
-> 1. **算力代际与格式锁定**：`FlashMLABackend` 在 Hopper SM90 与 SM100 启用，SM80/SM89 强制退回 `FlashInferMLA` 或 `TritonMLA`；`CutlassMLABackend` 仅面向 SM100，SM120 稠密 MLA 走 `TRITON_MLA`[^vllm-cuda][^vllm-fi][^vllm-flashmla]。
-> 2. **开源 CUDA 与预编译边界**：`FlashMLA` 的 Hopper Seesaw 调度与 $9$ 块 TMA 拷贝均可在对应仓库开源源码中核对；而 `FlashInfer` TRTLLM 闭源 SASS Kernel 及 `cuBLAS` 矩阵乘实现止步于 Python 绑定与参数契约边界。
+> 1. **硬件支持**：`FlashMLABackend` 在 Hopper SM90 与 SM100 启用，SM80/SM89 强制退回 `FlashInferMLA` 或 `TritonMLA`；`CutlassMLABackend` 仅面向 SM100，SM120 稠密 MLA 走 `TRITON_MLA`[^vllm-cuda][^vllm-fi][^vllm-flashmla]。
+> 2. **源码范围**：`FlashMLA` 的 Hopper Seesaw 调度与 $9$ 块 TMA 拷贝可在对应仓库核对。对于 `FlashInfer` 的 TRTLLM 算子和 `cuBLAS` 矩阵乘法，本文只检查了 Python 绑定和调用参数。
 
-在配备 NVIDIA GPU 的 `vllm` 仓库根目录下，可运行下列上游单测验证后端路由、MLA 双路正确性与 SWA 块表掩码（当前无本地 GPU 环境，以下命令均**未实测**）：
+以下测试用于检查后端路由、MLA 双路正确性与 SWA 块表掩码。命令在 vLLM 仓库根目录执行，本文**未实测**。
 
 ```bash
 # 注意力后端选择与稠密 MLA 双路单测（未实测）
@@ -303,7 +305,7 @@ pytest tests/v1/attention/test_attention_selector.py \
 pytest tests/v1/worker/test_gpu_block_table.py
 ```
 
-下一步，[16 稀疏注意力：DSA、CSA 与 CED](../16-sparse-attention-dsa-csa-ced/)将切入 DeepSeek-V3.2 至 V4.1 的稀疏索引、压缩环形状态与有界重放。昇腾 NPU 上对等的 `AscendMLAImpl` 与双掩码防护见[08 昇腾 MLA 与滑窗注意力][asc-attn]。
+[16 稀疏注意力：DSA、CSA 与 CED](../16-sparse-attention-dsa-csa-ced/)介绍了 DeepSeek-V3.2 至 V4.1 的稀疏索引、压缩环形状态与有界重放。昇腾 NPU 上对等的 `AscendMLAImpl` 与双掩码防护见[08 昇腾 MLA 与滑窗注意力][asc-attn]。
 
 [asc-attn]: ../../vllm-ascend/08-ascend-mla-and-swa-attention/
 

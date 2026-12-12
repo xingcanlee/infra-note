@@ -1,4 +1,5 @@
-import { useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
+import { KvStepper, useKvPlayback } from '../../../interactive/KvPlayback';
 import {
   FlowPath,
   InteractiveCell,
@@ -10,7 +11,6 @@ import {
   assertMaxHues,
   toneFillVar,
   toneStrokeVar,
-  usePhaseSequence,
   useSvgDefs,
   type AnyTone,
 } from '@/interactive/kit';
@@ -27,14 +27,7 @@ export interface PrefixCacheLruInteractiveProps {
   title?: string;
 }
 
-const STEP_SHORT_LABELS = [
-  '写入入表',
-  '逆序释放',
-  '命中摘除',
-  '追加写',
-  '逆序挂尾',
-  '队头驱逐',
-] as const;
+const STEP_SHORT_LABELS = ['A 写入', 'A 归还', 'B 命中', 'B 续写', 'B 归还', 'C 取块'] as const;
 
 const FOCUS_BY_STEP = [3, 1, 2, 3, 2, 2] as const;
 
@@ -74,7 +67,7 @@ function getHashEntries(stepIndex: number, beat: number): HashEntryView[] {
       state: h1State,
       desc:
         h1State === 'evicted'
-          ? '已驱逐作废'
+          ? '索引已移除'
           : h1State === 'empty'
             ? '等待写入'
             : '$A[4..7] \\to B_2$',
@@ -88,7 +81,7 @@ function getHashEntries(stepIndex: number, beat: number): HashEntryView[] {
         h2State === 'empty'
           ? '未写入'
           : h2State === 'evicted'
-            ? '已驱逐作废'
+            ? '索引已移除'
             : '$B[8..11] \\to B_3$',
     },
   ];
@@ -157,7 +150,7 @@ function mkPool(
     }
 
     if (stepIndex === 2) {
-      if (beat === 0 && (bid === 1 || bid === 2)) {
+      if (beat <= 1 && (bid === 1 || bid === 2)) {
         return { ...blk, value: 'ref=0', tone: 'done', active: false, dimmed: false };
       }
       return blk;
@@ -201,7 +194,12 @@ function buildBeatQueue(
   finalQueue: readonly QueueNodeSlot[],
 ): readonly QueueNodeSlot[] {
   if (beat >= 3) return finalQueue;
-  if (stepIndex === 0) return finalQueue;
+  if (stepIndex === 0) {
+    if (beat === 0)
+      return [qNode(2, 'None', 'neutral', true), qNode(3, 'None', 'neutral', true), ...finalQueue];
+    if (beat === 1) return [qNode(3, 'None', 'neutral', true), ...finalQueue];
+    return finalQueue;
+  }
   if (stepIndex === 1) {
     if (beat === 0) {
       return [
@@ -488,7 +486,7 @@ function LruSvgCanvas({
                   y={49}
                   width={62}
                   height={74}
-                  rx={5}
+                  rx={4}
                   fill="none"
                   stroke={toneStrokeVar(isEvictedReuse ? 'error' : tone)}
                   strokeWidth={2}
@@ -543,7 +541,7 @@ function LruSvgCanvas({
         Hash 索引表 (APC)
       </text>
       <text x={684} y={42} textAnchor="end" className="wisp-svg-mono" fill="var(--wisp-muted)">
-        {`拍 ${beat + 1}/${totalBeats}`}
+        {`进度 ${beat + 1}/${totalBeats}`}
       </text>
 
       {hashEntries.map((he, idx) => {
@@ -698,7 +696,7 @@ function LruSvgCanvas({
       )}
       {stepIndex === 5 && beat >= 1 && (
         <FlowPath
-          d={`M 74 190 Q 124 146, ${blockX(beat === 1 ? 3 : 2) + 28} 122`}
+          d={`M 74 190 H ${blockX(beat === 1 ? 3 : 2) + 28} V 122`}
           tone="error"
           flow
           speed="fast"
@@ -708,7 +706,7 @@ function LruSvgCanvas({
 
       {/* Zone 2: FreeKVCacheBlockQueue Doubly-Linked List */}
       <text x={16} y={154} className="wisp-svg-mono" fill="var(--wisp-fg)">
-        FreeKVCacheBlockQueue
+        空闲队列
       </text>
       <text x={684} y={154} textAnchor="end" className="wisp-svg-note">
         上弧 next · 下弧 prev
@@ -777,7 +775,7 @@ function LruSvgCanvas({
                 y={-3}
                 width={nd.w + 6}
                 height={52}
-                rx={5}
+                rx={4}
                 fill="none"
                 stroke={toneStrokeVar(nd.tone)}
                 strokeWidth={2}
@@ -870,12 +868,8 @@ function LruSvgCanvas({
         labelWidth={84}
         maxWidth={154}
         ratio={evictedCountNow > 0 ? evictedCountNow / 6 : state.hitCount / 6}
-        label={evictedCountNow > 0 ? '淘汰作废' : '前缀命中'}
-        valueText={
-          evictedCountNow > 0
-            ? `${evictedCountNow} 块 (${evictedCountNow === 1 ? "H2'" : "H1, H2'"} 已删)`
-            : `${state.hitCount} 块 (免重算)`
-        }
+        label={evictedCountNow > 0 ? '移除索引' : '前缀命中'}
+        valueText={evictedCountNow > 0 ? `${evictedCountNow} 块` : `${state.hitCount} 块 (免重算)`}
         tone={evictedCountNow > 0 ? 'error' : 'done'}
         hatched={evictedCountNow > 0}
       />
@@ -888,108 +882,140 @@ export function PrefixCacheLruInteractive({
 }: PrefixCacheLruInteractiveProps) {
   assertMaxHues(['active', 'done', 'error']);
 
-  const figureRef = useRef<HTMLElement>(null);
   const steps = useMemo(() => buildPrefixCacheLruSteps(), []);
-  const [stepIndex, setStepIndex] = useState<number>(2);
-  const [tourPlaying, setTourPlaying] = useState<boolean>(false);
-  const currentStep = steps[stepIndex] ?? steps[0];
-
-  const [selectedBlock, setSelectedBlock] = useState<number>(1);
+  const [selectedBlock, setSelectedBlock] = useState<number | null>(null);
   const [hoveredBlock, setHoveredBlock] = useState<number | null>(null);
-  const inspectBlock = hoveredBlock ?? selectedBlock;
-
-  const seq = usePhaseSequence({
-    beats: 4,
-    beatMs: 1200,
-    holdMs: 2400,
-    resetKey: stepIndex,
-    autoPlay: true,
-    observeRef: figureRef,
-    onCycleEnd: tourPlaying
-      ? () => {
-          const next = (stepIndex + 1) % steps.length;
-          setStepIndex(next);
-          setSelectedBlock(FOCUS_BY_STEP[next] ?? 1);
-        }
-      : undefined,
+  const player = useKvPlayback(steps.length * 4, 3, 1400, () => {
+    setSelectedBlock(null);
+    setHoveredBlock(null);
   });
-
-  const dynamicCaption = useMemo(() => {
-    const queueBids = currentStep.state.freeQueue.map((q) => Number(q.id.replace('q-', '')));
-    const qIdx = queueBids.indexOf(inspectBlock);
-    const refVal = currentStep.state.poolBlocks[inspectBlock - 1]?.value ?? 'ref=0';
-    const refNum = refVal.replace('ref=', '');
-    const ptrDesc =
-      qIdx === -1
-        ? '已从空闲链表摘除（prev = None, next = None）'
-        : `位于空闲链表，prev = ${qIdx === 0 ? 'HEAD' : `$B_${queueBids[qIdx - 1]}$`}，next = ${qIdx === queueBids.length - 1 ? 'TAIL' : `$B_${queueBids[qIdx + 1]}$`}`;
-    return `${currentStep.caption} 当前追踪 $B_${inspectBlock}$（$\\text{ref\\_cnt} = ${refNum}$）：${ptrDesc}。`;
-  }, [currentStep, inspectBlock]);
+  const stepIndex = Math.floor(player.frame / 4);
+  const beat = player.frame % 4;
+  const currentStep = steps[stepIndex];
+  const pulse = getBeatPulseIds(stepIndex, beat);
+  const inspectBlock =
+    hoveredBlock ?? selectedBlock ?? pulse.pool[0] ?? pulse.queue[0] ?? FOCUS_BY_STEP[stepIndex];
+  const operation = [
+    ['B1 写满，登记 H0', 'B2 写满，登记 H1', 'B3 写入 2 个位置', 'A 写入完成'],
+    ['B3 未写满，插入队头', 'B2 保留索引，加入队尾', 'B1 保留索引，加入队尾', 'A 释放完成'],
+    ['匹配前缀 H0、H1', '定位队列中的 B1、B2', '取出 B1、B2，增加引用', 'B 复用 8 个位置'],
+    ['队头 B3 可分配', 'B3 写入位置 8 到 11', '登记新块的索引', 'B 写入完成'],
+    ['B3 加入队尾', 'B2 加入队尾', 'B1 加入队尾', 'B 释放完成'],
+    [
+      'C 分配 B4、B5、B6',
+      'C 复用 B3 的空间，删除旧索引',
+      'C 复用 B2 的空间，删除 H1',
+      '仅剩 B1 可供前缀复用',
+    ],
+  ][stepIndex][beat];
+  const queue = buildBeatQueue(stepIndex, beat, currentStep.state.freeQueue);
+  const queueBids = queue.map((node) => Number(node.id.slice(2)));
+  const pool = mkPool(stepIndex, beat, currentStep.state.poolBlocks, queueBids);
+  const hashes = getHashEntries(stepIndex, beat);
+  function selectBlock(id: number) {
+    player.pause();
+    setSelectedBlock(id);
+  }
+  const qIdx = queueBids.indexOf(inspectBlock);
+  const ref = pool[inspectBlock - 1]?.value.replace('ref=', '');
+  const location = qIdx === -1 ? '不在空闲队列里' : `排在空闲队列第 ${qIdx + 1} 位`;
+  const dynamicCaption = `${beat < 3 ? STEP_SHORT_LABELS[stepIndex] + '。' : currentStep.caption} $B_${inspectBlock}$ 的引用计数是 ${ref}，${location}。`;
 
   return (
     <InteractiveFigure
       title={title}
-      label="六块物理 KV 池的链式前缀命中、逆序释放 LRU 队列与队头驱逐推演"
-      figureRef={figureRef}
-      demo={{
-        playing: tourPlaying,
-        onToggle: () => {
-          setTourPlaying((prev) => {
-            const next = !prev;
-            if (next) seq.restart();
-            return next;
-          });
-        },
-        label: tourPlaying ? '停止全程连播' : '跨阶段全程连播',
-      }}
-      onReset={() => {
-        setTourPlaying(false);
-        setStepIndex(2);
-        setSelectedBlock(1);
-        setHoveredBlock(null);
-        seq.restart();
-      }}
+      label="请求用完的块怎样回到空闲队列，下一条请求还能复用哪些块"
+      figureRef={player.figureRef}
+      demo={player.demo}
+      onReset={player.reset}
       controls={
-        <div className="wisp-tl-bar">
-          <div className="wisp-tl-bar__left">
-            <div className="wisp-play-bar" role="group" aria-label="切换推演阶段">
-              {STEP_SHORT_LABELS.map((lbl, idx) => (
-                <button
-                  key={lbl}
-                  type="button"
-                  className="wisp-play-btn"
-                  data-active={stepIndex === idx ? 'true' : undefined}
-                  onClick={() => {
-                    setTourPlaying(false);
-                    if (idx === stepIndex) {
-                      seq.restart();
-                    } else {
-                      setStepIndex(idx);
-                      setSelectedBlock(FOCUS_BY_STEP[idx] ?? 1);
-                    }
-                  }}
-                >
-                  {lbl}
-                </button>
-              ))}
+        <>
+          <div className="wisp-tl-bar">
+            <div className="wisp-tl-bar__left">
+              <div className="wisp-play-bar" role="group" aria-label="切换推演阶段">
+                {STEP_SHORT_LABELS.map((lbl, idx) => (
+                  <button
+                    key={lbl}
+                    type="button"
+                    className="wisp-play-btn"
+                    data-active={stepIndex === idx ? 'true' : undefined}
+                    aria-pressed={stepIndex === idx}
+                    onClick={() => player.preview(idx * 4, idx * 4 + 3)}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
-          <span className="wisp-tl-bar__hint">
-            当前页循环演示动作先后顺序 · 右上角按钮可连续串播全部 6 阶段
-          </span>
-        </div>
+          <KvStepper player={player}>{operation}</KvStepper>
+        </>
       }
       caption={dynamicCaption}
     >
+      <div className="kv-compact">
+        <div className="kv-compact__heading">
+          <b>物理块</b>
+          <span>选择块号查看队列位置</span>
+        </div>
+        <div className="kv-compact__grid" data-cols="3">
+          {pool.map((block, i) => {
+            const id = i + 1;
+            const hash = hashes.find((h) => h.targetBid === id);
+            const indexed = hash?.state === 'hit' || hash?.state === 'cached';
+            const inQueue = queueBids.includes(id);
+            return (
+              <button
+                key={id}
+                type="button"
+                className="kv-compact__cell"
+                aria-pressed={id === inspectBlock}
+                onClick={() => selectBlock(id)}
+                data-kind={indexed ? 'done' : inQueue ? 'empty' : 'active'}
+              >
+                <b>
+                  B{id} · 引用 {block.value.replace('ref=', '')}
+                </b>
+                <span>
+                  {indexed
+                    ? hash.key + (hash.state === 'hit' ? ' 命中' : ' 可用')
+                    : hash?.state === 'evicted'
+                      ? '索引已删'
+                      : inQueue
+                        ? '空闲'
+                        : '使用中'}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="kv-compact__heading">
+          <b>空闲队列</b>
+          <span>左侧为队头</span>
+        </div>
+        <div className="kv-compact__grid" data-cols="6">
+          {queueBids.map((id) => (
+            <span
+              className="kv-compact__cell"
+              key={id}
+              data-current={pulse.queue.includes(id) || undefined}
+              data-selected={id === inspectBlock || undefined}
+            >
+              B{id}
+            </span>
+          ))}
+        </div>
+        <div className="kv-compact__status">
+          引用数为 0 的块可以重新分配。索引仍在时，后续请求仍可命中该块。
+        </div>
+      </div>
       <LruSvgCanvas
         state={currentStep.state}
         stepIndex={stepIndex}
-        beat={seq.beat}
-        totalBeats={seq.totalBeats}
+        beat={beat}
+        totalBeats={4}
         inspectBlock={inspectBlock}
-        onSelectBlock={(bid) => {
-          setSelectedBlock(bid);
-        }}
+        onSelectBlock={selectBlock}
         onHoverBlock={setHoveredBlock}
       />
     </InteractiveFigure>

@@ -1,4 +1,5 @@
-import { useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
+import { KvStepper, useKvPlayback } from '../../interactive/KvPlayback';
 import { type Step } from '@/interactive/kit';
 import {
   FlowPath,
@@ -11,7 +12,6 @@ import {
   assertMaxHues,
   toneFillVar,
   toneStrokeVar,
-  usePhaseSequence,
   useSvgDefs,
   type AnyTone,
 } from '@/interactive/kit';
@@ -260,42 +260,26 @@ function getDiscreteSnapshot(t: number, isProtected: boolean): PhaseSnapshot {
 }
 
 export default function HybridSwaPoolInteractive({
-  title = '图 6：16 块共享 BlockPool 中 Full 与 SWA 双组的分配、回收与在途保护',
+  title = '图 2：16 块共享 BlockPool 中 Full 与 SWA 双组的分配、回收与在途保护',
 }: {
   title?: string;
 }) {
   assertMaxHues(['active', 'done', 'error']);
 
-  const figureRef = useRef<HTMLElement>(null);
-  const [stepT, setStepT] = useState<number>(2);
   const [mode, setMode] = useState<ScheduleMode>('sync');
-  const [tourPlaying, setTourPlaying] = useState<boolean>(false);
-  const [selBlock, setSelBlock] = useState<number>(5);
+  const [selBlock, setSelBlock] = useState<number | null>(null);
   const [hoverBlock, setHoverBlock] = useState<number | null>(null);
-
-  const seq = usePhaseSequence({
-    beats: 4,
-    beatMs: 1200,
-    holdMs: 2400,
-    resetKey: `${mode}-${stepT}`,
-    autoPlay: true,
-    observeRef: figureRef,
-    onCycleEnd: tourPlaying
-      ? () => {
-          const curIdx = STEP_T_VALUES.indexOf(stepT as (typeof STEP_T_VALUES)[number]);
-          const nextT = STEP_T_VALUES[(Math.max(0, curIdx) + 1) % STEP_T_VALUES.length] ?? 0;
-          setStepT(nextT);
-          setSelBlock(STEP_DEFAULT_BLOCK[nextT] ?? 5);
-          setHoverBlock(null);
-        }
-      : undefined,
+  const player = useKvPlayback(STEP_T_VALUES.length * 3, 8, 1350, () => {
+    setSelBlock(null);
+    setHoverBlock(null);
   });
-
+  const stepT = Math.floor(player.frame / 3);
   const isProtected = mode === 'async';
   const snap = useMemo(() => getDiscreteSnapshot(stepT, isProtected), [stepT, isProtected]);
-  const inspectId = hoverBlock ?? selBlock;
-  const effBeat = hoverBlock !== null ? seq.totalBeats - 1 : seq.beat;
-
+  const inspectId = hoverBlock ?? selBlock ?? STEP_DEFAULT_BLOCK[stepT];
+  const effBeat =
+    hoverBlock !== null || (selBlock !== null && !player.playing) ? 2 : player.frame % 3;
+  const operation = ['检查物理块', '查找页表映射', '对照两组的保留范围'][effBeat];
   const fullSet = useMemo(() => new Set(snap.fullBt), [snap.fullBt]);
   const swaSet = useMemo(() => new Set(snap.swaBt.filter((b) => b > 0)), [snap.swaBt]);
   const hazardSet = useMemo(() => new Set(snap.hazardBlocks), [snap.hazardBlocks]);
@@ -304,101 +288,142 @@ export default function HybridSwaPoolInteractive({
 
   const inspectDetail = useMemo(() => {
     if (inspectId === 0) {
-      return '$B_0$ (null_block) 为只读空块哨兵，逆序释放扫描碰到 0 号块立即终止。';
+      return '$B_0$ 表示这里的块已经归还。检查哪些块可以归还时，从后往前查，遇到它就停。';
     }
     if (hazardSet.has(inspectId)) {
-      return `当前追踪 $B_{${inspectId}}$：无在途保护下已提前归还或被 Full 复用，若前序异步 Kernel 仍在读窗边沿则存在覆盖风险。`;
+      return `旧的滑窗计算可能还在读 $B_{${inspectId}}$。如果把它交给别的层，新数据可能覆盖旧数据。`;
     }
     if (holdSet.has(inspectId)) {
-      return `当前追踪 $B_{${inspectId}}$：扣除在途 3 token 后暂缓释放，待前序 Kernel 提交后再安全回池。`;
+      return `暂时保留 $B_{${inspectId}}$，等前面的计算结束再释放。`;
     }
     if (fullSet.has(inspectId)) {
       const slotIdx = snap.fullBt.indexOf(inspectId);
-      return `当前追踪 $B_{${inspectId}}$：Full 组持有（逻辑槽位 ${slotIdx}），全程保留前缀历史 KV。`;
+      return `全注意力层的第 ${slotIdx + 1} 个块是 $B_{${inspectId}}$。后面每一步都要读它。`;
     }
     if (swaSet.has(inspectId)) {
       const slotIdx = snap.swaBt.indexOf(inspectId);
-      return `当前追踪 $B_{${inspectId}}$：SWA 滑窗组持有（逻辑槽位 ${slotIdx}），处于活跃窗口 $\\text{reach}=3$ 内。`;
+      return `滑动窗口层的第 ${slotIdx + 1} 个块是 $B_{${inspectId}}$。它还在这组的页表里。`;
     }
     if (recycledSet.has(inspectId)) {
-      return `当前追踪 $B_{${inspectId}}$：SWA 已安全归还至 FreeQueue 队头，等待后续跨组分配复用。`;
+      return `滑动窗口层已经归还了 $B_{${inspectId}}$。两组都可以再申请它。`;
     }
-    return `当前追踪 $B_{${inspectId}}$：处于空闲队列 FreeQueue 待分配。`;
+    return `$B_{${inspectId}}$ 还在空闲队列里。`;
   }, [inspectId, hazardSet, holdSet, fullSet, swaSet, recycledSet, snap.fullBt, snap.swaBt]);
 
   const safeSkip = Math.max(0, snap.computedTokens - 3 - (isProtected ? 3 : 0));
-  const caption = isProtected
-    ? `在途保护模式（$t=${stepT}$，${snap.label}）：安全边界扣除 3 个在途 token 后仅跳过 ${safeSkip} 个 token，旧块延后至已提交阶段才归还。${inspectDetail.replace(/`/g, '')}`
-    : `无在途保护（$t=${stepT}$，${snap.label}）：按已算位置跳过 ${safeSkip} 个 token 立即回收旧块并允许 Full 跨组领走。${inspectDetail.replace(/`/g, '')}`;
+  function selectBlock(id: number) {
+    player.pause();
+    setSelBlock(id);
+  }
+
+  function compactBlocks(ids: readonly number[], zone: number) {
+    return (
+      <div className="kv-compact__grid" data-cols="5" data-zone={effBeat === zone || undefined}>
+        {ids.map((id, i) => {
+          if (!id)
+            return (
+              <span key={i} className="kv-compact__cell" data-kind="empty">
+                已归还
+              </span>
+            );
+          const hazard = hazardSet.has(id);
+          const held = holdSet.has(id);
+          return (
+            <button
+              key={i}
+              type="button"
+              className="kv-compact__cell"
+              data-kind={
+                hazard
+                  ? 'error'
+                  : held
+                    ? 'done'
+                    : fullSet.has(id) || swaSet.has(id)
+                      ? 'active'
+                      : 'empty'
+              }
+              data-current={(effBeat === zone && id === inspectId) || undefined}
+              aria-pressed={id === inspectId}
+              onClick={() => selectBlock(id)}
+            >
+              <b>B{id}</b>
+              {hazard ? <span>有风险</span> : held ? <span>暂留</span> : null}
+            </button>
+          );
+        })}
+      </div>
+    );
+  }
+  const caption = `第 ${stepT} 步，已安排 ${snap.computedTokens} 个位置。${isProtected ? '留出 3 个还在计算的位置，' : '不等前面的计算结束，'}窗口前可跳过 ${safeSkip} 个位置。${inspectDetail}`;
 
   return (
     <InteractiveFigure
       title={title}
       label="16 块共享 BlockPool 中 Full 与 SWA 双组的分配、回收与在途保护"
       caption={caption}
-      figureRef={figureRef}
-      demo={{
-        playing: tourPlaying,
-        onToggle: () => {
-          setTourPlaying((prev) => {
-            const next = !prev;
-            if (next) seq.restart();
-            return next;
-          });
-        },
-        label: tourPlaying ? '停止跨阶段连播' : '跨阶段全程连播',
-      }}
+      figureRef={player.figureRef}
+      demo={player.demo}
       onReset={() => {
-        setTourPlaying(false);
-        setStepT(2);
         setMode('sync');
-        setSelBlock(5);
-        setHoverBlock(null);
-        seq.restart();
+        player.reset();
       }}
       headerExtra={
         <Segmented
           ariaLabel="切换在途保护模式"
           value={mode}
           onChange={(next) => {
-            setTourPlaying(false);
-            setHoverBlock(null);
-            setSelBlock(STEP_DEFAULT_BLOCK[stepT] ?? 5);
-            if (next === mode) seq.restart();
-            else setMode(next);
+            const current = selBlock;
+            setMode(next);
+            player.preview(stepT * 3, stepT * 3 + 2);
+            setSelBlock(current);
           }}
           options={[
-            { id: 'sync', label: '无保护（覆盖风险）' },
-            { id: 'async', label: '在途保护（延后释放）' },
+            { id: 'sync', label: '立即归还' },
+            { id: 'async', label: '等计算完成' },
           ]}
         />
       }
       controls={
-        <div className="wisp-tl-bar">
-          <div className="wisp-tl-bar__left">
-            <Segmented
-              ariaLabel="选择离散推进步 t=0..6"
-              value={String(stepT)}
-              onChange={(val) => {
-                const nextT = Number(val);
-                setTourPlaying(false);
-                setHoverBlock(null);
-                setSelBlock(STEP_DEFAULT_BLOCK[nextT] ?? 5);
-                if (nextT === stepT) seq.restart();
-                else setStepT(nextT);
-              }}
-              options={STEP_T_VALUES.map((tVal) => ({
-                id: String(tVal),
-                label: `t=${tVal}`,
-              }))}
-            />
+        <>
+          <div className="wisp-tl-bar">
+            <div className="wisp-tl-bar__left">
+              <Segmented
+                ariaLabel="选择离散推进步 t=0..6"
+                value={String(stepT)}
+                onChange={(val) => {
+                  const i = Number(val);
+                  player.preview(i * 3, i * 3 + 2);
+                }}
+                options={STEP_T_VALUES.map((tVal) => ({
+                  id: String(tVal),
+                  label: `t=${tVal}`,
+                }))}
+              />
+            </div>
+            <div className="wisp-tl-bar__right">
+              <span className="wisp-tl-bar__hint">选择物理块查看所属分组</span>
+            </div>
           </div>
-          <div className="wisp-tl-bar__right">
-            <span className="wisp-tl-bar__hint">点击 16 块共享池追踪页表指针</span>
-          </div>
-        </div>
+          <KvStepper player={player}>
+            B{inspectId} · {operation}
+          </KvStepper>
+        </>
       }
     >
+      <div className="kv-compact">
+        <div className="kv-compact__heading">
+          <b>全注意力层</b>
+          <span>保留全部历史</span>
+        </div>
+        {compactBlocks(snap.fullBt, 1)}
+        <div className="kv-compact__heading">
+          <b>滑动窗口层</b>
+          <span>前 {safeSkip} 个位置可跳过</span>
+        </div>
+        {compactBlocks(snap.swaBt, 2)}
+        <b>空闲队列最前面的 3 块</b>
+        {compactBlocks(snap.freeHead, 0)}
+      </div>
       <HybridPoolSvg
         snap={snap}
         beat={effBeat}
@@ -410,10 +435,7 @@ export default function HybridSwaPoolInteractive({
         hazardSet={hazardSet}
         holdSet={holdSet}
         recycledSet={recycledSet}
-        onSelectBlock={(id) => {
-          setTourPlaying(false);
-          setSelBlock(id);
-        }}
+        onSelectBlock={selectBlock}
         onHoverBlock={setHoverBlock}
       />
     </InteractiveFigure>
@@ -758,11 +780,7 @@ function HybridPoolSvg({
           anchor="end"
           muted
           size={12}
-          text={
-            snap.t >= 2 && !isProtected
-              ? '遇 $B_0$ 早停 · 活跃 SWA $\\le 2$ 块'
-              : '稳态活跃上限 $\\lceil (3+1)/4 \\rceil + 1 = 2$ 块'
-          }
+          text={'滑窗还占用 ' + swaSet.size + ' 块'}
         />
       </g>
     </SvgStage>

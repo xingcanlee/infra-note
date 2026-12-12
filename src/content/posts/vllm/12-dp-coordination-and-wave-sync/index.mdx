@@ -1,6 +1,6 @@
 ---
-title: '12 多卡 DP 协同与静态图波次共识'
-description: '多卡 MoE 负载不均与空闲失步会卡死层间 All-to-All。本文拆解 DPCoordinator 波次握手、DPLB 防倾斜路由、7×dp_size 主机共识矩阵与 Dummy Batch 静态图填充。'
+title: '12 DP 副本协调与静态图同步'
+description: '各 DP 副本独立调度，却需要一起执行 MoE 层的集合通信。协调器负责唤醒副本，运行器在前向计算前协商 CUDA Graph 模式，空闲副本也要用空批次参与通信。'
 series: { id: vllm, order: 13 }
 pubDate: 2026-10-18
 draft: false
@@ -10,11 +10,11 @@ toc: true
 
 > 源码基准：`vllm@99b0b0b0`
 
-开启 **MoE（Mixture-of-Experts，混合专家架构）** 专家并行后，所有 **DP（Data Parallelism，数据并行）** 副本必须在层间共同穿越 `All-to-All` 集合通信。只要其中一张卡的输入 token 数、静态图模式或空闲步状态与其他副本不一致，整组就会永久阻塞[^vllm-dp-doc]。
+两个 **DP（Data Parallelism，数据并行）** 副本分别处理自己的请求。一个副本已经清空队列，另一个还要解码。在 **MoE（Mixture-of-Experts，混合专家）** 模型中，如果专家并行组跨越这两个副本，空闲副本仍要参与 `All-to-All`。否则，另一个副本可能一直等不到通信完成[^vllm-dp-doc]。
 
-本文承接[10 运行拓扑、并行映射与集合通信](../10-runtime-topology-and-collectives/)的跨节点群组，剥离 PD 传输（见[第 13 章](../13-pd-disaggregation-and-nixl/)）与 MoE 算子（见[第 17 章](../17-moe-routing-and-deepep/)）。下文专注拆解 `DPCoordinator` 波次协同、`DPLBAsyncMPClient` 路由打分、`7 × dp_size` 主机共识与 `Dummy Batch` 垫片机制。图 1 展示控制面波次与步前对齐的双层结构。
+图 1 把同步分成两个层次。`DPCoordinator` 协调一轮推理的开始和结束，每步前向计算前，各副本还要确定静态图模式和填充长度。通信组的划分见[第 10 章](../10-runtime-topology-and-collectives/)，跨实例 KV 传输和 MoE 路由分别见[第 13 章](../13-pd-disaggregation-and-nixl/)和[第 17 章](../17-moe-routing-and-deepep/)。
 
-```mermaid caption="图 1：DPCoordinator ZMQ 控制网与多卡步前共识协同总览"
+```mermaid caption="图 1：DP 副本的唤醒与批次同步"
 flowchart TB
   CFG["VllmConfig.needs_dp_coordinator<br/>判定是否拉起 DPCoordinatorProc"] --> LB["DPLBAsyncMPClient 选路<br/>100 ms 快照防倾斜打分 + 注入 wave"]
   LB --> WAVE["XPUB/PULL 波次握手<br/>START_DP_WAVE 唤醒全组 + 16 步 sync_dp_state"]
@@ -22,15 +22,15 @@ flowchart TB
   MATRIX --> DUMMY["空闲副本 Dummy Batch<br/>execute_dummy_batch + 屏蔽连接器参与通信"]
 ```
 
-## 控制面：`DPCoordinator` 拓扑与波次握手
+## DP 副本的唤醒与暂停
 
-### 协调器拉起条件、ZMQ 控制网与选路打分
+### 协调器启动条件与请求路由
 
 集群是否拉起协调进程，在启动期由 `VllmConfig.needs_dp_coordinator` 判定[^vllm-cfg]。只要 `data_parallel_size` 大于 $1$，且模型包含 MoE 层或未启用外部负载均衡，主节点就会创建独立的 `DPCoordinatorProc` 进程[^vllm-cfg][^vllm-coord]；纯稠密模型搭配外部网关时直接跳过协调器。
 
 在内部或混合负载均衡部署下，前端 `DPLBAsyncMPClient`、`DPCoordinatorProc` 与分布在不同节点上的 `DPEngineCoreProc` 构成如图 2 所示的数据与控制双网[^vllm-client][^vllm-coord]。
 
-```mermaid caption="图 2：多节点内部负载均衡与 DPCoordinator ZMQ 控制面拓扑"
+```mermaid caption="图 2：多节点部署中的请求路由与协调器通信"
 flowchart TB
   subgraph N0["Node 0：API 前端 + DPCoordinator + 本地 DP 副本"]
     SOCK["共享 HTTP Socket（SO_REUSEPORT）"] --> API0["API Server 0 / DPLBAsyncMPClient"]
@@ -74,11 +74,11 @@ current_counts[eng_index][0] += self.client_count
 self.eng_start_index = (self.eng_start_index + 1) % num_engines
 ```
 
-### 波次唤醒、16 步状态检查与两阶段暂停
+### 推理波次、定期状态检查与两阶段暂停
 
 选路完成后，请求携带前端看到的 `current_wave` 发往目标引擎。如果此时整个 DP 组正处于休眠状态，MoE 副本之间的波次唤醒、周期性全局检查与全组休眠按图 3 的协议协同推进[^vllm-coord][^vllm-dp-core]。
 
-```mermaid caption="图 3：DP 控制面波次唤醒、16 步状态检查与全组休眠时序"
+```mermaid caption="图 3：DP 副本的唤醒、定期检查与休眠"
 sequenceDiagram
   autonumber
   participant API as DPLBAsyncMPClient
@@ -103,18 +103,18 @@ sequenceDiagram
 - **仅由引擎上升沿推进波次**：`DPCoordinatorProc` 只认引擎 `dp_rank == 0` 在 `engines_running` 由 `False` 跳变为 `True` 时发出的 `start_wave`，避免前端过期视图重复触发波次切换[^vllm-coord][^vllm-dp-core]。
 - **两阶段在线暂停协议**：触发在线暂停时，各副本先置位 `pending_pause`。待 `sync_dp_state`（默认每 $16$ 步执行双元素整数 CPU `AllReduce`，第 $1$ 步必检）确认全组共识后，才退出循环并忽略在途的 `START_DP_WAVE`[^vllm-dp-core][^vllm-parallel]。
 
-## 数据面步前共识：`7 × dp_size` 矩阵与 `Dummy Batch`
+## 前向计算前的批次对齐
 
-### 混合批次冲突与主机整数投票
+### 用 `7 × dp_size` 矩阵协商静态图模式
 
-控制面唤醒全组后，各副本调度器仍独立决定本步要计算的请求。此时进入运行期第一道硬件约束：如果各副本的输入张量行数或 CUDA Graph 执行模式不一致，MoE 层的跨卡 `All-to-All` 集合通信就会在设备端死锁。
+唤醒所有副本后，各调度器独立选择本步要计算的请求。一个副本可能只处理解码请求，另一个还要处理提示词。两边各自选出的 CUDA Graph 模式和填充长度未必适合一起执行集合通信。
 
-我们用一组 $2$ 卡样本拆解对齐过程。假设集群部署 `DP=2`（`DP0` 与 `DP1`）的 MoE 专家并行实例，CUDA Graph 分桶包含 $4$、$8$、$16$ 与 $20$。在推理第 $t$ 步及后续第 $t+k$ 步中，两卡会出现两类典型不对称场景（图 4）：
+假设两张卡组成 `DP=2`（`DP0` 与 `DP1`）的 MoE 专家并行实例，CUDA Graph 分桶包含 $4$、$8$、$16$ 与 $20$。在推理第 $t$ 步及后续第 $t+k$ 步中，分别考虑下面两种情况（图 4）：
 
 - **场景 A（第 $t$ 步混合批次冲突）**：`DP0` 跑 $4$ 条均匀解码（共 $4$ 个 token，匹配 `FULL` 整图），而 `DP1` 混排分块 Prefill 与解码合计 $19$ 个 token，向上分桶至 $20$ 并请求 `PIECEWISE` 分段图。
-- **场景 B（第 $t+k$ 步忙闲不均垫片）**：`DP1` 队列已空而 `DP0` 仍余 $1$ 条解码请求（`FULL`），因全局未停步，`DP1` 必须构造空批陪同穿越 `All-to-All`。
+- **场景 B（第 $t+k$ 步有副本空闲）**：`DP1` 队列已空而 `DP0` 仍余 $1$ 条解码请求（`FULL`），因此 `DP1` 要构造空批次，参与 `All-to-All`。
 
-![上方场景 A 展示 DP0 与 DP1 写入 7 乘 dp_size 主机整数矩阵后，经 cpu_all_reduce_ 统一裁决为 PIECEWISE 与 20 token 填充；下方场景 B 展示 DP1 空队列触发 Dummy Run 并关闭连接器，与 DP0 对齐为 FULL 模式 1 token](./diagrams/07-dp-sync-cudagraph-padding.drawio '图 4：7×dp_size 主机共识矩阵与忙闲不均 Dummy Batch 垫片对齐')
+![上方场景 A 展示 DP0 与 DP1 写入 7 乘 dp_size 主机整数矩阵后，经 cpu_all_reduce_ 统一裁决为 PIECEWISE 与 20 token 填充；下方场景 B 展示 DP1 空队列触发 Dummy Run 并关闭连接器，与 DP0 对齐为 FULL 模式 1 token](./diagrams/07-dp-sync-cudagraph-padding.drawio '图 4：批次信息汇总与空闲副本的空批次')
 
 在 `GPUModelRunner` 进入前向之前，`dispatch_cg_and_sync_dp()` 调用 `sync_cudagraph_and_dp_padding()` 在 CPU 上构造尺寸为 $7 \times \text{dp\_size}$ 的 `int32` 投票矩阵（`vllm/v1/worker/gpu/dp_utils.py:69-80`），每卡填好自己那一列后执行 `cpu_all_reduce_`，全程不向 GPU 计算流插入额外设备同步。
 
@@ -125,9 +125,9 @@ sequenceDiagram
 | `BatchExecutionDescriptor` | 含 `cg_mode`、`num_tokens`、`num_reqs` | `CudaGraphManager.dispatch`      | 驱动各副本以相同图模式和垫片长度执行前向   |
 | `sync_dp_state` 状态向量   | `[2]`，`int32` CPU 求和                | `parallel.py:1084-1109` 每 16 步 | 聚合全组 `has_unfinished` 与暂停共识计数   |
 
-拿到全部副本的投票列后，`sync_cudagraph_and_dp_padding()` 按保守原则统一裁剪参数（`dp_utils.py:181-229`），完整分支决策如图 5 所示。
+拿到全部副本的投票列后，`sync_cudagraph_and_dp_padding()` 选择各副本都支持的配置（`dp_utils.py:181-229`），具体分支如图 5 所示。
 
-```mermaid caption="图 5：sync_cudagraph_and_dp_padding() 步前主机共识与微批降级分支"
+```mermaid caption="图 5：静态图模式与填充长度的选择"
 flowchart TB
   START["各卡填入 [7, dp_size] int32 投票列<br/>执行 cpu_all_reduce_"] --> ZERO{"所有卡 num_tokens 均为 0？"}
   ZERO -->|"是"| RET_NONE["返回 (NONE, sync=None) 跳过本步"]
@@ -169,16 +169,16 @@ synced_desc = cudagraph_manager.dispatch(
 num_tokens_across_dp_full[:] = synced_desc.num_tokens
 ```
 
-### 空闲副本垫片与连接器屏蔽
+### 空闲副本的空批次与 KV 连接器
 
-来到场景 B 时，`DP1` 在 `DPEngineCoreProc.run_busy_loop()` 发现本步 `executed` 为 `False` 而 `self.engines_running` 仍为 `True`（`vllm/v1/engine/core.py:2798-2807`），于是调用 `execute_dummy_batch()`（`vllm/v1/worker/gpu_worker.py:1655-1662`）下发空批前向。
+在场景 B 中，`DP1` 在 `DPEngineCoreProc.run_busy_loop()` 发现本步 `executed` 为 `False` 而 `self.engines_running` 仍为 `True`（`vllm/v1/engine/core.py:2798-2807`），于是调用 `execute_dummy_batch()`（`vllm/v1/worker/gpu_worker.py:1655-1662`）执行一次空批次前向计算。
 
-> [!WARNING] 空闲副本垫片必须屏蔽 KV 连接器
-> 在 `GPUModelRunner._dummy_run` 中，执行垫片前向之前会调用 `self.kv_connector.set_disabled(True)`，结束后再恢复为 `False`（`vllm/v1/worker/gpu/model_runner.py:976-1006`、`vllm/v1/worker/gpu/kv_connector.py:196-199`）。这既关闭逐层传输钩子，也避免空闲副本读取空元数据或误发远程读写。
+> [!WARNING] 处理空批次时禁用 KV 连接器
+> 在 `GPUModelRunner._dummy_run` 中，执行空批次之前会调用 `self.kv_connector.set_disabled(True)`，结束后再恢复为 `False`（`vllm/v1/worker/gpu/model_runner.py:976-1006`、`vllm/v1/worker/gpu/kv_connector.py:196-199`）。这既关闭逐层传输钩子，也避免空闲副本读取空元数据或误发远程读写。
 
 若开启容错模式，协议在裁剪失效副本列之前还会先执行一次主机端 TP 屏障（`dp_utils.py:86-96`），确保同一副本内的 TP 卡同时感知邻卡失联，避免孤立的设备通信挂起。如果同批随后还执行投机解码 Draft 步，运行器直接复用 `DPSyncState` 而不再发起第二次跨卡 `AllReduce`[^vllm-dp-utils]。
 
-## 运行边界、源码导航与测试入口
+## 静态图限制与相关测试
 
 <details>
 <summary>展开多卡 DP 协同与静态图共识源码目录树</summary>
@@ -205,21 +205,21 @@ vllm/
 | :--------------------- | :---------------------------------------------------------- | :------------------------------------------------- |
 | 调整 DP 波次或平衡打分 | `engine/coordinator.py`、`engine/core_client.py`、`core.py` | 保持 `current_wave` 单调递增与两阶段暂停共识       |
 | 增减图模式主机对齐字段 | `worker/gpu/dp_utils.py`、`worker/gpu/cudagraph_utils.py`   | 核对 `7 × dp_size` 矩阵维度与 `DPSyncState` 一致性 |
-| 修改空闲垫片安全护栏   | `worker/gpu/model_runner.py`、`worker/gpu/kv_connector.py`  | 确保 `_dummy_run` 前后对称启停 KV 连接器           |
+| 修改空批次处理         | `worker/gpu/model_runner.py`、`worker/gpu/kv_connector.py`  | 确保 `_dummy_run` 前后对称启停 KV 连接器           |
 
-> [!NOTE] 运行互斥与原生组件边界
+> [!NOTE] DeepEP 配置与通信依赖
 >
-> 1. **DP 与静态图互斥**：开启 `deepep_high_throughput` 且 `dp_size > 1` 时，编译配置会强制关闭静态图[^vllm-compile]。
-> 2. **底层通信库边界**：主机整数投票通过 `get_dp_group().cpu_all_reduce_()` 执行，底层依赖 Gloo 进程组与 ZMQ C++ 传输库，本文核验止步于 Python 封装边界。
+> 1. **DeepEP 高吞吐模式**：开启 `deepep_high_throughput` 且 `dp_size > 1` 时，编译配置会强制关闭静态图[^vllm-compile]。
+> 2. **通信依赖**：主机整数投票通过 `get_dp_group().cpu_all_reduce_()` 执行，底层依赖 Gloo 进程组与 ZMQ C++ 传输库，本文只检查了 Python 封装层。
 
-在具备多卡与协调测试环境的 `vllm` 仓库根目录下，可运行下列上游单测验证 DP 共识与波次启停（本地无多卡 GPU 环境，以下命令均**未实测**）：
+以下测试用于检查 DP 共识与波次启停。命令在 vLLM 仓库根目录执行，本文**未实测**。
 
 ```bash
 pytest tests/v1/worker/test_gpu_dp_utils.py \
        tests/v1/distributed/test_async_llm_dp.py
 ```
 
-多副本波次唤醒与步前主机共识就绪后，下一步进入分离式集群与外部缓存体系。跨实例 PD 状态交接与 NIXL 租约机制见[13 PD 分离传输与 NIXL 租约机制](../13-pd-disaggregation-and-nixl/)，MoE 层间通信与动态均衡见[17 MoE 路由、DeepEP 与动态均衡](../17-moe-routing-and-deepep/)。
+副本间的同步决定哪些进程要一起执行前向计算。跨实例交接 KV 的过程见[13 PD 分离传输与 NIXL 租约机制](../13-pd-disaggregation-and-nixl/)，专家路由和通信见[17 MoE 路由、DeepEP 与动态均衡](../17-moe-routing-and-deepep/)。
 
 [^vllm-dp-doc]: `docs/serving/data_parallel_deployment.md:1-143`（Apache-2.0），多副本 DP+EP 对齐约束以及内部、混合、外部负载均衡部署架构。
 

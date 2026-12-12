@@ -1,6 +1,6 @@
 ---
-title: '22 Engram 主机大表与异步 Prefetch'
-description: '百亿词表条件记忆无法常驻显存，随机离散查表又极易打满页表缓存。本文拆解 vLLM GPU 侧两阶段回看哈希、2 MB 透明大页与 cuMem FABRIC、DP/TP 运行时切分与后台 Prefetch。'
+title: '22 Engram 查表与异步 Prefetch'
+description: 'Engram 把嵌入表放在主机内存，GPU 根据局部上下文读取表项。大页可以减少地址转换开销，提前计算哈希则让查表与前面几层的计算重叠。'
 series: { id: vllm, order: 23 }
 pubDate: 2026-10-28
 draft: false
@@ -10,30 +10,30 @@ toc: true
 
 > 源码基准：`vllm@99b0b0b0`
 
-在 DeepSeek-V4.1 的 L1 与 L14 层间，**Engram（N-gram 条件记忆检索）** 模块将超大规模嵌入表卸载到主机 DRAM，在推理期按 `token` 局部上下文直接查表注入残差。这一设计省下了可观的显存容量，却把压力转嫁给了主机分页。随机离散读回极易打满 **TLB（Translation Lookaside Buffer，转译后备缓冲）**。同时，主机内存也会暴露 **PCIe（Peripheral Component Interconnect Express，高速串行计算机扩展总线）** 读回延迟。
+DeepSeek-V4.1 在 L1 和 L14 注入 **Engram（N-gram 条件记忆检索）** 特征。嵌入表放在主机内存中。GPU 根据当前位置及相邻 token 计算索引，再通过 **PCIe（Peripheral Component Interconnect Express，高速串行计算机扩展总线）** 读取表项。这样节省了显存，但分散的访问会增加 **TLB（Translation Lookaside Buffer，转译后备缓冲）** 未命中的概率，数据传输也需要时间。
 
-本文承接[08 Engram：N-gram 记忆检索](../../deepseek/08-engram/)的算法原理与[21 mHC 四流残差与算子延迟融合](../21-mhc-residual-fusion/)在 L1/L14 前拆开的残差边界，聚焦 `vLLM` GPU 侧的工程落地。全链路按运行时间线拆解两阶段回看哈希、2 MB 大页与共享存储、DP/TP 运行时切分及后台异步 `Prefetch` 流水线（昇腾侧对照见[14 昇腾 Engram 主机卸载][asc-eng]）。
+[Engram 的算法原理](../../deepseek/08-engram/)和[特征注入的位置](../21-mhc-residual-fusion/)在前文已有介绍。这里看 GPU 如何在分块预填充时计算哈希，多个进程如何共享主机上的表，以及何时开始为 L1 和 L14 读取数据。昇腾实现见[14 昇腾 Engram 主机卸载][asc-eng]。
 
-## 两阶段词表哈希与跨块回看
+## Engram 哈希与跨块上下文
 
-### 词表压缩规整与 `_hash_ids_kernel` 跨 Chunk 回看
+### 词表压缩与跨块索引计算
 
-Engram 不执行全局注意力打分，而是为当前位置构建 `2-gram` 与 `3-gram` 共 $8$ 个哈希头的槽位下标。为了屏蔽分块 Prefill 切割造成的上下文断裂，`vLLM` 在 `vllm/models/deepseek_v41/common/engram.py` 与 `nvidia/model_state.py` 中将其拆为初始化与运行前两阶段[^vllm-dsv41-engram][^vllm-v41-state]：
+Engram 为当前位置构建 `2-gram` 与 `3-gram` 共 $8$ 个哈希头的槽位下标。为了在分块预填充时保留上一块末尾的上下文，`vLLM` 在 `vllm/models/deepseek_v41/common/engram.py` 与 `nvidia/model_state.py` 中将其拆为初始化和前向计算前两个阶段[^vllm-dsv41-engram][^vllm-v41-state]：
 
 1. **阶段一（启动期词表压缩）**：`build_compressed_token_map()`（`engram.py:126`）按 `NFKC → NFD → StripAccents → Lowercase` 规整词表，并使用私用区字符 `\ue000` 保护单空格不被合并，将同一词义变体压成唯一压缩 ID，同时生成各层奇数乘子与素数模表。
 2. **阶段二（第 0 层前跨块算槽号）**：`_gather_lookback_kernel()`（`model_state.py:41-69`）从历史 `all_token_ids` 倒序抓取 `depth` 个 `token` 写入 `lookback_token_ids`。随后 `_hash_ids_kernel()`（`engram.py:266`）定位请求边界并计算跨 Chunk 哈希。
 
 遇到图像占位符或未初始化边界时，`image_sentinel_mask` 将其标为 `DEAD_ID = -1`。核函数立即置位 `blocked = True` 并把对应位置的所有哈希头回退为 `pad_id`，同时输出 `engram_mask = False` 在写回时清零门控（图 1）。
 
-![上方展示 Chunk 0 与 Chunk 1 边界处的历史 token 88 与 77，中段展示 lookback_token_ids 倒序读取与 DEAD_ID=-1 阻断回退，下方展示输出的 2×8 哈希矩阵与掩码](./diagrams/12-engram-lookback-hash.drawio '图 1：Chunked Prefill 跨块回看、DEAD_ID 掩码阻断与 2×8 哈希矩阵输出')
+![上方展示 Chunk 0 与 Chunk 1 边界处的历史 token 88 与 77，中段展示 lookback_token_ids 倒序读取与 DEAD_ID=-1 阻断回退，下方展示输出的 2×8 哈希矩阵与掩码](./diagrams/12-engram-lookback-hash.drawio '图 1：分块 Prefill 的跨块哈希与无效位置掩码')
 
-## 主机 2 MB 大页、TLB 与 `DPSharedEngramStorage`
+## 主机内存的大页分配与多进程共享
 
-### 4 KB 小页 TLB 失效与 `MADV_COLLAPSE` 强制折叠
+### 4 KB 分页的开销与 2 MB 大页
 
-Engram 主机大表以 FP8 或打包 MXFP4 连同 `UE8M0` 缩放因子驻留系统内存。GPU 通过 **UVA（Unified Virtual Addressing，统一虚拟寻址）** 或 CUDA VMM 经 PCIe 离散读取表项。在常规 Linux 4 KB 分页下，1 张 2 MB 内存区域需要 512 项页表；随机散列查表会瞬间填满 GPU 与 IOMMU 的 TLB 槽位，引发频繁页表遍历（图 2）[^vllm-dsv41-engram][^vllm-engram-fabric]。
+Engram 主机大表以 FP8 或打包 MXFP4 连同 `UE8M0` 缩放因子驻留系统内存。GPU 通过 **UVA（Unified Virtual Addressing，统一虚拟寻址）** 或 CUDA VMM 经 PCIe 离散读取表项。在常规 Linux 4 KB 分页下，一段按页对齐的 2 MB 内存需要 512 个页表项。随机查表时，GPU 或 IOMMU 的 TLB 可能无法缓存所有地址映射，因而需要更频繁地遍历页表（图 2）[^vllm-dsv41-engram][^vllm-engram-fabric]。
 
-![左侧展示 4 KB 常规分页在随机查表时占满 TLB 槽位且频繁失效，右侧展示 2 MB 透明大页与 cuMem FABRIC 使页表项减少 512 倍并提高 TLB 命中率](./diagrams/12-engram-hugepage-tlb.drawio '图 2：Engram 主机大表的 4 KB 常规分页与 2 MB 透明大页 TLB 行为对照')
+![左侧展示 4 KB 常规分页在随机查表时占满 TLB 槽位且频繁失效，右侧展示 2 MB 透明大页与 cuMem FABRIC 使页表项减少 512 倍并提高 TLB 命中率](./diagrams/12-engram-hugepage-tlb.drawio '图 2：4 KB 小页与 2 MB 大页的地址转换开销')
 
 针对单实例私有卸载与同机多 **DP（Data Parallelism，数据并行）** 副本共享两类部署形态，`ParallelEngramEmbedding`（`engram.py:994`）提供两条大页分配路径[^vllm-dsv41-engram][^vllm-engram-fabric]。
 
@@ -41,13 +41,13 @@ Engram 主机大表以 FP8 或打包 MXFP4 连同 `UE8M0` 缩放因子驻留系�
 
 启用 `dp_shared_memory=True` 时走多 DP 共享大页路径。`DPSharedEngramStorage`（`engram.py:795-920`）只在整台节点保留 1 份主机表，优先调用 `engram_fabric_table.share_host_table()` 借 `CU_MEM_LOCATION_TYPE_HOST_NUMA` 与 `CU_MEM_HANDLE_TYPE_FABRIC` 导出 VMM 句柄，让每张 GPU 直接映射为 2 MB 大页。若驱动不支持 `FABRIC` 句柄，则回退至 `/dev/shm` 文件映射；当回退小页模式且查询行数达到 SM100 阈值 $36864$（`engram.py:84`）时，`lookup()` 先对槽号排序再查表，让同页请求复用 TLB。
 
-### DP 零通信共享与 TP 按头分片运行时切分
+### DP 副本共享与 TP 按头分片
 
 当整机同时开启 DP 与 **TP（Tensor Parallelism，张量并行）** 时，主机大表的内存布局与前向通信方式直接决定单机上限。如 图 3 所示，`DPSharedEngramStorage` 按 TP 维度将主机嵌入头切分为固定分片（例如 24 个头按 `TP=2` 切为主机上的 `Shard 0 [H0..H11]` 与 `Shard 1 [H12..H23]`），整机仅由 `rank_in_group == 0` 写入一次权重[^vllm-dsv41-engram]。
 
-![上方展示 CPU 主机内存保留 1 份按 TP 切分的 Shard 0 与 Shard 1 只读大表；下方展示 DP 0 与 DP 1 独立处理不同批次，各卡通过 PCIe 仅读本地 TP 分片后再在副本内部执行 TP AllGather 拼回 24 头](./diagrams/09-engram-dp-tp-runtime.drawio '图 3：Engram 主机大表在 DP 零通信共享与 TP 按头分片下的运行时访问')
+![上方展示 CPU 主机内存保留 1 份按 TP 切分的 Shard 0 与 Shard 1 只读大表；下方展示 DP 0 与 DP 1 独立处理不同批次，各卡通过 PCIe 仅读本地 TP 分片后再在副本内部执行 TP AllGather 拼回 24 头](./diagrams/09-engram-dp-tp-runtime.drawio '图 3：DP 副本共享嵌入表与 TP 按头分片')
 
-在每步前向中，不同 DP 副本独立处理各自批次，不在 DP 间同步主机表。同一 DP 副本内每张卡仅通过 PCIe 只读本地半数头分片，再经局部 `TP AllGather` 拼回完整 24 头，压低跨 PCIe 带宽与主机内存占用。下面这段源码切片展示了 `DPSharedEngramStorage` 如何优先选择 `FABRIC` 大页并在失败时安全回退 `/dev/shm`：
+在每步前向中，不同 DP 副本独立处理各自批次，不在 DP 间同步主机表。同一 DP 副本内每张卡仅通过 PCIe 只读本地半数头分片，再经局部 `TP AllGather` 拼回完整 24 头，压低跨 PCIe 带宽与主机内存占用。下面的代码展示了 `DPSharedEngramStorage` 如何优先选择 `FABRIC` 大页并在失败时安全回退 `/dev/shm`：
 
 ```python
 # vllm/models/deepseek_v41/common/engram.py:818-832 (FABRIC VMM 优先与 /dev/shm 回退)
@@ -65,11 +65,11 @@ self.weight, self.weight_scale_inv = split_table(host)
 self._views = split_table(gpu)
 ```
 
-## 第 0 层前算槽号与 L1 / L14 异步 `Prefetch` 流水线
+## L1 和 L14 的异步查表
 
-为了把数微秒到数十微秒的主机内存读回延迟藏进常规计算，`DeepseekV4Model.forward()`（`nvidia/model.py:1241-1293`）在进入第 0 层前统一算完全部 Engram 层的 `engram_hashes`，并遍历挂载层提前触发 `engram.prepare_embeddings()`[^vllm-dsv41-model]。图 4 展示了从哈希预计算、侧流串行预拉到解码特化层提前投影的完整调度流。
+为让主机查表与前几层的计算重叠，`DeepseekV4Model.forward()`（`nvidia/model.py:1241-1293`）在进入第 0 层前统一算完全部 Engram 层的 `engram_hashes`，并遍历挂载层提前触发 `engram.prepare_embeddings()`[^vllm-dsv41-model]。图 4 展示了哈希计算、后台查表和解码时提前投影的执行顺序。
 
-```mermaid caption="图 4：Engram 第 0 层前槽号计算、后台半数 SM Prefetch 与层间消费时序"
+```mermaid caption="图 4：Engram 哈希计算与后台查表的执行顺序"
 sequenceDiagram
   participant M as DeepseekV4Model
   participant HS as NgramHashState
@@ -84,15 +84,15 @@ sequenceDiagram
   L1->>PS: wait_event(_prefetch_done) 后消费 staged_rows
 ```
 
-`Engram._start_prefetch()`（`engram.py:1789-1835`）把主机查表算子发射到共享的 `engram_prefetch_stream`，并记录事件 `_prefetch_done`[^vllm-dsv41-engram]。其中三项关键调度保护决定了实际加速收益：
+`Engram._start_prefetch()`（`engram.py:1789-1835`）把主机查表算子发射到共享的 `engram_prefetch_stream`，并记录事件 `_prefetch_done`[^vllm-dsv41-engram]。后台查表的执行方式还取决于批大小、推理阶段和副本状态：
 
-- **半数 SM 限流与大批量内联回退**：`background=True` 将查表网格压到 `self._num_sms // 2`，保住主计算流 SM。SM100 批大小达到 $4096$ 个 `token`（`engram.py:84`）时，自动改回主计算流全速内联查表。
-- **单流串行保护与 Decode 提前投影**：L1 与 L14 共享单条 `engram_prefetch_stream` 按序回拉。Decode 阶段下，`EngramPrefetch`（`prefetch.py:32-150`）提前在侧流算完 WKV 投影与 TP `AllGather`，主计算流只剩门控融合与 `ShortConv`[^vllm-engram-prefetch]。
-- **空批或 Profile 虚拟查询**：在多 DP 部署下，即便某一副本本步无有效序列，仍需在 `dummy_hashes()` 中参与集体哈希准备，避免跨卡共享通信卡死[^vllm-dsv41-model]。
+- **后台查表的 SM 配额**：`background=True` 将查表网格压到 `self._num_sms // 2`，给主计算流留出资源。SM100 批大小达到 $4096$ 个 `token`（`engram.py:84`）时，自动改回主计算流执行查表。
+- **依次查表与提前投影**：L1 与 L14 共享单条 `engram_prefetch_stream` 按序读取。Decode 阶段下，`EngramPrefetch`（`prefetch.py:32-150`）提前在侧流算完 WKV 投影与 TP `AllGather`，主计算流只剩门控融合与 `ShortConv`[^vllm-engram-prefetch]。
+- **空批或 Profile 虚拟查询**：在多 DP 部署下，即便某一副本本步无有效序列，仍需在 `dummy_hashes()` 中参与集体哈希准备，避免跨卡共享通信阻塞[^vllm-dsv41-model]。
 
-## 源码导航与运行边界
+## 源码索引与运行条件
 
-下表汇总了 GPU 侧 Engram 主机大表、大页分享、哈希回看与异步预拉的核心源码与修改影响面。
+下表列出哈希计算、主机内存分配与数据传输涉及的模块。
 
 <details>
 <summary>展开 vLLM GPU Engram 主机卸载与异步 Prefetch 源码目录树</summary>
@@ -115,15 +115,15 @@ vllm/
 | :----------------------- | :------------------------------------------------------ | :------------------------------------------------------- |
 | 修改词表规整或跨块哈希   | `common/engram.py`、`nvidia/model_state.py`             | 保持 `\ue000` 空格保护、`DEAD_ID = -1` 与回看深度对齐    |
 | 调整大页分配或 DP 共享表 | `common/engram.py`、`nvidia/ops/engram_fabric_table.py` | 校验 `use_thp` 与 `dp_shared_memory` 及 $36864$ 排序阈值 |
-| 改动异步预拉与限流阈值   | `common/engram.py`、`specialized_decode/engram/`        | 对齐 `self._num_sms // 2` 与 $4096$ 内联回退阈值         |
+| 改动异步查表与限流阈值   | `common/engram.py`、`specialized_decode/engram/`        | 对齐 `self._num_sms // 2` 与 $4096$ 内联回退阈值         |
 
-> [!NOTE] 运行约束与硬件核验边界
+> [!NOTE] 系统要求与配置限制
 >
 > 1. **Linux 与驱动前置条件**：`MADV_COLLAPSE`（编号 $25$）强制折叠透明大页依赖 Linux `6.1+` 内核支持；`CU_MEM_HANDLE_TYPE_FABRIC` 跨进程大页共享依赖支持的 NVIDIA 驱动与拓扑，否则自动退回 `/dev/shm` 小页映射与排序查表路径[^vllm-dsv41-engram][^vllm-engram-fabric]。
-> 2. **与 DBO 双微批互斥**：Engram 必须在第 0 层前对整批计算哈希并共用单一 `engram_prefetch_stream` 与 `staged_rows`，无法切分为微批并行；在整网中同时启用 `use_ubatching` 会直接在启动期抛出 `ValueError`（互斥校验与三流冲突详拆见下一章[23 DeepSeek-V4.1 整网与 DBO 重叠](../23-deepseek-v41-and-dbo-overlap/)）。
-> 3. **核验边界声明**：文中全部文件路径、类名与行号均已在本地 `vllm@99b0b0b0` 仓库实读核验，未在物理 GPU 集群上运行实测压测。
+> 2. **与 DBO 双微批互斥**：Engram 必须在第 0 层前对整批计算哈希并共用单一 `engram_prefetch_stream` 与 `staged_rows`，无法切分为微批并行；同时启用 `use_ubatching` 会直接在启动期抛出 `ValueError`（详见[23 DeepSeek-V4.1 前向计算与 DBO 调度](../23-deepseek-v41-and-dbo-overlap/)）。
+> 3. **验证范围**：本文依据 `vllm@99b0b0b0` 源码，主机查表和传输性能未实测。
 
-在配备 NVIDIA GPU 的 `vllm` 仓库根目录下，可运行下列上游单测核验词表哈希回看、DP 共享主机表与异步预拉正确性（当前无本地 GPU 环境，以下命令均**未实测**）：
+以下测试用于检查词表哈希回看、DP 共享主机表与异步查表正确性。命令在 vLLM 仓库根目录执行，本文**未实测**。
 
 ```bash
 # Engram 跨块回看哈希、DP 共享主机大页表与侧流 Prefetch 单测（未实测）
@@ -131,7 +131,7 @@ pytest tests/kernels/test_engram.py \
        tests/distributed/test_engram_dp_shard.py
 ```
 
-至此，DeepSeek-V4.1 的稀疏注意力、mHC 四流残差和 Engram 主机卸载三大底层模块已全部拆解完毕。下一章[23 DeepSeek-V4.1 整网与 DBO 重叠](../23-deepseek-v41-and-dbo-overlap/)将站在 `DeepseekV41ForCausalLM` 顶层视角，把七大子系统拼成完整前向通路，并重点剖析 DBO 双微批流让渡与系统级配置互斥红线。
+Engram 的查表流由整批请求共享。这个约束会影响双微批调度，具体原因见[23 DeepSeek-V4.1 前向计算与 DBO 调度](../23-deepseek-v41-and-dbo-overlap/)。
 
 [asc-eng]: ../../vllm-ascend/14-ascend-engram-host-offload/
 
