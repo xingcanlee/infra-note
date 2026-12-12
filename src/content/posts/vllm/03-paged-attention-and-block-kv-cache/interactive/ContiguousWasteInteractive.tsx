@@ -12,7 +12,7 @@ import {
   assertMaxHues,
   toneFillVar,
   toneStrokeVar,
-  usePhaseSequence,
+  usePlaybackSequence,
   useSvgDefs,
   type AnyTone,
 } from '@/interactive/kit';
@@ -223,7 +223,7 @@ function StageContent({
         return (
           <InteractiveCell
             key={slot.id}
-            label={`物理连续槽 ${slot.id}（${slot.owner}）`}
+            label={`${slot.shortLabel} ${slot.id}，物理连续槽 ${slot.id}（${slot.owner}）`}
             active={isSel}
             onActivate={() => onSelectSlot(slot.id)}
           >
@@ -247,7 +247,7 @@ function StageContent({
                 fill={toneStrokeVar(tone)}
               >
                 {slot.shortLabel}
-              </text>
+              </text>{' '}
               <text
                 x={sx + 10.75}
                 y={88}
@@ -303,7 +303,7 @@ function StageContent({
         return (
           <InteractiveCell
             key={card.kind}
-            label={`高亮查看${card.title}`}
+            label={`${card.title} ${card.count} 槽 ${card.desc}`}
             active={isActiveCard}
             onActivate={() => onSelectKind(card.kind)}
           >
@@ -373,22 +373,21 @@ export function ContiguousWasteInteractive({
 
   const figureRef = useRef<HTMLElement>(null);
   const [reqALen, setReqALen] = useState<number>(5);
-  const [playing, setPlaying] = useState<boolean>(true);
   const [manualStage, setManualStage] = useState<WasteStage | null>(null);
   const [focusKind, setFocusKind] = useState<WasteKind | null>(null);
   const [selectedSlot, setSelectedSlot] = useState<number | null>(null);
 
   const isPinned = manualStage !== null || focusKind !== null;
 
-  const seq = usePhaseSequence({
+  const seq = usePlaybackSequence({
     beats: STAGE_ORDER.length,
     beatMs: 2200,
     holdMs: 2400,
     resetKey: reqALen,
-    autoPlay: true,
-    paused: !playing || isPinned,
+    paused: isPinned,
     observeRef: figureRef,
   });
+  const { playing } = seq;
 
   const stage: WasteStage = manualStage ?? STAGE_ORDER[seq.beat] ?? 'prefill';
 
@@ -446,7 +445,7 @@ export function ContiguousWasteInteractive({
           setManualStage(null);
           setFocusKind(null);
           setSelectedSlot(null);
-          setPlaying((prev) => !prev);
+          seq.setPlaying(isPinned || !playing);
         },
         label: playing && !isPinned ? '暂停推演' : '继续推演',
       }}
@@ -455,7 +454,7 @@ export function ContiguousWasteInteractive({
         setManualStage(null);
         setFocusKind(null);
         setSelectedSlot(null);
-        setPlaying(true);
+        seq.setPlaying(true);
         seq.restart();
       }}
       headerExtra={

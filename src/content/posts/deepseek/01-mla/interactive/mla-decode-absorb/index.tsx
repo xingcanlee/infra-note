@@ -11,7 +11,7 @@ import {
   VisualBar,
   toneFillVar,
   toneStrokeVar,
-  usePhaseSequence,
+  usePlaybackSequence,
   useSvgDefs,
   type AnyTone,
 } from '@/interactive/kit';
@@ -82,7 +82,6 @@ export default function MlaDecodeAbsorbInteractive({
 }: MlaDecodeAbsorbInteractiveProps) {
   const figureRef = useRef<HTMLElement>(null);
   const [mode, setMode] = useState<MlaPathMode>('absorbed');
-  const [playing, setPlaying] = useState<boolean>(true);
   const [manualTok, setManualTok] = useState<number | null>(null);
   const [hoveredTok, setHoveredTok] = useState<number | null>(null);
 
@@ -91,15 +90,15 @@ export default function MlaDecodeAbsorbInteractive({
   const activeTok = hoveredTok ?? manualTok ?? 1;
   const isAbsorbed = mode === 'absorbed';
 
-  const seq = usePhaseSequence({
+  const seq = usePlaybackSequence({
     beats: steps.length,
     beatMs: 1100,
     holdMs: 2400,
     resetKey: mode,
-    autoPlay: true,
-    paused: !playing || hoveredTok !== null,
+    paused: hoveredTok !== null,
     observeRef: figureRef,
   });
+  const { playing } = seq;
 
   const activeStep = hoveredTok !== null ? steps.length - 1 : seq.beat;
   const caption = getCaption(mode, activeStep, activeTok);
@@ -113,7 +112,7 @@ export default function MlaDecodeAbsorbInteractive({
       demo={{
         playing,
         onToggle: () => {
-          setPlaying((prev) => !prev);
+          seq.setPlaying(!playing);
         },
         label: playing ? '暂停推演' : '继续推演',
       }}
@@ -124,7 +123,6 @@ export default function MlaDecodeAbsorbInteractive({
           onChange={(nextMode) => {
             setHoveredTok(null);
             setManualTok(null);
-            setPlaying(true);
             if (nextMode === mode) seq.restart();
             else setMode(nextMode);
           }}
@@ -140,7 +138,6 @@ export default function MlaDecodeAbsorbInteractive({
                 value={String(activeStep) as StepKey}
                 onChange={(k) => {
                   setHoveredTok(null);
-                  setPlaying(true);
                   seq.jumpTo(Number(k));
                 }}
                 options={steps.map((st, idx) => ({
@@ -161,7 +158,7 @@ export default function MlaDecodeAbsorbInteractive({
         setMode('absorbed');
         setManualTok(null);
         setHoveredTok(null);
-        setPlaying(true);
+        seq.setPlaying(true);
         seq.restart();
       }}
       caption={caption}

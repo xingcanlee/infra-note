@@ -12,7 +12,7 @@ import {
   assertMaxHues,
   toneFillVar,
   toneStrokeVar,
-  usePhaseSequence,
+  usePlaybackSequence,
   useSvgDefs,
   type AnyTone,
 } from '@/interactive/kit';
@@ -270,7 +270,7 @@ function StageContent({
         return (
           <InteractiveCell
             key={idx}
-            label={`逻辑 token t_${idx}`}
+            label={`逻辑 token t${idx}`}
             active={isSel}
             onActivate={() => onSelectPos(idx)}
             onHover={(h) => onHoverPos(h ? idx : null)}
@@ -618,21 +618,20 @@ export function PagedMappingInteractive({
   assertMaxHues(['active', 'done', 'highlight']);
 
   const figureRef = useRef<HTMLElement>(null);
-  const [playing, setPlaying] = useState<boolean>(true);
   const [manualPos, setManualPos] = useState<number | null>(null);
   const [hoveredPos, setHoveredPos] = useState<number | null>(null);
 
   const isPinned = hoveredPos !== null || manualPos !== null;
 
-  const seq = usePhaseSequence({
+  const seq = usePlaybackSequence({
     beats: TOTAL_TOKENS,
     beatMs: 850,
     holdMs: 2400,
     resetKey: 0,
-    autoPlay: true,
-    paused: !playing || isPinned,
+    paused: isPinned,
     observeRef: figureRef,
   });
+  const { playing } = seq;
 
   const effPos = isPinned ? (hoveredPos ?? manualPos!) : seq.beat;
   const filledCount = isPinned
@@ -660,14 +659,14 @@ export function PagedMappingInteractive({
         onToggle: () => {
           setManualPos(null);
           setHoveredPos(null);
-          setPlaying((prev) => !prev);
+          seq.setPlaying(isPinned || !playing);
         },
         label: playing && !isPinned ? '暂停推演' : '继续推演',
       }}
       onReset={() => {
         setManualPos(null);
         setHoveredPos(null);
-        setPlaying(true);
+        seq.setPlaying(true);
         seq.restart();
       }}
       controls={
@@ -679,7 +678,6 @@ export function PagedMappingInteractive({
               onChange={(nextPhase) => {
                 setManualPos(null);
                 setHoveredPos(null);
-                setPlaying(true);
                 seq.jumpTo(nextPhase === 'prefill' ? 6 : nextPhase === 'decode1' ? 7 : 8);
               }}
               options={[
