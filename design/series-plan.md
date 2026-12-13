@@ -1,16 +1,16 @@
 # 系列规划与交付总账
 
-本文记录 `infra-note` 全站**六大系列**（共 `74` 篇文章：`6` 篇系列导览 + `68` 篇精讲正文章）的正交职责划分、四选一可视化路由与双硬件源码对照结构。写作细则见 `design/writing-guide.md`。
+各表的 `order` 和目录列是内容检查的依据。新增、移除或重排章节时同步更新表格和系列导览。表格中的主题说明供选题参考，标题以文章为准。
 
 ## 全站架构：六大系列与正交分层
 
 站点按抽象层次正交拆分为**“硬件、算子与分布式基础 → DeepSeek 模型架构演进 → vLLM 引擎核心架构与 GPU 实现 → vLLM-Ascend 插件底座与昇腾实现 → 推理执行图：CUDA Graph 与 ACL Graph → 部署配置与故障排查手册”**六个系列。
 
-首页 `summarizeSeries` 按系列内最新 `pubDate` 降序排列，时间锚定使首页按学习顺序精确呈现 **`foundations`（1）→ `deepseek`（2）→ `vllm`（3）→ `vllm-ascend`（4）→ `execgraph`（5）→ `ops`（6）**。
+各系列表格的先后顺序定义学习路线，在关于页的有序列表中展示。首页沿用主题按最新发布日期排序的规则。填写真实发布日期，无需为控制学习顺序调整日期。
 
 ---
 
-## 系列一：硬件、算子与分布式基础（`series.id = foundations`，`order: 1..10`，`pubDate: 2026-11-15`）
+## 系列一：硬件、算子与分布式基础（`series.id = foundations`）
 
 | `order` | 目录 / 篇目                         | 核心讲解与硬件对照                                                 |
 | :-----: | :---------------------------------- | :----------------------------------------------------------------- |
@@ -27,7 +27,7 @@
 
 ---
 
-## 系列二：DeepSeek 模型架构演进（`series.id = deepseek`，`order: 1..11`，`pubDate: 2026-11-03..2026-11-13`）
+## 系列二：DeepSeek 模型架构演进（`series.id = deepseek`）
 
 专注论文机制推导、微型数字手算与算法动机；GPU 工程源码落地收归系列三 `vllm`，昇腾适配收归系列四 `vllm-ascend`。
 
@@ -47,7 +47,7 @@
 
 ---
 
-## 系列三：vLLM 引擎核心架构与 GPU 实现（`series.id = vllm`，`order: 1..24`，`pubDate: 2026-10-11..2026-10-30`）
+## 系列三：vLLM 引擎核心架构与 GPU 实现（`series.id = vllm`）
 
 | `order` | 目录 / 篇目                                  | 核心讲解内容                                                        |
 | :-----: | :------------------------------------------- | :------------------------------------------------------------------ |
@@ -74,13 +74,13 @@
 |  `21`   | `20-structured-outputs-and-parsing`          | 异步 FSM 编译、Triton `Bitmask`、有序采样与工具流式解析             |
 |  `22`   | `21-mhc-residual-fusion`                     | mHC 四流残差、10-D 延迟融合与 LL/BT AllReduce 权衡                  |
 |  `23`   | `22-engram-host-offload-and-prefetch`        | Engram 2 MB 大页 TLB、回溯哈希与异步 Prefetch 流水                  |
-|  `24`   | `23-deepseek-v41-and-dbo-overlap`            | DeepSeek-V4.1 七子系统整网、DBO 双微批与禁分段图契约                |
+|  `24`   | `23-deepseek-v41-and-dbo-overlap`            | DeepSeek-V4.1 前向计算、双微批调度和静态图限制                      |
 
 ---
 
-## 系列四：vLLM-Ascend 插件底座与昇腾实现（`series.id = vllm-ascend`，`order: 1..16`，`pubDate: 2026-10-09..2026-10-24`）
+## 系列四：vLLM-Ascend 插件底座与昇腾实现（`series.id = vllm-ascend`）
 
-每章以同生命周期阶段对照上游 `vLLM` 默认实现与 `vllm-ascend` 覆写/适配分支，并覆盖 310P/A2/A3/A5 代际分叉。
+对照 `vLLM` 与 `vllm-ascend` 在同一处理阶段的实现差异。硬件代际会改变结果时说明适用设备。
 
 | `order` | 目录 / 篇目                                      | 核心讲解内容                                                         |
 | :-----: | :----------------------------------------------- | :------------------------------------------------------------------- |
@@ -103,7 +103,7 @@
 
 ---
 
-## 系列五：推理执行图：CUDA Graph 与 ACL Graph（`series.id = execgraph`，`order: 1..8`，`pubDate: 2026-10-15..2026-10-22`）
+## 系列五：推理执行图：CUDA Graph 与 ACL Graph（`series.id = execgraph`）
 
 | `order` | 目录 / 篇目                                         | 核心讲解与硬件对照                                                                         |
 | :-----: | :-------------------------------------------------- | :----------------------------------------------------------------------------------------- |
@@ -118,7 +118,7 @@
 
 ---
 
-## 系列六：部署配置与故障排查手册（`series.id = ops`，`order: 1..5`，`pubDate: 2026-09-28..2026-10-02`）
+## 系列六：部署配置与故障排查手册（`series.id = ops`）
 
 | `order` | 目录 / 篇目                           | Diátaxis 类型与核心参考                                   |
 | :-----: | :------------------------------------ | :-------------------------------------------------------- |
@@ -130,8 +130,6 @@
 
 ---
 
-## 系列质量门与站点校验（`content.test.ts`、`style.test.ts` 与 `interactive.test.ts`）
+## 验证
 
-- **四选一可视化与零遗留**：全站 `74` 篇文章按需组合 `Mermaid`、`Draw.io`、`Excalidraw` 与交互式 `<InteractiveFigure>` 组件，所有 `diagrams/` 目录零孤立未引用文件，`pnpm diagram lint --strict` 与 `pnpm diagram build` 零告警通过。
-- **交互组件与风格门禁测试**：`src/interactive/__tests__/interactive.test.ts` 验证全部 `50` 枚交互组件的步骤边界、公式配对与零硬编码 `#hex` SSR 渲染；`src/style.test.ts` 校验全站标题、小标题、句段长度、单段符号密度、直译黑名单与弯引号一致性。
-- **写作与构建门禁**：`check_post.py --all --strict` 返回 `0 error / 0 warning`；`pnpm format:check`、`pnpm check` 与 `pnpm build` 全部通过。
+`pnpm verify` 从本文表格和实际文章中核对系列、目录、顺序与编号，再核对图题、组件、构建产物和浏览器行为。具体步骤见 [写作指南](writing-guide.md)。

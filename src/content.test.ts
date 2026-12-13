@@ -1,5 +1,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { parseArticle, figures, seriesPlan } from './lib/article-audit';
+import { parse } from 'yaml';
 import { describe, expect, it } from 'vitest';
 
 const ROOT = resolve(import.meta.dirname, '..');
@@ -7,16 +9,8 @@ const SRC = join(ROOT, 'src');
 const POSTS = join(SRC, 'content', 'posts');
 const PAGES = join(SRC, 'content', 'pages');
 
-const SERIES_EXPECTED = [
-  { id: 'foundations', count: 10 },
-  { id: 'deepseek', count: 11 },
-  { id: 'vllm', count: 24 },
-  { id: 'vllm-ascend', count: 16 },
-  { id: 'execgraph', count: 8 },
-  { id: 'ops', count: 5 },
-] as const;
-
-type SeriesId = (typeof SERIES_EXPECTED)[number]['id'];
+const plan = seriesPlan(readFileSync(join(ROOT, 'design/series-plan.md'), 'utf8'));
+const seriesIds = [...plan.keys()];
 
 interface SeriesMeta {
   id: string;
@@ -29,7 +23,6 @@ interface PostRecord {
   dir: string;
   route: string;
   series: SeriesMeta;
-  pubDateMs: number;
   raw: string;
   body: string;
 }
@@ -47,7 +40,7 @@ function listAllFiles(dir: string): string[] {
   return out;
 }
 
-function parseMeta(raw: string, file: string): { series: SeriesMeta; pubDateMs: number } {
+function parseMeta(raw: string, file: string): { series: SeriesMeta } {
   const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---/.exec(raw);
   expect(fmMatch, `Missing frontmatter in ${file}`).not.toBeNull();
   const fm = fmMatch![1];
@@ -55,9 +48,13 @@ function parseMeta(raw: string, file: string): { series: SeriesMeta; pubDateMs: 
   expect(singleLine, `Expected single-line flow mapping series in ${file}`).not.toBeNull();
   const dateMatch = /^pubDate:\s*['"]?(\d{4}-\d{2}-\d{2})['"]?\s*$/m.exec(fm);
   expect(dateMatch, `Missing pubDate in ${file}`).not.toBeNull();
+  const title = parse(fm).title as string;
+  const order = Number(singleLine![2]);
+  if (order === 1) expect(title, file).not.toMatch(/^\d{2}\s/);
+  else
+    expect(title, file).toMatch(new RegExp('^' + String(order - 1).padStart(2, '0') + '\\s+\\S'));
   return {
     series: { id: singleLine![1], order: Number(singleLine![2]) },
-    pubDateMs: Date.parse(`${dateMatch![1]}T00:00:00Z`),
   };
 }
 
@@ -70,7 +67,7 @@ function stripFrontmatterAndCode(raw: string): string {
     .replace(/(?<!\\)\$(?!\s)[^$\r\n]+?(?<!\s)\$/g, '');
 }
 
-function loadSeriesPosts(seriesId: SeriesId): PostRecord[] {
+function loadSeriesPosts(seriesId: string): PostRecord[] {
   const baseDir = join(POSTS, seriesId);
   const posts: PostRecord[] = [];
 
@@ -86,7 +83,6 @@ function loadSeriesPosts(seriesId: SeriesId): PostRecord[] {
     dir: baseDir,
     route: `/posts/${seriesId}/`,
     series: rootMeta.series,
-    pubDateMs: rootMeta.pubDateMs,
     raw: rootRaw,
     body: stripFrontmatterAndCode(rootRaw),
   });
@@ -110,7 +106,6 @@ function loadSeriesPosts(seriesId: SeriesId): PostRecord[] {
       dir,
       route: `/posts/${seriesId}/${sub}/`,
       series: meta.series,
-      pubDateMs: meta.pubDateMs,
       raw,
       body: stripFrontmatterAndCode(raw),
     });
@@ -118,46 +113,28 @@ function loadSeriesPosts(seriesId: SeriesId): PostRecord[] {
   return posts;
 }
 
-const bySeries = Object.fromEntries(
-  SERIES_EXPECTED.map(({ id }) => [id, loadSeriesPosts(id)]),
-) as Record<SeriesId, PostRecord[]>;
-const allPosts = SERIES_EXPECTED.flatMap(({ id }) => bySeries[id]);
+const allPosts = seriesIds.flatMap(loadSeriesPosts);
 
 describe('infra-note content integrity', () => {
-  it('has exact 7-series structure, contiguous orders, and homepage ordering', () => {
-    for (const { id, count } of SERIES_EXPECTED) {
-      expect(bySeries[id]).toHaveLength(count);
-      expect(bySeries[id].map((p) => p.series)).toEqual(
-        Array.from({ length: count }, (_, idx) => ({ id, order: idx + 1 })),
-      );
+  it('matches the planned slugs, chapter numbers, and reading order', () => {
+    const actual = listAllFiles(POSTS)
+      .filter((f) => /\.mdx?$/.test(f))
+      .sort();
+    expect(actual).toEqual(allPosts.map((p) => p.file).sort());
+    const dirs = readdirSync(POSTS).filter((d) => statSync(join(POSTS, d)).isDirectory());
+    expect(dirs.sort()).toEqual([...seriesIds].sort());
+    for (const [id, slugs] of plan) {
+      const posts = allPosts.filter((p) => p.series.id === id);
+      expect(posts.map((p) => p.route)).toEqual([
+        '/posts/' + id + '/',
+        ...slugs.map((slug) => '/posts/' + id + '/' + slug + '/'),
+      ]);
+      expect(posts.map((p) => p.series.order)).toEqual(posts.map((_, i) => i + 1));
     }
-    expect(allPosts).toHaveLength(74);
-
-    const topDirs = readdirSync(POSTS).filter((d) => statSync(join(POSTS, d)).isDirectory());
-    expect(topDirs.sort()).toEqual([
-      'deepseek',
-      'execgraph',
-      'foundations',
-      'ops',
-      'vllm',
-      'vllm-ascend',
-    ]);
-
-    const orderedByUpdated = [...SERIES_EXPECTED]
-      .map(({ id }) => ({
-        id,
-        updated: Math.max(...bySeries[id].map((p) => p.pubDateMs)),
-      }))
-      .sort((a, b) => b.updated - a.updated || a.id.localeCompare(b.id))
-      .map((s) => s.id);
-    expect(orderedByUpdated).toEqual([
-      'foundations',
-      'deepseek',
-      'vllm',
-      'vllm-ascend',
-      'execgraph',
-      'ops',
-    ]);
+    const about = readFileSync(join(PAGES, 'about.md'), 'utf8');
+    expect([...about.matchAll(/^\d+\. .*?\(\.\.\/posts\/([\w-]+)\/\)/gm)].map((m) => m[1])).toEqual(
+      seriesIds,
+    );
   });
 
   it('keeps interactive components and shared kit free of hardcoded hex, gradients, or shadows', () => {
@@ -181,10 +158,7 @@ describe('infra-note content integrity', () => {
     }
   });
 
-  it('removes legacy toy.py scripts and verifies 4-way visual routing + GPU/NPU code coverage', () => {
-    const chapterPosts = allPosts.filter((p) => p.series.order >= 2);
-    expect(chapterPosts).toHaveLength(68);
-
+  it('matches numbered captions and diagram sources to real MDX nodes', () => {
     const aboutText = readFileSync(join(PAGES, 'about.md'), 'utf8');
     expect(aboutText).not.toMatch(/\btoy\.py\b|verify_toys/);
 
@@ -195,26 +169,8 @@ describe('infra-note content integrity', () => {
       ).toBe(false);
       expect(post.raw, `Legacy toy.py reference in ${post.slug}`).not.toMatch(/\btoy\.py\b/);
 
-      const mermaidCount = (post.raw.match(/^```mermaid\b/gm) ?? []).length;
-      const staticDiagramMatches = [
-        ...post.raw.matchAll(/!\[[^\]]*\]\(\.\/diagrams\/[^)\s]+(?:\s+(['"])(.*?)\1)?\)/g),
-      ];
-      for (const m of staticDiagramMatches) {
-        expect(m[2] ?? '', `Missing "图 ..." title on static diagram in ${post.slug}`).toMatch(
-          /^图\s*\d+：/,
-        );
-      }
-      const interactiveCount = (post.raw.match(/<[A-Z]\w*Interactive\b/g) ?? []).length;
-      for (const intMatch of post.raw.matchAll(/<[A-Z]\w*Interactive\b[^>]*\/>/g)) {
-        expect(
-          intMatch[0],
-          `Interactive component missing client: hydration directive in ${post.slug}`,
-        ).toMatch(/\bclient:/);
-      }
-      const visualCount = mermaidCount + staticDiagramMatches.length + interactiveCount;
-
-      expect(visualCount, `Expected >= 1 visual in ${post.slug}`).toBeGreaterThanOrEqual(1);
-
+      const result = figures(parseArticle(post.raw, post.file), post.file);
+      expect(result.issues, post.file).toEqual([]);
       const diagDir = join(post.dir, 'diagrams');
       if (existsSync(diagDir)) {
         const entries = readdirSync(diagDir);
@@ -225,7 +181,7 @@ describe('infra-note content integrity', () => {
           const svg = src.replace(/\.(drawio|excalidraw)$/, '.wisp.svg');
           expect(existsSync(join(diagDir, svg)), `Missing built ${svg} in ${post.slug}`).toBe(true);
           expect(
-            post.raw.includes(`./diagrams/${src}`),
+            result.images.includes(`./diagrams/${src}`),
             `Orphan diagram ${src} not referenced in ${post.slug}`,
           ).toBe(true);
         }
@@ -321,21 +277,6 @@ describe('infra-note content integrity', () => {
           validRoutes.has(resolvedPath),
           `Broken link "${target}" -> ${resolvedPath} in ${doc.file}`,
         ).toBe(true);
-      }
-    }
-  });
-
-  it('keeps figure numbers monotonically ordered without skips in every post', () => {
-    const captionRe = /(?:caption|title)\s*=\s*["']图\s*(\d+)[a-z]?：|['"]图\s*(\d+)[a-z]?：/g;
-    for (const post of allPosts) {
-      let prev = 0;
-      for (const m of post.raw.matchAll(captionRe)) {
-        const num = Number(m[1] ?? m[2]);
-        expect(
-          num === prev || num === prev + 1,
-          `Out-of-order or skipped figure number 图 ${num} after 图 ${prev} in ${post.slug}`,
-        ).toBe(true);
-        prev = num;
       }
     }
   });

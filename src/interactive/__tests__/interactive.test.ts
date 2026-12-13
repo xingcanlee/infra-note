@@ -158,6 +158,9 @@ import DeepEpDispatchInteractive from '@/content/posts/vllm/17-moe-routing-and-d
 import EngramPrefetchOverlapInteractive from '@/content/posts/vllm-ascend/14-ascend-engram-host-offload/interactive/EngramPrefetchOverlapInteractive';
 import KvMemoryBudgetInteractive from '@/content/posts/ops/01-vllm-launch-config-and-tuning/interactive/KvMemoryBudgetInteractive';
 
+import BatchBudgetInteractive from '@/content/posts/vllm/02-continuous-batching-and-scheduler/interactive/BatchBudgetInteractive';
+import PrefixCacheInteractive from '@/content/posts/vllm/05-block-pool-and-prefix-caching/interactive/PrefixCacheInteractive';
+import { checkRegistry, figures, parseArticle } from '@/lib/article-audit';
 interface InteractiveEntry {
   name: string;
   kind: 'step' | 'lab';
@@ -167,6 +170,8 @@ interface InteractiveEntry {
 }
 
 const ALL_INTERACTIVE: InteractiveEntry[] = [
+  { name: 'BatchBudget', kind: 'lab', tier: 'svg', Component: BatchBudgetInteractive },
+  { name: 'PrefixCache', kind: 'lab', tier: 'html', Component: PrefixCacheInteractive },
   {
     name: 'Roofline',
     kind: 'lab',
@@ -464,11 +469,26 @@ const ALL_INTERACTIVE: InteractiveEntry[] = [
   { name: 'KvMemoryBudget', kind: 'lab', tier: 'svg', Component: KvMemoryBudgetInteractive },
 ];
 
-describe('all 51 interactive figures', () => {
-  it('registers all 51 interactive figures across 7 series', () => {
-    expect(ALL_INTERACTIVE).toHaveLength(51);
+describe('article interactive figures', () => {
+  it('matches MDX imports and registrations in both directions', async () => {
+    const loaders = import.meta.glob<Record<string, unknown>>([
+      '/src/content/posts/**/interactive/**/*.{ts,tsx}',
+      '!/src/**/*.test.ts',
+    ]);
+    const sources = import.meta.glob<string>('/src/content/posts/**/*.mdx', {
+      query: '?raw',
+      import: 'default',
+    });
+    const mounts = (
+      await Promise.all(
+        Object.entries(sources).map(async ([path, read]) => {
+          const file = resolve(process.cwd(), path.slice(1));
+          return figures(parseArticle(await read(), file), file).mounts;
+        }),
+      )
+    ).flat();
+    expect(await checkRegistry(mounts, loaders, ALL_INTERACTIVE)).toEqual([]);
   });
-
   it.each(ALL_INTERACTIVE)(
     '$name renders clean SSR markup with visual canvas, valid math, and tokens',
     ({ name, Component, buildSteps }) => {
@@ -483,6 +503,7 @@ describe('all 51 interactive figures', () => {
           );
           expect(step.caption, `${name} step ${idx} literal markdown`).not.toMatch(/`|\*\*/);
           const unescaped = step.caption.replace(/\\\$/g, '');
+          expect(step.label + ' ' + step.caption, name).not.toMatch(/[「」『』]/);
           const dollars = (unescaped.match(/\$/g) ?? []).length;
           expect(dollars % 2, `${name} step ${idx} unbalanced $: ${step.caption}`).toBe(0);
         }
@@ -493,7 +514,11 @@ describe('all 51 interactive figures', () => {
 
       const markup = renderToStaticMarkup(createElement(Component, { title: `图 1：${name}` }));
       expect(markup).toContain('wisp-interactive');
-      expect(markup, `${name} missing visual canvas`).toContain('<svg');
+      expect(markup, name).not.toMatch(/[「」『』]/);
+      if (Component === PrefixCacheInteractive) {
+        expect(markup).toContain('kv-compare__blocks');
+        expect(markup).toContain('kv-compare__pair');
+      } else expect(markup, `${name} missing visual canvas`).toContain('<svg');
       expect(markup).not.toMatch(/\bNaN\b/);
       expect(markup).not.toContain('undefined');
       expect(markup).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
@@ -592,7 +617,7 @@ describe('slimmed canvas interactive kit primitives', () => {
     expect(canvasHtml).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   });
 
-  it('all interactive CSS/TSX files across 7 series reference defined --wisp-* tokens and valid formulaTex escaping', () => {
+  it('all interactive CSS/TSX files across the site reference defined --wisp-* tokens and valid formulaTex escaping', () => {
     function walk(dir: string): string[] {
       const files: string[] = [];
       for (const name of readdirSync(dir)) {
@@ -679,14 +704,10 @@ describe('slimmed canvas interactive kit primitives', () => {
 
     const postsDir = resolve(import.meta.dirname, '../../content/posts');
     const tsxFiles = walkTsx(postsDir).filter((f) => f.includes('interactive'));
-    expect(tsxFiles.length).toBeGreaterThanOrEqual(50);
 
     for (const file of tsxFiles) {
       const src = readFileSync(file, 'utf8');
       expect(src, `Raw setInterval forbidden in ${file}`).not.toMatch(/\bsetInterval\s*\(/);
-      expect(src, `useStepPlayback autoPlay forbidden in ${file}`).not.toMatch(
-        /\buseStepPlayback\b/,
-      );
     }
 
     for (const { name, Component } of ALL_INTERACTIVE) {

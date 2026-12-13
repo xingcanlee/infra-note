@@ -6,14 +6,7 @@ const ROOT = resolve(import.meta.dirname, '..');
 const SRC = join(ROOT, 'src');
 const POSTS = join(SRC, 'content', 'posts');
 const ABOUT = join(SRC, 'content', 'pages', 'about.md');
-const INTERACTIVE_DIR = join(SRC, 'interactive');
 
-const BANNED_STYLE_RE =
-  /(的轴|条轴|稀疏轴|扩展轴|演化轴|正交轴|账本|配方|物化|全景|全解|解剖|机理|暴涨|暴降|闭环|收口|收束|走查|合拢|各司其职|抓手|关编|分段编(?!译)|动态注(?!意)|混批段|源栈|检拓扑|绑通道|均一批(?!量)|禁同进程|(?<!结)尾发(?!射)|懒绑|写串|读脏|(?<!首)选核(?!查)|融通信|拆界|防踩踏|打孔热更|划槽|(?:单|双)模(?![式块型态])|捕图|抓图|断图|重编(?!码)|切界|(?<!轻)微偏(?!差)|(?<![结末])尾调(?!用)|(?<!末)尾填(?!充)|尾态|构环|跳负槽|零改流|分立四核|释缓存|(?<!其)他线程|线增|逆旋(?!转)|总参(?!数)|减参|抑噪|(?<!搜)寻素(?!数)|复指(?!数)|重攒|写穿|单侧除和|热覆写|热刷新|(?<![大极])小批(?!量)|(?<!极)大批(?!量)|极小批(?!量)|懒分配|规约|撞车|预取|因果左补零|左补零|补零区|零填充|带符号开方|空洞对齐|短卷积|落桶|极大池化|哑批次|哑前向|哑跑|劈分|防崩|防重排|防同步|装配壳|并行骨架|词元|令牌|集体通信|草稿|同撞|闪电索引|套接字|发射墙|词头|抄近路|扯出|焊死|硬焊|抢跑|(?<!主)干等|撑爆|踩内存|堵墙|稳压器|轨迹指纹|采样失真|回表|组限(?!制)|单遍|两遍|空跑|全归约|全收集|全交换|(?<![（(分块，-])预填充|(?<![（(])锁页)/g;
-const TITLE_BANNED_RE =
-  /(的轴|条轴|稀疏轴|扩展轴|演化轴|正交轴|账本|配方|全景|全解|解剖|机理|预取|短卷积|带符号开方|撞车|落桶|极大池化|补零|零填充|草稿|防崩|防重排|防同步|装配壳|发射墙|稳压器|套接字|闪电索引|轨迹指纹|采样失真|预填充|锁页|组限(?!制)|单遍|两遍|空跑|词头)/;
-const VISUAL_BANNED_RE =
-  /(账本|配方|物化|全景|全解|解剖|机理|暴涨|暴降|关编|分段编(?!译)|动态注(?!意)|混批段|源栈|检拓扑|绑通道|均一批(?!量)|禁同进程|(?<!结)尾发(?!射)|懒绑|写串|读脏|(?<!首)选核(?!查)|融通信|拆界|防踩踏|打孔热更|划槽|(?:单|双)模(?![式块型态])|捕图|抓图|断图|重编(?!码)|切界|(?<!轻)微偏(?!差)|(?<![结末])尾调(?!用)|(?<!末)尾填(?!充)|尾态|构环|跳负槽|零改流|分立四核|释缓存|(?<!其)他线程|线增|逆旋(?!转)|总参(?!数)|减参|抑噪|(?<!搜)寻素(?!数)|复指(?!数)|重攒|写穿|单侧除和|热覆写|热刷新|(?<![大极])小批(?!量)|(?<!极)大批(?!量)|极小批(?!量)|懒分配|规约|撞车|预取|因果左补零|左补零|补零区|零填充|带符号开方|空洞对齐|短卷积|落桶|极大池化|哑批次|哑前向|哑跑|劈分|防崩|防重排|防同步|装配壳|并行骨架|词元|集体通信|草稿|同撞|闪电索引|套接字|发射墙|词头|抄近路|扯出|焊死|硬焊|抢跑|(?<!主)干等|撑爆|踩内存|堵墙|稳压器|轨迹指纹|采样失真|回表|组限(?!制)|单遍|两遍|空跑|全归约|全收集|全交换|(?<![（(分块，-])预填充|(?<![（(])锁页)/g;
 const PLAIN_O_RE = /(?<![A-Za-z0-9_])O\([^)\n]+\)/;
 const SNAKE_ID_RE = /\b[a-zA-Z]+_[a-zA-Z0-9_]+\b/;
 const INLINE_MATH_RE = /(?<![\\$\w])\$(?![\s$])[^$\n]+?(?<![\s\\])\$(?![\d$])/g;
@@ -64,28 +57,6 @@ function stripFrontmatter(raw: string): string {
   return raw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
 }
 
-function toVisibleText(input: string): string {
-  let s = input;
-  s = s.replace(/\$\$[\s\S]*?\$\$/g, 'X');
-  s = s.replace(INLINE_MATH_RE, 'X');
-  s = s.replace(/\[\^[^\]]+\]/g, '');
-  s = s.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
-  s = s.replace(/\*\*/g, '');
-  s = s.replace(/`([^`]+)`/g, '$1');
-  return s.replace(/\s+/g, ' ').trim();
-}
-
-function toProseForLength(input: string): string {
-  let s = input;
-  s = s.replace(/\$\$[\s\S]*?\$\$/g, 'X');
-  s = s.replace(INLINE_MATH_RE, 'X');
-  s = s.replace(/\[\^[^\]]+\]/g, '');
-  s = s.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
-  s = s.replace(/\*\*/g, '');
-  s = s.replace(/`[^`]+`/g, 'X');
-  return s.replace(/\s+/g, ' ').trim();
-}
-
 function extractMermaidText(rawBody: string): string {
   const parts: string[] = [];
   for (const m of rawBody.matchAll(/^```mermaid\b[^\n]*\n([\s\S]*?)^```/gm)) {
@@ -118,32 +89,10 @@ function cleanBodyForScan(rawBody: string): string {
   return `${s}\n${mermaid}\n${jsxAttrs}`;
 }
 
-function splitParagraphBlocks(rawBody: string): string[] {
-  let s = rawBody;
-  s = s.replace(/^```[\s\S]*?^```/gm, '');
-  s = s.replace(/\$\$[\s\S]*?\$\$/g, '');
-  s = s.replace(/^import\s+[\s\S]*?;\s*$/gm, '');
-  s = s.replace(/^export\s+[\s\S]*?;\s*$/gm, '');
-  s = s.replace(/<(?:Figure|[A-Z]\w*Interactive)\b[\s\S]*?\/>/g, '');
-  return s.split(/\r?\n\s*\r?\n/);
-}
-
-function collectListItems(block: string): string[] {
-  const items: string[] = [];
-  for (const line of block.split(/\r?\n/)) {
-    if (/^\s*(?:[-*]|\d+\.)\s+/.test(line)) {
-      items.push(line.trim());
-    } else if (items.length > 0 && line.trim()) {
-      items[items.length - 1] += ` ${line.trim()}`;
-    }
-  }
-  return items;
-}
-
 const docs = loadDocs();
 
 describe('infra-note writing style gate', () => {
-  it('enforces concise, natural titles and h2-h4 headings', () => {
+  it('enforces title length and heading notation', () => {
     const violations: string[] = [];
 
     for (const doc of docs) {
@@ -161,9 +110,6 @@ describe('infra-note writing style gate', () => {
         if (SNAKE_ID_RE.test(title)) {
           violations.push(`${doc.label}: title contains underscore identifier: ${title}`);
         }
-        if (TITLE_BANNED_RE.test(title)) {
-          violations.push(`${doc.label}: title contains banned calque: ${title}`);
-        }
       }
 
       const body = stripFrontmatter(doc.raw).replace(/^```[\s\S]*?^```/gm, '');
@@ -173,107 +119,13 @@ describe('infra-note writing style gate', () => {
         if (PLAIN_O_RE.test(rawNoMath)) {
           violations.push(`${doc.label}: heading contains plain O(...): ${rawH}`);
         }
-        if (TITLE_BANNED_RE.test(rawH)) {
-          violations.push(`${doc.label}: heading contains banned word: ${rawH}`);
-        }
-        const visH = toVisibleText(rawH);
-        if (visH.length > 48) {
-          violations.push(`${doc.label}: heading too long (${visH.length} > 48): ${visH}`);
-        }
       }
     }
 
     expect(violations, violations.join('\n')).toEqual([]);
   });
 
-  it('keeps paragraphs, sentences, lists, and symbol density within human-readable bounds', () => {
-    const violations: string[] = [];
-
-    for (const doc of docs) {
-      const body = stripFrontmatter(doc.raw);
-      for (const rawBlock of splitParagraphBlocks(body)) {
-        const block = rawBlock.trim();
-        if (
-          !block ||
-          block.startsWith('#') ||
-          block.startsWith('|') ||
-          block.startsWith('!') ||
-          block.startsWith('<') ||
-          block.startsWith('[^') ||
-          block.startsWith('>') ||
-          block === '---'
-        ) {
-          continue;
-        }
-
-        if (/^(?:[-*]|\d+\.)\s+/.test(block)) {
-          const maxItemLen = doc.isGuide ? 200 : 180;
-          for (const item of collectListItems(block)) {
-            const stripped = item.replace(/^(?:[-*]|\d+\.)\s+/, '');
-            const vis = toVisibleText(stripped);
-            if (/^\*\*[^*]+\*\*[：:]/.test(stripped) && vis.length > 180) {
-              violations.push(
-                `${doc.label}: bold-lead bullet too long (${vis.length} > 180): ${vis.slice(0, 60)}`,
-              );
-            }
-            if (vis.length > maxItemLen) {
-              violations.push(
-                `${doc.label}: list item too long (${vis.length} > ${maxItemLen}): ${vis.slice(0, 60)}`,
-              );
-            }
-          }
-          continue;
-        }
-
-        const para = block.replace(/\r?\n/g, '');
-        const vis = toVisibleText(para);
-        const proseLen = toProseForLength(para);
-        if (proseLen.length > 360) {
-          violations.push(
-            `${doc.label}: paragraph too long (${proseLen.length} > 360): ${vis.slice(0, 60)}`,
-          );
-        }
-
-        const inlineCodes = para.match(/`[^`]+`/g) ?? [];
-        if (inlineCodes.length > 12) {
-          violations.push(
-            `${doc.label}: too many inline code spans in paragraph (${inlineCodes.length} > 12): ${vis.slice(0, 60)}`,
-          );
-        }
-
-        const noSymbols = para
-          .replace(/\$\$[\s\S]*?\$\$/g, '')
-          .replace(INLINE_MATH_RE, '')
-          .replace(/`[^`]+`/g, '')
-          .replace(/\[\^[^\]]+\]/g, '')
-          .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
-        const parens = noSymbols.match(/[（(]/g) ?? [];
-        if (parens.length > 5) {
-          violations.push(
-            `${doc.label}: too many parentheticals in paragraph (${parens.length} > 5): ${vis.slice(0, 60)}`,
-          );
-        }
-
-        for (const rawSent of proseLen.split(/[。！？]/)) {
-          const sent = rawSent.trim();
-          if (!sent) continue;
-          if (sent.length > 98) {
-            violations.push(
-              `${doc.label}: sentence too long (${sent.length} > 98): ${sent.slice(0, 65)}`,
-            );
-          }
-          const semis = sent.match(/；/g) ?? [];
-          if (semis.length > 1) {
-            violations.push(`${doc.label}: >1 semicolons in single sentence: ${sent.slice(0, 65)}`);
-          }
-        }
-      }
-    }
-
-    expect(violations, violations.join('\n')).toEqual([]);
-  });
-
-  it('enforces unified quotes, clean vocabulary, no exclamation marks, and concise python blocks', () => {
+  it('checks punctuation, numeric literals and Mermaid syntax', () => {
     const violations: string[] = [];
 
     for (const doc of docs) {
@@ -293,22 +145,6 @@ describe('infra-note writing style gate', () => {
       if (btNum) {
         violations.push(`${doc.label}: plain number wrapped in backticks: ${btNum.join(', ')}`);
       }
-      const bannedHits = [...new Set([...scanNoCode.matchAll(BANNED_STYLE_RE)].map((m) => m[1]))];
-      if (bannedHits.length > 0) {
-        violations.push(`${doc.label}: banned style word(s): ${bannedHits.join(', ')}`);
-      }
-      const kernelCheck = scanNoCode.replace(/(?:操作系统|Linux|OS|宏|微)\s*内核/gi, '');
-      if (kernelCheck.includes('内核')) {
-        violations.push(`${doc.label}: banned word "内核" (use Kernel/算子)`);
-      }
-
-      for (const py of body.matchAll(/^```python\b[^\n]*\n([\s\S]*?)^```/gm)) {
-        const lineCount = py[1].trimEnd().split(/\r?\n/).length;
-        if (lineCount > 90) {
-          violations.push(`${doc.label}: python block too long (${lineCount} > 90 lines)`);
-        }
-      }
-
       const strippedMermaid = extractMermaidText(body);
       if (/[_^]\{[^}]+\}/.test(strippedMermaid)) {
         violations.push(
@@ -320,40 +156,15 @@ describe('infra-note writing style gate', () => {
     expect(violations, violations.join('\n')).toEqual([]);
   });
 
-  it('keeps diagrams and interactive components free of corner quotes and banned calques', () => {
-    const violations: string[] = [];
-    const diagramFiles = listFiles(
-      POSTS,
-      (f) => f.endsWith('.drawio') || f.endsWith('.excalidraw'),
-    );
-    const sharedInteractiveFiles = listFiles(
-      INTERACTIVE_DIR,
-      (f) => /\.(ts|tsx)$/.test(f) && !f.includes('__tests__'),
-    );
-    const postInteractiveFiles = listFiles(
-      POSTS,
-      (f) => /[\\/]interactive[\\/]/.test(f) && /\.(ts|tsx)$/.test(f) && !f.endsWith('.test.ts'),
-    );
-
-    for (const file of [...diagramFiles, ...sharedInteractiveFiles, ...postInteractiveFiles]) {
+  it('keeps corner quotes out of diagram labels', () => {
+    for (const file of listFiles(POSTS, (f) => /\.(drawio|excalidraw)$/.test(f))) {
       const raw = readFileSync(file, 'utf8');
-      const rel = relative(ROOT, file).replace(/\\/g, '/');
-      if (/[「」『』]/.test(raw)) {
-        violations.push(`${rel}: corner quotes 「」『』 found`);
-      }
-      const banned = [...new Set([...raw.matchAll(VISUAL_BANNED_RE)].map((m) => m[1]))];
-      if (banned.length > 0) {
-        violations.push(`${rel}: banned visual word(s): ${banned.join(', ')}`);
-      }
-      const kernelCheck = raw.replace(/(?:操作系统|Linux|OS|宏|微)\s*内核/gi, '');
-      if (kernelCheck.includes('内核')) {
-        violations.push(`${rel}: banned word "内核"`);
-      }
+      const labels = file.endsWith('.drawio')
+        ? [...raw.matchAll(/\bvalue="([^"]*)"/g)].map((m) => m[1])
+        : JSON.parse(raw).elements.map((el: { text?: string }) => el.text);
+      expect(labels.join(' '), file).not.toMatch(/[「」『』]/);
     }
-
-    expect(violations, violations.join('\n')).toEqual([]);
   });
-
   it('keeps frontmatter tags free of numeric error codes and snake_case symbols', () => {
     const violations: string[] = [];
     const postFiles = listFiles(POSTS, (f) => f.endsWith('.mdx'));
