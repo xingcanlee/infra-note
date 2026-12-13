@@ -198,6 +198,23 @@ export default function RopeRotationInteractive({
       controls={
         <div className="wisp-step-meta" style={{ width: '100%' }}>
           <div className="wisp-step-meta__controls">
+            <label className="infra-picker">
+              频率通道
+              <select
+                value={pairIdx}
+                onChange={(event) => {
+                  setTourPlaying(false);
+                  setHoverPair(null);
+                  setPairIdx(Number(event.target.value));
+                }}
+              >
+                {THETAS.map((theta, i) => (
+                  <option value={i} key={theta}>
+                    {i} · θ = {theta}
+                  </option>
+                ))}
+              </select>
+            </label>
             <Slider
               label="位置 t (Q)"
               min={0}
@@ -226,6 +243,7 @@ export default function RopeRotationInteractive({
           <button
             type="button"
             style={{
+              minHeight: '2.75rem',
               padding: '0.25rem 0.625rem',
               border: '1px solid var(--wisp-border)',
               borderRadius: '3px',

@@ -2,7 +2,6 @@ import { useRef, useState } from 'react';
 import { type Step } from '@/interactive/kit';
 import {
   FlowPath,
-  InteractiveCell,
   InteractiveFigure,
   Segmented,
   SvgLegend,
@@ -200,8 +199,9 @@ export default function EngramHashLookupInteractive({
   const specTable = PRIME_TABLES[inspect.tableIdx] ?? PRIME_TABLES[3];
   const physSlot = specTable.offset + inspect.bucketIdx;
 
-  const hitA = PHRASE_A.locals[inspect.tableIdx] === inspect.bucketIdx;
-  const hitB = PHRASE_B.locals[inspect.tableIdx] === inspect.bucketIdx;
+  const enabled = headMode === 'k2' || specTable.headIdx === 1;
+  const hitA = enabled && PHRASE_A.locals[inspect.tableIdx] === inspect.bucketIdx;
+  const hitB = enabled && PHRASE_B.locals[inspect.tableIdx] === inspect.bucketIdx;
   const showA = pair === 'pair_a' || pair === 'compare';
   const showB = pair === 'pair_b' || pair === 'compare';
   const bucketState =
@@ -229,11 +229,7 @@ export default function EngramHashLookupInteractive({
           ? `命中“山水景” ${specTable.order}-gram H${specTable.headIdx} 槽位`
           : '空闲素数桶位';
 
-  const caption = `当前检验 ${specTable.label} 第 ${inspect.bucketIdx} 桶（物理槽 ${physSlot}）：${bucketDesc}。${
-    headMode === 'k1'
-      ? '单头模式仅启用 H1（P=7, 13），一旦 P=13 在槽 24 碰撞便缺乏同阶对照头隔离噪声。'
-      : '多头模式联合 [5, 7, 11, 13] 四个互素桶，利用 CRT 将冲突限制在单切片内，再经 Signed-Sqrt 门控 $\\alpha_t \\in (0, 1)$ 按语境放行或抑制。'
-  }`;
+  const caption = `${specTable.order}-gram H${specTable.headIdx} · 桶 ${inspect.bucketIdx} · 槽 ${physSlot}。${!enabled ? '这个头未启用。' : bucketDesc + '。'}`;
 
   return (
     <InteractiveFigure
@@ -299,6 +295,31 @@ export default function EngramHashLookupInteractive({
             />
           </div>
           <div className="wisp-play-bar">
+            <label className="infra-picker">
+              检查物理槽
+              <select
+                value={PRIME_TABLES[selBucket.tableIdx].offset + selBucket.bucketIdx}
+                onChange={(event) => {
+                  const slot = Number(event.target.value);
+                  const tableIdx = PRIME_TABLES.findIndex(
+                    (t) => slot >= t.offset && slot < t.offset + t.prime,
+                  );
+                  setTourPlaying(false);
+                  setHoverBucket(null);
+                  setSelBucket({ tableIdx, bucketIdx: slot - PRIME_TABLES[tableIdx].offset });
+                }}
+              >
+                {PRIME_TABLES.map((t) => (
+                  <optgroup key={t.id} label={t.label}>
+                    {Array.from({ length: t.prime }, (_, i) => (
+                      <option key={i} value={t.offset + i}>
+                        槽 {t.offset + i} · 桶 {i}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
+            </label>
             <span className="wisp-play-status">{statusText}</span>
           </div>
         </>
@@ -311,7 +332,7 @@ export default function EngramHashLookupInteractive({
         inspect={inspect}
         physSlot={physSlot}
         bucketState={bucketState}
-        bucketDesc={bucketDesc}
+        selected={selBucket}
         onSelectBucket={(b) => {
           setTourPlaying(false);
           if (b.tableIdx === selBucket.tableIdx && b.bucketIdx === selBucket.bucketIdx) {
@@ -333,7 +354,7 @@ function EngramSvgStage({
   inspect,
   physSlot,
   bucketState,
-  bucketDesc,
+  selected,
   onSelectBucket,
   onHoverBucket,
 }: {
@@ -343,7 +364,7 @@ function EngramSvgStage({
   inspect: { tableIdx: number; bucketIdx: number };
   physSlot: number;
   bucketState: AnyTone;
-  bucketDesc: string;
+  selected: { tableIdx: number; bucketIdx: number };
   onSelectBucket: (b: { tableIdx: number; bucketIdx: number }) => void;
   onHoverBucket: (b: { tableIdx: number; bucketIdx: number } | null) => void;
 }) {
@@ -506,12 +527,65 @@ function EngramSvgStage({
               const tag = isCollision ? 'A∩B' : hitByA ? 'A' : hitByB ? 'B' : `${bIdx}`;
 
               return (
-                <InteractiveCell
-                  key={`${tbl.id}-${bIdx}`}
-                  label={`${tbl.label} 桶 ${bIdx} 物理槽 ${tbl.offset + bIdx}`}
-                  active={isSel}
-                  onActivate={() => onSelectBucket({ tableIdx: tIdx, bucketIdx: bIdx })}
-                  onHover={(h) => onHoverBucket(h ? { tableIdx: tIdx, bucketIdx: bIdx } : null)}
+                <g
+                  key={bIdx}
+                  className="wisp-svg-cell"
+                  role="button"
+                  data-slot={tbl.offset + bIdx}
+                  aria-label={[
+                    tag,
+                    tbl.label,
+                    '桶',
+                    bIdx,
+                    '物理槽',
+                    tbl.offset + bIdx,
+                    isCollision ? '冲突' : '',
+                  ].join(' ')}
+                  aria-pressed={selected.tableIdx === tIdx && selected.bucketIdx === bIdx}
+                  tabIndex={selected.tableIdx === tIdx && selected.bucketIdx === bIdx ? 0 : -1}
+                  onClick={() => onSelectBucket({ tableIdx: tIdx, bucketIdx: bIdx })}
+                  onPointerEnter={() => onHoverBucket({ tableIdx: tIdx, bucketIdx: bIdx })}
+                  onPointerLeave={() => onHoverBucket(null)}
+                  onKeyDown={(e) => {
+                    const keys = [
+                      'ArrowLeft',
+                      'ArrowRight',
+                      'ArrowUp',
+                      'ArrowDown',
+                      'Home',
+                      'End',
+                      'Enter',
+                      ' ',
+                    ];
+                    if (!keys.includes(e.key)) return;
+                    e.preventDefault();
+                    const row = Math.max(
+                      0,
+                      Math.min(
+                        PRIME_TABLES.length - 1,
+                        tIdx + (e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : 0),
+                      ),
+                    );
+                    const last = PRIME_TABLES[row].prime - 1;
+                    const col = Math.max(
+                      0,
+                      Math.min(
+                        last,
+                        e.key === 'Home'
+                          ? 0
+                          : e.key === 'End'
+                            ? last
+                            : bIdx + (e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0),
+                      ),
+                    );
+                    onHoverBucket(null);
+                    onSelectBucket({ tableIdx: row, bucketIdx: col });
+                    e.currentTarget.ownerSVGElement
+                      ?.querySelector<SVGGElement>(
+                        '[data-slot="' + (PRIME_TABLES[row].offset + col) + '"]',
+                      )
+                      ?.focus();
+                  }}
                 >
                   {isSel && beat >= 2 && (
                     <rect
@@ -546,7 +620,7 @@ function EngramSvgStage({
                   >
                     {tag}
                   </text>
-                </InteractiveCell>
+                </g>
               );
             })}
           </g>
@@ -579,7 +653,7 @@ function EngramSvgStage({
           tex={`${specTable.order === 2 ? 'g_2' : 'g_3'} \\bmod ${specTable.prime} = ${inspect.bucketIdx},\\; \\text{slot} = ${inspect.bucketIdx} + ${specTable.offset} = ${physSlot}`}
         />
         <text x={28} y={348} className="wisp-svg-note">
-          {bucketDesc}
+          {bucketState === 'error' ? 'A∩B · 同槽冲突' : bucketState === 'done' ? '命中' : '未命中'}
         </text>
 
         <FlowPath

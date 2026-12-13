@@ -927,7 +927,7 @@ export function PrefixCacheLruInteractive({
       label="请求用完的块怎样回到空闲队列，下一条请求还能复用哪些块"
       figureRef={player.figureRef}
       demo={player.demo}
-      onReset={player.reset}
+      onReset={player.frame === player.last ? undefined : player.reset}
       controls={
         <>
           <div className="wisp-tl-bar">

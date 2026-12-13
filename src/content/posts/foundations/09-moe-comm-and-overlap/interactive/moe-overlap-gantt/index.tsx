@@ -49,15 +49,11 @@ export function MoeOverlapGanttInteractive({ title }: MoeOverlapGanttInteractive
 
   const schedules = useMemo(() => buildDynamicMoeSchedules(commRatio), [commRatio]);
   const activeSch = schedules.find((s) => s.id === schemeId) ?? schedules[2];
-  const tComm = Number((commRatio * 6.0).toFixed(2));
-  const isCommBound = commRatio > 1.0;
-
-  const caption = useMemo(() => {
-    const boundMsg = isCommBound
-      ? `当前通信/计算比 ${commRatio.toFixed(2)}×（$T_{\\text{comm}}=${tComm.toFixed(1)}\\,\\text{ms} > T_{\\text{comp}}=6.0\\,\\text{ms}$）已跨越物理下界拐点，即便启用 DBO 或 MC2 也会被迫暴露 ${activeSch.exposedBubble.toFixed(1)}\\,\\text{ms} 等待气泡。`
-      : `当前通信/计算比 ${commRatio.toFixed(2)}×（$T_{\\text{comm}}=${tComm.toFixed(1)}\\,\\text{ms} \\le T_{\\text{comp}}=6.0\\,\\text{ms}$），${activeSch.label}单层耗时 ${activeSch.stepTime.toFixed(1)}\\,\\text{ms}，暴露气泡 ${activeSch.exposedBubble.toFixed(1)}\\,\\text{ms}。`;
-    return `${boundMsg}点击左侧圆点切换方案时将自动从头重放，方便直接对照四条轨道的并发差。`;
-  }, [activeSch, commRatio, isCommBound, tComm]);
+  const caption = `通信 ${(commRatio * 6).toFixed(1)} ms，计算 6.0 ms。${activeSch.label}每层用时 ${activeSch.stepTime.toFixed(1)} ms，其中等待 ${activeSch.exposedBubble.toFixed(1)} ms。`;
+  const selectScheme = (id: string) => {
+    setSchemeId(id as MoeSchemeId);
+    timeline.replay();
+  };
 
   return (
     <InteractiveFigure
@@ -76,6 +72,16 @@ export function MoeOverlapGanttInteractive({ title }: MoeOverlapGanttInteractive
       }}
       controls={
         <div className="wisp-tl-bar">
+          <label className="infra-picker">
+            调度方案
+            <select value={schemeId} onChange={(e) => selectScheme(e.target.value)}>
+              {schedules.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.label}
+                </option>
+              ))}
+            </select>
+          </label>
           <Slider
             label="通信/计算比"
             min={0.4}
@@ -95,10 +101,7 @@ export function MoeOverlapGanttInteractive({ title }: MoeOverlapGanttInteractive
         schemeId={schemeId}
         commRatio={commRatio}
         t={timeline.t}
-        onSelectScheme={(id) => {
-          setSchemeId(id as MoeSchemeId);
-          timeline.replay();
-        }}
+        onSelectScheme={selectScheme}
         onSeek={timeline.seek}
       />
     </InteractiveFigure>

@@ -6,7 +6,6 @@ import {
   FlowPath,
   InteractiveCell,
   InteractiveFigure,
-  Segmented,
   SvgLegend,
   SvgStage,
   SvgTex,
@@ -236,19 +235,20 @@ function StageContent({
         { tex: 'L_1\\;[4..7]', x: 272, w: 186, visible: filledCount >= 5 },
         { tex: 'L_2\\;[8..11]', x: 472, w: 186, visible: filledCount >= 9 },
       ].map((grp) => (
-        <g key={grp.tex} className="wisp-svg-fade" opacity={grp.visible ? 0.92 : 0.28}>
+        <g key={grp.tex} className="wisp-svg-fade">
           <SvgTex
             x={grp.x + grp.w / 2}
             y={34}
             width={76}
             height={16}
             tex={grp.tex}
-            tone="active"
+            tone={grp.visible ? 'active' : 'neutral'}
             size={11}
           />
           <rect
             x={grp.x}
             y={43}
+            opacity={grp.visible ? 0.92 : 0.28}
             width={grp.w}
             height={36}
             rx={3}
@@ -645,8 +645,6 @@ export function PagedMappingInteractive({
   const filledCount = Math.max(7, player.frame + 1);
   const isPinned = manualPos !== null || hoveredPos !== null;
   const effPos = hoveredPos ?? manualPos ?? player.frame;
-  const activePhase: StepPhase =
-    filledCount === 7 ? 'prefill' : filledCount === 8 ? 'decode1' : 'decode2';
   const page = LOGICAL_BLOCKS_A[Math.floor(effPos / BLOCK_SIZE)];
   const slot = page * BLOCK_SIZE + (effPos % BLOCK_SIZE);
   function selectPosition(pos: number) {
@@ -668,25 +666,8 @@ export function PagedMappingInteractive({
       label="PagedAttention 逻辑块、页表与一维物理槽位映射交互图"
       figureRef={player.figureRef}
       demo={player.demo}
-      onReset={player.reset}
       controls={
         <>
-          <div className="wisp-tl-bar">
-            <div className="wisp-tl-bar__left">
-              <Segmented
-                ariaLabel="切换推理阶段"
-                value={activePhase}
-                onChange={(nextPhase) =>
-                  player.seek(nextPhase === 'prefill' ? 6 : nextPhase === 'decode1' ? 7 : 8)
-                }
-                options={[
-                  { id: 'prefill', label: '写入 7 个' },
-                  { id: 'decode1', label: '填满 P1' },
-                  { id: 'decode2', label: '申请 P3' },
-                ]}
-              />
-            </div>
-          </div>
           <KvStepper player={player}>
             位置 {effPos} · P{page} · 槽号 {slot}
           </KvStepper>

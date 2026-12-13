@@ -5,7 +5,6 @@ import { type Step } from '@/interactive/kit';
 import {
   InteractiveCell,
   InteractiveFigure,
-  Segmented,
   Slider,
   SvgLegend,
   SvgStage,
@@ -473,10 +472,16 @@ export function ContiguousWasteInteractive({
   const [selectedSlot, setSelectedSlot] = useState<number | null>(null);
   const steps = useMemo(() => buildContiguousWasteSteps(reqALen), [reqALen]);
   const firstEnd = decodeRounds(reqALen) + 1;
-  const player = useKvPlayback(steps.length, 0, 1100, () => {
-    setFocusKind(null);
-    setSelectedSlot(null);
-  });
+  const player = useKvPlayback(
+    steps.length,
+    0,
+    1100,
+    () => {
+      setFocusKind(null);
+      setSelectedSlot(null);
+    },
+    reqALen === 5 ? '重播' : '恢复默认长度',
+  );
   const { state, label, caption: stepCaption } = steps[player.frame];
   const { stage, probe } = state;
   const slots = useMemo(() => buildLinearSlots(state), [state]);
@@ -525,10 +530,14 @@ export function ContiguousWasteInteractive({
       label="连续分配、逐轮写入与空闲区检查"
       figureRef={player.figureRef}
       demo={player.demo}
-      onReset={() => {
-        setReqALen(5);
-        player.reset();
-      }}
+      onReset={
+        player.frame === player.last && reqALen === 5
+          ? undefined
+          : () => {
+              setReqALen(5);
+              player.reset();
+            }
+      }
       headerExtra={
         <Slider
           label="A 最终长度"
@@ -543,29 +552,7 @@ export function ContiguousWasteInteractive({
           }}
         />
       }
-      controls={
-        <>
-          <div className="wisp-tl-bar">
-            <div className="wisp-tl-bar__left">
-              <Segmented
-                ariaLabel="切换连续分配阶段"
-                value={stage}
-                onChange={(next) => {
-                  if (next === 'prefill') player.seek(0);
-                  else if (next === 'decode') player.preview(1, firstEnd - 1);
-                  else player.preview(firstEnd, player.last);
-                }}
-                options={[
-                  { id: 'prefill', label: '读完提示词' },
-                  { id: 'decode', label: '继续生成' },
-                  { id: 'eos', label: '生成结束' },
-                ]}
-              />
-            </div>
-          </div>
-          <KvStepper player={player}>{label}</KvStepper>
-        </>
-      }
+      controls={<KvStepper player={player}>{label}</KvStepper>}
       caption={caption}
     >
       <div className="kv-compact">

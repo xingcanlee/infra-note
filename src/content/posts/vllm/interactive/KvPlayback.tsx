@@ -11,8 +11,10 @@ export function useKvPlayback(
   initial: number,
   beatMs: number,
   clearSelection?: () => void,
+  resetLabel?: string,
 ) {
   const figureRef = useRef<HTMLElement>(null);
+  const [hasStarted, setHasStarted] = useState(false);
   const [rest, setRest] = useState(initial);
   const [segment, setSegment] = useState<{ from: number; end: number } | null>(null);
   const last = count - 1;
@@ -39,6 +41,7 @@ export function useKvPlayback(
   }
   function start(startFrame: number, until = last) {
     clearSelection?.();
+    setHasStarted(true);
     setSegment({ from: startFrame, end: until });
     seq.setPlaying(true);
     seq.restart();
@@ -58,9 +61,16 @@ export function useKvPlayback(
     pause,
     playing,
     demo: {
+      resetLabel: resetLabel ?? (frame === last ? '恢复默认' : '重播'),
       playing,
       onToggle: () => (playing ? pause() : start(frame === last ? 0 : frame)),
-      label: playing ? '暂停演示' : frame === last ? '重新播放' : '继续播放',
+      label: playing
+        ? '暂停演示'
+        : frame === last
+          ? '重新播放'
+          : frame === 0 && !hasStarted
+            ? '播放演示'
+            : '继续播放',
     },
     reset: () => (prefersStill() ? seek(initial) : start(0)),
   };

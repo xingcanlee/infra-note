@@ -31,9 +31,9 @@ import RooflineInteractive from './interactive/RooflineInteractive';
 
 按上述维度配置，Dense 单层共包含 $1.77\times 10^8$ 个线性权重参数，BF16 下占用 $338.00\text{ MiB}$（其中注意力投影占 $80.00\text{ MiB}$，SwiGLU 三矩阵占 $258.00\text{ MiB}$）。MoE 变体则把前馈子层替换为 64 个专家（单专家 $33.00\text{ MiB}$，全表 $2.06\text{ GiB}$），每个 token 路由激活 8 个专家，保持单 token 理论运算量与 Dense 基本持平。
 
-沿着前向数据流，整层算子按访存与计算比例划分为三类，同时在 Prefill 与 Decode 阶段走向两条完全不同的资源路径，如图 1 所示。
+图 1 左侧沿着残差路径追踪单层前向计算，右侧对比同一份权重在两个阶段的用法。Prefill 把多个 token 排成矩阵，一次加载的权重可以服务多行输入。单请求 Decode 每步只有一行新输入，仍要读取整层权重。下表再按计算量和访存量的比例区分三类算子。
 
-![Transformer 单层前向数据流、三类计算负载与 Prefill 和 Decode 执行路径分叉总览](./diagrams/01-forward-pass-flow.drawio '图 1：Transformer 单层前向数据流与 Prefill / Decode 双阶段路径分叉')
+![Prefill 多行输入复用同一份权重，单请求 Decode 只有一行新输入](./diagrams/01-forward-pass-flow.drawio '图 1：单层前向数据流与 Prefill、Decode 的权重复用')
 
 | 计算类型             | 单层代表算子                                        | 算术强度规律                       | 核心优化方向                |
 | :------------------- | :-------------------------------------------------- | :--------------------------------- | :-------------------------- |
@@ -41,16 +41,16 @@ import RooflineInteractive from './interactive/RooflineInteractive';
 | **B · 向量与逐元素** | $\text{RMSNorm}_{1/2}$、$\text{SiLU}$、$\odot$、$+$ | $I = O(1)$（恒低）                 | 算子融合压低 HBM 往返       |
 | **C · 序列交互**     | 因果 $QK^\top$、Softmax、$PV$                       | Prefill 随 $S$ 涨；Decode 锁死 $g$ | GQA/MLA、在线归并与 KV 量化 |
 
-三类负载在两条硬件路线上的执行落点如图 2 所示。类型 A 垄断计算量，类型 B 垄断启动次数与逐元素流量，类型 C 则把计算与 KV Cache 带宽耦合在一起。
+图 2 把三类计算映射到硬件执行单元。矩阵乘映射到 NVIDIA 的 Tensor Core 或昇腾的 Cube。归一化和逐元素计算由 CUDA Core 或 Vector 处理。计算注意力时，矩阵单元先将 Q 与 K 分块相乘，向量单元用在线 Softmax 更新统计量。矩阵单元再将权重与 V 相乘，累加部分输出，最后按行归一化。
 
-```mermaid caption="图 2：三类计算负载与 NVIDIA GPU / 昇腾 NPU 执行单元映射"
-flowchart LR
-  L["单层前向算子"] --> A["类型 A：GEMM 矩阵乘<br/>贡献 99%+ 非注意 FLOPs"]
-  L --> B["类型 B：RMSNorm / SiLU / 残差加<br/>算术强度恒 $$I = O(1)$$"]
-  L --> C["类型 C：Causal Attention<br/>随 $$S$$ 与 KV 带宽分化"]
-  A --> A1["GPU Tensor Core / 昇腾 Cube"]
-  B --> B1["GPU CUDA Core + SMEM / 昇腾 Vector + UB"]
-  C --> C1["Online Softmax + KV Cache 分页读写"]
+```mermaid caption="图 2：三类计算负载与 GPU、NPU 执行单元的映射"
+flowchart TB
+  L["单层前向算子"] --> A["A · 矩阵乘 GEMM<br/>非注意力运算占比 > 99%"]
+  L --> B["B · 向量与逐元素计算<br/>RMSNorm、SiLU 和残差加<br/>算术强度 $$I = O(1)$$"]
+  L --> C["C · 因果注意力<br/>瓶颈随序列长度和<br/>KV 读取带宽变化"]
+  A --> A1["GPU · Tensor Core<br/>昇腾 · Cube"]
+  B --> B1["CUDA Core 与 SMEM<br/>昇腾 · Vector 与 UB"]
+  C --> C1["矩阵乘与在线 Softmax 交替<br/>按页读写 KV Cache"]
 ```
 
 ### GEMM 运算量与 SwiGLU 权重主导
@@ -75,7 +75,7 @@ $$
 
 更棘手的是总线往返放大。若把连续 3 个向量算子拆成 3 个独立 **Kernel（设备端计算核函数）**启动，每次中间张量都要先写回 HBM 再由下一个算子重新读入，如图 3 所示。
 
-![未融合 3 次启动 6 次 HBM 往返与融合单 Kernel 2 次 HBM 往返对照](./diagrams/01-kernel-fusion-hbm-trips.drawio '图 3：未融合算子 6 次 HBM 往返与片上融合单 Kernel 2 次 HBM 往返对照')
+![独立启动时每步各读写一次，融合后只读入初始输入并写回最终结果](./diagrams/01-kernel-fusion-hbm-trips.drawio '图 3：融合三个算子可省去四次中间张量传输')
 
 把这串操作融合进单个 Kernel 后，中间结果会留在片上连续消费[^vllm-fusion]。在 NVIDIA GPU 上它们驻留于 **SMEM（Shared Memory，片上共享内存）**或寄存器，在昇腾 NPU 上则驻留于 **UB（Unified Buffer，片上统一缓存）**。对于单条长度为 $V$ 字节的流式激活链，总线读写从 $6V$ 压缩至 $2V$，流量降至原来的 $1/3$，同时消除了 2 次主机发射间隙。
 
@@ -95,7 +95,7 @@ $$
 
 把这条分段上限画在双对数坐标系上，真实芯片的运行区间按算术强度分为三段，如图 4 所示。
 
-![单卡 Roofline 三区几何结构：带宽受限斜坡、拐点过渡圆角区与算力受限平台](./diagrams/01-roofline-concept.drawio '图 4：单卡 Roofline 三区几何图——带宽斜坡、拐点过渡区与算力平台')
+![理论上限由斜坡和平台相交而成，考虑执行损耗后，吞吐在拐点附近逐渐接近平台](./diagrams/01-roofline-concept.drawio '图 4：理论屋顶线与拐点附近的吞吐损耗示意')
 
 第一区为 **Memory-bound（带宽受限区，$I < I^*_{\text{low}}$）**，芯片矩阵单元大部分周期处于等待数据状态，吞吐沿斜率 $BW_{\text{HBM}}$ 线性爬坡。第三区为 **Compute-bound（算力受限区，$I \ge I^*_{\text{high}}$）**，计算核心持续饱和，吞吐被水平线 $P_{\text{peak}}$ 封顶。
 
@@ -111,7 +111,7 @@ $$
 
 其中分子为活跃权重与注意力运算量（$W_{\text{act}}$ 为单 token 激活参数量），分母依次是实际从 HBM 读入的权重字节、历史 KV Cache 字节与激活读写字节。随着批大小 $B$ 从 1 增至 256，三类计算结构沿着三条截然不同的轨迹演化，如图 5 所示。
 
-![自回归单步 Decode 访存构成与批大小 B 从 1 到 256 跨越拐点的三类结构演化](./diagrams/01-decode-batch-evolution.drawio '图 5：自回归单步 Decode 访存构成与批大小 B 演化（Dense vs MoE vs GQA）')
+![批量增至 256 时 Dense 跨过 910B 拐点，MoE 仍受带宽限制，GQA 强度接近 4](./diagrams/01-decode-batch-evolution.drawio '图 5：Decode 的显存访问构成与三类算术强度随批量的变化')
 
 先看 Dense 线性层如何随 $B$ 线性跨越拐点。由于所有请求共用同一份 $338\text{ MiB}$ 权重，当 $B \ll K, N$ 时激活项可忽略，公式退化为 $I_{\text{GEMM}} \approx (2 B K N)/(b_w K N) = B$（BF16 下约等于 $B$ 本身）。仅看 SwiGLU 前馈层（$258\text{ MiB}$），$B$ 从 1 增至 64 与 256 时，算术强度从 $1.00$ 爬升到 $62.86$ 与 $238.66\text{ FLOP/B}$。
 
@@ -121,20 +121,17 @@ $$
 
 ### 交互观察：双平台拐点与流水重叠
 
-下面用一组交互实验校准上述 Dense SwiGLU（$D=4096,\, D_{\text{ff}}=11008$，权重 $258\text{ MiB}$）在对数坐标上的实际位置。实验对照 NVIDIA H800 SXM5（$990\text{ TFLOPS}$、$3.35\text{ TB/s}$，拐点 $I^* \approx 295.5\text{ FLOP/B}$）[^flashmla-doc]与昇腾 910B 基准配置（$320\text{ TFLOPS}$、$1.60\text{ TB/s}$，拐点 $I^* = 200.0\text{ FLOP/B}$），并对比昇腾进入算力平台后的 Cube/Vector 流水重叠效果[^ascend-prefill]。
+下面用一组交互实验校准上述 Dense SwiGLU（$D=4096,\, D_{\text{ff}}=11008$，权重 $258\text{ MiB}$）在对数坐标上的实际位置。实验对照 NVIDIA H800 SXM5（$990\text{ TFLOPS}$、$3.35\text{ TB/s}$，拐点 $I^* \approx 295.5\text{ FLOP/B}$）[^flashmla-doc]与昇腾 910B 基准配置（$320\text{ TFLOPS}$、$1.60\text{ TB/s}$，拐点 $I^* = 200.0\text{ FLOP/B}$），另列出昇腾 950DT 的理论上限。选择芯片可突出对应曲线，芯片名旁的数值是吞吐上限，单位为 TFLOPS。把上下文从纯 FFN 切换到非零长度后，模型还会计入注意力计算与读取历史 KV 的开销。
 
-<RooflineInteractive
-  client:visible
-  title="图 6：双硬件对数 Roofline 拐点、Decode/Prefill 状态迁移与 Cube/Vector 重叠"
-/>
+<RooflineInteractive client:visible title="图 6：Roofline 瓶颈随批量和上下文变化" />
 
 图 6 展示了一个容易被忽视的异构差异：当并发达到 $M=256$（$I=238.66\text{ FLOP/B}$）时，算术强度刚好落入 $200.0$ 与 $295.5$ 之间。算力较低的昇腾 910B 率先跨过 $I^*=200$ 触及 $320\text{ TFLOPS}$ 封顶线，而 H800 仍在带宽斜坡上运行于 $799.5\text{ TFLOPS}$。
 
-当 $M \ge 512$ 推动双平台全部进入算力区后，昇腾 AI Core 可启动异步 CV 双流水调度[^ascend-prefill]。该调度把上一块的 Vector 门控归约（$4.5\;\mu\text{s}$）掩盖在下一块 Cube 矩阵乘（$9.0\;\mu\text{s}$）之后，将两块分块的总跨度由 $27.0\;\mu\text{s}$ 压至 $22.5\;\mu\text{s}$。
+另看昇腾 AI Core 上的 Cube/Vector 流水[^ascend-prefill]。假设每块的 Cube 矩阵乘耗时 $9.0\;\mu\text{s}$，Vector 门控耗时 $4.5\;\mu\text{s}$。串行处理两块共需 $27.0\;\mu\text{s}$。让第一块的门控与第二块的矩阵乘重叠后，总耗时降至 $22.5\;\mu\text{s}$，两块的加速比为 $1.20\times$。流水填满后，每块的间隔从 $13.5$ 降至 $9.0\;\mu\text{s}$，稳态吞吐提升至 $1.50\times$。这组假设只用于说明调度，芯片的理论屋顶线不随调度变化。
 
 ## NVIDIA 与昇腾双端屋顶线及工程落差
 
-把视角从单组基准卡扩大到数据中心推理主力代际，两家芯片在“算力与显存带宽配比”上的路线分化非常明显[^nvidia-specs][^ascend-specs]。总体来看，NVIDIA 峰值算力更高但拐点偏右，昇腾推理专用卡则通过高带宽压低拐点，先看图 7 汇总的双端屋顶线对比，再按需展开下方 10 款主力芯片的完整规格表。
+把视角从单组基准卡扩大到数据中心推理主力代际，两家芯片在“算力与显存带宽配比”上的路线分化非常明显[^nvidia-specs][^ascend-specs]。总体来看，NVIDIA 峰值算力更高但拐点偏右，昇腾推理专用卡则通过高带宽压低拐点，图 7 用同一标尺比较各芯片的拐点。完整规格见下表。
 
 <details>
 <summary>展开双端 10 款主力芯片显存带宽、算力峰值与拐点规格对照表</summary>
@@ -154,9 +151,9 @@ $$
 
 </details>
 
-将双端核心代际按统一对数刻度绘制成双面板屋顶线对照图（图 7），能看清两条芯片演进规律。
+图 7 中，每向右一格，达到算力上限所需的算术强度就翻一倍。蓝点表示 BF16，棕点表示同一芯片的低精度模式。310P 只列有 FP16 数据，因此没有画进 BF16 对比。
 
-![NVIDIA SM80 至 SM100 与华为昇腾 310P、A2、A3、A5 双端屋顶线及拐点位置对比](./diagrams/01-dual-end-rooflines.drawio '图 7：NVIDIA GPU（上）与华为昇腾 NPU（下）双端屋顶线对比')
+![H20 与 950DT 的 BF16 拐点分别为 37 和 125 FLOP/B，开启低精度模式后同一芯片的拐点向右移](./diagrams/01-dual-end-rooflines.drawio '图 7：NVIDIA 与昇腾芯片在不同精度下的算力拐点')
 
 第一条规律是 **低比特量化会右移拐点**：同一张芯片开启 FP8 后，矩阵峰值算力翻倍而 HBM 带宽不变，算力拐点 $I^*$ 随之翻倍（例如 B200 从 $281.2$ 跳至 $562.5\text{ FLOP/B}$，昇腾 950DT 从 $125.0$ 升至 $250.0\text{ FLOP/B}$）。只有同时对权重和 KV Cache 做 FP8/MXFP4 量化把分母字节也减半，Decode 才不会白白丢掉一倍并发裕度。
 
@@ -164,9 +161,9 @@ $$
 
 ### 为什么理论下限不等于端到端延迟
 
-即使把单层算术强度和芯片拐点算得一清二楚，直接上线 Eager 模式推理仍会看到数倍于 Roofline 预测的耗时。图 8 以 8 卡张量并行（TP=8）H800 运行 Dense 单层 Decode（$B=16,\; S_{\text{ctx}}=2048$）为例，给出基于 Roofline 与通信延迟带宽模型的解析归因瀑布。
+即使把单层算术强度和芯片拐点算得一清二楚，直接上线 Eager 模式推理仍会看到数倍于 Roofline 预测的耗时。图 8 以 8 卡张量并行（TP=8）H800 运行 Dense 单层 Decode（$B=16,\; S_{\text{ctx}}=2048$）为例，按访存、归约和发射三项估算优化前后的耗时。
 
-![TP=8 Dense 单层 Decode 在 B=16 下的理想下限与 Eager 实测归因延迟瀑布对比](./diagrams/01-latency-waterfall.drawio '图 8：TP=8 小批量 Decode 延迟归因瀑布（理论下限 vs Eager 发射与同步开销）')
+![优化后单层估算耗时从 90 微秒降至 32 微秒，发射开销从 48 微秒降至 2 微秒](./diagrams/01-latency-waterfall.drawio '图 8：单层 Decode 耗时分解与优化收益估算')
 
 按单卡分片计算，权重（$42.25\text{ MiB}$）与 KV Cache（$16.00\text{ MiB}$）加激活共需从 HBM 读取 $58.5\text{ MiB}$。在 $3.35\text{ TB/s}$ 带宽下理论搬运仅需 $18.3\;\mu\text{s}$，而全层 $0.78\;\mu\text{s}$ 的纯算力时间早已被完全掩盖在访存背后。
 
@@ -191,7 +188,7 @@ $$
 | MoE FFN ($B=16,\; k=8/64$) | $E_{\text{hit}}=56.44$ · $1.82\text{ GiB}$ | $2.26$             | 专家扇出稀释，严重卡在带宽    |
 | 4:1 GQA 注意力 ($S=2048$)  | 每请求读 $8\text{ MiB}$ KV                 | $3.99$             | 锁死在分组比 $g=4$，加批无效  |
 
-下面脚本采用与正文一致的玩具与生产参数（`D=4096, D_kv=1024, D_ff=11008, N_e=64, k=8, D_exp=1408, S_ctx=2048`），核算结果与图 1、图 5 及图 6 完全对齐。Prefill 阶段 GEMM 占 99.9729% 非注意力算力且算术强度达 $1147.97\text{ FLOP/B}$，而 Decode 在 $B=16$ 时 MoE 命中 $56.44$ 个专家、算术强度被压至 $2.26\text{ FLOP/B}$。
+下面的脚本沿用开篇符号表中的维度，核算图 1 和图 5 的算术强度。图 6 的纯 FFN 模式对应输出中的 Dense 列。Prefill 阶段 GEMM 占 99.9729% 非注意力算力且算术强度达 $1147.97\text{ FLOP/B}$，而 Decode 在 $B=16$ 时 MoE 命中 $56.44$ 个专家、算术强度被压至 $2.26\text{ FLOP/B}$。
 
 <details>
 <summary>展开可运行验证代码（35 行）：核算单层三类负载算术强度及 Dense/MoE 屋顶线轨迹</summary>
@@ -236,7 +233,17 @@ for M in (1, 16, 64, 256, 2048, 4096):
 
 </details>
 
-本环境未安装 `torch`，各项数值已通过等价 Python 算术脚本核验，打印结果与图 1、图 5 及图 6 交互组件完全一致：
+先比较相同批量下三类算子的算术强度，单位为 FLOP/B。这里用纯 Python 核验算术，环境中未安装 `torch`，表中没有硬件实测值。
+
+| 批大小 | Dense FFN | MoE FFN |  GQA |
+| -----: | --------: | ------: | ---: |
+|      1 |      1.00 |    1.00 | 3.99 |
+|     16 |     15.93 |    2.26 | 3.99 |
+|     64 |     62.86 |    7.93 | 3.99 |
+|    256 |    238.66 |   30.90 | 3.99 |
+
+<details>
+<summary>查看完整算术输出</summary>
 
 ```text
 Prefill | GEMM_AI=1147.97 (99.9729%) | Vec_AI=0.65 | Attn_AI=819.20
@@ -250,6 +257,8 @@ M= 256 | Dense AI= 238.66 (H800=799.50, 910B=320.00 TF) | MoE E_hit=64.00, AI= 3
 M=2048 | Dense AI=1295.06 (H800=990.00, 910B=320.00 TF) | MoE E_hit=64.00, AI=199.36
 M=4096 | Dense AI=1893.85 (H800=990.00, 910B=320.00 TF) | MoE E_hit=64.00, AI=326.49
 ```
+
+</details>
 
 到此我们已经摸清单层负载在 Roofline 上的数学边界，但纸面算术强度与标称峰值不会自动变成芯片上的真实吞吐。下一章[02 GPU SM 与昇腾 AI Core 微架构](../02-gpu-and-ascend-architecture/)将进入硅片内部。该章会对照 NVIDIA **SIMT（Single Instruction, Multiple Threads，单指令多线程）**调度与昇腾 DaVinci `1C2V` 双缓冲。我们将看清两套硬件如何隐藏显存延迟并吃满矩阵单元。
 
