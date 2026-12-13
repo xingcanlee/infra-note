@@ -41,7 +41,7 @@ export default defineConfig({
         diagramDownload: true,
         codeFold: { enabled: true, maxLines: 24, previewLines: 12 },
       },
-      mermaid: { strict: false },
+      mermaid: { strict: false, adaptive: true },
       rss: { fullText: true },
       taxonomy: { slugMap: {} },
       routes: { about: false, categories: false },
