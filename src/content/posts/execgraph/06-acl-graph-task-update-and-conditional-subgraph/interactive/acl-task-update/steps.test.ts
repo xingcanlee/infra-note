@@ -37,7 +37,7 @@ describe('acl-task-update 5-step in-place TaskUpdate and conditional contract in
     expect(steps[4].state.condValue).toBe(0);
   });
 
-  it('renders clean SSR markup with InteractiveFigure, SvgStage, MiniCodePanel, 5 stage buttons, and SvgTex (no SvgScrubber)', () => {
+  it('renders clean SSR markup with InteractiveFigure, SvgStage, MiniCodePanel, a five-stage selector, and SvgTex (no SvgScrubber)', () => {
     const html = renderToStaticMarkup(
       createElement(AclTaskUpdateInteractive, {
         title: '图 2：ACL Graph 捕获期槽位锁定、影子流同步与原地参数更新五步推演',
@@ -47,7 +47,20 @@ describe('acl-task-update 5-step in-place TaskUpdate and conditional contract in
     expect(html).toContain('wisp-svg-stage');
     expect(html).toContain('viewBox="0 0 700 320"');
     expect(html).toContain('wisp-svg-tex');
-    expect(html).toContain('wisp-seg');
+    const selector = html.match(
+      /<label class="wisp-choice"><span>切换 ACL Graph 推演阶段<\/span><select[^>]*>(.*?)<\/select>/,
+    )?.[1];
+    expect(selector).toBeDefined();
+    const options = Array.from(
+      (selector ?? '').matchAll(/<option value="(\d+)"([^>]*)>([^<]+)<\/option>/g),
+    );
+    expect(options.map(([, id, , label]) => [id, label])).toEqual(
+      buildAclTaskUpdateSteps().map((step, index) => [String(index), step.label]),
+    );
+    expect(
+      options.filter(([, , attrs]) => attrs.includes('selected')).map(([, , , label]) => label),
+    ).toEqual(['并发更新流写入']);
+    expect(html).not.toContain('wisp-seg__btn');
     expect(html).not.toContain('wisp-scrubber');
     expect(html).toContain('LogicSQ');
     expect(html).toContain('CondHandle');
