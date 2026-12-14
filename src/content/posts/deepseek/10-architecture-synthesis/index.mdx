@@ -1,6 +1,6 @@
 ---
-title: '10 全链路整合：V4.1 单步执行与双硬件协同'
-description: '以相邻两层的前向计算为例，对照 DeepSeek-V4.1 的记忆注入、压缩记录和专家路由，并用分块对照与未来扰动验证因果性。'
+title: '10 DeepSeek-V4.1 前向计算与请求状态更新'
+description: '沿一条请求追踪 V4.1 的层间状态、全局缓存和投机验证，推导哪些记录可以保留，并对照 vLLM 与昇腾实现中的有效行。'
 series: { id: deepseek, order: 11 }
 pubDate: 2026-11-01
 featured: true
@@ -10,9 +10,163 @@ toc: true
 
 import DeepSeekEvolutionInteractive from './interactive/DeepSeekEvolutionInteractive';
 
-以长度为 16 的输入为例，位置 8 的输出只能依赖位置 0 至 8。训练或批量 Prefill 时，后七个 token 可能已经存入同一个张量。即使最终选择的 token 没变，错误读取后缀也可能改变分数。测试需要比较中间结果和完整词表分数。
+自回归生成有两个不同的进度。一个是已经提交给用户的 token 序列，另一个是模型已经处理并写入有效 KV 的输入前缀。普通解码刚采出的词要到下一轮才写入缓存。投机验证还可能为随后被拒绝的词留下无效记录。
 
-## 分块 Prefill 的等价性验证
+DeepSeek-V4.1-Flash 又引入了层间差异。编码器每两个位置生成一条全局记录，解码器每个位置生成一条，部分层还可以跳过长提示的早期位置。判断一次请求能从哪里继续，需要同时跟踪输入位置、层间状态和采样结果。[^v41-flash]
+
+## 预填充阶段的全局记录与局部窗口
+
+以一个不命中前缀缓存的长提示为例。L0–19 逐层计算所有输入位置。L2、L8、L14 各自为每个完整的相邻位置对生成一条全局记录。L20 从 L19 的输出投影出解码器共享的全局 KV。在启用[解码器有界重放](../05-csa2-and-ced/)的路径中，写入覆盖整段待处理输入，后续解码器计算只保留各请求最后一个窗口。裁剪发生在写入之后。
+
+例如窗口为 128，提示长度为 1,024。忽略批次填充和前缀命中，三个编码器源层各有 512 条全局记录，L20 有 1,024 条。裁剪后解码器只需处理位置 896 至 1,023 的局部状态。若提示长度为 9，所有位置仍在窗口内，但编码器只有 4 条完整记录。下文用这个短前缀说明单个位置在层间的变化。
+
+一次层内更新包含两次残差读写。注意力先读取历史，前馈网络再按位置计算。图 1 中向后传递的四流表示和读权重属于请求的当前计算，留在缓存中的记录供后续查询使用。
+
+![四条残差流在一层内先后经过注意力和专家网络。每个子层先聚合为一行再写回四行，末层才折叠输出](./diagrams/10-v41-layer-panoramic.drawio '图 1：逐层解码中的四流残差、两次单流计算与末层出口')
+
+## DeepSeek-V4.1 的相邻层前向计算
+
+取短前缀的最后一个位置 8，沿 L14 和 L15 观察一次编码器更新。$T$ 表示实际参与当前层计算的有效输入行数，排除静态图填充行。L14 负责生成全局记录，L15 复用其 KV 和选择结果，两层独立维护局部窗口。
+
+### Engram 的跨块历史与预取地址
+
+[Engram](../08-engram/) 在 L1 和 L14 的注意力之前注入记忆。若在位置 8 前切分，四元组的前三个词号来自前一分块。表项地址可以提前计算，门控系数仍然依赖前一层输出。地址正确而注入结果有差异时，应进一步核对预取缓冲区的内容和投影结果。[^vllm-synth]
+
+对于 [06 的图文输入](../06-moe/) `[17, image, 18]`，中间位置参与专家计算并使用图像路由偏置，但它不接收文本记忆。切分点在图像之前或之后，位置 18 都不能与 17 组成连续二元组。图像掩码由原始位置决定，不能随批次重排而改变。
+
+![单步 Decode 时间轴上的辅助异步 Prefetch 流、主计算流（L0 掩盖 L1、L1–L13 掩盖 L14）与 MoE 通信掩盖窗口，并标出 Engram 启用时禁止 DBO 的调度边界](./diagrams/10-v41-decode-step-timeline.drawio '图 2：单步 Decode 异步 Prefetch 掩盖时间轴与 DBO 互斥边界')
+
+### 四流残差聚合与主干输入
+
+记忆注入后的残差形状为 $[T,4,5120]$。[时移 mHC](../07-mhc/) 使用上一子层生成的读权重聚合四条流，注意力输入形状为 $[T,5120]$。此时生成的读权重供本层前馈网络使用。对照实现时，可固定四条互不相同的输入流，用显式矩阵乘法验证聚合向量。
+
+### 压缩组的因果边界与跨层复用
+
+L14 需要写共享记录。位置 8 是下一对的旋转锚点，组末 9 尚未到达。索引打分之前就要排除这个组。L15 可以沿用上一层选中的行号和全局内容，但它自己的查询、局部窗口和注意力权重仍会变化。
+
+![DeepSeek-V4.1-Flash 40 层静态角色矩阵：L0–L1 纯 SWA、L1/L14 Attn 前 Engram、L2/8/14 编码端 Full、L19 输出 H19 跨 CED 边界、L20 建 16,384 HSI 池及 L24/28/32/36 Reindex 与 30 层 Reuse](./diagrams/10-v41-40layer-role-map.drawio '图 3：DeepSeek-V4.1-Flash 40 层静态角色矩阵与 CED 边界')
+
+L20 的全局记录逐位置生成。在下文的打包格式下，主 KV 和索引键合计每条 356 B。L20 为当前查询独立生成 Top-512 和候选池。L24 可在候选池内重新选择位置，L25 沿用 L24 的选择。跨层复用的下标在下一次查询时需要重新确定。
+
+### MoE 结果聚合与残差写回
+
+注意力输出写回四流后，前馈网络聚合新的输入。每行选择 384 个路由专家中的 6 个，共产生 $6T$ 条任务。按原行号聚合，再加上共享专家的结果，输出恢复为 $T$ 行。前述长提示在解码器裁剪后，每个后续专家层处理 $128\times6=768$ 条路由任务。编码器同一请求每层处理的路由任务则有 $1024\times6=6144$ 条。
+
+### 从层内更新到词表分数
+
+| 顺序 | 数据依赖                                         | 本步输出                       |
+| ---- | ------------------------------------------------ | ------------------------------ |
+| 1    | L1 和 L14 使用原始词号寻址，使用四流表示计算门控 | 注入记忆后的四流残差           |
+| 2    | 使用前一子层的读权重，首个子层采用初始化权重     | 单流注意力输入                 |
+| 3    | 按本层角色读取全局记录和本层窗口                 | 注意力结果与本次查询的选择下标 |
+| 4    | 逆旋转、分组投影与残差写回                       | 更新后的四流表示               |
+| 5    | 使用注意力子层生成的读权重                       | 单流专家输入                   |
+| 6    | 路由、专家计算、加权聚合与残差写回               | 四流表示与下一子层的读权重     |
+| 7    | 末层执行 `hc_collapse` 和输出投影                | 词表分数，供采样或验证使用     |
+
+## 投机验证后的提交位置与缓存回退
+
+短提示包含位置 0 至 8。主干第一次采出的词属于位置 9，此时有效缓存长度仍为 9。再执行一次普通解码，模型读入位置 9，采出位置 10 的词。此时正好进入[第 09 章的验证场景](../09-mtp-and-dspark/)。
+
+| 阶段                 | 当前输入             | 本轮新增的已提交位置      | 下一轮可用的 KV 前缀 |
+| -------------------- | -------------------- | ------------------------- | -------------------- |
+| 预填充               | 0 至 8               | 9                         | 0 至 8               |
+| 普通解码             | 9                    | 10                        | 0 至 9               |
+| 三个草稿中前两个通过 | 10 和候选 11、12、13 | 11、12 及位置 13 的替换词 | 0 至 12              |
+| 继续解码             | 位置 13 的替换词     | 14                        | 0 至 13              |
+
+位置 13 的旧词被拒绝时，回退的是逻辑有效长度。即使设备保留原来的字节，下一次查询也不能读到旧词。对于成对压缩，位置 12 和 13 刚好组成同一组。拒绝后只有 6 个完整组，第 7 组需要以替换词重新完成。只回退逐位置记录会留下错误的压缩结果。
+
+下面用单个数字表示词号，验证缓存的有效范围。额外用图像占位检查分块前后的文本相邻关系。
+
+```python
+accepted = list(range(13))
+written = accepted + [99]  # 位置 13 的草稿
+replacement = 42
+valid = len(accepted)
+assert written[valid] != replacement
+assert valid // 2 == 6
+written[valid] = replacement
+valid += 1
+assert valid // 2 == 7 and written[12:valid] == [12, 42]
+
+def adjacent(chunks):
+    left, pairs = None, []
+    for chunk in chunks:
+        for token in chunk:
+            if left is not None and token is not None:
+                pairs.append((left, token))
+            left = token
+    return pairs
+
+for xs, expected in [([17, None, 18], []), ([17, 18], [(17, 18)])]:
+    for cut in range(len(xs) + 1):
+        assert adjacent([xs[:cut], xs[cut:]]) == expected
+```
+
+[vLLM 的请求生命周期](../../vllm/01-vllm-v1-architecture/)说明何时将输出交给前端。[投机验证](../../vllm/19-speculative-decoding-and-mtp/)进一步区分已采样词与已计算词。对照[昇腾的草稿输入](../../vllm-ascend/12-ascend-speculative-decoding-mtp-dspark/)时，应从位置 13 的替换词继续，不能沿用旧草稿的下一行分数。
+
+## 缓存格式、写入频率与容量估算
+
+先定记录格式，再数写入层和写入频次，最后确定是否包括局部窗口。下面只比较长期全局历史的平均增量。[^v32-kv]
+
+![逐代对比全局 KV，V2 每层 1152 B 共 60 层，V3 多一层。V4.1 由每槽 356 B 和平均 2.5 槽得出 890 B](./diagrams/10-five-gen-kv-scale.drawio '图 4：各代每 token 全局 KV 与 V4.1 的槽位拆分')
+
+| 模型代际             | 注意力与压缩配置                        | 单层 / 单槽位字节                    | 整网每 token 全局缓存               |
+| :------------------- | :-------------------------------------- | :----------------------------------- | :---------------------------------- |
+| 标准 MHA（基准）     | 61 层，128 KV 头，BF16                  | 65,536 B / 层                        | 3,997,696 B（约 4.00 MB，第 01 篇） |
+| DeepSeek-V1          | 论文图 1 的比较基准[^v41-flash]         | 按整网统计                           | 389,120 B                           |
+| DeepSeek-V2          | 60 层 BF16 MLA[^v2-depth]               | 1,152 B / 层                         | 69,120 B                            |
+| DeepSeek-V3          | 61 层 BF16 MLA                          | 1,152 B / 层                         | 70,272 B                            |
+| DeepSeek-V3.2（DSA） | 61 层 FP8 MLA，128 维索引键             | 656 B 主记录与 132 B 索引键[^v32-kv] | 48,068 B                            |
+| DeepSeek-V4-Flash    | 2 层局部窗口，其余层交替使用 CSA 和 HCA | 主记录 584 B，CSA 索引另计           | 约 3,514 B                          |
+| DeepSeek-V4.1-Flash  | 40 层，4 个全局写入层                   | 每槽 288 B 主 KV 与 68 B 索引        | 890 B                               |
+
+以 21 层 CSA、20 层 HCA 为例，假设每条 CSA 记录附带 68 B 索引键，V4-Flash 每位置的全局增量约为 $21(584+68)/4+20\times584/128=3514.25$ B。V4.1 的 $890$ B 来自 $356(3/2+1)$。长度为 9 时应按 $356(3\times4+9)=7476$ B 计算，直接乘平均值会多算 534 B。以上均未计入局部窗口、页对齐、副本和工作区。
+
+### 全局记录选择比例与计算量
+
+图 5 的比例分子是单次查询选中的记录数，分母随层类型变化。V4 的 CSA 使用压缩后的记录数。V4.1 可以切换编码器、解码器全局记录和重选候选池。上下文从 32K 增至 128K 时，前两种记录数增加到四倍，已达到上限的候选池仍只有 16,384 条。
+
+<DeepSeekEvolutionInteractive
+  client:visible
+  title="图 5：五代模型的全局 KV 平均增量、注意力计算量与记录选择比例"
+/>
+
+长度为 131,072 时，512 条记录分别占编码器单个源层的 0.78%、解码器全局记录的 0.39%、满额候选池的 3.125%。选择比例只描述单层主注意力所用的全局记录。L20 仍需扫描完整的合法历史，后续四个重选层各自最多对 16,384 条候选打分。
+
+计算量按一次乘加计两次浮点运算，仅统计单步解码的索引点积、主注意力点积和加权求和。记上下文长度为 $n$，在图中两种长度下，各层参与计算的记录总数如下。每个查询头读取同一组记录时，记录数只计一次，计算量再乘头数。
+
+| 模型       | 主注意力记录总数                  | 索引打分记录总数      |
+| ---------- | --------------------------------- | --------------------- |
+| V2、V3     | $60n$、$61n$                      | 0                     |
+| V3.2       | $61\times2048$                    | $61n$                 |
+| V4-Flash   | $43\times128+21\times512+20n/128$ | $21n/4$               |
+| V4.1-Flash | $40\times128+38\times512$         | $3n/2+n+4\times16384$ |
+
+V2 至 V3.2 的主注意力按 128 头、键 576 维、值 512 维计算。V4-Flash 与 V4.1-Flash 按 64 头、键值各 512 维计算。索引器每头 128 维，V3.2 与 V4-Flash 使用 64 头，V4.1-Flash 使用 32 头。估算没有计入投影、归一化、数据传输和调度成本，不能直接据此推断推理延迟。[^v41-flash]
+
+![展示 V4.1-Flash 748B 参数（552B HBM 主干与 196B Host DRAM Engram）与运行期 KV/SSD 三级存储分工，SSD 仅存全局 KV 并靠 128 token 有界重放压至 V4 的 1/8](./diagrams/10-v41-memory-hierarchy-and-stacks.drawio '图 6：V4.1-Flash 748B 参数分层与运行期 KV/SSD 三级存储')
+
+图 6 上半部按模型参数归类，下半部按请求状态归类。静态记忆表能服务很多请求。即使两个请求用了同一张记忆表，也不能据此共享它们的注意力历史。
+
+## 参考实现与推理框架的差分验证
+
+![对照同一单步前向中 NVIDIA SM100（vLLM）与华为昇腾 NPU（vLLM-Ascend）在五层模块上的一一对应关系及 SM80/90 与 A5 硬件代际门控](./diagrams/10-v41-dual-stack-mapping.drawio '图 7：NVIDIA SM100 与华为昇腾 NPU 五层模块对照与硬件门控')
+
+| 算法模块              | NVIDIA SM100（vLLM）                                     | 华为昇腾 NPU（vLLM-Ascend）                                                       |
+| :-------------------- | :------------------------------------------------------- | :-------------------------------------------------------------------------------- |
+| 四流残差混合与归并    | `mhc_shifted_post_pre_deep_gemm` 与 `hc_collapse_triton` | `npu_hc_pre_v3`、`npu_hc_post` 与 `hc_collapse`                                   |
+| 条件记忆异步卸载      | `NgramHashState` 与 `DPSharedEngramStorage`              | `AscendEngram` 与 `HostUvaBuffer`（HCCS 互连）                                    |
+| 稀疏注意力与逆向 RoPE | `FlashMLAMegaAttnBackend` 与 `DeepseekV4GroupedWoA`      | `AscendDSAV41Impl`（通用）；A5 启用 `MixedQuantPackedCacheOps` / `run_a5_indexer` |
+| MoE 路由与集合通信    | `DeepseekV4MoE`、`DeepEP` 与 `DeepGEMM`                  | `DeepseekV41MoE`、`AscendMoERunner` 与 `TokenDispatcherWithMC2`（`MC2`）          |
+| DSpark 投机校验       | `DSparkDeepseekV4ForCausalLM`                            | `DSparkDeepseekV41ForCausalLM`                                                    |
+
+表中列出源码定位点，具体选择取决于版本、硬件和配置。[^vllm-synth][^ascend-synth] 两端的原始内存不必逐字节相等。先按各自布局还原同一逻辑位置，再比较掩码、候选编号和反量化向量。量化或并列分数可能改变排序，要同时保存边界处的分差。
+
+同一条记录在设备上的字节数也会变化。上表采用 [vLLM 的 NVFP4 路径](../../vllm/16-sparse-attention-dsa-csa-ced/)，局部窗口每行 528 B。[昇腾 A5 的打包布局](../../vllm-ascend/09-ascend-sparse-attention-sfa/)使用 320 B 主记录和 544 B 窗口行，索引区的 544 B 则对应 8 行。比较偏移前必须先确定步幅对应单行还是整组。[^packed]
+
+## 分块预填充的等价性验证
 
 [导览中的 model.py](../) 提供了逐位置计算的基准。前九个 token 之间的八处间隙各自有切或不切两种选择，共 256 种分块。下面的脚本与 `model.py` 放在同一目录。每种分块都只将已到达的 token 加入历史，并检查当前分数和分块边界之前的缓存内容。
 
@@ -33,97 +187,16 @@ for mask in range(1 << (len(xs)-1)):
 print(mask + 1)
 ```
 
-这个模型为每个位置保留一行。在 V4.1-Flash 里，同一边界有些层只有四条完整的双词记录，有些层已经有九条单词记录。必须先声明检查的是哪一种历史。[^v41-flash]
-
-![四条残差流在一层内先后经过注意力和专家网络。每个子层先聚合为一行再写回四行，末层才折叠输出](./diagrams/10-v41-layer-panoramic.drawio '图 1：逐层解码中的四流残差、两次单流计算与末层出口')
-
-## DeepSeek-V4.1 的相邻层前向计算
-
-令 $T$ 表示本轮送入模型的 token 数。L14 和 L15 处理相同的输入位置，但残差状态、压缩记录与专家任务各有不同的行号。对照中间张量时，需要同时记录逻辑位置和张量首维的含义。
-
-### Engram 的跨块历史与预取地址
-
-如果在位置 8 前切开，四元组的前三个词号来自上个分块。记忆表可以提前读。L14 的门值依赖前一层输出，所以即使地址正确，读到复用缓冲里上一批的值也会错。先对照词号和行号，再对照投影结果。[^vllm-synth]
-
-![单步 Decode 时间轴上的辅助异步 Prefetch 流、主计算流（L0 掩盖 L1、L1–L13 掩盖 L14）与 MoE 通信掩盖窗口，并标出 Engram 启用时禁止 DBO 的调度边界](./diagrams/10-v41-decode-step-timeline.drawio '图 2：单步 Decode 异步 Prefetch 掩盖时间轴与 DBO 互斥边界')
-
-### 四流残差聚合与主干输入
-
-经过记忆注入后，状态为 $[T,4,5120]$。用时移读系数把流轴收为一行，注意力只收到 $[T,5120]$。验证时给四条流不同初值，把这一行和显式矩阵乘法作差。这个差异若已经出现，先查读权重属于哪个子层。
-
-### 压缩组的因果边界与跨层复用
-
-L14 需要写共享记录。位置 8 是下一对的旋转锚点，组末 9 尚未到达。索引打分之前就要排除这个组。L15 可以沿用上一层选中的行号和全局内容，但它自己的查询、局部窗口和注意力权重仍会变化。
-
-![DeepSeek-V4.1-Flash 40 层静态角色矩阵：L0–L1 纯 SWA、L1/L14 Attn 前 Engram、L2/8/14 编码端 Full、L19 输出 H19 跨 CED 边界、L20 建 16,384 HSI 池及 L24/28/32/36 Reindex 与 30 层 Reuse](./diagrams/10-v41-40layer-role-map.drawio '图 3：DeepSeek-V4.1-Flash 40 层静态角色矩阵与 CED 边界')
-
-把同样的问题换到 L20，记录宽度仍是每槽 356 B，生成条件却变成每位置一次。它同时为后续重选层准备候选池。检查 Reindex 层要比较池内选址，不能要求它沿用 L20 最后挑出的 512 个编号。
-
-### MoE 结果聚合与残差写回
-
-一次注意力的结果先回到四流，再为专家层聚合。路由路径把 $T$ 行扩成 $6T$ 条逻辑任务，排除填充并按原行号加权回收后才回到 $T$ 行。共享专家另外贡献一次结果。可以先固定路由表旁路选择器，单独验证回收，再让模型自己选。
-
-### 采样输出与 KV 缓存进度
-
-末层折叠四流后才得到词表分数。若输入长度为 9，刚刚采到第十个词，此时历史只写到了位置 8。新词已经可以交给用户，尚未成为缓存行。投机校验时还要去掉被拒绝的后缀。[vLLM 第 1 章](../../vllm/01-vllm-v1-architecture/)介绍引擎如何更新请求状态并返回采样结果。
-
-| 步骤 | 输入张量            | 核心算子                                        | 输出与持久化更新                         |
-| :--- | :------------------ | :---------------------------------------------- | :--------------------------------------- |
-| 1    | `[T, 4, 5120]`      | L1/L14 入口（Attn 前）`mhc_post` + 异步 Engram  | 主机表 6144 维经 4:1 门控写入四流残差    |
-| 2    | `[T, 4, 5120]`      | `Mega-mHC` 延迟写回与时移 `Pre-Mix`             | `[T, 5120]` BF16 单流激活                |
-| 3    | `[T, 5120]`         | L0–L1 SWA；L20 Full 建池 + 4 Reindex + 30 Reuse | 288 B NVFP4 + 68 B MXFP4；共享 16,384 池 |
-| 4    | `[T, 5120]` + KV    | Shared MQA + 末 64 维逆旋转 $R_{-t}$            | `DeepseekV4GroupedWoA` 写回单流          |
-| 5    | Attn 增量 + 四流    | `Post-Mix → Pre-Mix` 四流混洗与降维             | 更新 `[T, 4, 5120]` 并输出 MoE 单流      |
-| 6    | `[T, 5120]`         | DeepSeekMoE（Top-6/384 + 1 Shared）             | `DeepEP` / `MC2` 路由聚合与残差写回      |
-| 7    | 末层 `[T, 4, 5120]` | `hc_collapse` 和输出投影                        | 单流隐状态与词表分数，可另行生成草稿     |
-
-## 缓存格式、写入频率与容量估算
-
-先定记录格式，再数写入层和写入频次，最后确定是否包括局部窗口。下面只比较长期全局历史的平均增量。[^v32-kv]
-
-![逐代对比全局 KV，V2 每层 1152 B 共 60 层，V3 多一层。V4.1 由每槽 356 B 和平均 2.5 槽得出 890 B](./diagrams/10-five-gen-kv-scale.drawio '图 4：各代每 token 全局 KV 与 V4.1 的槽位拆分')
-
-| 模型代际             | 注意力与压缩配置                | 单层 / 单槽位字节                 | 整网每 token 全局缓存                  |
-| :------------------- | :------------------------------ | :-------------------------------- | :------------------------------------- |
-| 标准 MHA（基准）     | 61 层，128 KV 头，BF16          | 65,536 B / 层                     | 3,997,696 B（约 4.00 MB，第 01 篇）    |
-| DeepSeek-V1          | 论文图 1 的比较基准[^v41-flash] | 按整网统计                        | 389,120 B                              |
-| DeepSeek-V2          | 60 层 BF16 MLA[^v2-depth]       | 1,152 B / 层                      | 69,120 B                               |
-| DeepSeek-V3          | 61 层 BF16 MLA                  | 1,152 B / 层                      | 70,272 B                               |
-| DeepSeek-V3.2（DSA） | 61 层 FP8 MLA + 128 维索引      | 656 + 132 = 788 B[^v32-kv]        | 48,068 B（纯裸负载 576 B/层，降 8.1×） |
-| DeepSeek-V4-Flash    | 43 层交错 CSA($m=4$)/HCA($128$) | 584 B/压缩槽（局部 SWA 另 584 B） | **3,514 B**（降 111×）                 |
-| DeepSeek-V4.1-Flash  | 40 层三维 CSA2 + CED + NVFP4    | 每槽 288 B 主 KV + 68 B 索引      | **890 B**（2.5×356 B，较 V3 降 79×）   |
-
-<DeepSeekEvolutionInteractive
-  client:visible
-  title="图 5：DeepSeek 五代架构 KV 容量、注意力计算量与稀疏比对照"
-/>
-
-图 5 里把 V3.2 的长度翻倍，区分每次精读多少行与历史共存多少行。再切到 V4.1，试算长度 9 时 $356(3\times4+9)=7476$ B。直接乘 890 会多算 534 B。实际分配还需按页取整。
-
-![展示 V4.1-Flash 748B 参数（552B HBM 主干与 196B Host DRAM Engram）与运行期 KV/SSD 三级存储分工，SSD 仅存全局 KV 并靠 128 token 有界重放压至 V4 的 1/8](./diagrams/10-v41-memory-hierarchy-and-stacks.drawio '图 6：V4.1-Flash 748B 参数分层与运行期 KV/SSD 三级存储')
-
-图 6 上半部按模型参数归类，下半部按请求状态归类。静态记忆表能服务很多请求。即使两个请求用了同一张记忆表，也不能据此共享它们的注意力历史。
-
-## 参考实现与推理框架的差分验证
-
-![对照同一单步前向中 NVIDIA SM100（vLLM）与华为昇腾 NPU（vLLM-Ascend）在五层模块上的一一对应关系及 SM80/90 与 A5 硬件代际门控](./diagrams/10-v41-dual-stack-mapping.drawio '图 7：NVIDIA SM100 与华为昇腾 NPU 五层模块对照与硬件门控')
-
-| 算法模块              | NVIDIA SM100（vLLM）                                     | 华为昇腾 NPU（vLLM-Ascend）                                                       |
-| :-------------------- | :------------------------------------------------------- | :-------------------------------------------------------------------------------- |
-| 四流残差混合与归并    | `mhc_shifted_post_pre_deep_gemm` 与 `hc_collapse_triton` | `npu_hc_pre_v3`、`npu_hc_post` 与 `hc_collapse`                                   |
-| 条件记忆异步卸载      | `NgramHashState` 与 `DPSharedEngramStorage`              | `AscendEngram` 与 `HostUvaBuffer`（HCCS 互连）                                    |
-| 稀疏注意力与逆向 RoPE | `FlashMLAMegaAttnBackend` 与 `DeepseekV4GroupedWoA`      | `AscendDSAV41Impl`（通用）；A5 启用 `MixedQuantPackedCacheOps` / `run_a5_indexer` |
-| MoE 路由与集合通信    | `DeepseekV4MoE`、`DeepEP` 与 `DeepGEMM`                  | `DeepseekV41MoE`、`AscendMoERunner` 与 `TokenDispatcherWithMC2`（`MC2`）          |
-| DSpark 投机校验       | `DSparkDeepseekV4ForCausalLM`                            | `DSparkDeepseekV41ForCausalLM`                                                    |
-
-表中列出源码定位点，具体选择取决于版本、硬件和配置。[^vllm-synth][^ascend-synth] 两端的原始内存不必逐字节相等。先按各自布局还原同一逻辑位置，再比较掩码、候选编号和反量化向量。量化或并列分数可能改变排序，要同时保存边界处的分差。
+这个实验只改变五词模型的分块方式，要求所有词表分数在容差内相同。V4.1 的有界重放会截断局部依赖，应另行记录重放起点、全局 KV 写入范围和数值差异。不能将精确分块的等价性断言用于近似重放。
 
 ## 压缩注意力的未来信息泄漏测试
 
-下面的两层实验缩小了宽度，用均值代替通道门控，用小表代替多头哈希，最后取四流均值。它保留全局内容与下标的共享关系。输入中物理存在八个组。位置 8 时只有前四个可见，位置 9 时刚好多一个。直接检查可见数可以避免越界组碰巧落选时漏报。
+以长度为 16 的输入为例，位置 8 的输出只能依赖位置 0 至 8。训练或批量 Prefill 时，后七个 token 可能已经存入同一个张量。即使最终选择的 token 没变，错误读取后缀也可能改变分数。测试需要比较中间结果和完整词表分数。
+
+下面的两层程序模拟 L14 生成记录、L15 复用下标及前一子层传递读权重。输入前缀由外部提供，成对压缩采用均值，记忆只按单个词号查表，专家层从四个专家中选择两个。程序省略局部窗口和实际量化，最后用第二层传出的读权重折叠四流。它只能检验这些简化条件下的因果可见性、记忆开关和读权重依赖。
 
 <details>
-<summary>展开两层解码示例，验证因果可见性、记忆开关和缓存字节数</summary>
+<summary>展开两层注意力实验与逐位置断言</summary>
 
 ```python
 import math
@@ -164,13 +237,13 @@ class MiniV41Layer(nn.Module):
         p, q, r = F.linear(rms(X.flatten(-2)), self.phi).split([4, 4, 16], dim=-1)
         return torch.sigmoid(p).unsqueeze(-2), 2.0 * torch.sigmoid(q).unsqueeze(-2), sinkhorn(r.unflatten(-1, (4, 4)))
 
-    def forward(self, H, prefix, tok_ids, pos, shared_kv=None, topk_idx=None, use_engram: bool = True):
+    def forward(self, H, prefix, tok_ids, pos, incoming, shared_kv=None, topk_idx=None, use_engram=True):
         if use_engram and self.eg_emb is not None:
             ek, ev = F.linear(self.eg_emb[tok_ids % 17], self.eg_wkv).split([64, 16], dim=-1)
             z = (rms(H) * rms(ek.unflatten(-1, (4, 16)))).sum(-1) / 4.0
             H = H + torch.sigmoid(z.sign() * z.abs().clamp_min(1e-6).sqrt()).unsqueeze(-1) * ev.unsqueeze(-2)
         pre_a, post_a, res_a = self._mhc(H)
-        q = partial_rope(F.linear((pre_a @ H).squeeze(-2), self.wq), pos, self.d_rope)
+        q = partial_rope(F.linear((incoming @ H).squeeze(-2), self.wq), pos, self.d_rope)
         if self.is_kv_src:
             kv_c = F.linear(prefix.unflatten(1, (-1, 2)).mean(dim=2), self.wkv)
             pos_kv = torch.arange(kv_c.shape[1], device=H.device).unsqueeze(0) * 2
@@ -187,20 +260,23 @@ class MiniV41Layer(nn.Module):
         ctx = partial_rope((attn_w.unsqueeze(1) @ kv_sel).squeeze(1), pos, self.d_rope, inv=True)
         H = res_a @ H + post_a.transpose(-1, -2) * F.linear(ctx, self.wo).unsqueeze(-2)
         pre_m, post_m, res_m = self._mhc(H)
-        xm = (pre_m @ H).squeeze(-2)
+        xm = (pre_a @ H).squeeze(-2)
         w, ids = torch.topk(torch.sigmoid(F.linear(xm, self.router)), 2, dim=-1)
         e_out = F.linear(xm, self.experts).view(-1, 4, 16).gather(1, ids.unsqueeze(-1).expand(-1, -1, 16))
         moe = F.linear(xm, self.shared) + ((w / w.sum(dim=-1, keepdim=True)).unsqueeze(-1) * e_out).sum(dim=1)
-        return res_m @ H + post_m.transpose(-1, -2) * moe.unsqueeze(-2), shared_kv, topk_idx
+        return res_m @ H + post_m.transpose(-1, -2) * moe.unsqueeze(-2), pre_m, shared_kv, topk_idx
 
 class MiniV41DecodeStep(nn.Module):
     def __init__(self):
         super().__init__()
         self.l1, self.l2 = MiniV41Layer(True, True, 0.17), MiniV41Layer(False, False, 0.31)
 
-    def forward(self, H, prefix, tok_ids, pos, use_engram: bool = True):
-        H, skv, idx = self.l1(H, prefix, tok_ids, pos, use_engram=use_engram)
-        return self.l2(H, prefix, tok_ids, pos, skv, idx)[0].mean(dim=-2)
+    def forward(self, H, prefix, tok_ids, pos, use_engram=True, stream=0):
+        incoming = H.new_zeros((H.shape[0], 1, 4))
+        incoming[:, 0, stream] = 1
+        H, next_pre, skv, idx = self.l1(H, prefix, tok_ids, pos, incoming, use_engram=use_engram)
+        H, final_pre, _, _ = self.l2(H, prefix, tok_ids, pos, next_pre, skv, idx)
+        return (final_pre @ H).squeeze(1)
 
 if __name__ == "__main__":
     m = MiniV41DecodeStep().eval()
@@ -211,7 +287,8 @@ if __name__ == "__main__":
         out_no_eg = m(H, pre, tids, pos, use_engram=False)
         eg_delta = (out_eg - out_no_eg).abs().max().item()
         det_err = (out_eg - m(H, pre, tids, pos, use_engram=True)).abs().max().item()
-        kv_v41 = int((3 * 0.5 + 1.0) * (512 * 0.5 + 32 + 68))
+        shifted = m(H, pre, tids, pos, stream=3)
+        assert not torch.allclose(out_eg, shifted)
         future = pre.clone()
         future[:, 9:] = 0
         masked = m(H, future, tids, pos)
@@ -222,19 +299,23 @@ if __name__ == "__main__":
             changed[:, t+1:] += 100
             torch.testing.assert_close(m(H, pre, tids, now), m(H, changed, tids, now),
                                        rtol=0, atol=0)
-        assert eg_delta > 0.0 and det_err == 0.0 and kv_v41 == 890
-    print(f"shape={tuple(out_eg.shape)}, causal_ok=True, engram_changed={eg_delta > 0}, global_bytes={kv_v41}")
+        assert eg_delta > 0.0 and det_err == 0.0
+    print(tuple(out_eg.shape), "causal_ok", "engram_ok", "pre_mix_ok")
 ```
 
 </details>
 
 ```text
-shape=(4, 16), causal_ok=True, engram_changed=True, global_bytes=890
+(4, 16) causal_ok engram_ok pre_mix_ok
 ```
 
 把 `group_end = pos_kv + 1` 暂时改成 `group_end = pos_kv`。位置 8 的可见数会从 4 变 5。若只测组末位置 9，两套判断都给出 5，这就是为什么回归用例需要一对相邻位置。
 
-最后把这份测试写成一次修改说明。列出最小失败长度、第一处错误下标、修正后的判定式，以及奇偶两种位置的断言。下一册会在同一个基准模型上改变物理页号和执行顺序。
+## 模型计算与引擎执行的对应关系
+
+若要验证同一模型在分页和布局变换下的数值等价性，可将[导览的五词模型](../)与 [vLLM 的分页实验](../../vllm/)、[昇腾的布局实验](../../vllm-ascend/)放在同一目录运行。三份程序都使用 `reference` 的词表分数作为基准，与上面的两层张量实验相互独立。
+
+阅读完整实现时，可沿 [vLLM 的 V4.1 前向计算](../../vllm/23-deepseek-v41-and-dbo-overlap/)定位解码器裁剪和跨批次调度，再对照[昇腾的异步分桶](../../vllm-ascend/15-ascend-deepseek-v41-and-external-event/)核对有效行数和流间依赖。两条路径都要保证新一轮只访问已经提交且完成计算的历史。
 
 [^v2-depth]: DeepSeek-AI，[DeepSeek-V2](https://arxiv.org/abs/2405.04434)，模型超参数中列出 60 层 Transformer。
 
@@ -245,3 +326,5 @@ shape=(4, 16), causal_ok=True, engram_changed=True, global_bytes=890
 [^ascend-synth]: `vllm-ascend` 仓库（commit `b776261`）：`vllm_ascend/models/deepseek_v41/{vl_model,model,dspark}.py`（`L49` `AscendDeepseekV41ForCausalLM`、`L217` `DeepseekV41MoE`、`L981` `DeepseekV41DecoderLayer`、`L1059` `hc_collapse`、`L1141` `DeepseekV41Model`、`dspark.py` `L396` `DSparkDeepseekV41ForCausalLM`）、`vllm_ascend/models/deepseek_v41/mixed_quant_attention.py`（`L178` 昇腾 A5 `run_a5_indexer`、`L332` `MixedQuantPackedCacheOps`）、`vllm_ascend/models/deepseek_v41/indexer.py`（`L244`）、`engram/layer.py`（`L20` `AscendEngram`）、`engram/npu.py`（`L156` `HostUvaBuffer`）、`vllm_ascend/attention/dsa_v41.py`（`L351` `AscendDSAV41Impl`）与 `ops/fused_moe/{fused_moe,token_dispatcher}.py`（`L86` `AscendMoERunner`、`L110` `TokenDispatcherWithMC2`）。
 
 [^v32-kv]: `FlashMLA` 仓库（commit `395cb3af`）：`docs/20250929-hopper-fp8-sparse-deep-dive.md`，记录纯 FP8 潜变量加 RoPE 裸载荷为 576 B，Hopper 稀疏分页格式连带 4 个 `float32` scale 与 64 维 BF16 RoPE 合计 656 B/token。
+
+[^packed]: `vllm@99b0b0b0` 的 `vllm/models/deepseek_v41/attention.py` 第 185–202、611–624 行，`vllm-ascend@b776261` 的 `vllm_ascend/models/deepseek_v41/cache_config.py` 第 37–54、67–74、91–98 行。

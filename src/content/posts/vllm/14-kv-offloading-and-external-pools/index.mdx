@@ -13,6 +13,10 @@ toc: true
   <code>vllm@99b0b0b0</code>
 </div>
 
+[第 05 章的块池](../05-block-pool-and-prefix-caching/)允许已结束请求的 KV 留在空闲页里。只要页还没被覆盖，下一条请求就能直接复用。显存紧张时，频繁出现的系统提示也可能被挤出去。把这段历史写到主机内存或共享缓存池，可以让它比显存里的副本活得更久。
+
+这和[第 13 章](../13-pd-disaggregation-and-nixl/)的实例交接有不同的完成条件。交接依赖某次远端读取，缓存池则要在原请求离开后，仍能按内容找到一份完整、可读的副本。两条路径都通过[第 06 章的 KV Connector](../06-kv-cache-manager-and-scheduler-protocol/#kv-connector-如何把外部-kv-接入调度)向调度器报告命中范围和传输结果。
+
 假设设备需要恢复四个历史块，主机缓存命中前两块，外部存储只命中第四块。对于按连续前缀恢复的全注意力，第三块缺失将可复用长度限制在前两块。
 
 即使前两块连续可用，加载它们也有成本。选择回填还是重计算，需要比较恢复到同一位置的两种开销，其中回填包括查询、排队、传输、等待和必要的重放。
@@ -38,11 +42,11 @@ assert choose([False, True]) == (0, False)
 print(choose([True]*3))
 ```
 
-程序以块为单位，拿 7、2、5 作为假设时间。多一个连续块反而改变了决策。不要把目录命中数直接换算成服务加速比。
+这里假设每次查询和排队共耗时 7 个单位，传输一块用 2 个单位，重算一块用 5 个单位。连续两块时回填要 11，重算只需 10。连续三块时回填要 13，重算要 15。这个比较用来判断某个工作负载是否值得启用卸载，源码并没有按这几个教学常数选路。
 
 ## 写回期间的块状态与缓存可见性
 
-`OffloadingConnector`（`vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py:56-250`），同时实现 `KVConnectorBase_V1` 与 `SupportsHMA` 接口，并覆写 `requires_kv_delivery = False`（负载过高时可以放弃写回。后续请求可能无法命中该块，当前调度仍可继续）。
+要让上例的“命中两块”成立，写回之前就得决定这两块由谁保留、何时可以公布。`OffloadingConnector` 把已经计算的历史移到另一层存储。它支持按组交接，且 `requires_kv_delivery` 为假。放弃尚未开始的可选写回会降低后续命中率，已经开始读取源页的任务仍须受到保护。
 
 如图 2 所示，调度端 `OffloadingConnectorScheduler` 持有抽象 `OffloadingManager`（由 `OffloadingSpecFactory` 实例化为 `CPUOffloadingManager` 或 `TieringOffloadingManager`），Worker 端 `OffloadingConnectorWorker` 则驱动底层搬运实现 `OffloadingWorker`。
 
@@ -139,6 +143,12 @@ sequenceDiagram
 
 假设物理页 7 的写回任务已登记但尚未提交，此时即便目录引用降到零，写回仍需读取原数据。分配器必须等写回任务提交并完成读取后才能复用该页。以相同页号和两个不同任务号进行测试，可以覆盖图 3 中的等待路径。
 
+### 主机缓存怎样选择保留和淘汰的页
+
+主机页也有容量上限。把只读过一次的长提示全部写回，可能会挤走频繁出现的短前缀。`store_threshold` 决定哪些数据值得写入，淘汰策略决定腾出哪一页，引用计数决定那一页现在是否允许被取走。
+
+最近最少使用策略（LRU）按访问新旧排序。自适应替换缓存（ARC）把近期访问和反复访问分开记录，还保留已经淘汰的键。若刚被淘汰的一类键很快又被请求，策略就调整两类容量的分配。两种策略都必须避开尚在写入或仍有人读取的页。[^vllm-cpu-mgr]
+
 <details>
 <summary>主机块引用与共享内存的实现</summary>
 
@@ -198,7 +208,7 @@ def swap_blocks_batch(
 
 ## 二级存储中的主机缓存与传输暂存
 
-当二级存储（本地 NVMe、对象存储或远端节点内存）接入后，系统切换为 `TieringOffloadingManager`（`vllm/v1/kv_offload/tiering/manager.py:278-1271`）。在这套实现中，GPU 与二级存储之间的数据传输都要经过主机内存。
+如果希望保留的历史再次超过主机容量，可以把主机内存放在 GPU 与二级存储之间。`TieringOffloadingManager` 管理这个层级，后端可以是本地 NVMe、对象存储或远端节点内存。下面讨论经主机中转的这条路径。
 
 主机页既可以保存可直接命中的副本，也可以作为二级存储的传输暂存区。回填时，外部数据先写入可用的主机页，再传至设备，写回时则反向传输。主机池没有可复用页时，即使外部容量充足，传输也可能阻塞。
 
@@ -263,11 +273,40 @@ def should_store(self, detector: BackpressureDetector) -> bool:
 
 </details>
 
-## 多连接器的前缀命中合并规则
+## 外部 KV 缓存池与连接器选择
 
-- **读单路、写全路**：`get_num_new_matched_tokens()` 按配置顺序轮询子连接器，命中首个返回正 token 数的子路并记录路由表 `_requests_to_connector`；写侧则并发向所有子连接器下发存储。
-- **异步保存多路汇合**：单条请求触发多路异步写时，`_extra_async_saves` 记下超出 $1$ 的额外保存数；`get_transfer_results()` 每收到一个子路的 `finished_sending` 就减 $1$，直到所有子路均写完才向 `Scheduler` 上报一次完成信号（`multi_connector.py:429-447`）。
-- **静态图、HMA 与内存池交并集**：只要任一子连接器需要 `PIECEWISE` 图，整体降级为 `PIECEWISE`（`L152-163`）；只有全部子连接器均支持时才允许启用 **HMA（混合内存分配器）** 与休眠模式（`L166-179, 263-271`）；且最多允许 $1$ 个子连接器通过 `get_mem_pool_context()` 提供自定义显存池（`L366-384`）。
+多级卸载解决的是一套管理器如何使用不同介质。另一种部署是让多个推理实例分别接入同一个存储服务。这里需要确认三个问题。谁维护前缀目录，谁把命中范围换成本地缺少的行，以及谁能确认后台任务已经读完源页？
+
+以 `LMCacheMPConnector` 的 vLLM 内置实现为例。调度端提交查询后轮询结果。若还没有答案，返回的数量是 `None`。若共享池覆盖前 12 行，而本地已有 8 行，真正要加载的只有 4 行。即使[缓存事件](../05-block-pool-and-prefix-caching/#缓存事件如何反映前缀索引的变化)曾报告过整段前缀，也要对本轮查询重新计算这个差值。[^adapters]
+
+| 接入方式                 | 缓存与查询由谁负责                       | 从哪里查完成状态                  | 混合组接口                         |
+| ------------------------ | ---------------------------------------- | --------------------------------- | ---------------------------------- |
+| `LMCacheConnectorV1`     | 委托 LMCache 引擎，可配置逐层访问        | 引擎的 `get_finished`             | 内置适配类未声明                   |
+| `LMCacheMPConnector`     | 适配器向独立进程提交查询                 | 轮询查询结果，再核对收发回执      | 内置版本未声明，安装包可能替换实现 |
+| `MooncakeStoreConnector` | 存储连接器的调度端查询共享池             | Worker 的 `get_transfer_results`  | 支持按组交接                       |
+| `UMBPStoreConnector`     | 按配置创建运行时，再由调度端查询         | 运行时对应的 Worker 汇集结果      | 支持按组交接                       |
+| `HF3FSKVConnector`       | 根据文件系统中的连续匹配范围扣除本地命中 | 跟踪异步操作并汇总 `get_finished` | 内置适配类未声明                   |
+| `FlexKVConnectorV1`      | 将查询和加载委托给 FlexKV                | 从外部连接器取得完成集合          | 内置适配类未声明                   |
+
+表中“支持”指当前源码实现了 `SupportsHMA`，单个模型与布局仍须通过各自校验。部署时以工厂实际加载的类为准。LMCache 多进程版本是一个典型例子，安装对应软件包可能改变选中的类。外部服务怎样分配内存和调度网络传输，需要另查各自实现。[^factory]
+
+## 多连接器的读取选路和写回确认
+
+`MultiConnector` 按配置顺序逐个查询子连接器，记住第一个报告正命中的来源。即使已经选出了来源，只要后续查询返回 `None`，本轮结果仍是未决。全部查询有结论后才返回所选来源的命中量及加载方式。写回则可以交给多路处理。[^multi-choice]
+
+| 第一条路径 | 第二条路径 | 本轮返回 | 原因                     |
+| ---------- | ---------- | -------- | ------------------------ |
+| 8          | 12         | 8        | 按配置顺序取第一个正命中 |
+| 0          | 12         | 12       | 第一条路径没有可用前缀   |
+| 8          | `None`     | `None`   | 调度器还要等待查询完成   |
+
+表中数字是从同一本地边界起算的新增 token 数。第三种情况回到[第 06 章的未决查询](../06-kv-cache-manager-and-scheduler-protocol/#kv-connector-如何把外部-kv-接入调度)，本轮还不能把这 8 行当成已确定的输入。
+
+### 多路保存何时可以归还源页
+
+读取只需要确定一个来源，写回却可能让多个子连接器同时使用同一源页。若有三路异步保存，`_extra_async_saves` 记录额外的两路。前两条完成通知只减少待处理数量，最后一条才能代表整个请求的保存已结束。这个计数在单个 Worker 内维护。[第 13 章](../13-pd-disaggregation-and-nixl/#kvoutputaggregator-怎样收齐多个-worker-的回执)的聚合器还要在 Worker 之间收齐通知。
+
+组合还会改变可用配置。任一路要求分段图时，组合也需要分段图。混合缓存组和休眠能力要逐个检查子连接器，并且最多只能有一个子连接器提供自定义显存池。下面两段代码展示后两类约束。
 
 ```python
 # vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py:166-179, 366-384 (HMA 交集与单内存池校验)
@@ -342,7 +381,7 @@ vllm/
 
 > [!NOTE] 分组与内存布局限制
 >
-> 1. **HMA 与分组限制**：使用 `LMCacheMPConnector`、`HF3FSKVConnector` 或 `FlexKVConnectorV1` 混排多类型注意力层时必须传 `--disable-hybrid-kv-cache-manager`；`OffloadingConnector` 在部分组不卸载时会用 `_max_loadable_tokens()` 截断最大可加载前缀（`offloading_connector.py:175-192`）。
+> 1. **混合缓存组**。用 `KVConnectorFactory.supports_hma_config()` 核对实际加载的类。若必须关闭混合管理器，需重新评估不同层的缓存分配和容量。
 > 2. **注册内存与填充页限制**：`OffloadingWorker` 拒绝将带尾部填充的页拆入更细算子块进行局部卸载（`offloading/worker.py:101-110`）；声明 `KVCacheAccess.REGISTERS` 的 `MooncakeStoreConnector` 与 `UMBPStoreConnector` 禁止搭配按需增量提交的分段虚拟内存。
 > 3. **外部依赖**：`lmcache`、`mooncake`、`hf3fs_fuse`、`flexkv` 及 `nixl` C++ 传输核心属外部包或原生库，本文只检查了 vLLM 的适配代码。
 
@@ -354,7 +393,7 @@ pytest tests/v1/kv_offload/ tests/v1/kv_connector/unit/test_offloading_connector
        tests/v1/kv_connector/unit/test_multi_connector.py
 ```
 
-昇腾 NPU 上的 Mooncake PD 分离与 `AscendStore` 多级 KV 池实现可对照[06 昇腾 KV 池与多级卸载](../../vllm-ascend/06-ascend-kv-pool-and-offloading/)。KV 搬回显存后的读取和计算过程见[15 注意力后端与 MLA](../15-attention-backends-and-mla/)。
+在昇腾上，[配对历史和抢占尾块](../../vllm-ascend/06-ascend-kv-pool-and-offloading/#多个连接器如何选择读取来源)会改变查询顺序。若历史已搬回本地，[第 15 章](../15-attention-backends-and-mla/)继续解释注意力怎样读取这些块。
 
 [^vllm-offload-worker]: `vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py:76-343`（Apache-2.0），`register_kv_caches`、`handle_preemptions` 与推迟到下一步的 `prepare_store_kv`。
 
@@ -367,3 +406,9 @@ pytest tests/v1/kv_offload/ tests/v1/kv_connector/unit/test_offloading_connector
 [^vllm-cpu-worker]: `vllm/v1/kv_offload/cpu/gpu_worker.py:52-78` 与 `vllm/v1/kv_offload/cpu/swap_blocks_triton.py:19-74`（Apache-2.0），DMA 与 `_swap_blocks_kernel` 小块搬运分流门限。
 
 [^vllm-bp]: `vllm/v1/kv_offload/tiering/backpressure.py:55-167`（Apache-2.0），`EMABackpressureDetector`、`ThrottledDropPolicy` 与 `DropStorePolicy` 背压限流策略。
+
+[^multi-choice]: vLLM，`vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py:505-545`，查询未决、首个正命中和分配后的实际接收方。
+
+[^adapters]: vLLM，`vllm/distributed/kv_transfer/kv_connector/v1/` 下的 `lmcache_connector.py:68-82, 214-228, 278-298`、`lmcache_mp_connector.py:486, 703-828`、`mooncake_store/connector.py:130, 255-261, 418-426`、`umbp/connector.py:101-134, 240-244, 390-396`、`hf3fs/hf3fs_connector.py:470, 676-763`、`flexkv_connector.py:35, 161-208`。
+
+[^factory]: vLLM，`vllm/distributed/kv_transfer/kv_connector/factory.py:148-178`、`v1/multi_connector.py:152-179, 263-271, 366-384, 429-447`。

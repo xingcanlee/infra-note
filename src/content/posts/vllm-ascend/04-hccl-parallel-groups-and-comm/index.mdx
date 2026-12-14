@@ -1,6 +1,6 @@
 ---
 title: '04 HCCL 通信域、量化归约与并行流'
-description: '从四卡同时达到峰值的反例推出 INT8 归约上限，再沿 HCCL 通信组、通道尺度、分片交换和跨流等待检查一次前向。'
+description: '沿同一批输入追踪 HCCL 通信组复用、量化归约、序列与上下文分片，再判断没有真实请求的副本何时仍须同步。'
 series: { id: vllm-ascend, order: 5 }
 pubDate: 2026-10-12
 draft: false
@@ -14,7 +14,7 @@ toc: true
   <code>vllm-ascend@b776261</code>
 </div>
 
-四张卡通过 AllReduce 汇总局部结果。若各卡独立将最大值量化到 127，并直接用有符号八位整数求和，四个同位置的 127 相加会得到 508，超出表示范围。设计量化归约时，需要同时确定参与通信的设备、量化尺度和累加精度。
+[第 03 章](../03-npu-worker-runner-and-kv-layout/)中，R1 占全局输入的第 1 行。把这批输入分给多张卡后，R1 可能只在一张卡上保留完整的隐藏向量，也可能在几张卡上各有一份局部结果。要判断它的输出是否正确，先确定哪些卡共同计算这一行，再看它们交换的是部分和、序列行，还是带权重的注意力结果。
 
 ## HCCL 通信组与集合通信范围
 
@@ -88,7 +88,17 @@ sequenceDiagram
   WK->>PH: 为权重更新独立通道广播 hcclUniqueId 并初始化流原语
 ```
 
-图 2 中建组、申请缓冲和创建通信器分别有成本。即便两个组的大小相同，只要成员或执行顺序不同，就不能仅凭大小认定它们可以共用同一通信上下文。
+图 2 中建组、申请缓冲和创建通信器分别有成本。要把这笔开销计入[第 02 章的显存预算](../02-hardware-abstraction-cpu-binding-and-memory/)，还得知道这次建组是否真的多出了一份通信资源。
+
+### 同一组设备何时能复用通信器
+
+先申请一组有序成员 `[0,2]`，再换成 `[2,0]`。两次都用同样的两张卡，但组内编号 0 指向了不同设备。对于按组内顺序拼接的 AllGather，直接复用会把两份数据的位置颠倒。即使顺序相同，调用者指定不同的复用域，也应分别建组。
+
+HCCL 进程组注册表把后端、有序成员、归一化后的选项和复用域放进键里。遇到无法安全归一化的非默认选项，可以放弃复用。命中同一个键时，调用方共享句柄并增加引用。第一个调用方退出只归还自己的引用，最后一次释放才允许销毁通信资源。统计峰值时要数同一时刻仍然存活的组。[^group-key]
+
+[^group-key]: `vllm_ascend/patch/worker/_hccl_pg_registry.py:52-90,107-151` 和 `tests/ut/patch/worker/patch_common/test_hccl_pg_registry.py:84`。
+
+### 设备互连与组内缓冲
 
 在物理互联层，昇腾三代主力芯片形成三种组网底座[^hw-profile][^large-ep][^cpu-bind]。Atlas A2 单机 8 卡通过 **HCCS（Huawei Cache Coherence System，华为高速片间互联）** 全互联。跨机参数面走 200G 或 400G **RoCE（RDMA over Converged Ethernet，融合以太网无损转发）**。Atlas A5 集群进一步引入 **Unified Bus（灵衢统一总线）** 统一编址。
 
@@ -118,6 +128,8 @@ flowchart TB
 ```
 
 ## 量化归约的全局尺度计算
+
+先取一个四卡张量并行组。四卡要把同一行的部分和加起来。若为节省通信量改用八位整数传输，如何让各卡的整数代表相同的单位，并保证加法不溢出？
 
 令卡 $i$ 上一个通道的浮点值为 $x_i$。若每卡独立使用尺度 $s_i$，收到整数和 $\sum_i q_i$ 时已经无法恢复 $\sum_i s_i q_i$。例如两卡都发整数 1，尺度分别是 2 和 100。整数和是 2，真实和却是 102。各卡可以预先协商统一尺度，或随数据传输各自的尺度，在接收端恢复数值后再归约。
 
@@ -193,6 +205,8 @@ return output
 
 AllReduce 让每张卡获得完整结果。若下一层沿序列维切分，ReduceScatter 可以在求和后仅为各卡保留所需的局部行，待需要完整序列时再执行 AllGather。此时针对 AllReduce 的量化优化可能不再适用。
 
+把第 03 章的八行缓冲按行连续平分给两卡。第 0 卡保留下标 0 到 3，第 1 卡保留下标 4 到 7。于是 R1 在第 0 卡的局部行 1，R2 的最后一行在第 1 卡的局部行 0。后面三行仍是填充。按组内顺序拼回去，R2 最后一行必须回到全局下标 4。[第 13 章](../13-ascend-mhc-residual-fusion/)还会用这个顺序核对四路残差。
+
 - **FX 图编译改写**：`MatmulReduceScatterFusionPass` 匹配无偏置 `unquantized_gemm` 与 Zero Padding 拼接，把填充前移到输入窄激活并换为 `npu_mm_reduce_scatter_base`（`TP` 属 `{2, 4, 8}` 且归约维在 `[256, 65535)`）[^mmrs-pass]。
 - **算子层动态门禁**：`SequenceParallelMMReduceScatterOp` 按步校验纯 Prefill 批、`BF16` 与 `ACL_FORMAT_FRACTAL_ND` 权重后触发融合，未命中则无缝回退普通矩阵乘加 `sp_reduce_scatter`[^mmrs-op]。
 
@@ -224,6 +238,16 @@ return DeviceOperator.npu_mm_reduce_scatter_base(
 
 </details>
 
+## 上下文分片与注意力结果归并
+
+序列并行（SP）刚刚切开了层间激活。上下文并行要解决的是另一个问题，怎样让一个查询看见分散在多张卡上的历史？[引擎卷第 11 章](../../vllm/11-context-parallel-pcp-and-dcp/)分别讨论了预填充上下文并行（PCP）和解码上下文并行（DCP）。在昇腾上，两者可以沿不同数据核对。
+
+**预填充时检查行号。** `AscendPCPManager` 先借用上游的分片结果，再准备本地查询边界和补齐信息。排查 R2 时保留全局下标 2、3、4，记录它们在各卡的局部位置，去掉补齐再按原序还原。不能把刚才 SP 连续对半切的结果当作 PCP 的分片表。[^cp-worker]
+
+**解码时检查归一化。** 设 R1 的查询读到两份分散的历史。每张卡都算出了局部注意力输出和对数归一化常数（LSE）。如果两份局部指数和分别为 1 和 3，合并结果就应给两份输出各乘四分之一和四分之三。直接平均会让短小但权重高的片段贡献不足。昇腾 MLA 的 DCP 路径也要把输出和 LSE 一起纳入归并。[^cp-worker]
+
+[^cp-worker]: `vllm_ascend/worker/v2/pcp_manager.py:338-366`、`vllm_ascend/attention/context_parallel/mla_cp.py:616-620,769`。
+
 ```mermaid caption="图 7：PCP/DCP 上下文并行异步通信流与稀疏索引聚合时序"
 sequenceDiagram
   autonumber
@@ -243,6 +267,20 @@ sequenceDiagram
 ```
 
 在图 7 标出通信流最后一次写入和计算流第一次读取。去掉中间的等待，即使所有卡的调用顺序完全一致也可能读到旧值。先用同步版本核对局部和与行顺序，再打开异步查事件依赖。
+
+**流水段交接还可能携带索引。** 如果下一段首层使用共享索引器，或开启索引缓存且该层复用 Top-K，前一段就要把候选编号一起发过去。否则即便隐藏状态完全一致，下一段也缺少[第 09 章](../09-ascend-sparse-attention-sfa/)筛选出的历史位置。[^pp-topk]
+
+[^pp-topk]: `vllm_ascend/worker/v2/pp_transport.py:258-271`。
+
+## 空副本何时仍要同步批次
+
+[引擎卷第 12 章](../../vllm/12-dp-coordination-and-wave-sync/)中，每个数据并行（DP）副本各自接收请求。假设一个副本有五行输入，另一个没有真实请求。两者能否各自决定图容量，要看后续算子是否要求一致的行数。
+
+昇腾运行器先查 `should_skip_allreduce_across_dp_group`。稠密模型有机会省掉这次元数据同步。MoE 还取决于消费角色和[专家通信方法](../10-ascend-megamoe-and-mc2/#通信策略与专家算子的分派条件)。要求统一容量的分层通信、部分输入投影等路径会阻止跳过同步。[^dp-sync]
+
+再固定一个允许跳过的配置，使用第二版运行器，设 DCP 为 1。打开词表投影的张量并行（LM Head TP）后，缩小填充范围需要各副本真实的批次档位，`requires_lmhead_dp_sync` 因此恢复同步。空副本也要参加这次协调，但它的有效输入仍然是零。[第 15 章](../15-ascend-deepseek-v41-and-external-event/)会检查此时如何清掉上一轮查表留下的行。[^dp-sync]
+
+[^dp-sync]: `vllm_ascend/worker/v2/model_runner.py:776-798`、`vllm_ascend/utils.py:1046-1054,1431-1455`、`tests/ut/worker/test_model_runner_v2.py:2785-2800`。
 
 ## GPU 与 NPU 的集合通信实现对照
 
@@ -318,7 +356,7 @@ vllm_ascend/
 
 > [!NOTE] 运行互斥、死锁防线与开闭源边界
 >
-> 1. **特性互斥矩阵**：`quantized_all_reduce_config` 与 `FlashComm1` 序列并行互斥并会自动禁用[^ascend-cfg]；`QuantizedAllReduce` 拒绝 Atlas A3 与 310P，`Mxfp8AllReduce` 仅限 Atlas A5[^qar-code][^mxfp8-code]；`o_proj`、`mlp` 与 `qkv_iproj` 细粒度 `TP` 均要求 `TP = 1` 且 `PCP = 1`[^fgtp-doc]。
+> 1. `quantized_all_reduce_config` 与 `FlashComm1` 序列并行互斥并会自动禁用[^ascend-cfg]。`QuantizedAllReduce` 拒绝 Atlas A3 与 310P，`Mxfp8AllReduce` 仅限 Atlas A5[^qar-code][^mxfp8-code]。`o_proj`、`mlp` 与 `qkv_iproj` 细粒度 `TP` 均要求 `TP = 1` 且 `PCP = 1`[^fgtp-doc]。
 > 2. **开闭源核验边界**：`vllm_ascend/distributed/`、`patch/worker/`、`ops/mmrs.py`、`compilation/passes/mm_reduce_scatter_fusion_pass.py` 及 `attention/context_parallel/` 均已在仓库开源并实读核验；而 `libhccl.so` 内部集合路由、`torch_npu.npu_mm_reduce_scatter_base`、`npu_quantize` 与 `npu_dynamic_mx_quant` 底层算子属闭源二进制组件，核验止步于 Python 与 `ctypes` 绑定分发层[^pyhccl-wrap]。
 
 在配备对应依赖或测试桩的 `vllm-ascend` 仓库根目录下，可运行下列上游单测核验量化归约边界、通信域切分、`HCCL PG` 去重与 `MM+RS` 融合门禁（本地无 NPU 真机，以下命令均**未实测**）：
@@ -336,7 +374,7 @@ pytest tests/ut/patch/worker/patch_common/test_patch_distributed.py \
        tests/ut/ops/test_mmrs.py
 ```
 
-理顺通用通信域、缓冲旁路、量化归约与并行通信流后，跨节点 PD 传输与缓存池见[05 昇腾 PD 传输：Mooncake 与 SFA](../05-ascend-pd-p2p-transfer/)与[06 昇腾 KV 缓存池：MemCache 与多后端](../06-ascend-kv-pool-and-offloading/)。MoE 通算融合与动态 EPLB 则在[10 昇腾 MegaMoE 与 MC2 通算融合](../10-ascend-megamoe-and-mc2/)展开。
+复查一轮多卡结果时，先还原每个组的有序成员，再把局部行映回原请求。行序正确而数值不对，检查整数尺度和注意力归一化。如果问题只出现在两端并行度不同时，[第 05 章](../05-ascend-pd-p2p-transfer/#不同-tp-度下的-kv-头映射)给出了从四个源分片重组为两个目标分片的例子。
 
 [^parallel-state]: `vllm_ascend/distributed/parallel_state.py:18-248,350-380` 与 `vllm/distributed/parallel_state.py:1400-1557`（Apache-2.0），5D 网格切分 `_MC2`、`_DYNAMIC_EPLB`、`_KVPP`、`_P_TP`、五类细粒度 `TP` 组与 `ReplicatedGroup`。
 

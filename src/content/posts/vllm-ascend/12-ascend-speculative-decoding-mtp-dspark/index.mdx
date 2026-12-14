@@ -1,6 +1,6 @@
 ---
 title: '12 昇腾投机解码：MTP 与 DSpark'
-description: '把有效行、图内填充与缓冲外余量分别设哨兵，连续运行三个批次，定位 DSpark 窗口索引在静态图重放时的漏写与越界。'
+description: '沿第三个候选被拒绝后的有效位置，追踪 MTP 如何取前驱特征、DSpark 如何构造并行查询，再用三次重放检查索引尾部。'
 series: { id: vllm-ascend, order: 13 }
 pubDate: 2026-10-20
 draft: false
@@ -14,15 +14,110 @@ toc: true
   <code>vllm-ascend@b776261</code>
 </div>
 
-设持久缓冲区容量为 10 行，当前静态图使用 8 行，实际输入只有 3 行。按从零开始的行号，第 0 至 2 行存放有效输入，第 3 至 7 行需要按约定填充，第 8 至 9 行必须保持原值。填充不足会让图读取上轮残留，填充过多则会覆盖调用者的数据。
+[引擎卷第 19 章](../../vllm/19-speculative-decoding-and-mtp/#首次拒绝后的输出提交与缓存回退)中，目标模型已经给四行输入 `t10,d1,d2,d3` 算过分数。前两个候选通过，第三个被拒绝。用户收到 `d1`、`d2` 和一个替换词。设备上却还留着旧 `d3` 的计算结果。昇腾运行器要把这个差别传给草稿模型，否则新一轮的第一个候选就可能依据错误的历史生成。
 
-```mermaid caption="图 1：DSpark 窗口索引的三段写入范围"
+[模型卷的拒绝采样推导](../../deepseek/09-mtp-and-dspark/#拒绝采样与目标分布的恢复)给出了替换词的分布。替换词确定后，运行器还要保证下一次提议使用更新后的前缀。
+
+## 拒绝一个候选后还剩哪些有效位置
+
+| 位置   | 目标模型刚处理的输入 | 下一轮可以沿用什么                           |
+| ------ | -------------------- | -------------------------------------------- |
+| 10、11 | `t10`、`d1`          | 已验证的历史                                 |
+| 12     | `d2`                 | 隐藏状态仍有效，这一行的分数选出了替换词     |
+| 13     | 旧 `d3`              | 词号已改，旧特征失效。目标模型下轮从这里重写 |
+
+因此，提交数量是 3，有效 KV 长度是 13。替换词虽然已经选定，目标模型还没用它做过前向。若请求还有[逐位置语法约束](../../vllm/20-structured-outputs-and-parsing/#投机校验中的逐位置语法掩码)，选择替换词时也只能用接受 `d2` 后的语法状态，不能沿用试探 `d3` 后的状态。
+
+在昇腾运行器中，`0.33.0` 兼容分支显式计算 `invalid_drafts` 并传给拒绝采样器。当前主线的相应记录由调度器和草稿处理逻辑承担。比较两版时，应核对可接受前缀和最终提交结果。[^sampling-version]
+
+[^sampling-version]: `vllm_ascend/worker/v2/model_runner.py:1272-1304`。
+
+## MTP 怎样从替换词继续提议
+
+多词预测（MTP）用位置 12 的目标特征和位置 13 的替换词构成一对，提出位置 14 的候选。若改用位置 13 的旧特征，即便传对了替换词，隐状态里仍带着已拒绝的 `d3`。这个例子可以用来检查[前驱特征的选择](../../vllm/19-speculative-decoding-and-mtp/#mtp-怎样接着已确认的特征往后预测)。
+
+在第二版运行器里，先排除 Gemma4 等专用分支。普通 `mtp` 对应 `AscendMTPSpeculator`，类体只有 `pass`。沿继承关系往上找，`MTPSpeculator` 提供提议方法，`AscendTargetDependentARSpeculator` 处理昇腾执行条件。它把目标前向的隐藏状态、`num_sampled`、`num_rejected` 和最近采样结果一起交给父类。只看输出张量的形状无法定位最后一个有效前驱。[^mtp-entry]
+
+两次准备工作的单位也不同。草稿预填充开始时，若启用专家负载采样，来源掩码按输入批次逐行复制填充标记。进入多步解码时，正常执行只把前 `num_reqs` 行标为有效，每条活跃请求占一行。启用稀疏 PCP 连接器时，两阶段还分别准备各自的上下文。[^mtp-entry]
+
+这里有一个容易误读的长度。`_calc_next_seq_lens_cpu` 给主机长度加上步数，截到模型上限，并把填充请求的长度清零。为避免额外同步，此实现没有逐项扣除拒绝数。若主机记录 14，步数为 1，且上限足够大，结果就是 15。用这个估计值替代本例的有效缓存长度 13，就会跳过该重写的位置。[^mtp-length]
+
+[^mtp-entry]: `vllm_ascend/worker/v2/spec_decode/__init__.py:88-103`、`mtp/speculator.py:25-29`、`target_dependent_ar/speculator.py:249-271,319-339`。
+
+[^mtp-length]: 同目录 `target_dependent_ar/speculator.py:854-874`。图容量大于真实请求数时，从目标输入缓冲取得完整的主机长度视图。
+
+## 目标模型与草稿模型的图管理
+
+目标模型负责判断候选。草稿网络负责低成本地产生候选。多词预测（MTP）和 DSpark 构造草稿查询的方式不同，目标校验的有效行数又取决于候选长度。不能直接拿目标图的输入行数当作草稿图的写入上限。
+
+图 1 对照自回归和 DFlash 两套图管理器。自回归路径要分开准备预填充和解码的参数。折叠区用 DFlash 举例，说明后端选择怎样影响图重放。下节的 DSpark 有独立的提议入口 `AscendDSparkSpeculator`，判断其窗口范围时要回到自己的查询边界。[^dspark-query]
+
+```mermaid caption="图 1：vLLM 与 vLLM-Ascend 投机解码图管理器及 Speculator 类的映射关系"
+classDiagram
+  direction TB
+  class SpeculatorCudaGraphManager
+  class DFlashCudaGraphManager
+  class AutoRegressiveAclGraphManager {
+    +prefill / decode 双参数池
+    +ALLTOALL 过滤退回 Eager
+  }
+  class AutoRegressiveAclGraphManager310 {
+    +跳过空更新握手
+  }
+  class DFlashAclGraphManager {
+    +is_draft_model_prefill = False
+    +run_fullgraph()
+  }
+  SpeculatorCudaGraphManager <|-- AutoRegressiveAclGraphManager
+  AutoRegressiveAclGraphManager <|-- AutoRegressiveAclGraphManager310
+  DFlashCudaGraphManager <|-- DFlashAclGraphManager
+```
+
+<details>
+<summary>对照 DFlash 的图描述符与后端选择</summary>
+
+```python
+# vllm_ascend/worker/v2/spec_decode/dflash/aclgraph.py:99-115（DFlash 静态图重放分流）
+def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+    num_tokens = desc.num_tokens
+    attn_backend = list(self.speculator.attn_backends.values())[0]
+    if all(backend is AscendFlashAttentionBackend for backend in self.speculator.attn_backends.values()):
+        # 长度准备与 FlashAttn tiling 在图内执行，重放期直接读取草案持久设备缓冲
+        return super().run_fullgraph(desc)
+    draft_attn_metadatas = self.speculator.build_draft_attn_metadatas(
+        desc.num_reqs,
+        self.speculator.input_batch.seq_lens_cpu_upper_bound,
+    )
+    if use_updatable_graph(attn_backend):
+        return self._updatable_graph_replay(desc, draft_attn_metadatas)
+    return self._graph_replay(desc, attn_backend, num_tokens, draft_attn_metadatas)
+```
+
+</details>
+
+## DSpark 的块内可见性与目标校验掩码
+
+同样从位置 13 的替换词出发，DSpark 可以一次构造一组草稿查询。它也接收目标隐藏状态和拒绝计数，但块内查询能够互相看到。跨实例时还得先取回[第 05 章的草稿上下文](../05-ascend-pd-p2p-transfer/#dsparkcontextreceiver-的上下文接收与同步)，所以[第 06 章](../06-ascend-kv-pool-and-offloading/#多个连接器如何选择读取来源)在指定组合下要求成对恢复历史。[^dspark-query]
+
+[^dspark-query]: `vllm_ascend/worker/v2/spec_decode/__init__.py:64-69`、`dspark/speculator.py:156-176,469-490`，对照 `tests/ut/worker/test_dcp_speculator_metadata_v2.py:206-246`。
+
+DSpark 草稿网络可以让一组预测查询在块内部交换信息。它们处理的是草稿侧的特征和占位。验证候选的目标模型仍必须按因果关系判断每一个位置。不要把草稿的非因果窗口掩码带到目标前向。
+
+| 演进代际与代表后端       | 核心调度实现                        | 源码落点与关键参数                                             |
+| :----------------------- | :---------------------------------- | :------------------------------------------------------------- |
+| **第一代：FIA 模板掩码** | 共享 `_non_causal_swa_attn_mask`    | `attention_v1.py:638-648`，`sparse_mode = 4`，`radius = W - 1` |
+| **第二代：MLA 双向步幅** | K3 DSpark 切为 `TND_NTD` 无掩码     | `mla_v1.py:2932-2947`，`sparse_mode = 0`，`atten_mask = None`  |
+| **第三代：DSA 持久索引** | `build_dspark_swa_indices` 128 对齐 | `dsa_v1.py:557-620`，`start_pos = max(prefix - W, 0)`          |
+
+## 图重放中的有效行、填充行与缓冲边界
+
+草稿的可见范围确定后，下一次图重放还要覆盖上一步的索引。这里单独测试缓冲边界，三行输入是草稿查询数，与前面一次提交三个词没有固定换算关系。设持久缓冲区容量为 10 行，当前静态图使用 8 行，实际输入只有 3 行。按从零开始的行号，第 0 至 2 行存放有效输入，第 3 至 7 行需要按约定填充，第 8 至 9 行必须保持原值。填充不足会让图读取上轮残留，填充过多则会覆盖调用者的数据。
+
+```mermaid caption="图 2：DSpark 窗口索引的三段写入范围"
 flowchart TB
   A["第 0 至 2 行<br/>3 行有效索引"] --- B["第 3 至 7 行<br/>5 行填充，索引 -1，长度 0"]
   B --- C["第 8、9 行<br/>超出图的写入范围，保持原值"]
 ```
-
-## 图重放中的有效行、填充行与缓冲边界
 
 连续三次调用的有效行数依次为 8、3、0。测试检查第 8、9 行的保护值是否始终为 99，并验证持久索引数组在三次调用中保持相同的对象标识。
 
@@ -47,53 +142,6 @@ print(idx)
 ```
 
 只运行第二轮时，若初始数组本来全是负一，漏掉尾部清理的实现也可能通过。第一轮负责制造真实脏值。最后一轮则检查没有有效行时是否错误地提前返回。
-
-## 目标模型与草稿模型的图管理
-
-目标模型负责判断候选。草稿网络负责低成本地产生候选。多词预测（MTP）和 DSpark 构造草稿查询的方式不同，目标校验的有效行数又取决于候选长度。不能直接拿目标图的输入行数当作草稿图的写入上限。
-
-```mermaid caption="图 2：vLLM 与 vLLM-Ascend 投机解码图管理器及 Speculator 类的映射关系"
-classDiagram
-  direction TB
-  class SpeculatorCudaGraphManager
-  class DFlashCudaGraphManager
-  class AutoRegressiveAclGraphManager {
-    +prefill / decode 双参数池
-    +ALLTOALL 过滤退回 Eager
-  }
-  class AutoRegressiveAclGraphManager310 {
-    +跳过空更新握手
-  }
-  class DFlashAclGraphManager {
-    +is_draft_model_prefill = False
-    +run_fullgraph()
-  }
-  SpeculatorCudaGraphManager <|-- AutoRegressiveAclGraphManager
-  AutoRegressiveAclGraphManager <|-- AutoRegressiveAclGraphManager310
-  DFlashCudaGraphManager <|-- DFlashAclGraphManager
-```
-
-<details>
-<summary>追踪提议入口与图描述符的选择</summary>
-
-```python
-# vllm_ascend/worker/v2/spec_decode/dflash/aclgraph.py:99-115（DFlash 静态图重放分流）
-def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
-    num_tokens = desc.num_tokens
-    attn_backend = list(self.speculator.attn_backends.values())[0]
-    if all(backend is AscendFlashAttentionBackend for backend in self.speculator.attn_backends.values()):
-        # 长度准备与 FlashAttn tiling 在图内执行，重放期直接读取草案持久设备缓冲
-        return super().run_fullgraph(desc)
-    draft_attn_metadatas = self.speculator.build_draft_attn_metadatas(
-        desc.num_reqs,
-        self.speculator.input_batch.seq_lens_cpu_upper_bound,
-    )
-    if use_updatable_graph(attn_backend):
-        return self._updatable_graph_replay(desc, draft_attn_metadatas)
-    return self._graph_replay(desc, attn_backend, num_tokens, draft_attn_metadatas)
-```
-
-</details>
 
 在 DSpark 并行块预测路径中，DSA 算子在静态图捕获期绑定了 `ori_sparse_indices` 与 `ori_topk_length` 的设备指针。若每步动态分配索引张量，重放就会读到旧步废弃地址或残余脏行[^dsa-dspark]。
 
@@ -120,23 +168,13 @@ for w in range(pid, total_items, num_progs):
                 tl.store(lens_ptr + row, 0)
 ```
 
-## DSpark 的块内可见性与目标校验掩码
-
-DSpark 草稿网络可以让一组预测查询在块内部交换信息。它们处理的是草稿侧的特征和占位。验证候选的目标模型仍必须按因果关系判断每一个位置。不要把草稿的非因果窗口掩码带到目标前向。
-
-| 演进代际与代表后端       | 核心调度实现                        | 源码落点与关键参数                                             |
-| :----------------------- | :---------------------------------- | :------------------------------------------------------------- |
-| **第一代：FIA 模板掩码** | 共享 `_non_causal_swa_attn_mask`    | `attention_v1.py:638-648`，`sparse_mode = 4`，`radius = W - 1` |
-| **第二代：MLA 双向步幅** | K3 DSpark 切为 `TND_NTD` 无掩码     | `mla_v1.py:2932-2947`，`sparse_mode = 0`，`atten_mask = None`  |
-| **第三代：DSA 持久索引** | `build_dspark_swa_indices` 128 对齐 | `dsa_v1.py:557-620`，`start_pos = max(prefix - W, 0)`          |
-
 ![对照 vLLM GPU、Ascend A2/A3 与 Ascend A5 在上下文缓存写入及 DSpark 非因果索引构建上的硬件派发路径](./diagrams/10-dspark-swa-hardware-dispatch.drawio '图 4：DSpark 非因果滑窗索引的双端三代硬件派发对照')
 
 窗口里有两种范围。已确认历史受滑窗宽度限制，草稿查询只能在自己的请求内部互相可见。构造两条相邻的短请求，改变第二条全部内容，第一条的索引和输出都应保持不变。再把两条请求对调，按请求号恢复顺序后重复比较。
 
 ## 图内填充与缓冲区边界测试
 
-在 `output_arg="buffer"`、`query_start_loc=[0,2,3]`、`num_decode_tokens=8` 的用例中，先看 `indices.data_ptr() == output.data_ptr()`，再对照图 1 检查最后两行的哨兵值 99。把输入换成全填充时，前八行都应屏蔽，最后两行仍然不变。
+在 `output_arg="buffer"`、`query_start_loc=[0,2,3]`、`num_decode_tokens=8` 的用例中，先看 `indices.data_ptr() == output.data_ptr()`，再对照图 2 检查最后两行的哨兵值 99。把输入换成全填充时，前八行都应屏蔽，最后两行仍然不变。
 
 在 vllm-ascend 仓库根目录执行，本文未实测。
 
@@ -144,7 +182,7 @@ DSpark 草稿网络可以让一组预测查询在块内部交换信息。它们�
 pytest tests/ut/attention/test_dsa_v1.py::test_build_dspark_swa_indices_preserves_graph_padding
 ```
 
-若位置映射正确，拒绝后下一轮仍错一格，再查[锚点和回退公式](../../vllm/19-speculative-decoding-and-mtp/)。只有当错误依赖前一次批次大小时，才优先查这里的尾部清理。
+如果一次独立执行就错一格，回到位置 12 的前驱特征和位置 13 的替换词。若只有长批换短批才出错，先查持久缓冲尾部。若错误随相邻请求的内容变化，检查非因果窗口有没有跨过请求边界。
 
 ## GPU 与 NPU 的投机解码实现对照
 
@@ -181,7 +219,7 @@ vllm-ascend/
 >
 > `AutoRegressiveAclGraphManager` 在 Drafter 含 MoE 且遇 `FULL` + `ALLTOALL` 时会主动退回 Eager；A5 V4 物理槽路径遇到未适配算子时退回 Eager Torch 链[^ar-aclgraph]。上述源码路径与核函数已于 `vllm-ascend@b776261` 核验，受无真机卡环境限制，投机重放吞吐与加速比均**未实测**。
 
-在投机草案输出之前，DeepSeek-V4.1 主干网络还面对两项整网级的张量形态改造：4 路超连接残差穿层与数百 GiB 主机大表访存。下一章[13 昇腾 mHC 成对融合与序列并行](../13-ascend-mhc-residual-fusion/)将先拆解超连接残差流如何在序列并行下穿层流转并在末层安全塌缩。
+这两条提议路径都要求目标模型留下正确的特征。对于有四路残差的 DeepSeek-V4.1，最后一层还得决定交给草稿的是哪种形状。[第 13 章](../13-ascend-mhc-residual-fusion/)会分别追踪启用和关闭 MTP 隐藏缓冲时的聚合顺序。
 
 [^ar-aclgraph]: `vllm_ascend/worker/v2/spec_decode/target_dependent_ar/aclgraph.py:60-271`（Apache-2.0），`AutoRegressiveAclGraphManager` 双池管理与 `ALLTOALL` 过滤。
 

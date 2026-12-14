@@ -13,13 +13,19 @@ toc: true
   <code>vllm@99b0b0b0</code>
 </div>
 
+[第 17 章](../17-moe-routing-and-deepep/)把一批输入拆成专家任务。即使每张卡都放了相同数量的专家，也可能有一张卡接收了大部分任务。其他卡先算完，仍要等它交回结果。推理期专家负载均衡（EPLB）通过复制热门专家和改变放置位置来缩短这段等待。
+
 假设专家 0 处理 90 个 token，专家 1 处理 10 个。为专家 0 增加一个副本可以分摊单个实例的工作量，能否降低单卡峰值负载还取决于副本的放置位置。
 
-若两个副本位于同一张卡，这张卡仍需处理 90 个 token。若新增副本与专家 1 同卡，且两个副本均分输入，两张卡的负载分别为 45 和 55。推理期专家负载均衡（EPLB）需要联合确定副本数量、设备位置和路由策略。
+若两个副本位于同一张卡，这张卡仍需处理 90 个 token。若新增副本与专家 1 同卡，且两个副本均分输入，两张卡的负载分别为 45 和 55。所以规划器需要联合确定副本数量、设备位置和路由策略。
 
 ## 逻辑编号、物理槽与设备号
 
 模型路由给出逻辑专家，部署表给出它可以使用的物理槽号，槽号再映射到设备。与训练时改变选中概率的路由偏置不同，迁移前后逻辑专家和权重应保持一致。若副本权重完全相同，给同一行换一个副本应得到相同结果。
+
+### 哪些计数能反映真实负载
+
+[第 12 章的图规格协商](../12-dp-coordination-and-wave-sync/)会把批次补到共同的执行形状。若把填充行也算进专家负载，均衡器可能会为了并不存在的请求搬运权重。统计时既要找到这一行实际落到的物理专家，也要判断这一行是否有效。
 
 开启 `enable_eplb` 后，`EplbController`（`vllm/v1/worker/gpu/eplb_utils.py:89-209`）在模型加载期创建 `EplbState`，并将三个共享状态视图注入每一层 MoE 的 `EplbLayerState`[^vllm-eplb-state][^vllm-eplb-utils]：
 
@@ -40,7 +46,9 @@ toc: true
 
 ![上方展示 vLLM GPU 顺序尾部追加 [0..7, 0, 1, 2, 3] 在 Rank 0..3 上的槽位分布；下方对照 vLLM-Ascend 按 EP 卡轮询均摊 [0, 1, 2, 2, 3, 4, 4, 5, 6, 6, 7, 0] 与偏斜热点下的最大均值比差异](./diagrams/07-eplb-init-slot-layout.drawio '图 1：GPU 与昇腾的初始专家副本分布')
 
-图 1 中额外槽位的初始分布不同。刚启动时还不知道未来流量，因此初始布局不能用来证明长时间运行后的负载已经均匀。先按逻辑编号聚合所有副本计数，再按卡汇总实际工作。静态图的填充行不应进入任何一张直方图。
+## 从统计窗口到新的副本布局
+
+图 1 比较的是启动时的布局。此时还没有足够的请求来预测热点，初始分配只能作为起点。运行一段时间后，先按逻辑编号合计各副本的工作量，再试着把这批任务分配给不同设备。
 
 <details>
 <summary>查阅初始映射和重排策略</summary>
@@ -61,11 +69,11 @@ def build_initial_global_physical_to_logical_map(
     return global_physical_to_logical_map
 ```
 
-如图 1 所示，以 $8$ 个逻辑专家、$4$ 个冗余槽位分布到 $4$ 张卡为例。`vLLM` GPU 侧生成 `[0..7, 0, 1, 2, 3]`，把冗余副本集中在尾部 Rank 2 与 Rank 3；而 `vllm-ascend` 则采用按 EP 卡轮询均摊的 `[0, 1, 2, 2, 3, 4, 4, 5, 6, 6, 7, 0]`，启动时每张卡都有 $1$ 份冗余。每张卡的副本数相同，并不保证计算量相同。图中如果流量集中在没有额外副本的专家上，最忙的卡与平均负载之比仍可能达到 $1.900$。有了实际负载统计，EPLB 才能调整副本分布。
+如图 1 所示，以 $8$ 个逻辑专家、$4$ 个冗余槽位分布到 $4$ 张卡为例。`vLLM` GPU 侧生成 `[0..7, 0, 1, 2, 3]`，把冗余副本集中在尾部 Rank 2 与 Rank 3；而 `vllm-ascend` 则采用按 EP 卡轮询均摊的 `[0, 1, 2, 2, 3, 4, 4, 5, 6, 6, 7, 0]`，启动时每张卡都有 $1$ 份冗余。每张卡的副本数相同，并不保证计算量相同。图中如果流量集中在没有额外副本的专家上，最忙的卡与平均负载之比仍可能达到 $1.900$。有了实际负载统计，EPLB 才能调整副本分布。[昇腾卷第 11 章](../../vllm-ascend/11-ascend-dynamic-eplb/#四卡专家重排与副本分布)用同一组任务逐卡计算这两张表的负载。
 
 </details>
 
-后台工作线程拿到全局逻辑负载直方图后，调用 `DefaultEplbPolicy.rebalance_experts()`（`vllm/distributed/eplb/policy/default.py:140-189`）分三步输出新的物理映射[^vllm-eplb-policy]：
+回到开头的 90 和 10。把 90 平分成两个 45 只决定了每个副本的负担，还要让这两个副本尽量落在不同的设备上。后台工作线程拿到全局逻辑负载直方图后，调用 `DefaultEplbPolicy.rebalance_experts()`（`vllm/distributed/eplb/policy/default.py:140-189`）分三步输出新的物理映射[^vllm-eplb-policy]：
 
 1. **节点间分组均衡**：调用 `balanced_packing()` 把逻辑专家组均匀分配到不同服务器节点，优先收紧跨机通信总量。
 2. **节点内贪心副本扩容**：调用 `replicate_experts()` 按 `argmax(weight / logcnt)` 贪心迭代，把有限的冗余物理槽优先补给单副本平均负载最高的热点专家。
@@ -171,7 +179,7 @@ pytest tests/distributed/test_eplb_algo.py::test_basic_rebalance
 pytest tests/distributed/test_eplb_migration_scheduler.py::test_schedule_migration_batches_is_deterministic
 ```
 
-EPLB 解决的是同一步内各 GPU 负载不均的问题。要让目标模型一次前向验证多个候选 token，还需要为候选位置分配 KV 槽位，详见[19 投机解码、MTP 与 DSpark](../19-speculative-decoding-and-mtp/)。
+假设迁移前最慢设备承担 90 行，迁移后降到 55 行。还需要回到[第 17 章的分发与合并](../17-moe-routing-and-deepep/)，比较迁移前后的设备等待和跨卡传输。如果副本放置增加了远端读取，或热点在迁移完成前就消失，较平的任务直方图也未必会缩短一次前向。
 
 [^vllm-eplb-state]: `vllm/distributed/eplb/eplb_state.py:125-319, 409-1000`（Apache-2.0），`EplbState` 滑动窗口、初始冷态映射 `build_initial_global_physical_to_logical_map` 与逐层提交。
 

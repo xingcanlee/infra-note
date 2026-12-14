@@ -16,7 +16,7 @@ import EngramPrefetchOverlapInteractive from './interactive/EngramPrefetchOverla
   <code>vllm-ascend@b776261</code>
 </div>
 
-排查第 1 层的记忆注入偏差时，可以固定门控系数，依次对照表行号、主机原始字节和反量化结果。如果行号和字节都一致，缩放值却只差一个负号，需检查指数扩宽时是否发生了符号扩展。
+[第 13 章](../13-ascend-mhc-residual-fusion/)里，注意力和专家层都从当前隐藏状态计算增量。DeepSeek-V4.1 的第 1 层和第 14 层还要读取 Engram 记忆。查哪一行可以从词号和前文提前确定，注入多少却取决于这一层的隐藏状态。因此查表可以先做，门控仍要等两份数据都就绪。
 
 ```mermaid caption="图 1：第 1 层门控计算与查表就绪事件"
 flowchart TB
@@ -27,9 +27,19 @@ flowchart TB
   W --> Y["第 1 层注入记忆"]
 ```
 
+## 从请求历史生成查表行号
+
+[引擎卷第 22 章](../../vllm/22-engram-host-offload-and-prefetch/)说明了为什么分块预填充需要回看上一块。假设要用连续三个词查表，新块首词为 C，前两个词是 A、B。即使这一轮只送入 C，计算行号时也要用 A、B、C。把同批另一条请求的末尾拼过来，就会得到另一个合法却错误的地址。
+
+在第二版运行器中，`EngramModelState` 通过 `idx_mapping` 从本轮请求找到持久行，再用各请求的已计算长度定位历史终点。回看算子从这条请求的完整词号数组中取数。[第 03 章的 R1](../03-npu-worker-runner-and-kv-layout/#一份调度计划如何进入-npu)在输入行 1、持久行 2，查历史时使用后者。[^engram-history]
+
+使用[预填充上下文并行](../04-hccl-parallel-groups-and-comm/#上下文分片与注意力结果归并)时，A、B 和 C 可能不全在本卡。先按全局请求的连续历史做哈希，再按 `local_token_indices` 选择本卡需要的行。空副本仍可能参与查表，此时回看窗口填 `-1`，不沿用上一轮的词号。[^engram-history]
+
+[^engram-history]: `vllm_ascend/models/deepseek_v41/engram/model_state.py:257-287,305-315`，对照 `tests/ut/models/test_engram_v2_model_state.py:304-358,428`。
+
 ## Engram 表项的主机内存寻址
 
-离散词号先决定要读哪几行，见[跨块回看](../../vllm/22-engram-host-offload-and-prefetch/)。为避免每次复制整张表，设备可以通过注册过的主机地址访问所需行。整个表的字节偏移可能超过 32 位整数范围，即使单个行号还很小。
+得到表行号以后，设备可以通过注册过的主机地址只取需要的行。整个表的字节偏移可能超过 32 位整数范围，即使单个行号还很小。
 
 ![左栏展示 HostUvaBuffer 经 64 KB 对齐与 2^22 行切块映射给设备指针表 ptrs，右栏展示 level-2 休眠唤醒恢复机制与 A5 拒绝 PINNED 标志的 107000 报错边界](./diagrams/08-engram-host-storage.drawio '图 2：HostUvaBuffer 物理对齐、分块指针表与 A5 注册标志差异')
 
@@ -42,13 +52,17 @@ flowchart TB
 
 ### ARM NUMA 共享内存与跨机池路由
 
+[第 02 章](../02-hardware-abstraction-cpu-binding-and-memory/#线程迁移后内存页还在原处吗)提到，绑定计算线程时可以跳过整进程的内存页迁移。对主机大表，线程在哪个核上运行、页实际分配在哪个 NUMA 节点、哪些卡共享这一份表，要分别核对。
+
 当多张 NPU 共享同一主机大表（`dp_shared_memory=True`）或扩展到跨机集群时，`AscendParallelEngramEmbedding` 按拓扑选择共享存储层[^engram-embed]：
 
 - **节点内共享**：A3 优先走 `LocalSharedVmmBuffer`（`engram_host_vmm` 库，按 1 GiB 粒度分配共享句柄）；其余环境走 `SharedUvaBuffer` 创建 POSIX 共享内存并调用 `_madvise_hugepage` 启用透明大页，待全组 `aclrtHostRegisterV2` 完成后由 Rank 0 立即 `unlink`[^engram-vmm][^engram-uva]。
 - **ARM NUMA 防迁移护栏**：多卡共享大表往往横跨多个 ARM NUMA 节点。`NPUWorker` 调用 `bind_cpus()` 时传 `migrate_memory=not cpu_offload`，禁止绑核迁移已注册的共享大页[^worker-numa]。
-- **跨机共享池**：A3 超节点可通过 `SharedPoolOwner`（MemFabric BM `SDMA`）零拷贝共享池；A2 与 A5 则通过 `shared_rdma.py` 的 `RemoteReader` 经 **HIXL（Huawei Intelligent Interconnect Library，华为智能互联库）** 对接远端只读服务端池[^engram-pool][^engram-rdma]。
+- 跨机共享池要区分设备。A3 超节点可以通过 `SharedPoolOwner` 使用 MemFabric BM 的 SDMA 共享池。A2 与 A5 则由 `shared_rdma.py` 的 `RemoteReader` 通过 HIXL（Huawei Intelligent Interconnect Library）访问远端只读池。[^engram-pool][^engram-rdma]
 
 ## E8M0 指数的符号扩展与缩放值解码
+
+排查第 1 层的记忆注入偏差时，可以固定门控系数，依次对照表行号、主机原始字节和反量化结果。如果行号和字节都一致，缩放值却只差一个负号，需检查指数扩宽时是否发生了符号扩展。
 
 微缩放格式 E8M0 把指数存成一个字节。对普通编码，指数的八位要放到 FP32 的第 23 到 30 位，最高的符号位必须是零。原始字节 `0x80` 表示 128，带偏置的指数是 $128-127=1$，应当得到 2。
 
@@ -90,6 +104,8 @@ def _decode_e8m0(scale):
 
 ## 异步预取与门控计算的同步时机
 
+回到图 1。词号掩码在序列切分时就可能被读取，查表向量则到各自的注入层才参与门控。若把它们都等在前向入口，原本可以并行的工作就会串起来。若把两次等待都推到门控前，切分又可能读到旧掩码。
+
 报告配置下，每个位置每层有三阶、每阶八头，查 24 个下标。具体宽度由模型配置决定。两处插入位置 L1 和 L14 的可重叠时间不同。L1 的数据在 L0 开始前后就要发起，L14 还可以借用中间多层的执行时间。[^width]
 
 ![准备流依次读取两份记忆，主流在 L1 和 L14 入口等待对应数据。每层的二元、三元、四元组各查八头，拼接宽度为 6144](./diagrams/08-engram-prefetch-timeline.drawio '图 4：Engram 主计算流与后台 Prefetch 流异步掩盖时序')
@@ -107,13 +123,11 @@ def _decode_e8m0(scale):
 
 ![对照路径 A 单卡图内直接捕获 Aux Stream、路径 B 含 DP/TP 或 HIXL 的 FULL 图通过 ExternalEvent 跨图边界同步与退休重置、路径 C PIECEWISE 分段图退回主流同步](./diagrams/09-engram-aclgraph-sync.drawio '图 6：Engram 在三类图捕获与并行拓扑下的跨流同步分流')
 
-- **路径 A（单卡、无 SP 且无远程池）**：`Aux Stream` 的主机查表与 `Event` 全部纳入同一 ACL Graph 内部捕获，零 CPU 介入直接重放。
-- **路径 B（含 DP/TP 或 HIXL + `FULL` 图）**：跨卡通信或外部读取流放到图外 `_engram_prepare_stream`，主图在 L1/L14 消费前插入 `ExternalEvent` 等待与重置，若异常退出则由 `retire_engram_lookups(reset_events=True)` 清理事件防挂死[^engram-model-prep]。
-- **路径 C（`PIECEWISE` 分段图或关闭重叠）**：前向入口清空 `engram_pending`，在主计算流同步执行查表并直接进入门控，避免 TorchDynamo 追踪流控原语报错[^engram-model-prep]。
+图 6 中，查表和等待可以一起捕获，也可以由图外的准备流写入结果，完整图在消费点等待外部事件。若实际执行分段图，就要检查这一次还会不会使用完整图的等待。选择路径时还要看表的分片、槽缓存和运行器能力。[第 15 章](../15-ascend-deepseek-v41-and-external-event/#查表在图内还是图外执行)会逐项判断。[^engram-model-prep]
 
 ## 准备流与掩码缓冲区的验证
 
-在模拟运行环境中，打开重叠且图模式为 `FULL` 或 `NONE` 时，准备函数应看到辅助流。关闭重叠或进入 `PIECEWISE` 时应看到主流。两条路径都要验证 `mask_output_buffer` 就是预分配的对象。若只比较掩码数值，捕获后换地址的问题可能被漏掉。
+下面只测试图外准备函数。在模拟运行环境中，打开重叠且图模式为 `FULL` 或 `NONE` 时，准备函数应看到辅助流。关闭重叠或进入 `PIECEWISE` 时应看到主流。两条路径都要验证 `mask_output_buffer` 就是预分配的对象。若只比较掩码数值，捕获后换地址的问题可能被漏掉。
 
 在 vllm-ascend 仓库根目录执行，本文未实测。
 
@@ -161,7 +175,7 @@ vllm-ascend/
 >
 > `vllm_ascend/models/deepseek_v41/engram/`、`ops/triton/engram_*.py` 与 `csrc/engram_hixl/native.cpp` 均在仓内开源并经实读核验；底层的 `aclrtHostRegisterV2`、`aclrtHostGetDevicePointer` 与 `memfabric_hybrid` 属闭源运行时库。受无真机卡环境限制，上述主机大表带宽与异步掩盖效率均**未实测**。
 
-[第 15 章](../15-ascend-deepseek-v41-and-external-event/)接着检查模型能否通过微批配置校验，以及不同形状的静态图如何各自等待 Engram 结果。
+[第 15 章](../15-ascend-deepseek-v41-and-external-event/)把查表放回整网。重点是比较同一张图先后处理两个不同长度的批次时，哪些地址可以沿用，哪些请求边界、有效行数和完成信号必须重写。
 
 [^width]: `vllm_ascend/models/deepseek_v41/engram/layer.py:29` 按最大阶数、头数和头宽计算输入维度。报告参数见[模型卷的 Engram 配置](../../deepseek/08-engram/)。
 

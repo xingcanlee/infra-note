@@ -14,7 +14,11 @@ toc: true
   <code>vllm-ascend@b776261</code>
 </div>
 
-两个批次分别有 128 行和 129 行输入，前 128 行的值和路由专家完全相同。如果增加一行后原有结果出现整体错位，需要检查是否跨过了通信路径的选择阈值。专家编号决定计算目标，通信实现决定输入如何打包和重排。
+[引擎卷第 17 章](../../vllm/17-moe-routing-and-deepep/#moe-路由任务传输行数与物理槽位)有两行输入，分别交给专家 `[0,1]` 和 `[1,2]`。专家 0、1 在卡 A，专家 2 在卡 B。四条专家任务按目的卡合并后只需送达三行。昇腾的通信策略可以随着批次大小切换，但每行最终收回的两份专家输出和各自的路由权重必须保持对应。
+
+[模型卷的专家选择与输出权重](../../deepseek/06-moe/#专家选择分数与输出权重)区分了纠偏后的选择分数和聚合使用的原始权重。核对通信前后的输出时，需要保留后者。
+
+[第 02 章](../02-hardware-abstraction-cpu-binding-and-memory/)里，显存探测有时要额外跑一个更短的批次，原因就在于小批可能走进另一条通信路径。图 1 假设通算融合（MC2）容量为 128，比较增加一行前后会调用哪种实现。
 
 ```mermaid caption="图 1：批次行数跨越 MC2 容量阈值时的通信路径切换"
 flowchart TB
@@ -23,38 +27,43 @@ flowchart TB
   B -->|129，超过| D["ALLGATHER<br/>收集后计算"]
 ```
 
-图 1 采用 A2、16 个专家并行成员、128 个专家、通算融合（MC2）容量 128 的测试配置。固定其余准入条件，128 仍在容量内，129 超出。这个阈值只用于这一组输入。[^ascend-comm]
+这里固定 A2、16 个专家并行成员和 128 个专家，假设前置条件都允许比较容量。第 128 行仍在容量内，第 129 行使整个批次换路。实际分界随配置变化。做回归测试时可保持原有行和路由不变，核对换路后这些行的输出。[^ascend-comm]
 
 ## MoE 通信路径的输出等价性
 
-全收集可以先让每张卡看见所有输入，再挑出属于本卡的任务。按目的地分发则只送需要的行。下面省去网络传输，用字典模拟输入到达。填充行保留在输入缓冲，却不能调用任何专家。
+让专家 0、1、2 分别把输入乘以 1、2、3，每条任务的路由权重都取一半。第一行输入 10，应得到 15。第二行输入 20，应得到 50。下面先把有效行发给所有卡，再只发给需要它们的卡。两次都附带一个大值填充行，以便发现掩码出错。
 
 ```python
 # a10_comm.py
-rows = [10, 20, 99]
-owner = [1, 0, 0]
+rows = [10, 20, 9999]
+routes = [[0, 1], [1, 2], [1, 2]]
+owner = [0, 0, 1]
 valid = [True, True, False]
 
 def run(gather):
     out = [0]*len(rows)
-    sent = 0
+    deliveries = tasks = 0
     for rank in range(2):
-        for i,x in enumerate(rows):
-            if not valid[i] or (not gather and owner[i] != rank):
+        for i, x in enumerate(rows):
+            local = [e for e in routes[i] if owner[e] == rank]
+            if not valid[i] or (not gather and not local):
                 continue
-            sent += 1
-            if owner[i] == rank:
-                out[i] += (rank+1)*x
-    return out, sent
+            deliveries += 1
+            for e in local:
+                tasks += 1
+                out[i] += 0.5*(e+1)*x
+    return out, deliveries, tasks
 
-assert run(True) == ([20, 20, 0], 4)
-assert run(False) == ([20, 20, 0], 2)
+assert run(True) == ([15, 50, 0], 4, 4)
+assert run(False) == ([15, 50, 0], 3, 4)
 print(run(True), run(False))
 ```
 
-计数包含本地可见行，不能当作跨卡网络字节数。把无效行写成一个很大的数，能比填零更早发现掩码没有生效。真实多专家版本还要保留每行的选择序号和权重，见[分发与合并](../../vllm/17-moe-routing-and-deepep/)。
+卡 A 收到第一行后，在本地把它展开为两条任务。两种方法都执行四次专家计算，区别在于卡 B 是否也收到第一行。这里统计的是输入与目的卡的配对数，包含本地交付。计算网络流量还需扣除本地部分，计入实际数据类型和元数据。
 
 ## 通信策略与专家算子的分派条件
+
+在图 2 中先找负责分发的通信实现，再找实际执行矩阵乘的专家算子。前者决定上例中哪些卡会收到输入，后者必须能读懂[第 07 章](../07-modelslim-quantization-and-custom-ops/#权重分片与加载后的格式转换)准备的权重和尺度。两者可以单独选择，也可以由融合算子一起完成。
 
 ```mermaid caption="图 2：vLLM 与 vLLM-Ascend 的 MoE 路由、通信与 MegaMoE 核心类体系对照"
 classDiagram
@@ -133,7 +142,9 @@ elif self.enable_fused_mc2 in (2, 3):
 
 常规 `npu_grouped_matmul` 与 `dispatch_ffn_combine_w4_a8` 将每 8 个 INT4 压成 1 个 `int32`，而 `MegaMoE` 从 `weight1` 最后一维按 `int8`（每字节 2 个 INT4）以 `N = lastDim * 2` 反推输出宽度；误传 `int32` 会让算子推导出缩小 4 倍的宽度并在 `CheckWeight2Input` 报错[^ascend-comm]。
 
-进入前向执行期，每步 `set_ascend_forward_context` 调用 `select_moe_comm_method`，先拦截单卡与 LoRA 旁路，再按芯片 `MoECommPolicy` 与 `set_mc2_tokens_capacity` 动态分流（图 3）[^ascend-ctx]。常规 `MC2` 与 `dispatch_ffn_combine` 的单卡上限为 512，而独立对称缓冲 `MegaMoE` 将单卡上限放宽至 16384[^ascend-ctx]。
+`select_moe_comm_method` 每步根据前向上下文重新判断。未开启专家并行或并行组只有一个成员时，先返回 `ALLGATHER`。启用专家并行的 LoRA 分支可以提前选择 `ALLTOALL`。只有继续走到相应硬件分支，图 1 的容量比较才有意义。图 3 中的硬件策略和 `set_mc2_tokens_capacity` 共同决定分界。常规 MC2 和 `dispatch_ffn_combine` 的单卡上限为 512，独立对称缓冲路径的 MegaMoE 上限为 16384。[^select-order][^ascend-ctx]
+
+[^select-order]: `vllm_ascend/ascend_forward_context.py:430-470`。
 
 ```mermaid layout="branches" caption="图 3：select_moe_comm_method 在四代昇腾硬件上的通信策略判定树"
 flowchart TB
@@ -173,7 +184,7 @@ flowchart TB
 
 ### MoE 通信实现与静态图填充掩码
 
-四路 `MoECommMethod` 与 GPU 后端形成一一对应关系，各自守住零同步与临时缓冲及时回收契约[^ascend-comm][^ascend-disp]：
+比较下表的四种实现时，先看谁负责分发和聚合，再看中间结果是否要写回显存。同样的输出语义可以通过不同的算子组合实现。[^ascend-comm][^ascend-disp]
 
 | 通信实现类          | 对标 `vLLM` GPU 路径         | 核心算子与显存控制机制                                                                                         |
 | :------------------ | :--------------------------- | :------------------------------------------------------------------------------------------------------------- |
@@ -220,6 +231,8 @@ return shared_out, routed_out
 
 ## 对称缓冲区的跨卡定容与唤醒重绑
 
+前面比较的是一次调用内部的数据流。若分发、计算和回收共用跨卡缓冲，各卡还要就缓冲大小取得一致，休眠后也得恢复通信器与这段内存的对应关系。
+
 ![上方展示昇腾编译期 Rank 不变量定容防 507057 与休眠唤醒 update_group 重绑；下方对照 GPU SM90 _mean_num_tokens 与容量截断风险](./diagrams/05-symm-buffer-507057-guard.drawio '图 6：编译期对称缓冲定容防 507057、休眠重绑与 GPU SM90 BLOCK_M 对齐')
 
 各卡需要在编译期确定一致的缓冲区容量。`get_symm_buffer_for_mega_moe` 是覆盖全 EP 通信域的集合握手分配；若从当前步动态批行数推导缓冲大小，各卡分配尺寸不一致或时机错位就会触发 HCCL `SUSPECT REMOTE ERROR 507057`[^ascend-comm]。因此 `_init_mega_moe_symm_buffer` 强制以编译期一致的 `max_num_tokens_per_rank`（以 16 为例）乘以 `ep_world_size * min(num_topk, expert_per_rank)` 算出安全接收上限 $16 \times 4 \times \min(2, 2) = 128$；若运维主动把 `mega_moe_max_tokens` 设为正数压缩显存，超出上限的偏斜 token 会被算子截断并掉精度[^ascend-comm]。对应 GPU SM90 则通过 `_mean_num_tokens` 跨 DP 求均值，保证全组选出相同的 `BLOCK_M`[^vllm-mega]。
@@ -251,7 +264,7 @@ self._mega_moe_hccl_state_stale = False
 
 ## MC2 容量阈值的边界测试
 
-在 `select_moe_comm_method` 入口比较两次调用。128 应选 `MC2`，129 应选 `ALLGATHER`。如果将允许条件从小于等于改成严格小于，第一项就会失败。换芯片或并行度后要重新检查前置分支。
+沿用图 1 的测试条件，在 `select_moe_comm_method` 入口比较两次调用。容量为 128 时，128 行应选 `MC2`，129 行应选 `ALLGATHER`。把允许条件从小于等于改成严格小于，第一项就会失败。
 
 在 vllm-ascend 仓库根目录执行，本文未实测。
 
@@ -296,7 +309,7 @@ vllm-ascend/
 >
 > `enable_fused_mc2=1`（含 2、3）与 LoRA、`mc2_comm_alg == "hierarchy"` 及 `multistream_overlap_shared_expert` 互斥；310P 统一走 `_310p/fused_moe/` 独立栈与 `AllGatherCommImpl310`[^ascend-310p]。仓内 `csrc/mc2/dispatch_ffn_combine*` 属开源代码并经实读核验，`cann_ops_transformer.ops.mega_moe`、`get_symm_buffer_for_mega_moe` 与 `npu_moe_distribute_dispatch_v2` / `combine_v2` 属外部或闭源组件。受无真机卡环境限制，上述融合吞吐与 `tests/ut/ops/test_{moe_comm_method,megamoe_shared_expert_int8,fused_mc2_sleep_state}.py` 均**未实测**。
 
-解决单步 MoE 通算融合后，跨步之间的热点专家倾斜仍会拖慢 EP 集合屏障。下一章[11 昇腾动态 EPLB：HIXL 与 Gloo 迁移](../11-ascend-dynamic-eplb/)将接续追踪 STAIR 协方差规划、HIXL 2 MiB 合并直传与 Gloo `FRACTAL_NZ` 重建回退。
+回到开头的两行输入。专家 1 收到两次任务，另外两个专家各一次。即使每一条结果都正确，卡 A 也要比卡 B 多做两次计算。若这个偏斜持续多轮，[第 11 章](../11-ascend-dynamic-eplb/)会在保持逻辑路由不变的条件下调整专家副本的位置。
 
 [^vllm-mega]: `vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py`（Apache-2.0），GPU SM90/100 `DeepGemmMegaMoEExperts` 与 `_mean_num_tokens` 对齐。
 

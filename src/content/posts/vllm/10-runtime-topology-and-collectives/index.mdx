@@ -1,6 +1,6 @@
 ---
 title: '10 运行拓扑、并行映射与集合通信'
-description: '从一次分片矩阵乘法推导通信需求，把全局编号还原成副本、流水段与张量分片，检查每次集合通信的成员和次序。'
+description: '从两段流水线追踪调度计划、激活与采样结果，再把全局编号还原成副本、流水段和张量分片，核对每次通信的成员与顺序。'
 series: { id: vllm, order: 11 }
 pubDate: 2026-10-16
 draft: false
@@ -15,9 +15,11 @@ import ParallelTopologyInteractive from './interactive/ParallelTopologyInteracti
   <code>vllm@99b0b0b0</code>
 </div>
 
-设线性变换为 $y=Wx$。若按行拆成两个矩阵，两张卡都拿到完整输入，各自产生一半输出，拼接就能恢复 $y$。若按列拆，输入也要切成两半，此时两张卡各自产生一个完整长度的部分和，必须相加。矩阵大小相同，通信操作却不同。
+[第 08 章](../08-worker-and-model-runner-v2/)里，运行器收到调度计划，就能从自己的常驻状态组装输入。把同一模型的前半层和后半层放到两张卡上，两边依然能收到同一份计划，后一张卡却不能立即计算。计划里有请求号和位置，缺少前半层刚算出的隐藏状态。
 
-张量并行（TP）的通信需求取决于相邻算子的分片方式。若上一层按行切分权重，下一层按列切分，本卡产生的局部输出可以直接用作下一层的输入，省去一次跨卡拼接。
+多卡推理有两套需要分清的联系。执行器把一轮计划发给哪些 Worker，取决于它们共同服务哪一批请求。张量从哪张卡传到哪张卡，取决于具体哪一层被切开，以及它的下一个消费者在哪里。
+
+先把完整模型复制两份，让每份独立处理一条请求队列，这叫数据并行（DP）。每个副本内部再让多张卡共同计算同一个算子，这叫张量并行（TP）。图 1 只使用这两种分工。
 
 ```mermaid caption="图 1：DP 副本、调度循环与 TP Worker 的对应关系"
 flowchart TB
@@ -31,9 +33,27 @@ flowchart TB
 
 图中只开数据并行和张量并行，假设两组连续编号，忽略跨组专家通信。请求落在副本 0 时，8 个 Worker 合作处理同一批请求。若把配置改成四个副本、每组四卡，Worker 总数仍为 16，独立调度循环从 2 个变成 4 个。调试时先按副本 ID 找调度日志，再按组内编号找张量通信记录。
 
-## 数据并行、流水线并行与张量并行
+## 两段流水线如何执行同一份计划
 
-数据并行（DP）把不同请求交给不同副本。流水线并行（PP）按连续层分段，段间传激活。TP 在同一段内合作完成一个算子。只用这三维时，设备数是三者之积。下图中的执行器负责让 Worker 做事，设备通信器负责张量交换。向所有 Worker 广播一份计划，不会自动把它们的部分和加起来。[^vllm-arch]
+这次只保留一个副本，先把 TP 设为 1。[流水线并行](../../foundations/08-parallelism-and-disaggregation/#流水线并行层间切分与-1f1b-气泡权衡)（PP）按层切分模型。把连续的前半层交给阶段 0，后半层交给阶段 1。两段各自持有对应层的权重和 KV，处理同一组请求、同一批位置。[^pp-step]
+
+| 时刻         | 阶段 0                                 | 阶段 1                                 |
+| ------------ | -------------------------------------- | -------------------------------------- |
+| 收到本轮计划 | 找到本轮词号与位置                     | 准备本地请求状态，接收上一段的中间张量 |
+| 执行前向     | 从嵌入开始算前半层，发出中间张量       | 收到激活后算后半层                     |
+| 采样         | 接收末段广播的词号等信息，更新本地状态 | 计算词表分数，采样并广播结果           |
+
+在普通张量字典传输路径中，非首段通过 `irecv_tensor_dict()` 接收，非末段通过 `isend_tensor_dict()` 发送。也有专用的 `_pp_transport` 路径。无论走哪一条，接收端都要按正确的批次解释激活。一次控制广播成功，只说明各段知道要做哪些工作。
+
+同一批必须按依赖顺序经过两段。阶段 1 处理批次 A 时，阶段 0 可以接手另一批 B。若 B 恰好依赖 A 尚未生成的词，这个位置就不能随意填上。由此能看出[第 09 章](../09-async-execution-and-launch-wall/#在途批次与流水线深度)为什么分别讨论流水段数和异步调度深度。
+
+## 张量分片怎样决定通信操作
+
+设线性变换为 $y=Wx$。若按行拆成两个矩阵，两张卡都拿到完整输入，各自产生一半输出，拼接就能恢复 $y$。若按列拆，输入也要切成两半，此时两张卡各自产生一个完整长度的部分和，必须相加。矩阵大小相同，通信操作却不同。
+
+张量并行（TP）的通信需求取决于相邻算子的分片方式。若上一层按行切分权重，下一层按列切分，本卡产生的局部输出可以直接用作下一层的输入，省去一次跨卡拼接。
+
+只使用 DP、PP 和 TP 时，三个规模相乘得到卡数。下面要把这三个逻辑坐标落实到进程。图 2 中执行器负责调用 Worker，设备通信器负责交换张量。
 
 ```mermaid caption="图 2：执行器、通信组与设备通信器"
 classDiagram
@@ -78,23 +98,27 @@ classDiagram
   GroupCoordinator *-- CudaCommunicator : 装配设备通信器
 ```
 
+## 执行器选择与进程启动
+
+`Executor.get_class()` 根据解析后的后端选择实现。单进程执行器把调用留在本进程，多进程执行器拉起本地 Worker，Ray 执行器还要将工作进程绑定到分配的节点与设备。后端改变的是调用怎样送达，模型层之间依赖的张量仍然要按分片规则交换。[^pp-step]
+
 ### 并行配置与服务进程数
 
-在线服务的进程总数由 `ParallelConfig` 与服务入口参数联合决定[^vllm-cfg][^vllm-serve]。物理加速卡与 `Worker` 进程保持 $1:1$ 绑定，只有 **DP（Data Parallelism，数据并行）** 会复制 `EngineCore` 与调度器，其余并行维度共享同一套调度循环[^vllm-arch]。
+以下只数多进程在线部署中直接承担推理的四类进程。每个计算设备由一个 Worker 管理，每个 DP 副本有自己的 EngineCore 和调度循环。前端数量与是否需要协调器还取决于负载均衡方式和模型类型。[^vllm-cfg][^vllm-serve][^vllm-arch]
 
 <details>
 <summary>进程数计算示例与 ParallelConfig 配置</summary>
 
-四类核心进程的数量满足以下推导关系：
+先对普通固定拓扑计数。暂不含外层独立作业。预填充上下文并行（PCP）把长输入再分到多张卡上，[第 11 章](../11-context-parallel-pcp-and-dcp/)解释它如何分片。
 
 1. 单副本逻辑卡数为 $W_{\text{local}} = \text{PP} \times \text{PCP} \times \text{TP}$，集群总计算卡数为 $N = \text{DP} \times W_{\text{local}}$。
 2. 当 $\text{DP} > 1$ 且启用内部协同或 MoE 时，启动 $1$ 个 `DPCoordinator` 进程聚合波次与负载[^vllm-coord]。
 3. 内部负载均衡模式下前端 `API Server` 数量 $A$ 默认取 `data_parallel_size`，混合模式取 `data_parallel_size_local`，外部模式取 $1$[^vllm-serve]。
 
-由此得到总进程数公式（$\mathbb{I}$ 为示性函数）：
+令 $C$ 在需要协调器时取 1，否则取 0。比如纯稠密模型由外部网关分流时，即使有多个副本，也可以不启动它。[^coord-count] 设所有前端进程合计为 $A$，上述四类进程总数为
 
 $$
-P_{\text{total}} = A + \text{DP} + N + \mathbb{I}(\text{DP} > 1)
+P_{\text{total}} = A + \text{DP} + N + C .
 $$
 
 <details>
@@ -128,7 +152,7 @@ sequenceDiagram
   participant PS as parallel_state
   EC->>W0: 创建 rpc_broadcast_mq 并导出句柄
   alt MultiprocExecutor (mp 后端)
-    EC->>W0: get_mp_context() 强制 spawn 拉起主子进程
+    EC->>W0: get_mp_context() 选择进程启动方式
     EC->>Wi: 传递 input_shm_handle、ready_pipe 与 death_pipe
   else RayExecutorV2 (ray 后端)
     EC->>W0: Phase 1 投递轻量 Actor (NOSET_CUDA_VISIBLE_DEVICES=1)
@@ -147,7 +171,7 @@ sequenceDiagram
 
 ## 全局 Rank 与并行通信组映射
 
-先固定两份副本、每份两个流水段、每段两个张量分片。让 TP 变化最快，全局编号就是 $r=(dP+p)T+t$。给 $r$ 连做两次带余除法就能还原坐标。
+先用 8 张卡检验分组。沿用两份副本，每份改成两个流水段，每段有两个张量分片。令 $P$ 和 $T$ 分别表示流水段数和每段张量分片数，用从零开始的 $(d,p,t)$ 表示副本、段和分片。让最后一维变化最快，得到 $r=(dP+p)T+t$。从右向左依次除以 $T$ 和 $P$，余数就还原出分片号和段号。
 
 <ParallelTopologyInteractive client:visible title="图 4：8 张 GPU 上的 TP、PP 与 DP 通信组" />
 
@@ -173,7 +197,7 @@ print(coords[5])
 
 ### 多维并行组的构建规则
 
-各 Worker 对齐从 $0$ 到 `world_size_across_dp - 1` 的全局编号后，进入 `initialize_model_parallel` 完成拓扑切分[^vllm-pstate]。框架将所有全局编号重塑为一个五维张量，从外到内的维度依次为：
+从这个例子推广，组内成员共享一部分坐标，沿着需要合作的维度变化。`initialize_model_parallel` 将全局编号排成五维，额外容纳外部副本和 PCP 维度。先固定其他轴，再沿目标轴读取成员，就得到相应的普通通信组。[^vllm-pstate]
 
 $$
 \text{all\_ranks} = \operatorname{arange}(W).\operatorname{reshape}(\text{ExternalDP},\; \text{DP},\; \text{PP},\; \text{PCP},\; \text{TP})
@@ -205,11 +229,11 @@ flowchart LR
 
 ## 控制消息的发布顺序与集合通信顺序
 
-第一套是控制消息的发布和消费。图 7 中某槽位若有一个读者没有确认，其他读者即使全部完成，写者也不能覆盖它。核对环上的读者集合时，只算订阅了这份计划的本地进程。[^vllm-shm]
+回到两段流水线。一张卡迟迟不进入下一轮，可能是没读到计划，也可能是读到了计划却等不到激活。先查控制消息的发布和消费。图 7 中的共享内存环按槽复用，必须等需要读取它的进程都确认读完才能覆盖[^vllm-shm]。跨机接收者还要核对实际使用的消息通道。
 
 ![ShmRingBuffer 分为数据区与元数据区，四态状态机依靠清零 reader_flags 与 memory_fence 避免暴露中间态，底部按 24 MiB 溢出与 Arena 8 MiB 阈值分流](./diagrams/06-shm-ringbuffer.drawio '图 7：共享内存环的读写状态与大消息处理')
 
-第二套是设备组内的通信序列。让每个 rank 打印组、组内递增序号、操作、形状和精度。若卡 4 的第七次操作是归约，卡 5 的第七次却是收集，单看最后一个超时栈无法定位最早的分歧。沿组内序号找第一次不一致。
+再查设备上的操作顺序。给每个 rank 记录通信组、组内递增序号、操作、形状和数据类型。若同组中卡 4 的第七次操作是归约，卡 5 的第七次却是收集，二者不能匹配。图 8 以 16 卡配置中的卡 4 为例。它先等上一段的激活，在本段计算时又要和不同成员分别交换注意力和专家数据。
 
 ```mermaid caption="图 8：一次前向计算中的 PP、DCP、TP 与 EP 通信"
 sequenceDiagram
@@ -241,8 +265,8 @@ sequenceDiagram
 
 具体使用哪种实现，还取决于 GPU 型号和消息大小[^vllm-ar-utils][^vllm-car]。
 
-- **SM90（Hopper）8 卡**：开对称内存时 `<= 16 KiB` 与 `>= 128 KiB` 走 NCCL 对称内存；中间 `32–64 KiB` 留给 `CustomAllreduce` 通过 CUDA **IPC（Inter-Process Communication，进程间通信）** 直接 P2P 归约。
-- **SM100 / SM103（Blackwell）**：`CustomAllreduce` 上限 1–8 MiB，跨节点 NVLink 域 **MNNVL（Multi-Node NVLink，多节点 NVLink 域）** 多播最高覆盖 `128 MiB`，并支持单边通信。
+- **SM90 的 8 卡配置**。启用对称内存时，图中不超过 16 KiB 和不小于 128 KiB 的分支使用 NCCL 对称内存。中间的 32～64 KiB 示例使用 `CustomAllreduce`，通过 CUDA 进程间通信（IPC）直接访问对端数据。
+- **SM100 和 SM103**。图中 `CustomAllreduce` 的上限随组规模在 1～8 MiB 之间变化。跨节点 NVLink 域（MNNVL）的多播路径最高覆盖 128 MiB。
 - **流捕获与确定性降级**：`CustomAllreduce` 在流捕获期调用 `register_graph_buffers` 跨卡交换 IPC 句柄免除拷贝；开启 `VLLM_BATCH_INVARIANT` 则强制落回确定性实现[^vllm-comm][^vllm-car]。
 
 ```python
@@ -304,7 +328,7 @@ vllm/
 
 > [!NOTE] 配置互斥与确定性要求
 >
-> 1. **拓扑与特性互斥**：`external_launcher` 禁止 `PP > 1` 且关闭 V1 多进程[^vllm-cfg][^vllm-vllmcfg]；`enable_elastic_ep` 须开启 `enable_eplb` 且互斥 `PP > 1` 与混合负载[^vllm-cfg]；`enable_dbo` 互斥 `PP > 1`、`PCP > 1` 与分段图[^vllm-vllmcfg]。
+> 1. **配置互斥**。`external_launcher` 禁止 PP 大于 1，并关闭 V1 多进程。弹性专家并行要求启用 EPLB，且不能同时使用多流水段或混合负载均衡。双微批重叠（DBO）还要检查 PP、PCP 和分段图限制。[^vllm-cfg][^vllm-vllmcfg]
 > 2. **确定性降级**：设置 `VLLM_BATCH_INVARIANT` 会禁用 `CustomAllreduce`、`FlashInfer` 与 `NCCL SymmMem` 非确定性归约路径[^vllm-comm][^vllm-ar-utils]。
 > 3. **源码范围**：`vllm/csrc/` 自定义 AllReduce 算子开源可查；`libnccl.so`、驱动 P2P 与 Linux 操作系统内核 `/dev/shm` 页管理属闭源或系统底层组件，本文只检查了 Python 包装层。
 
@@ -319,7 +343,11 @@ pytest tests/distributed/test_comm_ops.py tests/distributed/test_custom_all_redu
        tests/distributed/test_elastic_ep.py
 ```
 
-长序列推理还需要在组内分配 token，详见[11 上下文并行：PCP 与 DCP](../11-context-parallel-pcp-and-dcp/)。跨副本同步见[12 DP 副本协调与静态图同步](../12-dp-coordination-and-wave-sync/)。PD 分离传输见[13 PD 分离传输与 NIXL 租约机制](../13-pd-disaggregation-and-nixl/)，昇腾 NPU 的 HCCL 通信域适配见[04 HCCL 并行通信组与设备通信器](../../vllm-ascend/04-hccl-parallel-groups-and-comm/)。
+现在可以按等待的对象继续查。若一个请求的历史太长，看[第 11 章](../11-context-parallel-pcp-and-dcp/)如何把位置分给组内各卡。若本地队列为空却仍有人等它参加通信，看[第 12 章](../12-dp-coordination-and-wave-sync/)。若等待来自某个热门专家，则从[第 17 章的路由](../17-moe-routing-and-deepep/)检查各卡实际收到的工作量。昇腾还要判断[同一组设备何时能复用通信器](../../vllm-ascend/04-hccl-parallel-groups-and-comm/#同一组设备何时能复用通信器)。
+
+[^pp-step]: vLLM，`vllm/v1/executor/abstract.py:66-105`、`vllm/v1/worker/gpu_worker.py:1517-1580`、`vllm/v1/worker/gpu/model_runner.py:2298-2338`，执行器选择、段间收发与采样回传。
+
+[^coord-count]: vLLM，`vllm/config/vllm.py:942-962`，`needs_dp_coordinator` 的启用条件。
 
 [^vllm-cfg]: `vllm/config/parallel.py:248-606, 681-771, 1182-1338`（Apache-2.0），`ParallelConfig` 字段定义、`world_size` 计算与弹性 EP 校验。
 

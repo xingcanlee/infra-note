@@ -13,11 +13,21 @@ toc: true
   <code>vllm@99b0b0b0</code>
 </div>
 
-两张卡分别计算出 2 和 3 的局部专家增量，并各自持有完整残差 10。若在归约前加上残差，求和结果为 $(2+10)+(3+10)=25$。先归约局部增量再加残差，结果为 $2+3+10=15$。差额来自重复累加的全量残差。
+[第 17 章](../17-moe-routing-and-deepep/)追踪了一个 token 如何从专家取回结果。在采用张量并行的路径上，每张卡可能只算出了专家输出的一部分，下一层却要把完整的结果加回残差。为减少一次大张量的写回和重读，DeepSeek-V4.1 的实现可以把[第 10 章的跨卡求和](../10-runtime-topology-and-collectives/)推迟到残差更新时一起做。判断能否合并，得先分清每张卡上的哪些量还缺其他分片。
 
 ## mHC 中的分片增量与全量残差
 
-设 $X$ 为各卡相同的四流状态，$y_i$ 为卡 $i$ 的部分结果。[四流残差](../../deepseek/07-mhc/)用 $B$ 混合旧流、$C$ 写入增量，应当计算 $BX+C\sum_i y_i$。若把整个表达式拿去按卡求和，$p$ 张卡会多加 $(p-1)BX$。延迟归约允许把等待放到下一边界，不能改变哪一项参加归约。
+普通残差连接把子层输出加回一条主干。流形约束超连接（mHC）在这里保留四条残差流，每次从中读出一份输入供注意力或专家层计算，再把子层的输出按不同权重写回四条流。[模型卷](../../deepseek/07-mhc/)解释了混合权重的约束。这里关心的是多卡执行时的加法次序。
+
+[昇腾卷第 13 章](../../vllm-ascend/13-ascend-mhc-residual-fusion/#末层残差折叠与-allgather-的执行顺序)进一步讨论草稿需要四条流时，为什么要把全量收集放在折叠之前。
+
+对一个 token，记四条旧流为 $X$，每张卡都持有相同的 $X$。$B$ 混合旧流，$C$ 决定各流写入多少子层输出。若卡 $i$ 上的局部增量为 $y_i$，更新后的状态为
+
+$$
+X' = BX + C\left(\sum_i y_i\right).
+$$
+
+跨卡求和只覆盖 $y_i$。如果把各卡算出的 $BX+Cy_i$ 相加，$p$ 张卡会多加 $(p-1)BX$。取其中一条流，旧值为 10，写入权重为 1，两卡分别算出 2 和 3。正确结果为 $10+(2+3)=15$，提前加入残差却会得到 $(10+2)+(10+3)=25$。
 
 ```python
 # v21_boundary.py
@@ -38,15 +48,15 @@ assert norm([2., 3.]) != [1., 1.]
 print(right, wrong)
 ```
 
-这里令 $B$ 为单位阵。还可以把两卡结果改成正负相反，正确路径只剩一次残差。最后一个断言提示另一个边界，按整行统计量归一化通常不能拆成各分片独立归一化。
+程序把 $B$ 设为单位阵，四条流都恰好多加了一份旧值。还可以把局部增量改成一正一负，正确路径应当只剩原来的四条流。最后一个断言演示另一条限制，按整行统计量归一化通常不能拆成各分片独立归一化。
 
-## 跨层残差读写融合与权重依赖
+## 更新四条流后，下一层还要读什么
 
 四流更新写出后立刻又被下一次读取。若读权重已就绪，计算一个分块时就可以同时写回新四流、累加下一次输入和投影。下图统计大张量读写，不含小系数。令 $d$ 是单流宽度，读出一次旧四流和一次增量为 $5d$，写回一次新四流和一次聚合结果也为 $5d$。
 
 ![上方展示朴素 4 算子边界往返 HBM 达 20d，左下展示 vLLM GPU 通过 mhc_shifted_post_pre 时移融合降至 10d，右下对照 vLLM-Ascend 成对自定义算子](./diagrams/12-mhc-delayed-10d-fusion.drawio '图 1：融合前后的显存读写量对比')
 
-### 首层与末层的特殊处理
+### 首层广播与记忆注入的例外
 
 首层的四条流来自同一份嵌入 $x$。将四片线性投影 $W_i$ 先相加再乘 $x$，与四次各自投影后求和等价。只要四流中有一条已写入不同的值，这个恒等式就失效了。
 
@@ -93,7 +103,7 @@ lo = (rounded - hi.float()).to(torch.bfloat16)
 
 ## AllReduce 与残差混合的算子融合
 
-在 `mhc_shifted_post_pre` 中，`vLLM` 依据 GPU 架构能力与批行数 `M` 在多套后端间动态分流[^vllm-dsv41-mhc][^vllm-lamport-mhc]：
+现在把两件事放在同一个边界上。旧残差已齐全，局部增量仍要等其他卡。若通信和混合由同一算子完成，就可以让归约结果直接参与写回。`mhc_shifted_post_pre` 根据设备能力和批行数 `M` 选择实现[^vllm-dsv41-mhc][^vllm-lamport-mhc]。
 
 - **SM80（Ampere，上限 $256$ 行）**：`M <= 256` 走 CuTe DSL 两跳 `AmpereAllReduce` 与 `CoefficientsMma`（$16$ 个 SM）；超出则切到 split-k 投影 `_mhc_pre_split` 与 TileLang 尾核。
 - **SM90（Hopper，$48$ / $12$ 行分叉）**：`M <= 48` 借用 CUDA Core 版 CuTe DSL 系数核，`M <= 12` 再融进 `AllReduceMHC`；更大批量回落 `mhc_fused_post_pre_delayed_tilelang`。
@@ -127,7 +137,7 @@ flowchart TB
 
 在传输路径上，`BT_MIN_ROWS = 64`（MoE 延迟 Finalize 路径对应 `BT_MIN_FINALIZE_ROWS = 64`）划分了两种协议[^vllm-lamport-mhc]：
 
-- **`M < 64` 行（One-Shot LL 单跳多播）**：每个 Rank 将全部分片通过 NVLink 多播写往所有对端邮箱，Consumer 端只等待一次即读齐 `tp` 份贡献，有效抵抗小批量 Decode 到达时间倾斜。
+- **`M < 64` 行，单跳多播**。每张卡通过 NVLink 把全部分片写往各个对端邮箱。接收方只需等待一次就能读齐所有卡的贡献。
 - **`M >= 64` 行（Two-Shot BT 两跳平衡）**：行数达到 $64$ 后，LL 多播流量按 `tp × M` 膨胀。BT 改为单播写给 `t % tp` Owner 卡归约后再多播单份和；SM80 无多播时，`AmpereAllReduce` 走点对点两跳 Lamport。
 
 图 4 直观对比了 $5$-CTA 集群下的三代哨兵轮转与 `LL` 单跳多播 vs `BT` 两跳主节点归约结构。
@@ -171,7 +181,7 @@ vllm/
 > [!NOTE] 侧流条件与外部依赖
 >
 > 1. **侧流重叠条件**：`supports_mhc_overlap()` 要求处于 SM100、启用 `DeepGEMM`、`hidden_size % 64 == 0`、`mix_size` 为 $8$ 的倍数且未开启 `use_ubatching`（与 DBO 互斥的原因详见[23 DeepSeek-V4.1 前向计算与 DBO 调度](../23-deepseek-v41-and-dbo-overlap/)）[^vllm-dsv41-mhc]。
-> 2. **外部算子**：`DeepGEMM` 的 `mega_mhc` / `tf32_hc_prenorm_gemm` 二进制算子属于外部依赖，本文只检查了 vLLM 的封装和输入参数；CuTe DSL Lamport 邮箱（`all_reduce_mhc.py`）、SM100 边界核（`mhc_boundary.py`）与 SM80 核（`ampere/mhc.py`）均为仓内开源实现，GPU 性能未实测。
+> 2. **外部算子**：`DeepGEMM` 的 `mega_mhc` / `tf32_hc_prenorm_gemm` 二进制算子属于外部依赖，本文只检查了 vLLM 的封装和输入参数。CuTe DSL Lamport 邮箱（`all_reduce_mhc.py`）、SM100 边界核（`mhc_boundary.py`）与 SM80 核（`ampere/mhc.py`）均为仓内开源实现，GPU 性能未实测。
 
 以下测试用于检查 mHC 算子、SM 代际路由与 Lamport 归约等价性。命令在 vLLM 仓库根目录执行，本文**未实测**。
 
@@ -182,7 +192,7 @@ pytest tests/kernels/mhc/test_mhc_kernels.py \
        tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_mhc_all_reduce.py
 ```
 
-L1 与 L14 需要单独处理，因为这两层要把从主机内存查到的 Engram 特征加到残差中。查表和异步传输过程见[22 Engram 查表与异步 Prefetch](../22-engram-host-offload-and-prefetch/)。
+回到 L1 与 L14。就算所有卡都已经交回专家增量，下一层要读的四条流里仍然少了一份 Engram 记忆。[第 22 章](../22-engram-host-offload-and-prefetch/)跟踪这份记忆从何处读出，以及哪些工作可以在旧残差写回前完成。[第 23 章](../23-deepseek-v41-and-dbo-overlap/)再把归约和查表放回一次完整前向，检查两者能否同时使用后台流。
 
 [^vllm-dsv41-model]: `vllm/models/deepseek_v41/nvidia/model.py:587-590, 643, 680-738, 1778-1792`（Apache-2.0），实现 `hc_expand`、`finalize_mhc_broadcast_weights` 与 Engram 层显式边界拆分。
 

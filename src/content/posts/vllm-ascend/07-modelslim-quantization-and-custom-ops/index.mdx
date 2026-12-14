@@ -14,7 +14,7 @@ toc: true
   <code>vllm-ascend@b776261</code>
 </div>
 
-量化线性层的输入行数恰好等于输出通道数时，沿错误维度广播尺度也可能成功。以两行两列的输出为例，错误实现的形状和首个元素都可能符合预期，其他元素却有偏差。验证尺度广播需要分别检查行索引和输出通道索引。
+[第 01 章](../01-oot-plugin-and-patch-architecture/)中，加载器把 `gate_proj` 和 `up_proj` 放进同一个融合参数的不同分片。到这里，只能确定每一段权重来自哪里。要算出正确的输出，ModelSlim 还要给这两段选定兼容的量化方案，把尺度对准输出通道，再将本卡的权重排成设备算子需要的格式。图 1 按加载与调用顺序画出了这三个环节。
 
 ```mermaid caption="图 1：线性层的权重加载、量化处理与设备调用"
 flowchart TB
@@ -28,6 +28,8 @@ flowchart TB
 ```
 
 ## 整数量化的尺度广播与反量化公式
+
+量化线性层的输入行数恰好等于输出通道数时，沿错误维度广播尺度也可能成功。以两行两列的输出为例，错误实现的形状和首个元素都可能符合预期，其他元素却有偏差。验证尺度广播需要分别检查行索引和输出通道索引。
 
 令第 $i$ 行激活近似为 $a_i Q^x_i$，第 $j$ 个输出通道的权重近似为 $b_j Q^w_j$，这里先假设无零点、无偏置。点积沿归约维求和，输出矩阵的行和列分别对应激活尺度和权重尺度。
 
@@ -53,7 +55,7 @@ print(apply(False), apply(True))
 
 ## ModelSlim 的逐层量化方案选择
 
-ModelSlim 的描述文件按检查点名称写配置，模型构造时可能把多个线性层合并为一个对象。先把运行时层名前缀映射回描述文件，再核对其中各分片的量化约定。两个分片位宽相同仍可能具有不同尺度布局。
+上面的 $b_j$ 对应一个输出通道。合并 gate 和 up 后，必须知道这个通道来自哪一段，才能找到随它一起加载的尺度。ModelSlim 的描述文件按检查点名称写配置，模型构造时可能把多个线性层合并为一个对象。先把运行时层名前缀映射回描述文件，再核对其中各分片的量化约定。两个分片位宽相同仍可能具有不同尺度布局。
 
 ```mermaid caption="图 2：vLLM 抽象基类与 vllm-ascend 量化适配器及方案类关系"
 classDiagram
@@ -130,7 +132,23 @@ Stage 1 权重全部加载到设备后，Stage 2 `process_weights_after_loading(
 
 把逻辑矩阵分到各卡之后才能知道本卡维度是否整除硬件块宽。读取权重时先用能辨认行列的内容验证分片，再做设备格式转换。要支持热重载，还要查转换后使用的是原存储还是新地址。
 
-同时，`utils.py` 的 `_should_trans_nz()` 与 `maybe_trans_nz()` 会拦截归约维或输出维退化为单元素（$k = 1$ 或 $n = 1$）的矩阵并保留 ND 格式，防止触发 `aclnnMatmulWeightNZ` 报错[^nz-guard]。面向 **RL（Reinforcement Learning，强化学习）** 热重载的 `W8A8_MXFP8` 与 `W4A8_MXFP` 会缓存原始形状，重载时调用 `restore_weights_for_rl_loading()` 恢复 ND 并原地覆写，守住已被静态图捕获的指针地址[^mxfp8-sch][^w4a8mx-sch]。
+### 哪些权重会转换为 NZ
+
+普通连续格式（ND）按原来的维度组织元素，分形格式（FRACTAL_NZ）按设备矩阵运算所需的块组织元素。对经过 `maybe_trans_nz()` 的权重，`_should_trans_nz()` 依次判断下列条件，命中一行就结束。[^nz-guard]
+
+| 按顺序检查                                                   | 此时的选择                                            |
+| ------------------------------------------------------------ | ----------------------------------------------------- |
+| FP32、只有元信息的 meta 张量，或矩阵归约维、输出维有一维为 1 | 跳过转换。单元素维不满足 `aclnnMatmulWeightNZ` 的要求 |
+| 设备策略为 `FORCE_NZ`                                        | 转为 NZ                                               |
+| 普通策略且 `weight_nz_mode` 为 0                             | 保留原格式                                            |
+| BF16 或 FP16                                                 | 仅模式 2 转换                                         |
+| 其余受支持的类型，如量化权重                                 | 普通非零模式下转换                                    |
+
+例如，同为模式 1 的 BF16 和整数量化权重，在普通策略下会走向不同格式。再把本卡输出宽度缩到 1，即使设备要求强制 NZ，也会先被第一行排除。这里讨论的是矩阵权重。[第 03 章](../03-npu-worker-runner-and-kv-layout/#kv-张量的布局步幅与元素偏移)里的 PA_NZ 描述分页 KV 的读取方式，不能用权重开关推断缓存格式。
+
+强化学习热重载时还要考虑参数会再次写入。相关配置可将普通模式设为 0。面向 **RL（Reinforcement Learning，强化学习）** 热重载的 `W8A8_MXFP8` 与 `W4A8_MXFP` 会缓存原始形状，重载时调用 `restore_weights_for_rl_loading()` 恢复 ND 并原地覆写，守住已被静态图捕获的指针地址[^mxfp8-sch][^w4a8mx-sch]。[^nz-policy]
+
+[^nz-policy]: `vllm_ascend/utils.py:410-444`、`vllm_ascend/ascend_config.py:396-401`。
 
 ```mermaid caption="图 5：W8A8_DYNAMIC 线性层与 W4A8_MXFP MoE 层的张量形状演化"
 flowchart LR
@@ -182,6 +200,8 @@ hidden_states, out_scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
 </details>
 
 ## 自定义算子的 Python 入口与设备分派
+
+图 5 已经确定权重、输入和尺度的布局。下一步要确认 Python 选中的实现与实际接收这些张量的设备算子一致。
 
 ```mermaid caption="图 6：单步前向三级自定义算子路径与静态图入图分发时序"
 sequenceDiagram
@@ -310,7 +330,7 @@ vllm-ascend/
 >
 > `vllm-ascend/csrc/` 下的绑定层与自研 OPP 算子、`vllm_ascend/quantization/` 与 `vllm_ascend/ops/` 全部在仓内开源并经源码核验；闭源 CANN 二进制库 `libopapi.so`、`libascendcl.so`、ATB 扩展本体与 `npugraph_ex` 编译器本体核验止步于 Python/C++ 调用契约。受限于无真实昇腾 NPU 硬件环境，上述分支的真实吞吐与算子执行均**未实测**。
 
-完成量化权重重排与自定义算子挂载后，下一章[08 昇腾 MLA 与混合滑窗注意力后端](../08-ascend-mla-and-swa-attention/)将进入注意力计算层，拆解 `AscendMLAImpl` 的 `PA_NZ` 布局、`UpdatableGraph` 任务更新与混合滑窗掩码调度。
+把一层权重拆开验证时，先比较融合前后的通道顺序，再还原量化尺度，最后检查本卡格式和实际调用。若线性投影已经对齐，沿[第 08 章](../08-ascend-mla-and-swa-attention/#普通注意力如何读取混合批次)检查 Q、K、V 的使用。若偏差只出现在专家层，则沿[第 10 章](../10-ascend-megamoe-and-mc2/)复查路由后各专家收到的分片。
 
 [^modelslim-cfg]: `vllm_ascend/quantization/configs/modelslim_config.py:87-235, 382-496, 843-941, 1048-1100`（Apache-2.0），包含 `UPDATED_PACKED_MODULES_MAPPING`、绑定方法 MoE 加载器与 `maybe_update_config`。
 

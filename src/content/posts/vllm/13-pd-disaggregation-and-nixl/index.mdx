@@ -15,9 +15,26 @@ import DpKvTransferInteractive from './interactive/DpKvTransferInteractive';
   <code>vllm@99b0b0b0</code>
 </div>
 
-预填充端 P 写完四个 KV 块后，将首个输出 token 和块号交给解码端 D。P 的本地计算已经完成，但 D 可能尚未开始读取这四个块。
+长提示的预填充（Prefill）一次处理许多查询，逐词解码（Decode）则要反复访问已有的 KV。把两个阶段交给独立实例，可以分别安排批次和设备容量。但换一台设备继续生成，解码端 D 就必须拿到预填充端 P 已经算出的历史。只有减少的排队和执行时间足以抵消交接成本，拆分才可能改善延迟。
 
-在预填充与解码分离（PD 分离）的拉取模式下，接收端先获得地址等传输元数据，再发起读取。如果 P 提前复用源地址，D 读取的数据形状、长度和地址都可能正确，内容却已经属于另一条请求。因此源块的生命周期必须覆盖远端读取。
+[第 06 章的 KV Connector](../06-kv-cache-manager-and-scheduler-protocol/#kv-connector-如何把外部-kv-接入调度)把外部命中、目标块和传输完成分开管理。在预填充与解码分离（PD 分离）中，P 端还多了一项责任。它结束本地计算后，D 端可能尚未开始读取。此时若覆写源块，地址和长度都能对上，内容却已经属于另一条请求。
+
+## 代理怎样交接请求与远端块信息
+
+切分服务之前，先把单实例的一次生成分成三个问题。用户向谁提交提示词？D 从哪里知道 P 持有哪段 KV？谁真正搬运这些字节？代理负责转交请求和描述信息，连接器在两端把请求映射到各自的缓存块，传输后端再访问对应内存。
+
+`KVConnectorFactory` 遇到 `NixlConnector` 时读取 `transfer_mode`。默认的 `pull` 由接收端发起读取，`push` 由发送端发起写入。发起者不同，何时能交出目标地址、何时能归还源页也需要分别核对。下面跟踪拉取路径。[^vllm-nixl-facade][^vllm-nixl-push-worker][^handoff]
+
+以上游多轮代理的首轮请求为例，代理先向 P 发出一个非流式请求，把 `max_tokens` 设为 1。代理从响应中取出 `kv_transfer_params`，更新远端主机信息后附到发往 D 的请求上，随后转发 D 的输出流。这里的 1 限制 P 请求的生成长度。这个示例交接的是传输参数，不能据此推断所有代理都会把 P 采到的首词拼入 D 的输入。[^proxy]
+
+| D 收到的字段                                          | D 需要回答的问题                   |
+| ----------------------------------------------------- | ---------------------------------- |
+| `remote_engine_id`、`remote_request_id`               | 到哪个实例查哪一次请求？           |
+| `remote_block_ids`、`remote_num_tokens`               | 源端导出了哪些块、计算了多少位置？ |
+| `tp_size`、`pp_size`、`dcp_size`                      | 两端的分片怎样对应？               |
+| `remote_blocks_expiry_time`、`remote_lease_extension` | 读取是否仍在有效期内？             |
+
+D 先查本地前缀。拉取连接器从允许远端提供的提示长度中减去本地已计算的长度，剩余量为正时才报告异步命中。若配置要求 D 重算尾部，还要先扣除这段尾部。D 在自己的池里分配目标块，源端块号只用于定位远端数据。[^handoff]
 
 ```mermaid caption="图 1：拉取模式下的远端读取确认与源块释放"
 flowchart TB
@@ -30,13 +47,13 @@ flowchart TB
 
 ## PD 两端的完成条件与源块生命周期
 
-P 端的完成条件是最后一次远程访问已经结束，源块可以归还。D 端的完成条件是目标页已填好、校验通过，可以安排依赖它的计算。两个信号不保证在相同时刻到达。请求从 P 的计算队列消失时，可能两者都没发生。
+P 至少经历两次“结束”。它先完成本地计算，退出运行队列。等远端不再读取源地址，才可以放开传输持有的块引用。D 关心的是目标页是否已经写好并通过检查。两个信号到达的时刻可能不同。
 
 以请求 `r1` 的四个物理块 `[b4, b5, b6, b7]` 为例。图 2 中，`Scheduler` 先把请求移出计算队列，等 D 端读完数据后再归还物理块[^vllm-sched-hook][^vllm-nixl-lease]。
 
 ![上方展示 P 端将 finished 请求移出 running 却保留在 self.requests 以锁定物理块，D 端将请求泊入 WAITING_FOR_REMOTE_KVS；下方展示 30 秒初始租约、5 秒批量心跳续约 20 秒与 5 秒安全余量重检时间线](./diagrams/07-pd-lease-and-delayed-free.drawio '图 2：源块的租约续期与延迟释放')
 
-传输结束后，两端各自处理完成信号。D 端收到 `finished_recving` 后记下请求 ID，下一轮调度时再检查请求能否继续执行。P 端收到 `finished_sending` 后调用 `_free_blocks()` 归还源块（`scheduler.py:3729-3742, 3778-3792`）。
+D 收到 `finished_recving` 后记下请求 ID，下一轮仍须核对失败记录。收到完成通知只表明传输结束，不能替代数据有效性检查。P 通过 `finished_sending` 解除延迟释放，其他请求仍持有的块继续受保护。这里沿用[第 06 章的失败回退与引用规则](../06-kv-cache-manager-and-scheduler-protocol/#加载失败时从哪里重新计算)。
 
 ```python
 # vllm/v1/core/sched/scheduler.py:3357-3373, 3778-3792 (调度保活与传输完结回执)
@@ -67,11 +84,13 @@ for req_id in kv_connector_output.finished_sending or ():
 
 假设租约为 $30$ 秒，请求在代理层排队超过 $30$ 秒才发到 D 端。此时 D 端还没来得及发送第一次心跳，P 端就可能已经回收了源块。NIXL 在两端分别检查租约，防止 D 端读取过期数据[^vllm-nixl-lease]。
 
-- **批量心跳续约**：默认 `kv_lease_duration` 为 $30$ 秒时，`_heartbeat_interval` 取 $1/6$ 即每 $5$ 秒发一次批量心跳，每次顺延 $20$ 秒[^vllm-nixl-base-sched][^vllm-nixl-base-worker]。
-- **时钟偏差校正与安全余量**：握手回包附带打标进程的 `time.perf_counter()`[^vllm-nixl-base-sched]。D 端在读写前后均以 `clock_offset` 折算截止时间并加 $5$ 秒余量重检，拦截过期块[^vllm-nixl-pull-worker]。
+- **定期续租**。默认 30 秒租约对应 5 秒的心跳间隔，续租量为 20 秒。读写安全余量取 5 秒与租期六分之一中的较小值。修改租期时应一起核对这三个值。[^vllm-nixl-base-sched][^vllm-nixl-base-worker][^timing]
+- **校正时钟**。握手回包附带对端时钟读数，D 按估计的时钟偏差换算截止时间，在读写前后都检查是否还留有安全余量。[^vllm-nixl-pull-worker]
 - **过期拒绝与发送端回收**：一旦 D 端判定租约可能过期，立即拒收这批块并把请求放入 `failed_recving`，由 `kv_load_failure_policy` 决定直接报错或本地重算；P 端则在每步末通过 `_reap_expired_send_leases()` 扫描已超时且无在途传输的条目自动释放过期块[^vllm-nixl-base-worker]。
 
 ### 异步传输的提交与完成确认
+
+租约限定源页能保留多久，真正的读取还要等运行器提交。图 3 把通用钩子画在同一条时间线上。跟踪 NIXL 拉取时，重点看绑定元数据、启动加载和收集回执。逐层等待与逐层保存属于其他连接器可以选择的路径。
 
 ```mermaid caption="图 3：KV 传输的提交与完成通知"
 sequenceDiagram
@@ -105,7 +124,9 @@ sequenceDiagram
 
 ## 多路传输的映射与完成通知汇总
 
-图 4 展示了两类映射问题。混合注意力模型中，不同分组需要保留的历史块不同。P、D 两端的块大小或张量并行度不同时，同一段 KV 在两端的物理布局也可能不同。
+前面的 r1 只有一组源块。换成多张卡以后，单个 Worker 可能只负责一部分层或一部分 KV 头。此时先要算清每个 Worker 读写的是哪些位置，才能判断一次返回代表多少工作。
+
+图 4 里有两种独立的变化。[混合注意力组](../07-hybrid-kv-cache-and-hma/)需要的历史范围不同，传输前可以先裁掉不需要的块。[并行拓扑](../10-runtime-topology-and-collectives/)或块大小不同，则要把保留下来的逻辑范围分别换算成两端的地址。
 
 ![上方展示 get_exchange_clipped_blocks 裁剪 SWA 窗口外零块与 SSM 投机槽，并展示 P 块 16 token 平铺进 D 块 32 token 时的尾槽置零保护；下方展示 KVOutputAggregator 统计 TP0 与 TP1 完成计数并只在归零时通知 Scheduler](./diagrams/07-hma-block-mapping-and-aggregator.drawio '图 4：不同块大小的映射与多卡完成通知')
 
@@ -113,15 +134,18 @@ sequenceDiagram
 
 接收端遇到非 MLA 模型且 P 块小于 D 块时（例如 $16$ 对 $32$，即 `block_size_ratio = 2`），`NixlBaseConnectorWorker` 默认采用 `LBHNC` 布局并在 `_pair_blocks_by_last_token()` 中把本地大块展开成远端粒度子块配对写入（`base_worker.py:3900-4006`）。写入完成后，`get_transfer_results()` 调用 `post_process_device_kv_on_receive()`（`base_worker.py:3570-3612`），把末尾未能被远端覆盖到的子块显式清零，避免残留数据影响注意力归约。
 
-假设源端每块有四行，接收端每块两行，八个位置就涉及两个源块、四个目标块。再让两张卡各自搬走一部分。只要其中一张还没结束，另一个完成信号就不能代表整次请求完成。
+假设源端每块 16 行，接收端每块 32 行。64 行历史占四个源块、两个目标块。传输要让目标块的上下两半分别对应正确的源块。若这次读取还涉及两个 Worker，其中一个返回只证明它所负责的那部分已经完成。
+
+### KVOutputAggregator 怎样收齐多个 Worker 的回执
+
+`KVOutputAggregator` 为同一请求分别维护发送和接收还欠多少个完成信号。设接收侧预期数是 2。第一条接收通知把计数从 2 减到 1，调度器还看不到整条请求的完成通知。第二条把它减到 0，聚合器才将请求加入 `finished_recving`。发送侧有自己的计数，不能用一条发送通知抵扣接收任务。[^aggregate]
+
+[第 14 章](../14-kv-offloading-and-external-pools/)还会遇到另一种等待。一个 Worker 可以同时向多个子连接器保存数据，它自己也要先确认各路写回都已结束。
 
 <details>
 <summary>从 Worker 和子连接器收集完整通知</summary>
 
-> [!WARNING] 一个 Rank 完成传输时，其他 Rank 可能还在读取源块
-> `KVOutputAggregator` 按请求分别统计发送和接收还缺几个完成信号（`utils.py:155-168, 202-207`）。`expected_finished_count` 给出初始值。每收到一个 Worker 的完成信号，对应的剩余计数减 1。只有这一侧的计数归零，调度器才会收到相应的完成通知。
-
-以下代码来自 `KVOutputAggregator` 与 `MultiConnector`（多连接器串联场景详见[第 14 章](../14-kv-offloading-and-external-pools/)），展示多 Worker 倒数归零与多子路异步保存聚合逻辑[^vllm-multi]：
+下面两段分别检查多 Worker 的完成计数和多子路的异步保存计数。[^vllm-multi]
 
 ```python
 # vllm/distributed/kv_transfer/kv_connector/utils.py:155-168 (KVOutputAggregator 计数扣减)
@@ -231,7 +255,7 @@ pytest tests/v1/kv_connector/unit/test_nixl_connector.py \
        tests/v1/kv_connector/unit/test_multi_connector.py
 ```
 
-如果要让后续请求也能复用这批 KV，还需要把数据保存到可共享的缓存池。具体实现见[14 多级 KV 卸载与外部缓存池](../14-kv-offloading-and-external-pools/)。昇腾 NPU 上的 PD 传输实现见[05 昇腾 PD 分离与 P2P 传输](../../vllm-ascend/05-ascend-pd-p2p-transfer/)。
+P 和 D 的交接只要求本次请求读完。昇腾实现可沿[远端预填充请求](../../vllm-ascend/05-ascend-pd-p2p-transfer/#mooncake-如何接手一条远端预填充请求)对照目的块分配和源页释放。若想让后续请求也找回这段历史，[第 14 章](../14-kv-offloading-and-external-pools/)会说明同一套连接器接口如何接入缓存池。
 
 [^vllm-kv-cfg]: `vllm/config/kv_transfer.py:50-219`（Apache-2.0），`KVCacheAccess` 显存分配权限标志、`KVTransferConfig` 默认配置与角色判定。
 
@@ -250,3 +274,11 @@ pytest tests/v1/kv_connector/unit/test_nixl_connector.py \
 [^vllm-nixl-push-worker]: `vllm/distributed/kv_transfer/kv_connector/v1/nixl/push_worker.py:85-260`（Apache-2.0），`NixlPushConnectorWorker` 双表配对与 `nixl-push-writer` 写线程。
 
 [^vllm-multi]: `vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py:142-454`（Apache-2.0），`MultiConnector` 与 `_extra_async_saves` 多路完成计数扣减。
+
+[^proxy]: vLLM，`examples/disaggregated/disaggregated_serving/disagg_proxy_multiturn.py:208-214, 422-454`。这是一个代理示例。
+
+[^handoff]: vLLM，`vllm/distributed/kv_transfer/kv_connector/factory.py:135-139` 和其 `v1/nixl/` 下的 `pull_scheduler.py:62-68, 282-300`、`base_scheduler.py:412-419`。
+
+[^timing]: vLLM，`vllm/distributed/kv_transfer/kv_connector/v1/nixl/` 下的 `utils.py:76-78`、`base_worker.py:172-174, 782-791`、`base_scheduler.py:89`。
+
+[^aggregate]: vLLM，`vllm/distributed/kv_transfer/kv_connector/utils.py:147-207`。预期数量可随回执更新。

@@ -14,11 +14,11 @@ toc: true
   <code>vllm-ascend@b776261</code>
 </div>
 
-启动日志中出现了自定义算子的注册记录，处理请求时却仍执行原来的函数。排查这种现象，首先需要确认日志来自哪个进程，以及实际执行前向计算的 Worker 是否完成了同样的注册。
+[引擎卷第 01 章](../../vllm/01-vllm-v1-architecture/#请求状态在前端引擎与执行器中的分布)把服务拆成前端、引擎和执行模型的 Worker。迁到昇腾时，这些进程要对同一份模型配置作出一致的解释，实际执行的 Python 类和算子却由各自的进程加载。于是会出现一种容易误判的故障，启动日志里明明有昇腾算子的注册记录，处理请求的 Worker 却仍在调用原函数。
 
 ## 插件注册的进程隔离
 
-示例用字典模拟模型注册表。父进程替换实现后，两个独立启动的子进程按同一模型名查询。一个保留默认实现，另一个在自己的解释器内重新注册。实验只依赖 Python 标准库。
+注册表是进程里的对象。把一个模型名指向新类，只会改变读到这张表的调用方。先用字典模拟一次注册，再让两个独立启动的子进程查询同一个名字。一个只加载原表，另一个在自己的解释器内重新注册。实验只依赖 Python 标准库。
 
 ```python
 # a01_plugin.py
@@ -129,7 +129,9 @@ classDiagram
 
 ### 平台预注册与配置校验钩子
 
-设备选项需要在命令行解析之前注册，否则解析器会直接拒绝该参数。依赖模型类型和并行度的检查则需要完整配置。平台插件分别在预注册和配置校验阶段处理这两类工作。[^ascend-platform]
+找到 `NPUPlatform` 以后，平台还要在两个时刻参与决策。设备选项要在命令行解析前注册，否则解析器会拒绝该参数。判断哪个 Worker 能运行当前模型则需要完整配置。平台插件分别在预注册和配置校验阶段处理这两类工作。[^ascend-platform]
+
+例如，`worker_cls` 保留 `auto` 时，平台会结合硬件配置选择 Worker。调度器也有单独的选择条件。把预填充和解码交给不同实例后，解码端可以开启专用的重算调度，预填充端遇到同一开关却会告警并关闭。排查时要比较校验后的类和配置，不能只比启动命令。[第 06 章](../06-ascend-kv-pool-and-offloading/#解码端的抢占卸载与重算)再跟踪这个选择如何影响请求恢复。[^platform-select]
 
 ```mermaid caption="图 2：启动期插件发现、两阶段平台配置与 spawn 子进程重放时序"
 sequenceDiagram
@@ -199,6 +201,8 @@ def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
 
 ## 模型、算子与补丁的注册入口
 
+平台确定以后，模型名称、连接器名称和算子调用仍要分别解析。以 DeepSeek-V4.1 为例，模型注册决定谁构造网络，权重加载器决定检查点里的张量落在哪个参数上，真正进入前向后才轮到算子分派。图 3 按入口列出这些扩展点。
+
 ```mermaid caption="图 3：vllm-ascend 六大 OOT 接口映射与四层软硬件执行栈"
 flowchart TB
   subgraph UP["vLLM 上游抽象与 vllm-ascend 六大 OOT 接口"]
@@ -230,7 +234,11 @@ flowchart TB
 
 若只替换一层矩阵乘法，先沿算子分发找实现。若要改变整个模型创建哪些子层、如何解释权重名，就要在模型注册阶段选择设备模型类。若改变的是缓存规划规则，先看平台返回的构建器。把所有变化都放在模型初始化里，会错过更早的规划动作。
 
-当模型引入多模态外包、专属路由偏置或融合专家排布时，仅靠算子级 `CustomOp` 无法覆写整网模型类的构造与权重分发。为此，`vllm-ascend` 在 `setup.py:512` 声明 `ascend_model = vllm_ascend:register_model` 通用插件，在进程启动期覆盖上游模型映射[^ascend-setup][^ascend-model]。
+同一个名字在不同平台上可能指向不同实现。例如安装包声明了 `ascend_kv_connector`，它调用 `register_connector()`，把 `MultiConnector` 这个上游名称重新注册到 `AscendMultiConnector`。这会影响多个来源同时报告前缀命中时的选择。[第 06 章](../06-ascend-kv-pool-and-offloading/#多个连接器如何选择读取来源)先判断配对历史和抢占尾块，再用[上游顺序](../../vllm/14-kv-offloading-and-external-pools/#多连接器的读取选路和写回确认)查询其余请求。[^connector-entry]
+
+同一个注册函数还会替换 CPU 卸载和分层卸载的传输实现，调度侧仍沿用上游管理器。反过来，配置为 `MooncakeConnectorV2` 时，还要根据逐层开关判断是[由 D 拉取还是由 P 推送](../05-ascend-pd-p2p-transfer/#mooncake-如何接手一条远端预填充请求)。因此排查插件是否生效，需要同时记录调度端和执行端的类名。[^connector-entry]
+
+模型层也有类似问题。若要改变整网构造和权重分发，只替换某个 `CustomOp` 就不够了。`ascend_model` 通用插件在进程内注册模型实现，加载器据此选择处理检查点的代码。[^ascend-setup][^ascend-model]
 
 <details>
 <summary>沿安装包入口核对架构名与注册类</summary>
@@ -265,6 +273,12 @@ ModelRegistry.register_model(
 
 </details>
 
+### 从检查点名称找到本卡的参数
+
+图 4 中加载器要解决两个不同的问题。第一步决定某份权重属于哪个参数的哪一片。第二步在数据已经装好以后，按实际要用的算子调整存储格式。
+
+以昇腾的 DeepSeek-V4.1 加载路径为例。检查点中普通前馈层的 `gate_proj` 和 `up_proj` 分开保存，模型里却共用 `gate_up_proj`。映射表将两者分别标成分片 0 和 1，加载器才能把同一个参数填完整。专家层也有以 `gate_proj` 结尾的名字，还需要专家号。若抢先套用普通层的替换规则，后面的专家映射就找不到原名了。因此加载器会先跳过需要专门处理的专家权重。[^weight-map]
+
 ```mermaid caption="图 4：OOT 模型覆盖注册与 BaseModelLoader 两阶段权重重排时序"
 sequenceDiagram
   autonumber
@@ -292,7 +306,7 @@ sequenceDiagram
 
 ### 权重加载后的 FRACTAL_NZ 格式转换条件
 
-Stage 1 结束后，上游 `process_weights_after_loading()`（`vllm/model_executor/model_loader/utils.py:148-220`）遍历所有子模块，调用各层 `quant_method.process_weights_after_loading(module)`[^vllm-loader-utils]。
+两份权重都落到预期的分片后，仍要问矩阵乘算子按什么布局读它们。上游 `process_weights_after_loading()` 遍历子模块，调用各层的 `quant_method.process_weights_after_loading(module)`。这就把格式选择交给了实际加载的量化方法。[^vllm-loader-utils]
 
 在昇腾硬件上，Cube 矩阵单元按 $16 \times 16$ 分块步幅读取右矩阵。因此，昇腾侧在 Stage 2 先由统一门控 `_should_trans_nz()` 与 `maybe_trans_nz()` 决定是否转入 **FRACTAL_NZ（昇腾分形矩阵内存布局）**（`vllm_ascend/utils.py:410-476`）[^ascend-utils]：
 
@@ -395,7 +409,7 @@ def _adapt_routed_experts_cls(routed_experts_cls: Any | None) -> Any | None:
 
 </details>
 
-面向补丁生命周期管理，`vllm_ascend/patch/__init__.py:17-27` 确立了两条工程约束：凡能通过 OOT 接口或上游钩子解决的问题一律不打补丁；每条补丁必须在总清单登记目标、原因与退出计划，待上游合入对应接口（如 `get_mla_prefill_backend_cls` 与 `register_kv_cache_dtype`）后立即清理[^ascend-patch]。
+排查开头的故障时，先在真正执行前向的进程记录模型类与算子实现。若类名不对，回到模型注册和导入次序。若类名正确但参数不对，查分片加载和格式转换。两者都对，再核对运行期补丁挂载的位置。插件仓库也会记录补丁要替换的目标和退出条件，上游提供对应扩展点后便可移除补丁。[^ascend-patch]
 
 下一步在[设备初始化](../02-hardware-abstraction-cpu-binding-and-memory/)确认实际芯片、工作线程和剩余内存。加载了哪一个 Python 类还不能回答这三个问题。
 
@@ -452,8 +466,8 @@ vllm-ascend/
 
 > [!NOTE] 开闭源边界与运行约束
 >
-> 1. **开闭源源码边界**：`vllm` 主干、`vllm_ascend/` Python 插件层、`vllm_ascend/csrc/` C++ 绑定与 `torch_npu` 桥接层均已开源实读核验；底层 `libascendcl.so`、`libhccl.so`、`cann_ops_transformer` 与 Ascend HDK 驱动固件属闭源二进制组件，核验止步于 Python/C++ 接口契约。
-> 2. **运行前置约束**：本地修改 `vllm` 源码导致版本号变化时须设 `VLLM_VERSION` 对齐补丁条件；`VLLM_USE_V2_MODEL_RUNNER=0` 会直接报错中止；310P 启用兼容工作类并跳过标准 Worker 补丁集。
+> 1. 核验范围包括 `vllm`、昇腾 Python 插件、C++ 绑定与 `torch_npu` 桥接层。对 `libascendcl.so`、`libhccl.so`、`cann_ops_transformer` 和 Ascend HDK 固件，本文只核对调用接口。
+> 2. 本地修改 `vllm` 导致版本号变化时，检查 `VLLM_VERSION` 是否满足补丁条件。`VLLM_USE_V2_MODEL_RUNNER=0` 会导致启动失败。310P 使用兼容 Worker，跳过标准 Worker 补丁集。
 
 在具备对应 Python 依赖的 `vllm-ascend` 仓库根目录下，可执行下列 CPU 侧单元测试验证平台钩子、配置校对、权重转换与补丁封装（当前无 NPU 真卡环境，以下命令均**未实测**）：
 
@@ -466,7 +480,13 @@ pytest tests/ut/test_platform.py tests/ut/test_ascend_config.py \
        tests/ut/worker/test_worker_inheritance.py
 ```
 
-插件接入、模型挂载与权重分形重排就绪后，推理引擎落到物理昇腾节点还必须解决四代芯片指令抽象、多路 ARM NUMA 绑核与显存分配器协同问题。我们将在[02 硬件抽象、ARM 绑核与显存管理](../02-hardware-abstraction-cpu-binding-and-memory/)继续拆解底座实现。
+如果 Worker 确实选到了昇腾实现，却只有某一代设备在首批请求到来时报错，下一步就要核对[第 02 章的芯片能力与显存探测](../02-hardware-abstraction-cpu-binding-and-memory/)。若偏差只出现在量化权重上，可以直接比较[第 07 章的转换条件](../07-modelslim-quantization-and-custom-ops/#权重分片与加载后的格式转换)。
+
+[^platform-select]: `vllm_ascend/platform.py:1322-1352, 1602-1636`，平台选择 Worker 和调度器，Apache-2.0。
+
+[^connector-entry]: `setup.py:509`、`vllm_ascend/__init__.py:80-91`、`vllm_ascend/distributed/kv_transfer/__init__.py:57-79`，安装包入口与同名覆盖，Apache-2.0。
+
+[^weight-map]: `vllm_ascend/models/deepseek_v41/model.py:2260-2275, 2356-2379`，普通参数与专家分片的映射顺序，Apache-2.0。
 
 [^ascend-setup]: `vllm_ascend`：`setup.py:506-517` 与 `pyproject.toml:1-100`（Apache-2.0），声明 `vllm.platform_plugins`（`ascend`）、4 个 `vllm.general_plugins` 与指标提供方入口。
 

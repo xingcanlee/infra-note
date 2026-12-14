@@ -1,6 +1,6 @@
 ---
 title: '06 昇腾 KV 缓存池：MemCache 与多后端'
-description: '把一次外部前缀命中拆为查键、租用、发布和回读，穷举两个消费者的完成顺序，定位逐层轮转缓冲的提前覆盖。'
+description: '从目标与草稿的配对命中讲到末块恢复，追踪外部历史何时发布、抢占后从哪里续算以及多路读完后何时可以覆写。'
 series: { id: vllm-ascend, order: 7 }
 pubDate: 2026-10-14
 draft: false
@@ -14,13 +14,43 @@ toc: true
   <code>vllm-ascend@b776261</code>
 </div>
 
-第 0 层的 KV 同时写入外部池并传给解码节点。第 2 层准备复用同一个暂存槽时，外部池已完成写入，点对点传输仍在读取。此时覆写暂存槽会破坏正在传输的数据。
+[第 05 章](../05-ascend-pd-p2p-transfer/)中，P 把一次请求的历史交给 D。若把同一份 KV 也写进共享池，下一条请求就有机会跳过重复的预填充。能省多少计算取决于新请求需要哪些状态。原页何时可以覆盖，则取决于旧请求还有哪些读者。
 
-单个连接器的完成通知只覆盖本次操作。复用物理内存需要汇总所有使用该区域的连接器状态，判断最后一次读取是否已经完成。
+## 多个连接器如何选择读取来源
+
+[引擎卷第 14 章](../../vllm/14-kv-offloading-and-external-pools/#多连接器的读取选路和写回确认)给出了普通 `MultiConnector` 的规则。假设本地进度不变，两路分别能补 8 和 12 个位置，按配置顺序选 8。第二路若还没返回确定的长度，整次查询也得等。昇腾插件把同名入口注册为 `AscendMultiConnector`，在这条通用规则前增加了两项判断。[^ascend-order]
+
+| 先检查的条件                                           | 为什么要单独处理                 | 查询结果                                                             |
+| ------------------------------------------------------ | -------------------------------- | -------------------------------------------------------------------- |
+| 稀疏注意力（SFA）和 DSpark 的纯生产端要求完整提示      | 目标模型和草稿模型要从同一处继续 | 找不到配对提供方时返回 0，找到多家则报错。只有一家时直接采用它的答复 |
+| 没有进入上一分支，但某个连接器保存了本请求抢占前的状态 | 未写满的尾块可能还没有完整块哈希 | 先问保存者。正数直接使用，`None` 继续等，零才进入通用查询            |
+| 其余请求                                               | 可以按普通前缀复用               | 沿用上游的顺序和未决规则                                             |
+
+例如，第一家存着 1024 个位置的目标 KV，第二家能同时恢复目标和草稿。若请求必须成对恢复，第二家报告 0 就要从本地进度开始补算。它报告 `None` 就等结果。两种情况下都不能先拿第一家的 1024 个位置开算，否则[草稿模型](../12-ascend-speculative-decoding-mtp-dspark/)没有相应的上下文。[^paired-example]
+
+[^ascend-order]: `vllm_ascend/distributed/kv_transfer/__init__.py:57-79`、`ascend_multi_connector.py:28-69,202-234`，对照 `vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py:505-524`。
+
+[^paired-example]: `tests/ut/kv_offload/test_ascend_multi_connector.py:85-127,158-182` 中的配对查询和抢占优先级用例。
+
+## 解码端的抢占卸载与重算
+
+上表的第二条规则有个前提，抢占发生时必须有人保存了这条请求。[引擎卷第 02 章](../../vllm/02-continuous-batching-and-scheduler/)中，本地块不足可以让请求让出资源、稍后重算。PD 分离后，D 怎样才能把缺失的预填充工作交还 P？
+
+先看[平台配置](../01-oot-plugin-and-patch-architecture/)。显式开启 `recompute_scheduler_enable` 时，纯 P 端会告警并关闭它，缺少传输配置或角色为 `kv_both` 会报错。纯 D 端进入专用调度器选择，具体实现还受异步调度和 DyntraLB 影响。[^recompute-role]
+
+D 准备抢占时先尝试连接器的卸载钩子。成功就沿上游抢占流程让出本地资源。钩子不可用或卸载失败时，通常会记录需要交回 P 的请求，在 D 本地结束。到这里 P 还没有完成重算。若输出投影或 MLP 的细粒度张量并行度大于 1，这个失败分支会直接中止。[^recompute-role]
+
+以 `PreemptOffloadConnectorV1` 为例，`PreemptOffloadScheduler`（`preempt_offload/manager.py:61-300`）按每卡 CPU 配额在驱逐前拦截 `update_state_before_preempt()`，异步暂存整块与未哈希尾块并优先回迁[^preempt-conn][^preempt-mgr]。
+
+恢复时再看两条请求。第一条成功取回全部 9 个位置，且没有额外重放窗口。调度器先按 9 登记缓存，再把计算游标退到 8，重算末词取得下一步分布。第二条同样收到完成通知，实际恢复失败，有效长度为零，调度器必须释放预留块。**完成通知只能结束等待，能接着算多远还要看有效长度。**[^resume-tail]
+
+[^recompute-role]: `vllm_ascend/platform.py:1322-1352`、`vllm_ascend/core/recompute_scheduler.py:128-203`，对照 `tests/ut/test_platform.py:1743-1900`、`tests/ut/core/test_recompute_scheduler.py:67-188`。
+
+[^resume-tail]: `tests/ut/kv_offload/test_preempt_offload_connector.py:996-1042` 和 `vllm/v1/core/sched/scheduler.py:3675-3724`。
 
 ## 缓存键到物理内存区域的映射
 
-`AscendStoreConnector`（`ascend_store_connector.py:157-598`）向上实现 `KVConnectorBase_V1` 与 `SupportsHMA`，向下按 `use_layerwise` 与后端 `layerwise_data_plane` 路由到两套调度与执行分支[^ascend-store]。
+抢占保存的尾块属于原请求。若另一条请求只知道自己的提示词，它需要用内容查找已经发布的历史。`AscendStoreConnector` 对上实现 `KVConnectorBase_V1` 和 `SupportsHMA`，对下用 `use_layerwise` 和后端的 `layerwise_data_plane` 选择搬运方式。[^ascend-store]
 
 如图 1 所示，关闭逐层开关时走 `KVPoolScheduler` 与 `KVPoolWorker`，通过 `LookupKeyServer` 委派 TP0 执行整块探活。开启 `use_layerwise=True` 时切入 `LayerwiseKVPoolScheduler` 与 `LayerwiseKVPoolWorker`，并在 `planes/` 层分岔为 `GvaDataPlane`（`MemcacheBackend`）和 `BlockKeyDataPlane`（`MooncakeBackend`），同时强制计算图进入 `PIECEWISE` 模式[^ascend-store][^layer-sched][^layer-worker]。
 
@@ -37,9 +67,9 @@ flowchart TB
 
 ![AscendStore 顶部控制面在 MemCache 下以 init_bm=False 免占 NPU，中段按 GVA、Mooncake block_key 与 Yuanrong MSetD2H 分流三后端，底层对比 MemCache 临时张量预热 SSD 与 Mooncake ExistOptions 退避机制](./diagrams/06-ascend-store-memcache-gva-tiers.drawio '图 2：AscendStore 三后端存储池与 MemCache GVA / UBS IO 分层架构')
 
-在多卡分布式部署中，`AscendStoreConnector` 通过三项核心控制面机制保证语义一致性：
+图 2 中的三个后端共用一套查询入口。一个键要成为可复用的命中，先要确定保留哪些块、哪些组件一起发布，以及哪些卡需要确认写入。
 
-- **`AscendStoreKVEvents` 法定人数聚合**：`ascend_store_connector.py:86-154` 按组复制因子检查 `count * factor >= num_workers`，所有写入 worker 全部上报后才由 `pop_common_events()` 发布 `BlockStored`[^ascend-store]。
+- `AscendStoreKVEvents` 按组复制因子检查 `count * factor >= num_workers`，满足覆盖要求后才由 `pop_common_events()` 发布 `BlockStored`。[^ascend-store]
 - **`--prefix-cache-retention-interval` 掩码**：该参数替代旧环境变量 `VLLM_PREFIX_CACHE_RETENTION_INTERVAL`，由 `AscendStoreCoordinator` 生成滑窗与 Mamba 的保留点掩码（0 仅保重放，正整数定距，None 稠密）[^ascend-doc][^pool-sched]。
 - **`DSparkPrefixKeys` 联合复用**：组合 `SfaRemoteD2HConnector` 与 `MemCache` 时，生成以模型与并行配置 SHA-256 为键的 `dspark-prefix-v1@...`，并置 `use_eagle = True` 原子发布目标与 Draft 前缀[^ascend-store][^dspark-prefix]。
 
@@ -115,7 +145,7 @@ finally:
 
 ## MooncakeBackend 与 YuanrongBackend 的存储接口
 
-除默认的 GVA 数据面外，`AscendStoreConnector` 还支持 `MooncakeBackend` 与 `YuanrongBackend` 两套差异明显的分布式后端[^mooncake-backend][^yuanrong-backend]。
+把后端换成 `MooncakeBackend` 时，查找对象变成存储池里的块键。虽然与[第 05 章](../05-ascend-pd-p2p-transfer/)的传输引擎同名，这里服务的是以后才到达的请求。`YuanrongBackend` 又改变了写前检查和回读接口。对比时可以沿同一个键追踪谁分配、谁发布，以及读者等到什么条件才可以开始搬运。
 
 ### Mooncake 的内存对齐、SSD 退避与多租户隔离
 
@@ -142,7 +172,7 @@ finally:
 
 ## 多连接器的读取完成条件与暂存槽复用
 
-每次使用暂存槽都记录对应层号。示例分别模拟外部存储和点对点传输先完成的情况。槽位切换到下一层后，上一层的通知必须失效。等待集合只包含实际订阅本层的消费者。
+前面只为请求选了一个读取来源。写回时，外部池和点对点传输却可能同时读取第 0 层的暂存槽。假设第 2 层将覆写它，任意一方先完成都不够。下面让两方各先完成一次，再让第 0 层的迟到通知落到第 2 层，检查等待集合有没有被错误清空。
 
 ```python
 # a06_readers.py
@@ -163,11 +193,13 @@ for first, last in permutations(["store", "peer"]):
 print("both orders safe")
 ```
 
-然而，`AscendMultiConnector` 把 P2P 连接器（`MooncakeLayerwiseConnector`、`MooncakePushConnector` 或 `SfaRemoteD2HConnector`）与 `AscendStoreConnector` 组合使用时，物理槽位复用会引发竞态。存储侧写完第 0 层就准备让第 $B$ 层覆写该物理槽位，但 P2P 侧可能尚未发完第 0 层[^multi-conn]。
+图 4 把两层的例子推广到 $B$ 个轮转槽。第 $B$ 层准备写入时，`AscendStoreConnector` 可能已保存第 0 层，点对点连接器仍在发送。要等到最后一个读者退出才能改写。[^multi-conn]
 
-`AscendMultiConnector` 借助 `_configure_layerwise_reuse_completion()` 锁死该窗口（图 4）。初始化时，它收集具备 `supports_layerwise_buffer_reuse` 的生产者，并将 `wait_for_layer_reuse` 等待器注入存储后端。前向过程中 `on_kv_cache_written()` 与 `save_kv_layer()` 先在 Phase 1 让 P2P 提供者关闭复用门控，Phase 2 再放行存储写入并触发 `StoreSaveDone`[^multi-conn][^layer-worker]。
+`_configure_layerwise_reuse_completion()` 收集支持逐层复用的生产者，向存储后端注入 `wait_for_layer_reuse`。第 0 层写完后，先让点对点提供方登记自己还在使用该槽，再放行存储写入。这样即便 `StoreSaveDone` 很快到达，存储侧也能看到另一位读者。[^multi-conn][^layer-worker]
 
-下一轮覆写前，执行流必须等待双事件同时就绪。此外，`AscendMultiConnector.get_num_new_matched_tokens()` 还会优先匹配 `DSparkPrefixCache` 与 `PreemptOffloadConnectorV1`，避免未哈希尾部块被普通前缀池截胡[^multi-conn]。
+这里有两个读者是因为两条路径都订阅了这一层。实际等待集合由提供方和安装的回调决定。没有参加本层传输的连接器不会产生对应的完成事件。[^reuse-test]
+
+[^reuse-test]: `vllm_ascend/distributed/kv_transfer/ascend_multi_connector.py:71-97`、`tests/ut/kv_offload/test_ascend_multi_connector.py:276-316`。
 
 ![上半部分展示 LayerwiseCachePlanner 将逻辑层映射到 I 个独立槽与 B 个共享轮转槽并重叠计算与存储；下半部分展示 AscendMultiConnector 先由 Mooncake 关门再由 AscendStore 发布完成的双门控同步](./diagrams/06-layerwise-pool-ring.drawio '图 4：LayerwiseCachePlanner 共享槽位轮转与 AscendMultiConnector 双门控复用')
 
@@ -175,7 +207,7 @@ print("both orders safe")
 
 ## 分离式 KV 缓存的视图转换与卸载
 
-`_canonicalize_split_cache()` 先检查是否存在覆盖所有组件的完整物理页视图；若确实分离，则校验组件字节和整除 `unpadded_page_size_bytes`，再由 `_make_int8_block_view()` 构造零拷贝 `[num_blocks, page_bytes]` `int8` 步幅视图（针对 `AscendSFAIndexerCacheSpec` 会先按 `hisparse_block_stride` 切片还原逻辑块步幅）[^native-offload]。数据搬运则由 `SingleDirectionNPUOffloadingHandler`（`native/cpu_npu.py:119-214`）在独立 NPU 流上通过 `torch.ops._C_ascend.swap_blocks_batch` 批量执行 H2D/D2H 拷贝，并在启用共享 mmap 时通过 `unregister_pinned_host_mmap` 守护资源回收[^native-worker]。
+确认了可以搬运的范围和时机，最后还要检查搬运单位。[第 03 章](../03-npu-worker-runner-and-kv-layout/#跨层内存连续性与混合缓存池共享)里的 K、V 和索引可能各有一份视图。卸载时要把逻辑块号换算成这些视图实际覆盖的字节。
 
 ![Tier 1 NPU HBM 承接共享轮转缓冲、抢占截留块与 SFA C8 索引及热槽，Tier 2 Host DRAM 分别对接 Memcache GVA、每卡配额池与全量主 KV 池，Tier 3 由外部存储池与 GlobalMemfabricTE 按代际分流 sdma、device_rdma 与 device_urma](./diagrams/06-ascend-kv-hierarchy.drawio '图 5：昇腾三级 KV 缓存池与 MemFabric 跨代际传输路由')
 
@@ -199,11 +231,10 @@ return torch.as_strided(raw, (num_blocks, page_size_bytes), (manager_stride_byte
 
 `_canonicalize_split_cache()` 先检查是否存在覆盖所有组件的完整物理页视图；若确实分离，则校验组件字节和整除 `unpadded_page_size_bytes`，再由 `_make_int8_block_view()` 构造零拷贝 `[num_blocks, page_bytes]` `int8` 步幅视图（针对 `AscendSFAIndexerCacheSpec` 会先按 `hisparse_block_stride` 切片还原逻辑块步幅）[^native-offload]。数据搬运则由 `SingleDirectionNPUOffloadingHandler`（`native/cpu_npu.py:119-214`）在独立 NPU 流上通过 `torch.ops._C_ascend.swap_blocks_batch` 批量执行 H2D/D2H 拷贝，并在启用共享 mmap 时通过 `unregister_pinned_host_mmap` 守护资源回收[^native-worker]。
 
-### 抢占卸载与稀疏缓存管理
+### 第三方存储与稀疏解码
 
-除统一池与原生卸载外，昇腾还针对抢占保护、第三方接口与稀疏解码提供了三条专用卸载组件：
+前面的抢占路径按请求保留尾块。若目标是接入另一套存储服务，或只让稀疏注意力的热点常驻设备，管理单位也会相应改变。
 
-- **`PreemptOffloadConnectorV1`**：`PreemptOffloadScheduler`（`preempt_offload/manager.py:61-300`）按每卡 CPU 配额在驱逐前拦截 `update_state_before_preempt()`，异步暂存整块与未哈希尾块并优先回迁[^preempt-conn][^preempt-mgr]。
 - **`UCMConnectorV1`**：`UCMConnectorV1`（`ucm_connector/connector.py:37-300`）封装外部 `UCMConnector`，并借 `_get_ucm_delegate_for()` 将未重声明的保留钩子穿透到内部引擎[^ucm-conn]。
 - **`SparseKVOffloadManager`**：TP0 通过 `offload.Scene.SHARED` 分配 2 MiB 对齐 Pinned 共享池并按三限下界定容，仅对 LRU 未命中行调 `_C_ascend` 紧凑算子按需回填[^sparse-mgr]。
 
@@ -270,7 +301,7 @@ vllm_ascend/distributed/kv_transfer/
 > [!NOTE] 开闭源边界、运行限制与上游单测
 >
 > 1. **开闭源核验边界**：`vllm_ascend/distributed/kv_transfer/kv_pool/`、`sparse_kv_offload/` 与 `ascend_multi_connector.py` 源码均已开源并实读核验；外部 `memcache_hybrid.DistributedObjectStore`、`mooncake.store.MooncakeDistributedStore`、`yr.datasystem.HeteroClient`、`ucm` 与 UBS IO 底层库以及 `_C_ascend` 闭源算子核验止步于 Python/C++ 接口契约。
-> 2. **图模式与部署约束**：`AscendStoreConnector` 开启 `use_layerwise=True` 要求 `PIECEWISE` 图模式[^ascend-store]；`LayerwiseKVPoolWorker` 在逐层模式下禁止 PD 异构 TP 或 DCP 不一致[^layer-worker]；`Mooncake` 与 `MemCache` 在 Decode 端开 `use_layerwise=True` 时必须同步设置 `save_decode_cache=true`[^ascend-doc]。
+> 2. `AscendStoreConnector` 开启 `use_layerwise=True` 要求 `PIECEWISE` 图模式[^ascend-store]。`LayerwiseKVPoolWorker` 在逐层模式下禁止 PD 异构 TP 或 DCP 不一致[^layer-worker]。`Mooncake` 与 `MemCache` 在 Decode 端开 `use_layerwise=True` 时必须同步设置 `save_decode_cache=true`[^ascend-doc]。
 
 在配备对应依赖的 `vllm-ascend` 仓库根目录下，可执行下列 CPU 侧单元测试验证 `AscendStoreConnector`、三后端、原生/抢占卸载与双门控生命周期（无 NPU 真机环境，以下命令均**未实测**）：
 
@@ -291,7 +322,7 @@ pytest tests/ut/kv_offload/test_native_cpu_offload.py \
        tests/ut/kv_offload/test_sparse_kv_offload_external_plan.py
 ```
 
-至此，单卡布局、集群通信、点对点 PD 传输与多级缓存池的数据底座已完整铺平。下一章[07 ModelSlim 量化、重排与自定义算子](../07-modelslim-quantization-and-custom-ops/)将切入模型量化、Stage 2 `FRACTAL_NZ` 细粒度重排以及 Triton / AscendC 自定义算子开发。
+排查一次错误的前缀复用，可以分别记录四个时刻。目录何时发布，连接器本轮选中哪段历史，接收端何时读到有效数据，源页最后一位读者何时退出。前两项决定计划省下多少计算，后两项决定这份计划能否安全执行。
 
 [^ascend-store]: `vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/ascend_store_connector.py:66-264, 357-598`（Apache-2.0），`AscendStoreConnector`、`AscendStoreKVEvents` 法定人数聚合与 `requires_piecewise_for_cudagraph`。
 

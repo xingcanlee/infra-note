@@ -1,6 +1,6 @@
 ---
 title: '08 昇腾 MLA 与混合滑窗注意力后端'
-description: '给同一张页表换三种可见范围，推导滑窗和分块查询的掩码，再用两次图重放区分地址错误、长度陈旧与调度分支错误。'
+description: '从混合批次里的一行查询出发，比较全注意力与滑窗的可见范围，再追踪 MLA 的历史表示和图重放时需要刷新的参数。'
 series: { id: vllm-ascend, order: 9 }
 pubDate: 2026-10-16
 draft: false
@@ -16,7 +16,24 @@ import MlaDualBackendInteractive from './interactive/MlaDualBackendInteractive';
   <code>vllm-ascend@b776261</code>
 </div>
 
-一条请求的块长为 4，块表为 `[7,1,3]`。计算位置 8 时，全注意力和宽度为 4 的滑动窗口注意力都写入槽 12，但前者可以读取位置 0 至 8，后者只能读取位置 5 至 8。块表决定数据的地址，注意力模式决定哪些地址参与计算。
+[引擎卷第 15 章](../../vllm/15-attention-backends-and-mla/)把注意力后端的输入分成查询、历史 KV 和描述批次的元数据。[第 03 章](../03-npu-worker-runner-and-kv-layout/#静态图如何补齐查询边界)已经为 R1 找到了槽 14。算子还要知道，和它一起进入计算的有哪些历史位置，读取每个位置时应取完整的键值，还是一份压缩表示。
+
+## 普通注意力如何读取混合批次
+
+平台先选择后端。假设这批请求没有命中优先检查的 FA3 等专用实现，使用常规设备路径。下面列出普通映射表的四种组合。开启 PCP 时，前两项本地快速路径的检查会跳过，平台另查分布式实现。310P 等兼容设备也有单独的映射。[^backend-map]
+
+| MLA | 稀疏索引 | 压缩 | 后端类                   |
+| --- | -------- | ---- | ------------------------ |
+| 否  | 否       | 否   | `AscendAttentionBackend` |
+| 是  | 否       | 否   | `AscendMLABackend`       |
+| 是  | 是       | 否   | `AscendSFABackend`       |
+| 是  | 否       | 是   | `AscendDSABackend`       |
+
+[^backend-map]: `vllm_ascend/platform.py:330-374` 的 `_select_attn_backend_cls`。第三列对应 `use_compress`，与 MLA 对单个位置的低秩表示分开判断。
+
+先选第一行，使用因果全注意力。三条请求的真实边界是 `[0,1,2,5]`。R1 只占输入行 1，当前逻辑位置为 2。沿用块长 2 和块表 `[3,7]`，三个可见位置分别落到槽 6、7、14。若窗口只含最近两个位置，就只读 7 和 14。两次都往 14 写入新 KV。
+
+R2 占输入行 2 到 4。第一行查询可以看到自己的历史和当前行，不能读后面两行。即使底层把预填充和解码拆成两次调用，也要保留各自的因果边界。补到八行时追加的虚拟段不属于 R2。
 
 ```mermaid caption="图 1：物理槽位映射与注意力可见范围"
 flowchart TB
@@ -28,6 +45,8 @@ flowchart TB
 ```
 
 ## 全注意力与滑动窗口的可见位置集合
+
+图 1 把地址和窗口分开计算。为了观察跨页，把块长改为 4，块表换成 `[7,1,3]`。图中位置 10 的窗口从 7 开始。下面往前退到刚跨页的位置 8，此时全注意力和滑动窗口注意力（SWA）都写槽 12。
 
 把窗口宽度定义为包含当前行在内的可见行数 $W$。位置 $t$ 要访问 $[\max(0,t-W+1),t]$。先求出逻辑位置，再逐个查页表，物理地址不一定连续。把位置 7 和 8 放进同一个批次，仍要为每个查询单独决定右边界。
 
@@ -46,27 +65,82 @@ print(slots(8, 4, (7, 1, 5)))
 
 把末页改为 5，只改变最后一项，窗口仍有四行。把宽度改为 3，地址映射规则不动，第一项却被删掉。实现出错时先做这两个独立改动，能把块表问题和窗口问题分开。
 
+## 混合注意力层的历史保留条件
+
+当模型同时包含全注意力层、SWA 滑窗层或环形压缩状态层时，各层物理块步长与保留尾块规则并不一致。GPU 侧使用 `HybridKVCacheCoordinator` 对齐块分配；昇腾补丁层提供 `AscendHybridKVCacheCoordinator`（`patch_kv_cache_coordinator.py:96`）与 `AscendKVCacheConfigBuilder`（`kv_cache_config_builder.py:83`）[^hybrid-coord][^kv-builder]。
+
+```mermaid caption="图 2：vLLM 与 vLLM-Ascend 注意力与混合缓存协调器核心类关系"
+classDiagram
+  direction TB
+  class AttentionBackend {
+    <<abstract>>
+  }
+  class AscendMLABackend {
+    +get_impl_cls() AscendMLAImpl
+  }
+  class AscendAttentionBackend {
+    +get_impl_cls() AscendAttentionBackendImpl
+  }
+  class HybridKVCacheCoordinator {
+    +find_longest_cache_hit()
+  }
+  class AscendHybridKVCacheCoordinator {
+    +lcm_block_size
+    +tail_pool_alignment
+    +use_eagle 扩散
+  }
+  class AscendKVCacheConfigBuilder {
+    +分组规划与原生字节核算
+  }
+  AttentionBackend <|-- AscendMLABackend
+  AttentionBackend <|-- AscendAttentionBackend
+  HybridKVCacheCoordinator <|-- AscendHybridKVCacheCoordinator
+  AscendHybridKVCacheCoordinator ..> AscendKVCacheConfigBuilder : 消费统一页长规格
+```
+
+[第 03 章](../03-npu-worker-runner-and-kv-layout/#多个缓存组怎样确定恢复位置)已经给出跨组协调后的恢复起点。使用 EAGLE 时还要核对这个起点是否扣过尾块。无传输配置的单实例只命中已验证的本地历史，纯 P 端只生产 KV，两者跳过末块丢弃。D 端和兼任收发的实例可能接收外部历史，仍保留上游验证窗口。[^eagle-drop]
+
+[^eagle-drop]: `vllm_ascend/patch/platform/patch_kv_cache_coordinator.py:42-61` 和 `tests/ut/patch/platform/test_patch_kv_cache_coordinator.py:221`。
+
+全注意力仍可能需要位置 0，窗口层却能跳过它。是否可以回收还受共享引用和在途读取约束。即使旧页仍在，也必须按本层语义限制可见范围。
+
+落到注意力算子执行层面，GPU FlashAttention 通过内置 `window_size` 与自动置零逻辑处理滑窗边界。昇腾 `AscendAttentionBackendImpl` 调用的 FIA 算子没有隐式滑窗开关，必须通过 `sparse_mode`、显式 `atten_mask` 矩阵与前后截断参数控制可见范围（图 3）[^fia-attn][^attn-mask]。
+
+![左侧展示 Full Attention 在单 token Decode 时因果隐式满足且 sparse_mode=0；右侧展示 SWA 必须通过 sparse_mode=4 与 pre_tokens=W 屏蔽窗口外历史](./diagrams/07-swa-fia-mask-grid.drawio '图 3：单 token Decode 下 Full Attention 与 SWA 的 FIA 掩码矩阵对照')
+
+图 3 先比较单行解码的两种掩码。再把查询改成多行、非因果窗口或刚才的混合批次，`AscendAttentionBackendImpl` 还会调整掩码和调用方式。[^fia-attn]
+
+- **纯单 token Decode 全注意力**：当 `attn_state == DecodeOnly` 且 `max_query_len == 1` 时，全部历史 KV 位于当前查询之前，设 `atten_mask = None` 且 `sparse_mode = 0`[^fia-attn]。
+- **投机多 token Decode 验证**：若同一批存在 `max_query_len > 1`，算子保留因果掩码并切至 `sparse_mode = 3`[^fia-attn]。
+- **因果 SWA 滑窗注意力**：固定切至 `sparse_mode = 4`，并设置 `pre_tokens = self.sliding_window, next_tokens = 0` 屏蔽窗口左侧历史[^fia-attn]。
+- **非因果双向 SWA（含并行投机）**：调用 `_get_fia_mask_params()` 加载模板掩码，设 `sparse_mode = 4` 与对称半径 `W - 1`[^fia-attn]。
+- **ChunkedPrefill 混合批拆分**：当批次混有 Prefill 与 Decode 时，A5（启用 `CHUNKED_PREFILL_PHASE_SPLIT`）与 `VLLM_BATCH_INVARIANT` 模式走 `_forward_fia_chunked_prefill_split()`，把两阶段拆成两次独立 FIA 调用避免算子退化[^fia-attn]。
+
+上面的手算用的是数学窗口宽度。接口里的前向回看数量是否包含当前行，要结合实际掩码和算子定义验证。最小回归集包含窗口刚满、刚越过左边界、同批两个查询、分块跨页和同图第二次重放。
+
 ## MLA 的数据来源与 KV 读取路径
+
+保持可见位置不变，换成 MLA。现在每个位置提供的内容换了，前面算出的槽号还需要结合实际张量布局才能用于读取。
 
 模型卷已经推导了[展开与吸收的等价条件](../../deepseek/01-mla/)。设备端除了挑选计算路径，还要决定键值是合并存放还是按分量拆开，位置通道在哪里旋转，哪些投影能一起做。
 
 <MlaDualBackendInteractive
   client:visible
-  title="图 2：MLA 双端在 Prefill 展开与 Decode 矩阵吸收间的路径与布局切换"
+  title="图 4：MLA 双端在 Prefill 展开与 Decode 矩阵吸收间的路径与布局切换"
 />
 
 - **非 2 次幂头数对齐**：面对 20 头的 GLM-4.7-Flash，构造期计算 `num_heads_padded = 1 << (num_heads - 1).bit_length()`，算子前向补齐头维并在输出后切回 `[:self.num_heads]`[^mla-pad]。
-- **Prefill 16 路归并上限**：开启 Chunked Prefill 读历史前缀块时，`_compute_prefill_context` 展开历史潜向量并用 `npu_attention_update` 按 **LSE（Log-Sum-Exp，对数求和指数）** 在线归并，每攒满 `ATTENTION_UPDATE_MAX_INPUTS = 16` 组即合并成单个锚点[^mla-prefill]。
+- 分块预填充读取历史前缀时，`_compute_prefill_context` 先展开历史潜向量。`npu_attention_update` 用对数归一化常数（LSE）在线归并各段结果。每积累 16 组就合并为一组，再继续处理后面的块。[^mla-prefill]
 - **Decode 预处理融合**：解码吸收阶段，GPU 由 `_prepare_mqa_query` 写入连续缓冲；昇腾优先通过 `PROLOG_V3` / `mla_prolog` 将 `W_UK_T` 转为 `FRACTAL_NZ`，在单个预处理算子内完成查询吸收、RoPE 旋转与缓存写入[^mla-prolog]。
 
-![GPU 端使用单张连续 576 维缓冲，昇腾默认走分离 PA_BSND，开启 enable_kv_nz 时切至 5D PA_NZ 并互斥关闭 PROLOG_V3 与 A5 MLA_FLASH](./diagrams/07-mla-kv-layout-compare.drawio '图 3：MLA KV 缓存布局双端对比与 PA_NZ 互斥门禁')
+![GPU 端使用单张连续 576 维缓冲，昇腾默认走分离 PA_BSND，开启 enable_kv_nz 时切至 5D PA_NZ 并互斥关闭 PROLOG_V3 与 A5 MLA_FLASH](./diagrams/07-mla-kv-layout-compare.drawio '图 5：MLA KV 缓存布局双端对比与 PA_NZ 互斥门禁')
 
 一个实用的测试是固定查询向量，只给一个历史位置的一个内容分量赋非零值。再只给位置通道赋值。前者检查内容步幅，后者检查旋转和拼接。不要同时改变头宽、精度和布局，否则无法定位第一处偏差。
 
 <details>
 <summary>核对 MLA 后端的布局和写入条件</summary>
 
-以 512 维内容向量和 64 维位置向量为例，GPU 路径可以用一份 `[NB, BS, 1, 576]` 缓冲。昇腾常见的 `PA_BSND` 是两个四维视图。图 3 画的是显式启用 `enable_kv_nz` 的分支，`PA_NZ` 会把末维拆成小块，BF16 时每块 16 个元素，INT8 时每块 32 个[^mla-kv-layout]。
+以 512 维内容向量和 64 维位置向量为例，GPU 路径可以用一份 `[NB, BS, 1, 576]` 缓冲。昇腾常见的 `PA_BSND` 是两个四维视图。图 5 画的是显式启用 `enable_kv_nz` 的分支，`PA_NZ` 会把末维拆成小块，BF16 时每块 16 个元素，INT8 时每块 32 个[^mla-kv-layout]。
 
 要分开检查两处条件。
 
@@ -98,13 +172,23 @@ else:
 
 </details>
 
+### 模型类型、稀疏模式与消费端配置校验
+
+这组测试的 `VllmConfig` 涉及模型类型、稀疏模式和消费端角色。原例验证受支持的配置。反例保持前两项不变，只将消费端标记设为假，预期触发 `NotImplementedError`。
+
+在 vllm-ascend 仓库根目录执行，本文未实测。
+
+```bash
+pytest tests/ut/test_ascend_config.py::TestTopLevelSwitchTypeValidation::test_enable_kv_nz_uses_vllm_config_preconditions
+```
+
 ## 图重放时的序列长度与页表更新
 
 第一次输入只有一个新位置，完整长度为 8。第二次仍只有一个新位置，完整长度变为 9，恰好跨入下一页。静态输入形状完全相同，实际长度和页表都变了。若第二次仍传上轮的长度，算子会忽略新位置。
 
-![左栏展示 GPU CUDA Graph 固定地址 copy_ 刷新，右栏展示昇腾 UpdatableGraph 在 update_stream 调用 graph_task_update 并经 ExternalEvent 同步主计算流](./diagrams/07-mla-static-graph-update.drawio '图 4：MLA 静态图参数刷新机制对比（GPU 固定缓冲 vs 昇腾 UpdatableGraph）')
+![左栏展示 GPU CUDA Graph 固定地址 copy_ 刷新，右栏展示昇腾 UpdatableGraph 在 update_stream 调用 graph_task_update 并经 ExternalEvent 同步主计算流](./diagrams/07-mla-static-graph-update.drawio '图 6：MLA 静态图参数刷新机制对比（GPU 固定缓冲 vs 昇腾 UpdatableGraph）')
 
-```mermaid caption="图 5：UpdatableGraph 捕获登记 MLAParamProvider 与重放期流间任务更新时序"
+```mermaid caption="图 7：UpdatableGraph 捕获登记 MLAParamProvider 与重放期流间任务更新时序"
 sequenceDiagram
   autonumber
   participant RUN as NPUModelRunner
@@ -152,71 +236,6 @@ def apply(self, update_stream) -> None:
 
 </details>
 
-## 混合注意力层的历史保留条件
-
-当模型同时包含全注意力层、SWA 滑窗层或环形压缩状态层时，各层物理块步长与保留尾块规则并不一致。GPU 侧使用 `HybridKVCacheCoordinator` 对齐块分配；昇腾补丁层提供 `AscendHybridKVCacheCoordinator`（`patch_kv_cache_coordinator.py:96`）与 `AscendKVCacheConfigBuilder`（`kv_cache_config_builder.py:83`）[^hybrid-coord][^kv-builder]。
-
-```mermaid caption="图 6：vLLM 与 vLLM-Ascend 注意力与混合缓存协调器核心类关系"
-classDiagram
-  direction TB
-  class AttentionBackend {
-    <<abstract>>
-  }
-  class AscendMLABackend {
-    +get_impl_cls() AscendMLAImpl
-  }
-  class AscendAttentionBackend {
-    +get_impl_cls() AscendAttentionBackendImpl
-  }
-  class HybridKVCacheCoordinator {
-    +find_longest_cache_hit()
-  }
-  class AscendHybridKVCacheCoordinator {
-    +lcm_block_size
-    +tail_pool_alignment
-    +use_eagle 扩散
-  }
-  class AscendKVCacheConfigBuilder {
-    +分组规划与原生字节核算
-  }
-  AttentionBackend <|-- AscendMLABackend
-  AttentionBackend <|-- AscendAttentionBackend
-  HybridKVCacheCoordinator <|-- AscendHybridKVCacheCoordinator
-  AscendHybridKVCacheCoordinator ..> AscendKVCacheConfigBuilder : 消费统一页长规格
-```
-
-`AscendHybridKVCacheCoordinator` 在运行时执行三项协同策略[^hybrid-coord]：
-
-- **全注意力单调定界**：将可前缀缓存的管理组按 `FullAttentionSpec` 优先排序，借全注意力前缀命中的单调向下界收敛多组不动点迭代。
-- **跨组最小公倍数对齐**：计算跨组页长最小公倍数 `lcm_block_size` 与压缩尾对齐步长 `tail_pool_alignment`，防止切块边界错位。
-- **投机与 PD 尾块协调**：开启投机解码时把 `use_eagle` 同步扩散到同规格全部管理组；处于 PD 的 Prefill 生产者角色时由 `skips_eagle_block_drop` 跳过尾块丢弃，保住远端拉取的前缀命中。
-
-全注意力仍可能需要位置 0，窗口层却能跳过它。是否可以回收还受共享引用和在途读取约束。即使旧页仍在，也必须按本层语义限制可见范围。
-
-落到注意力算子执行层面，GPU FlashAttention 通过内置 `window_size` 与自动置零逻辑处理滑窗边界。昇腾 `AscendAttentionBackendImpl` 调用的 FIA 算子没有隐式滑窗开关，必须通过 `sparse_mode`、显式 `atten_mask` 矩阵与前后截断参数控制可见范围（图 7）[^fia-attn][^attn-mask]。
-
-![左侧展示 Full Attention 在单 token Decode 时因果隐式满足且 sparse_mode=0；右侧展示 SWA 必须通过 sparse_mode=4 与 pre_tokens=W 屏蔽窗口外历史](./diagrams/07-swa-fia-mask-grid.drawio '图 7：单 token Decode 下 Full Attention 与 SWA 的 FIA 掩码矩阵对照')
-
-如图 7 与源码 `attention_v1.py:985-1089` 所示，`AscendAttentionBackendImpl` 按查询形态和滑窗属性切分四条派发路径[^fia-attn]：
-
-- **纯单 token Decode 全注意力**：当 `attn_state == DecodeOnly` 且 `max_query_len == 1` 时，全部历史 KV 位于当前查询之前，设 `atten_mask = None` 且 `sparse_mode = 0`[^fia-attn]。
-- **投机多 token Decode 验证**：若同一批存在 `max_query_len > 1`，算子保留因果掩码并切至 `sparse_mode = 3`[^fia-attn]。
-- **因果 SWA 滑窗注意力**：固定切至 `sparse_mode = 4`，并设置 `pre_tokens = self.sliding_window, next_tokens = 0` 屏蔽窗口左侧历史[^fia-attn]。
-- **非因果双向 SWA（含并行投机）**：调用 `_get_fia_mask_params()` 加载模板掩码，设 `sparse_mode = 4` 与对称半径 `W - 1`[^fia-attn]。
-- **ChunkedPrefill 混合批拆分**：当批次混有 Prefill 与 Decode 时，A5（启用 `CHUNKED_PREFILL_PHASE_SPLIT`）与 `VLLM_BATCH_INVARIANT` 模式走 `_forward_fia_chunked_prefill_split()`，把两阶段拆成两次独立 FIA 调用避免算子退化[^fia-attn]。
-
-上面的手算用的是数学窗口宽度。接口里的前向回看数量是否包含当前行，要结合实际掩码和算子定义验证。最小回归集包含窗口刚满、刚越过左边界、同批两个查询、分块跨页和同图第二次重放。
-
-## 模型类型、稀疏模式与消费端配置校验
-
-这组测试的 `VllmConfig` 涉及模型类型、稀疏模式和消费端角色。原例验证受支持的配置。反例保持前两项不变，只将消费端标记设为假，预期触发 `NotImplementedError`。
-
-在 vllm-ascend 仓库根目录执行，本文未实测。
-
-```bash
-pytest tests/ut/test_ascend_config.py::TestTopLevelSwitchTypeValidation::test_enable_kv_nz_uses_vllm_config_preconditions
-```
-
 ## GPU 与 NPU 的注意力实现对照
 
 表 1 汇总 `vLLM`（GPU）与 `vLLM-Ascend`（NPU）在 MLA 布局、静态图刷新、混合配额与滑窗掩码上的实现差异；仓库目录结构收在下方折叠栏中。
@@ -250,7 +269,7 @@ vllm-ascend/
 >
 > `vllm_ascend/attention/` 与 `vllm_ascend/compilation/updatable_graph.py` 的全部 Python 调度、布局切片与任务组登记均在仓内开源并经源码核验；闭源 CANN 算子 `npu_fused_infer_attention_score`、`npu_fused_infer_attention_score_v2`、`npu_attention_update` 与底层 `graph_task_update_begin/end` 核验止步于 `torch_npu` 调用契约。受限于无真实昇腾 NPU 硬件环境，上述分支的真实吞吐与算子执行均**未实测**。
 
-在通用 MLA 与混合 SWA 之上，DeepSeek-V3.2 与 V4.1 引入了动态 Top-K 稀疏注意力、分层候选粗选与环形状态压缩。下一章[09 昇腾稀疏注意力：DSA、CSA2 与 CED](../09-ascend-sparse-attention-sfa/)将深入 `AscendSFABackend` 与 `AscendDSAV41MetadataBuilder`，追踪八行折叠索引缓存与前缀重播适配。关于 `UpdatableGraph` 与 `TaskGrp` 底层寄存器流转，也可回看[06 ACL Graph 动态更新：参数槽位与条件子图](../../execgraph/06-acl-graph-task-update-and-conditional-subgraph/)。
+回到 R1。若读到的槽号正确却出现窗口外的值，先检查掩码和重放参数。若只有少数历史位置参与精算，还要确认这些位置由谁挑出。[第 09 章](../09-ascend-sparse-attention-sfa/)从候选块编号追到最终读取的原始位置。
 
 [^mla-pad]: `vllm_ascend/attention/mla_v1.py:1168-1172, 1617-1618, 2937-2939, 3086-3088`（Apache-2.0），非 2 次幂头数向上对齐填充与输出切片。
 

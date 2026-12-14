@@ -13,7 +13,25 @@ toc: true
   <code>vllm@99b0b0b0</code>
 </div>
 
-假设相邻两个 token 压缩为一条记录。第一轮处理位置 0 至 2，只能发布由位置 0 和 1 生成的完整记录。位置 2 的中间状态还需保留到第二轮，与位置 3 共同生成下一条记录。
+[第 15 章](../15-attention-backends-and-mla/)把每个历史位置的 KV 压得更小。上下文继续增长，每次查询访问的记录数仍会增长。稀疏注意力在主计算之前加了一步选择，让较轻的索引器先读索引键，主注意力只去取被选中的记录。
+
+把几代实现放在一起时，先区分三种改变。它们分别改变精读范围、缓存记录的单位和恢复一段前缀需要执行的层。
+
+| 机制                       | 要解决的问题                                   | 在 vLLM 里看什么                   |
+| -------------------------- | ---------------------------------------------- | ---------------------------------- |
+| DeepSeek 稀疏注意力（DSA） | 哪些历史位置值得精读？                         | 索引键、候选下标与主 KV 的对应关系 |
+| 压缩稀疏注意力（CSA）      | 多个输入合成一条记录时，未完成的组存在哪里？   | 压缩器的环形状态与正式缓存         |
+| 因果编码器与解码器（CED）  | 命中全局记录后，怎样补齐解码层需要的局部状态？ | 重放范围、写槽掩码和解码子批       |
+
+## DSA 的索引键与主 KV
+
+以 V3.2 为起点。每条查询先对因果范围内的索引键打分，按分数取前 k 个候选。主注意力用候选指定的历史记录重新计算注意力分数。索引分数只影响入选资格，不能直接当作最终的注意力权重。若索引器仍扫描全部合法历史，节约的主要是主 KV 的读取量。[模型卷](../../deepseek/03-dsa/)推导了排名翻转如何改变结果。
+
+假设候选按相关性排列为 `[9, 2, 7]`。第一名对应逻辑位置 9，查询这个位置的页表才能得到主 KV 的物理块。把第一名误当成位置 0，所有索引都可能合法，读到的内容却错了。
+
+## CSA 如何把原始位置映射为压缩记录
+
+[DeepSeek-V4 的 CSA](../../deepseek/04-csa-and-hca/)先把多个位置合成一条记录。图 1 每四个位置成一组。处理完位置 13，最后两个输入还没有凑齐一组。等到位置 15，才可以发布编号 3 的完整记录。
 
 ```mermaid caption="图 1：同一压缩组跨两轮完成，只有完整组才能参与筛选"
 flowchart TB
@@ -24,13 +42,34 @@ flowchart TB
   E --> F["注意力按候选编号读取主缓存"]
 ```
 
-## 原始位置、压缩行号与物理地址
+### 原始位置、压缩行号与物理地址
 
-原始 token 位置决定压缩组号。例如每两个 token 组成一组时，位置 2 和 3 都映射到压缩行 1。压缩行号再经页表转换为物理地址。稀疏注意力还维护用于排序的索引键，排序结果表示候选优先级，不能直接作为存储地址。
+设压缩步长为 $m$。从零开始，位置 $p$ 所属的组号是 $\lfloor p/m\rfloor$，该组要等到末尾位置才完整。索引键和主记录各有自己的布局。把候选组号送入[第 04 章的页表寻址](../04-kv-cache-memory-vmm-and-block-tables/)时，需要用对应缓存组的块长，不能再把组号当原始 token 位置。
 
-在 DeepSeek 稀疏注意力（DSA）里先把索引器看作一个读取便宜记录的筛选器。它给出精读范围。随着上下文增长，主注意力可以只读少量位置，索引器仍可能访问全部合法历史。[模型卷](../../deepseek/03-dsa/)推导了排名翻转的条件。调试时要从候选下标倒查索引键。
+### V4.1 的两级候选筛选
 
-在稀疏注意力前向中，`MLAAttention` 层同时持有 `indexer` 与共享的 `topk_indices_buffer`。`vLLM` 将索引器封装为一组独立的后端（`vllm/v1/attention/backends/mla/indexer.py:67-110, 221-326, 1720-1915`）[^vllm-indexer]，逐代适配不同模型与块尺寸：
+压缩减少了记录数，索引器本身仍可能读很长的历史。V4.1 可以让指定的源层先选出一批候选块，后面的索引器再在这些块里各自选出位置。这里的块把若干压缩位置编成一个筛选单位，大小由 `candidate_block_size` 规定，和分配器的物理页可以不同。[^candidates]
+
+举一个只检验编号的例子。8 条压缩记录按每块 2 条分组，源层发布候选块 1 和 3。后续层的候选范围就只剩记录 2、3、6、7。若这一层认为记录 4 得分最高，也无法把它选回来。共享候选范围会缩小搜索空间，同时把上游漏选传给下游。
+
+```python
+# v16_candidates.py
+scores = [0, 1, 3, 8, 10, 2, 9, 5]
+blocks, width = [1, 3], 2
+allowed = [b * width + j for b in blocks for j in range(width)]
+def select(rows):
+    return sorted(rows, key=scores.__getitem__, reverse=True)[:2]
+assert allowed == [2, 3, 6, 7]
+assert select(range(len(scores))) == [4, 6]
+assert select(allowed) == [6, 3]
+print(select(allowed))
+```
+
+还要区分“只让这些位置入选”和“只给这些位置打分”。源码中的 `candidate_write` 标记候选生产者。只有拿到候选缓冲、自己不承担发布且开启 `indexer_sparse_logits` 等条件成立时，消费者才进入仅计算候选块分数的分支。生产者和更早的索引器仍需在完整范围打分。候选块的选择与稀疏计算因此可以分别验证。[^candidates]
+
+## 索引键和主缓存的物理布局
+
+候选集合确定后，主算子还要知道一条记录占多少字节。`topk_indices_buffer` 存储选择结果，索引缓存保存打分需要的键，主缓存保存真正参与注意力计算的数据。三者不能混用。[^vllm-indexer]
 
 - **块大小与硬件要求**：`DeepseekV41IndexerBackend` 在 SM90 与 SM120 锁定 $64$ token 物理块，SM100 切至 $128$ 块。开启 `mxfp4` 索引时，`dsa_indexer_uses_fp4()` 仅放行 SM100 数据中心 GPU。
 
@@ -48,11 +87,11 @@ flowchart TB
 
 ![左侧展示 vLLM GPU 端 V4 584 字节、V4.1 MXFP8 528 字节、V4.1 nvfp4_ds_mla 288 字节与 Indexer 132 或 68 字节布局；右侧对比 vLLM-Ascend A5 544 字节 SWA、320 字节主干与 8 行折叠 544 字节 Indexer](./diagrams/08-packed-cache-abi-compare.drawio '图 2：GPU 与昇腾的稀疏 KV 缓存行布局')
 
-表中的 528 B 对应 MXFP8 主体布局，288 B 对应四位主记录。先确定当前层和缓存组使用哪种格式。不能把 528 B 当作每个压缩组固定的字节步幅，也不能把全模型按输入位置均摊的 890 B 传给读单行的核函数。
+表中 MXFP8 的 528 B 和四位主记录的 288 B 对应不同格式。对单行做地址运算时，应使用当前层和缓存组的布局。全模型按输入位置均摊的字节数无法代替这一行的步幅。
 
 ## 跨批次压缩的中间状态管理
 
-`CompressorStateCache`（`vllm/models/deepseek_v4/compressor.py:138-199`）在物理块池中开辟了一份 FP32 环形状态缓存，宽度为 `2 * coff * head_dim`（同时保存内容状态与门控分数）[^vllm-comp]。其中重叠步长 $m = 4$ 对应 `coff = 2`、`block_size = 4`，非重叠 $m' = 128$ 对应 `coff = 1`、`block_size = 8`。控制面由专用 `RingStateManager`（`single_type_kv_cache_manager.py:1555-1615`）托管，每条请求全生命周期只占 $1$ 个环形物理块且关闭常规 `slot_mapping`[^vllm-comp]。
+上表只计算完整记录。若一次分块预填充恰好停在组中间，未凑齐的内容暂时不能写成正式记录，还得留给同一请求的下一轮。图 3 把步长缩到 2，以便同时检查组边界和重放边界。
 
 ```mermaid caption="图 3：用双词组推演暂存和正式写入，重放时单独检查目标槽"
 flowchart TB
@@ -68,9 +107,15 @@ flowchart TB
 
 图 3 只画组完成的判定。图 4 回到 V4 的实现，环中保存投影后的内容和门控等中间量。不同压缩比的状态宽度和覆盖规则要按实现取值。
 
+`CompressorStateCache`（`vllm/models/deepseek_v4/compressor.py:138-199`）在物理块池中开辟了一份 FP32 环形状态缓存，宽度为 `2 * coff * head_dim`（同时保存内容状态与门控分数）[^vllm-comp]。其中重叠步长 $m = 4$ 对应 `coff = 2`、`block_size = 4`，非重叠 $m' = 128$ 对应 `coff = 1`、`block_size = 8`。控制面由专用 `RingStateManager`（`single_type_kv_cache_manager.py:1555-1615`）托管，每条请求全生命周期只占 $1$ 个环形物理块且关闭常规 `slot_mapping`[^vllm-comp]。
+
 如图 3 与图 4 所示，前向先通过 `_SAVE_PARTIAL_STATES_KERNEL` 将当前位置连同绝对位置偏置 `ape` 写入取模槽位；只有满足 `(position + 1) % COMPRESS_RATIO == 0` 且 `slot_id >= 0` 的闭合行，才会触发组内归一化、GPT-J 尾部旋转与量化写回主缓存（`fused_compress_quant_cache.py:220-285`、`compressor_utils.py:45-108`）[^vllm-comp-op]。图中下方同时对照了昇腾侧利用 `tl.maximum(seg_off, 0)` 防止负偏移越界的三段算子调度。
 
 ![上方展示分块 Prefill 中 CompressorStateCache 按取模槽位衔接跨块尾部残差与 block==0 跳过保护；下方对照昇腾 Triton 三段算子防负偏移越界调度](./diagrams/08-csa-ring-state-cache.drawio '图 4：分块 Prefill 时 CSA 环形缓存的更新')
+
+## CED 如何恢复已命中前缀的局部状态
+
+[第 07 章](../07-hybrid-kv-cache-and-hma/)要求所有缓存组都能从选定位置继续。V4.1 的[有界重放](../../deepseek/05-csa2-and-ced/)提供了补齐局部历史的办法。全局记录已经可用，后段的滑动窗口却缺少末尾若干行。可以退回一小段重新执行，但只让需要恢复的局部缓存接受写入。
 
 ### 前缀重放的局部状态与全局缓存验证
 
@@ -102,9 +147,9 @@ print(global_kv)
 
 这是只含双词求和的写入实验。重放区间 $[4,6)$ 只恢复本地数据。位置 6 属于新输入，要等位置 7 到达才写组 3。严格测试还需跨请求交错推进，把环形暂存按请求隔离。
 
-## CED 解码裁剪与元数据同步
+### 解码裁剪与元数据同步
 
-因果编码器与解码器（CED）允许把全局记录的生产与后段的局部工作分开。启用有界重放时，允许写的位置和允许读的位置是两次不同的判断。
+重放保护的是已经存在的全局记录。裁剪要回答另一个问题，哪些行确实需要流经后面的解码层？如果前半段仍产生整批状态，后半段只消费窗口尾部，位置、序列边界和写入槽位就都要随子批重新对齐。
 
 重放时，需要更新局部 SWA 的后缀，同时保留全局压缩池中已命中的前缀。 `DeepseekV41ModelState.prepare_attn()`（`vllm/models/deepseek_v41/nvidia/model_state.py:427-449`）与 `DeepseekSparseSWAMetadataBuilder.build()`（`vllm/v1/attention/backends/mla/sparse_swa.py:592-640`）根据 `replay_start` 限制写入位置和可见范围[^vllm-v41-state][^vllm-swa]：
 
@@ -189,16 +234,19 @@ vllm/
 > 1. **SM100 专属格式**：V4.1 `nvfp4_ds_mla` 主干压缩缓存（$288$ B）与 `mxfp4` 索引器（$68$ B）在 CUDA 上严格限定 SM100（Blackwell 数据中心），SM120 与 Hopper 均会拒绝启动[^vllm-sparse][^vllm-indexer][^vllm-v41]。
 > 2. **源码范围**：`FlashMLA` Sparse 与 `DeepGEMM` Paged MQA Logits 的底层 CUDA 算子可在对应开源仓库核对；本文对 `vLLM` 控制面调度与 Triton 辅助核的描述均已在 `vllm@99b0b0b0` 核对。
 
-在 vLLM 根目录分开检查稀疏后端元数据和重放时的状态收集。两项测试未实测，也不能替代上面的跨块一致性检查。
+在 vLLM 根目录可以分别检查候选编号、稀疏后端和重放时的状态收集。以下测试未实测。
 
 ```bash
+pytest tests/model_executor/layers/test_mla_short_prefill_indexer.py::test_candidate_blocks_to_sparse_indices_math
 pytest tests/kernels/attention/test_flashmla_sparse.py::test_sparse_flashmla_metadata_smoke
 pytest tests/models/test_deepseek_v41_decoder_replay_layers.py::test_run_gathers_states
 ```
 
-注意力层按索引选择历史位置，MoE 层则要为每个 token 选择专家。后者见[17 MoE 路由、模块化算子与 DeepEP](../17-moe-routing-and-deepep/)。如需对照昇腾 NPU 上的 `AscendSFABackend` 与 8 行折叠索引布局，请阅读[09 昇腾稀疏注意力 SFA][asc-sfa]。
+候选索引在一次注意力结束后是否还会被使用，取决于后面的消费者。[第 19 章的 MTP](../19-speculative-decoding-and-mtp/)可以在特定条件下跨草稿步复用索引，[第 23 章](../23-deepseek-v41-and-dbo-overlap/)需要检查并发微批会不会提前覆盖它。若要跟踪同一行隐藏状态离开注意力层之后的计算，见[第 17 章的专家路由](../17-moe-routing-and-deepep/)。昇腾侧见[滑窗重放的配置条件][asc-sfa]。
 
-[asc-sfa]: ../../vllm-ascend/09-ascend-sparse-attention-sfa/
+[^candidates]: vLLM，`vllm/models/deepseek_v41/attention.py:432-434, 580-586, 1440-1443, 1532-1589` 和 `tests/model_executor/layers/test_mla_short_prefill_indexer.py:777-829`。
+
+[asc-sfa]: ../../vllm-ascend/09-ascend-sparse-attention-sfa/#哪些配置能够回退前缀起点
 
 [^vllm-indexer]: `vllm/v1/attention/backends/mla/indexer.py:67-110, 221-326, 1720-1915`（Apache-2.0），`dsa_indexer_uses_fp4` SM100 校验与 `DeepseekV32/V4/V41IndexerBackend` 元信息构建。
 

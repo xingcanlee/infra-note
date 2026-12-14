@@ -1,6 +1,6 @@
 ---
-title: '03 NPUWorker、Runner 与 KV 排布'
-description: 'NPUWorker 与 ModelRunner 使用块表和张量步幅定位 KV 数据。三种布局的逐坐标对照可识别槽号正确但元素偏移错误的情况。'
+title: '03 NPU 运行器的批次组装、KV 排布与采样回传'
+description: '沿一份混合批次检查 NPU 运行器如何补齐查询、计算 KV 地址、选取打分行，再从物理布局回查建池和共享块准入。'
 series: { id: vllm-ascend, order: 4 }
 pubDate: 2026-10-11
 draft: false
@@ -18,13 +18,194 @@ import PhysicalMemoryLayoutInteractive from './interactive/PhysicalMemoryLayoutI
   <code>vllm-ascend@b776261</code>
 </div>
 
-[vLLM 的混合批次示例](../../vllm/08-worker-and-model-runner-v2/)中，请求 R1 写入物理槽 14。迁移到昇腾后，即使块表和槽号保持不变，同一个分量的字节偏移也可能变化。
+调度器已经选定了本轮要处理的请求，也分好了缓存块。到了昇腾设备上，注意力算子还需要知道每条请求的查询从哪一行开始。重放一张固定大小的图时，设备执行的行数可能多于调度器交来的行数。如果把多出来的行也算进最后一条请求，注意力就会读错这条请求的边界。
 
-槽号标识物理块及块内位置。要读取某个头的第 35 个分量，还需知道头、token 和分量在内存中的排列顺序。下文按布局计算偏移，并用逐坐标测试对照设备侧的地址计算。
+[引擎卷第 08 章](../../vllm/08-worker-and-model-runner-v2/#批次输入组装与物理槽位映射)的三条请求分别带来一行、一行和三行输入。最后一条请求到下标 5 就结束了。假设现在用一张能容纳八行的图执行。剩下的三行该记在谁名下？
 
-## NPUWorker 与 NPUModelRunner 的初始化职责
+## 一份调度计划如何进入 NPU
 
-```mermaid caption="图 1：NPUWorker 与 NPUModelRunner 对上游 MRV2 体系的继承与组件替换关系"
+[第 01 章](../01-oot-plugin-and-patch-architecture/)中的平台插件选定 Worker。[第 02 章](../02-hardware-abstraction-cpu-binding-and-memory/)中的设备探测为它提供可用容量。先假设权重已经加载，KV 池也已建好。Worker 收到的 `SchedulerOutput` 描述本轮要计算的真实输入，静态图需要的填充留给运行器处理。
+
+昇腾的第二版模型运行器（MRV2）沿用上游的请求状态管理。`NPUModelRunner.execute_model()` 准备跨副本同步等条件后调用父类，父类在组装模型输入时又会调到昇腾的 `prepare_inputs()`。这解释了为何一条路径里既有上游代码，也有设备专用逻辑。[^runner-step]
+
+本轮三条请求都还驻留在 Worker 上。运行器用 `idx_mapping` 找到各自的持久行，从那里读取历史和块表。若请求被抢占，Worker 已经撤销旧行，恢复时调度器会按[新请求的方式重发完整信息](../../vllm/08-worker-and-model-runner-v2/#调度计划怎样变成一轮执行)。[引擎卷第 02 章](../../vllm/02-continuous-batching-and-scheduler/)中的普通抢占会让请求稍后重算。如果解码实例在让出块之前保留了副本，恢复起点还取决于[第 06 章的卸载结果](../06-ascend-kv-pool-and-offloading/#解码端的抢占卸载与重算)。
+
+| 请求 | 持久行 | 本轮查询数 | 展平后的下标范围 | 本轮最后一行 |
+| ---- | ------ | ---------- | ---------------- | ------------ |
+| R0   | 3      | 1          | `[0,1)`          | 0            |
+| R1   | 2      | 1          | `[1,2)`          | 1            |
+| R2   | 1      | 3          | `[2,5)`          | 4            |
+
+## 静态图如何补齐查询边界
+
+`query_start_loc` 是各请求查询数的前缀和，实际边界为 `[0,1,2,5]`。在融合推理注意力（FIA）的 TND 布局中，查询长度数组的最后一个累计值要等于隐藏状态的总行数。这里的隐藏状态有八行，最后一个累计值却只有 5。[^fia-batch]
+
+若直接改成 `[0,1,2,8]`，R2 会从三行变成六行。昇腾在这个混合批次末尾追加一段虚拟查询，得到 `[0,1,2,5,8]`。算子看到四段，前三段仍然只覆盖五个真实位置。最后一段没有用户，也没有可以写入的请求历史。
+
+```python
+# a03_batch.py
+from itertools import accumulate
+
+lengths = [1, 1, 3]
+cuts = [0, *accumulate(lengths)]
+capacity = 8
+padded = [*cuts, capacity]
+assert [b-a for a,b in zip(padded, padded[1:])] == [1, 1, 3, 3]
+# 每条真实请求选最后一行，虚拟段不参加选词。
+assert [end-1 for end in cuts[1:]] == [0, 1, 4]
+# R1 已经处理两个位置，每页两个位置。
+page, offset = divmod(2, 2)
+assert [3, 7][page] * 2 + offset == 14
+```
+
+这个例子限定配置和运行时都选择完整图（`FULL`），没有自适应验证。若每条请求的查询长度相同，并且请求数与图规格匹配，运行器会逐请求补齐以保留捕获时的形状。开启自适应验证后，真实候选长度还会改变，使用另一条补齐路径。[第 12 章](../12-ascend-speculative-decoding-mtp-dspark/)再检查草稿的有效行。[^fia-batch]
+
+## 从真实查询定位写入槽
+
+选出 R1 后，还要分清三个数字。它在批次中的下标是 1，持久行是 2，本轮要算的逻辑位置恰好也是 2。把 R2 移到最前面，R1 的扁平下标就变成 4，后两个数字保持不变。
+
+沿用引擎卷的教学块长 2，R1 的块表为 `[3,7]`。位置 2 对应逻辑块 1、块内偏移 0。查到物理块 7，写入槽号为 $7\times2+0=14$。这里的块长用于演算。实际设备还有分配块与算子块的粒度转换。图 1 上半部分画出这个转换，下半部分用更小的三行输入演示补到四行。
+
+![上方展示逻辑块在 AttentionGroup 中展开为算子块并产出 int32 slot_mappings；下方展示 FULL 图混合批下追加虚拟请求将 query_start_loc 末位从 3 补齐至 4 以对齐 hidden_states 首维](./diagrams/03-block-table-and-fia-padding.drawio '图 1：块表双粒度展开、int32 槽位与 FIA 边界填充')
+
+物理块拆成多个算子块时，先按[引擎卷的块长转换](../../vllm/04-kv-cache-memory-vmm-and-block-tables/)验证拆分前后逻辑槽一致。然后在真实行末、静态图尾和分窗交界处放三个不同的标记，确认尾部不会被当成请求的最后一个词。
+
+槽位映射只回答本轮新 KV 写在哪里。注意力读取历史还要用块表和序列长度。R1 现在可见三个位置，当前输入在槽 14，旧位置却在另一个块里。后端如何读出这些位置、怎样限制局部窗口，见[第 08 章](../08-ascend-mla-and-swa-attention/#普通注意力如何读取混合批次)。
+
+即使两个后端都写入槽 14，某个头的第 35 个分量也可能不在同一字节。算子按张量步幅换算分量地址。先看本轮结果如何回到 R1，后面再单独验证块内偏移。
+
+## 打分行与采样结果如何返回请求
+
+模型前向处理了八行，用户只提交了三条请求。普通单词采样路径下，运行器通过 `logits_indices` 选出下标 0、1、4 的隐藏状态送入词表投影。若 R2 的提示还没有处理完，下标 4 预测的仍是已知输入，即使算出了分数也不能交付新词。[^sample-npu]
+
+这里还可能出现第二次补齐。开启词表输出层的张量并行（LM Head TP）后，各卡参与投影的行数要一致。运行器复制打分索引，补到共同容量后计算词表分数，随即裁回真实行数。保留原索引可以让采样器继续找对每条请求的惩罚参数。未开启该分支时沿用父类的打分流程。
+
+| 操作       | 补齐的对象                     | 恢复真实范围的依据                   |
+| ---------- | ------------------------------ | ------------------------------------ |
+| FIA 完整图 | 查询边界及输入行               | 真实请求数与每条请求的起止位置       |
+| LM Head TP | 词表投影用的索引副本           | 原始 `logits_indices` 的行数         |
+| 结果回传   | 批量输出张量里可能留有未用位置 | 每条请求实际采到的词数 `num_sampled` |
+
+若请求指定了[输出语法](../../vllm/20-structured-outputs-and-parsing/#投机校验中的逐位置语法掩码)，先在有效分数上施加掩码，再按是否需要验证草稿选择采样路径。词表头并行还有一项限制。提示对数概率等功能可能额外发起一次未补齐的投影，各卡参与行数不一致会使集合通信无法配对。运行器会事先拒绝这类组合。[^sample-npu]
+
+从[引擎卷第 09 章](../../vllm/09-async-execution-and-launch-wall/#缓冲区生命周期与同步事件)可知，设备选出下一词和主机收到结果发生在不同时刻。上游 `AsyncOutput.get_output()` 等待回传并移除未使用的位置。如果还启用了运行时诊断，符合条件的输出进程会用 `AscendAsyncOutput` 包装这个对象，先取出裁剪后的结果，再做采样后检查。守卫关闭时不需要这层包装。候选的接受或拒绝在采样时已经决定。[^guard-npu]
+
+现在可以分别核对请求 ID、所选的打分行和实际提交的词。若 R1 的输出仍与引擎卷不同，先固定行顺序，检查槽 14 对应的原始内存。
+
+## KV 张量的布局、步幅与元素偏移
+
+固定一块和键这一侧。块长为 $S$，头数为 $N$，每头 $D$ 维。把坐标 $(s,n,d)$ 按词优先存，偏移是 $(sN+n)D+d$。按头优先存，偏移变成 $(nS+s)D+d$。因此固定头和分量，相邻词间隔分别是 $ND$ 与 $D$。只测单头无法区分这两种布局。
+
+物理显存就绪后，算子如何排布块内的维度直接决定访存效率。默认配置下，`AscendAttentionBackend.get_kv_cache_shape` 返回 $(2, B_n, B_s, N_{\text{kv}}, D)$ 的 `BSND` 布局；若将环境变量 `VLLM_KV_CACHE_LAYOUT` 设为 `"HND"` 或 `"LBHNC"`，则切为 $(2, B_n, N_{\text{kv}}, B_s, D)$ 的 `BNSD` 布局，使同一头内连续 token 相邻存放[^attn-v1-shape]。
+
+再把分量轴拆成外层和宽度为 $z$ 的内层，令 $d=uz+v$。在 PA_NZ 的五维排列里把词轴插进两者之间。
+
+$$
+(B_n,\; N_{\text{kv}},\; B_s,\; D) \;\longrightarrow\; \left(B_n,\; N_{\text{kv}},\; \frac{D}{z},\; B_s,\; z\right), \quad z = \frac{32\text{ B}}{\text{sizeof}(\text{dtype})}
+$$
+
+为了让三种排列的差异都能在一个块内出现，下面换用块长 8、两个头和每头 64 维。固定头号 1、分量 35，比较块内位置 5 和 6。这一步只测单块内的元素偏移，不再沿用 R1 的页号。
+
+```python
+# a03_offset.py
+from itertools import product
+
+S, N, D, z = 8, 2, 64, 16
+def offsets(s, n, d):
+    u, v = divmod(d, z)
+    return ((s*N+n)*D+d, (n*S+s)*D+d,
+            ((n*(D//z)+u)*S+s)*z+v)
+
+rows = [offsets(*p) for p in product(range(S), range(N), range(D))]
+for column in zip(*rows):
+    assert sorted(column) == list(range(S*N*D))
+delta = [b-a for a,b in zip(offsets(5, 1, 35), offsets(6, 1, 35))]
+assert delta == [128, 64, 16]
+print(offsets(5, 1, 35), delta)
+```
+
+三种布局都没有重复地址。只有第二项测试能发现布局被调换了。要把元素偏移换成字节偏移，还要乘以元素字节数，再加块基址和键值分区的偏移。
+
+下面两幅图都取两个头，内层宽度为 16。图 2 每头只有 32 维，可以固定分量 0，比较位置 0 和 1。图 3 把每头维度增到 512，仍能选用代码中的分量 35。按相邻位置的元素间距核对三组结果。
+
+| 每头维度       | 词优先 | 头优先 | 分量分块 |
+| -------------- | ------ | ------ | -------- |
+| 图 2 的 32 维  | 64     | 32     | 16       |
+| 代码的 64 维   | 128    | 64     | 16       |
+| 图 3 的 512 维 | 1024   | 512    | 16       |
+
+<AscendKvLayoutInteractive client:visible title="图 2：昇腾 KV Cache 布局演化与物理地址偏移追踪" />
+
+![固定头 1 与分量 35，位置从 5 增加到 6，在三种布局里分别跨越 1024、512 和 16 个元素](./diagrams/03-kv-layout-evolution.drawio '图 3：相同位置与分量在 BSND、BNSD、PA_NZ 中的步幅')
+
+<details>
+<summary>查看形状声明和设备视图的生成条件</summary>
+
+按 $32\text{ B}$ 除以元素字节数计算，BF16 与 FP16 取 $z = 16$，INT8 与 FP8 取 $z = 32$[^mla-nz-view][^attn-nz-view]。在 MLA 中，仅当开启 `enable_kv_nz` 且处于 PD 分离 Decode 消费端时启用 `PA_NZ`（写入走 `npu_kv_rmsnorm_rope_cache`，读取走 `mla_prolog`）；GQA INT8 与 A5 `C8_MXFP` 路径则直接构造 $z = 32$ 的五维字节视图并调用 `npu_scatter_pa_kv_cache` 写入[^mla-nz-view][^c8-mxfp]：
+
+```python
+# vllm_ascend/attention/mla_v1.py:2897-2907 (MLA BF16 PA_NZ 五维视图, z=16)
+elif self.enable_kv_nz:
+    nz_fmt_last_dim = 16
+    k_nope = k_nope.view(-1, self.num_kv_heads, self.kv_lora_rank // nz_fmt_last_dim, block_size, nz_fmt_last_dim)
+    if self.qk_rope_head_dim == 0:
+        k_pe = k_nope.new_empty(k_nope.shape[0], self.num_kv_heads, 0, block_size, nz_fmt_last_dim)
+    else:
+        k_pe = k_pe.view(-1, self.num_kv_heads, self.qk_rope_head_dim // nz_fmt_last_dim, block_size, nz_fmt_last_dim)
+
+# vllm_ascend/attention/attention_c8_mxfp.py:296-308 (A5 C8_MXFP PA_NZ 字节视图写入, z=32)
+def _as_bytes(t: torch.Tensor) -> torch.Tensor:
+    return t if t.dtype == torch.int8 else t.view(torch.int8)
+
+torch_npu.npu_scatter_pa_kv_cache(
+    key=_as_bytes(quant_key), value=_as_bytes(quant_value),
+    key_cache=_as_bytes(key_cache), value_cache=_as_bytes(value_cache),
+    slot_mapping=slot_mapping, cache_mode="PA_NZ",
+)
+```
+
+</details>
+
+### 算子读表时如何排除填充
+
+块内步幅正确后，仍要核对算子选中了哪个块。分窗读取把块表的一段先放到片上，再用相对下标收集块号。虚拟请求不能访问真实块表，跨窗口时还要保证相对下标落在当前加载范围内。
+
+<details>
+<summary>对照分窗收集、整数范围和有效行截断</summary>
+
+1. **乘减替代取模**：用 `block_offsets = local_positions - kv_block_size * block_indices` 替代 `%` 运算，规避 NPU 上整型取模触发的标量回退。
+2. NPU Triton 无法直接对整型块表做向量 `tl.gather`。算子把当前分窗内的连续块号加载到寄存器，转为 `float32` 查表，再转回 `int32` 计算槽位。块号必须在浮点格式能精确表示的整数范围内。
+
+```python
+# vllm_ascend/ops/triton/block_table/compute_slot_mappings.py:92-112 (NPU Triton 乘减避模与 float32 分窗 gather)
+block_indices = local_positions // kv_block_size
+block_offsets = local_positions - kv_block_size * block_indices
+INT32_MAX = 2147483647
+valid_block_indices = tl.where(valid, block_indices, INT32_MAX)
+block_idx_base = tl.min(valid_block_indices, axis=0)
+window_offsets = block_idx_base + block_table_offsets
+block_table_window = tl.load(
+    block_table_ptr + req_state_idx * block_table_stride + window_offsets,
+    mask=(window_offsets < block_table_stride) & is_real_req, other=0,
+).to(tl.float32)
+relative_block_indices = tl.where(valid & is_local, block_indices - block_idx_base, 0)
+block_numbers = tl.gather(block_table_window, relative_block_indices, 0).to(tl.int32)
+slot_ids = block_numbers * kv_block_size + block_offsets
+```
+
+面向混合打包缓存与分层稀疏卸载，NPU 算子层还扩展了两条专用通道。`packed_cache_slot_mapping.py:16-48` 在 Full Graph 静态载体下以 `valid_end = min(request_end, num_actual_tokens)` 截断掩码，防止历史重放残留槽位覆写压缩与 SWA 平面[^ascend-packed-slot]。而 `vllm_ascend/hisparse/cache_ops.py:1-45` 通过编译期 AscendC 算子 `hisparse_resolve_residency` 在 NPU 端直接解析驻留，让 ACL Graph 重放期无需回退主机[^ascend-hisparse]。
+
+</details>
+
+![上方对比 GPU 直接离散 int64 读取与昇腾 NPU 按 BLOCK_TABLE_WINDOW_SIZE 连续加载转 float32 gather 再转 int32 槽位的算子路径；下方展示 MLA Component-Major 单块连续缓冲与开启 PCP/SFA/indexer 时回退 (k_nope, k_pe) 双张量的门禁分流](./diagrams/03-ascend-triton-window.drawio '图 4：昇腾 Triton 分窗 gather 与 MLA 单块连续缓冲分流门槛')
+
+单块连续缓冲路径还要确认每段分量的起始偏移。若只有第二个分量组开始出错，优先查分区步幅。若每到新页才错，优先查页宽展开。若只在请求退出后出错，查旧行号和暂存区的复用。
+
+## Worker 怎样为这些视图准备显存
+
+前面的例子都假设运行器已经拿到了块表和按层划分的张量。启动时，Worker 负责确认本卡能拿出多少显存，规划器决定这些字节如何分给各组，运行器再建立设备视图。图 5 给出这几个对象与上游实现的关系。
+
+```mermaid caption="图 5：NPUWorker 与 NPUModelRunner 对上游 MRV2 体系的继承与组件替换关系"
 classDiagram
   direction TB
   class GPUWorker {
@@ -80,7 +261,7 @@ classDiagram
 
 上游在 `EngineCore` 中通过 `kv_cache_planning` 统一规划各层缓存分组与物理字节切片。昇腾侧通过 `NPUPlatform.get_kv_cache_config_builder_cls` 注册插件化规划器 `AscendKVCacheConfigBuilder`（`vllm_ascend/core/kv_cache_config_builder.py:83-193`），在不修改上游规划模块源码的前提下接管昇腾专属的分组与建池规则[^kv-builder][^npu-platform]。
 
-```mermaid caption="图 2：NPUWorker 冷启动显存规划、AscendKVCacheConfigBuilder 规划与建池调用时序"
+```mermaid caption="图 6：NPUWorker 冷启动显存规划、AscendKVCacheConfigBuilder 规划与建池调用时序"
 sequenceDiagram
   autonumber
   participant W as NPUWorker
@@ -101,100 +282,36 @@ sequenceDiagram
   W->>Z: 构造 AscendV2KVBlockZeroer / C8KVBlockZeroer
 ```
 
-冷启动显存规划有两个关键矫正点（图 3 上半部分）。第一，若启用 **MC2（Matrix Computation and Communication，通算融合）** 且探测 token 数超出 `mc2_tokens_capacity`，`profile_run` 会先执行跳过注意力的试跑。该步提前占住 HCCL 对称通信窗。在退出 `memory_profiling` 上下文且进入图捕获前，系统再单独读取 `allocated_bytes.all.peak` 覆盖激活峰值，避免重复扣减静态图池[^npu-worker-mem]。
+图 7 上半部分有两处会影响页数。第一处发生在测量峰值之前。对于 MoE 模型，如果探测行数超过 MC2 的容量阈值，还要检查阈值处实际选择的通信方法。满足条件时运行器会额外试跑一次，跳过注意力，让通信窗口在测量期间已经分配。原因见[第 02 章](../02-hardware-abstraction-cpu-binding-and-memory/)。[^mc2-probe][^npu-worker-mem]
 
 第二，拿到可用字节数后，`NPUWorker` 依次执行 `_scale_kv_cache_memory_for_multi_group` 与 `_apply_kvpp_memory_budget`[^npu-worker-mem]。当模型属于 `deepseek_v4`、`deepseek_v41`、`glm5_next` 或支持标准化共享显存池的混排结构时，缩放函数直接保留全额预算；否则按“最大分组单块字节 / 全组单块字节之和”缩小预算，防止每层独立建池时超出物理上限[^npu-worker-mem]。
 
-在主机到设备的元数据通道上，上游假设设备可直接经 UVA 访问 Pinned 主机内存。昇腾侧仅在环境变量 `PYTORCH_NPU_ALLOC_CONF` 含 `pinned_mem_register:True` 且 `triton-ascend` 版本避开 `3.2.1` 与 `3.2.2` 缺陷时，才经 `get_npu_view_from_cpu_tensor` 获取真实零拷贝指针[^patch-uva]。否则 `UvaBufferWrapper` 退回图 3 下半部分所示的 `Monitored` 脏行追踪异步拷贝兜底，并配合 `patch_staged_writes` 跳过未写块表时的冗余拷贝[^patch-uva][^patch-staged]。
+在主机到设备的元数据通道上，上游假设设备可直接经 UVA 访问 Pinned 主机内存。昇腾侧仅在环境变量 `PYTORCH_NPU_ALLOC_CONF` 含 `pinned_mem_register:True` 且 `triton-ascend` 版本避开 `3.2.1` 与 `3.2.2` 缺陷时，才经 `get_npu_view_from_cpu_tensor` 获取真实零拷贝指针[^patch-uva]。否则 `UvaBufferWrapper` 退回图 7 下半部分所示的 `Monitored` 脏行追踪异步拷贝兜底，并配合 `patch_staged_writes` 跳过未写块表时的冗余拷贝[^patch-uva][^patch-staged]。
 
-![上方展示 NPU HBM 预算依次扣减权重、MC2 预热窗、图前激活峰值后交由多组缩放与 KVPP 折算；下方对比 UvaBufferWrapper 真实 UVA 零拷贝路径与基于 Monitored 脏行标记的异步 H2D 兜底路径](./diagrams/03-memory-budget-and-uva.drawio '图 3：NPU HBM 水位切分与 UvaBufferWrapper 脏行异步拷贝机制')
+![上方展示 NPU HBM 预算依次扣减权重、MC2 预热窗、图前激活峰值后交由多组缩放与 KVPP 折算；下方对比 UvaBufferWrapper 真实 UVA 零拷贝路径与基于 Monitored 脏行标记的异步 H2D 兜底路径](./diagrams/03-memory-budget-and-uva.drawio '图 7：NPU HBM 水位切分与 UvaBufferWrapper 脏行异步拷贝机制')
 
-规划器回答可以放多少页，Worker 根据规格建池，运行器准备这批的页表与槽号，注意力实现按布局解释指针。若偏移错一项却仍在分配区内，四处都可能没有报错。
-
-## KV 张量的布局、步幅与元素偏移
-
-固定一块和键这一侧。块长为 $S$，头数为 $N$，每头 $D$ 维。把坐标 $(s,n,d)$ 按词优先存，偏移是 $(sN+n)D+d$。按头优先存，偏移变成 $(nS+s)D+d$。因此固定头和分量，相邻词间隔分别是 $ND$ 与 $D$。只测单头无法区分这两种布局。
-
-物理显存就绪后，算子如何排布块内的维度直接决定访存效率。默认配置下，`AscendAttentionBackend.get_kv_cache_shape` 返回 $(2, B_n, B_s, N_{\text{kv}}, D)$ 的 `BSND` 布局；若将环境变量 `VLLM_KV_CACHE_LAYOUT` 设为 `"HND"` 或 `"LBHNC"`，则切为 $(2, B_n, N_{\text{kv}}, B_s, D)$ 的 `BNSD` 布局，使同一头内连续 token 相邻存放[^attn-v1-shape]。
-
-再把分量轴拆成外层和宽度为 $z$ 的内层，令 $d=uz+v$。在 PA_NZ 的五维排列里把词轴插进两者之间。
-
-$$
-(B_n,\; N_{\text{kv}},\; B_s,\; D) \;\longrightarrow\; \left(B_n,\; N_{\text{kv}},\; \frac{D}{z},\; B_s,\; z\right), \quad z = \frac{32\text{ B}}{\text{sizeof}(\text{dtype})}
-$$
-
-```python
-# a03_offset.py
-from itertools import product
-
-S, N, D, z = 8, 2, 64, 16
-def offsets(s, n, d):
-    u, v = divmod(d, z)
-    return ((s*N+n)*D+d, (n*S+s)*D+d,
-            ((n*(D//z)+u)*S+s)*z+v)
-
-rows = [offsets(*p) for p in product(range(S), range(N), range(D))]
-for column in zip(*rows):
-    assert sorted(column) == list(range(S*N*D))
-delta = [b-a for a,b in zip(offsets(5, 1, 35), offsets(6, 1, 35))]
-assert delta == [128, 64, 16]
-print(offsets(5, 1, 35), delta)
-```
-
-三种布局都没有重复地址。只有第二项测试能发现布局被调换了。字节偏移还要乘元素字节数，最后加上块基址和键值分区的偏移。把 $D$ 改成 512，再算一次图 4 和图 5 的间距。
-
-<AscendKvLayoutInteractive client:visible title="图 4：昇腾 KV Cache 布局演化与物理地址偏移追踪" />
-
-![固定头 1 与分量 35，位置从 5 增加到 6，在三种布局里分别跨越 1024、512 和 16 个元素](./diagrams/03-kv-layout-evolution.drawio '图 5：相同位置与分量在 BSND、BNSD、PA_NZ 中的步幅')
-
-<details>
-<summary>查看形状声明和设备视图的生成条件</summary>
-
-按 $32\text{ B}$ 除以元素字节数计算，BF16 与 FP16 取 $z = 16$，INT8 与 FP8 取 $z = 32$[^mla-nz-view][^attn-nz-view]。在 MLA 中，仅当开启 `enable_kv_nz` 且处于 PD 分离 Decode 消费端时启用 `PA_NZ`（写入走 `npu_kv_rmsnorm_rope_cache`，读取走 `mla_prolog`）；GQA INT8 与 A5 `C8_MXFP` 路径则直接构造 $z = 32$ 的五维字节视图并调用 `npu_scatter_pa_kv_cache` 写入[^mla-nz-view][^c8-mxfp]：
-
-```python
-# vllm_ascend/attention/mla_v1.py:2897-2907 (MLA BF16 PA_NZ 五维视图, z=16)
-elif self.enable_kv_nz:
-    nz_fmt_last_dim = 16
-    k_nope = k_nope.view(-1, self.num_kv_heads, self.kv_lora_rank // nz_fmt_last_dim, block_size, nz_fmt_last_dim)
-    if self.qk_rope_head_dim == 0:
-        k_pe = k_nope.new_empty(k_nope.shape[0], self.num_kv_heads, 0, block_size, nz_fmt_last_dim)
-    else:
-        k_pe = k_pe.view(-1, self.num_kv_heads, self.qk_rope_head_dim // nz_fmt_last_dim, block_size, nz_fmt_last_dim)
-
-# vllm_ascend/attention/attention_c8_mxfp.py:296-308 (A5 C8_MXFP PA_NZ 字节视图写入, z=32)
-def _as_bytes(t: torch.Tensor) -> torch.Tensor:
-    return t if t.dtype == torch.int8 else t.view(torch.int8)
-
-torch_npu.npu_scatter_pa_kv_cache(
-    key=_as_bytes(quant_key), value=_as_bytes(quant_value),
-    key_cache=_as_bytes(key_cache), value_cache=_as_bytes(value_cache),
-    slot_mapping=slot_mapping, cache_mode="PA_NZ",
-)
-```
-
-</details>
-
-## 跨层内存连续性与混合缓存池共享
-
-<PhysicalMemoryLayoutInteractive
-  client:visible
-  title="图 6：5D stride、CUDA VMM 与昇腾非连续物理显存池"
-/>
+### 跨层内存连续性与混合缓存池共享
 
 同一层内相邻 token 的数据可以连续存储，各层的缓冲区却可能独立分配。若传输接口要求单段连续内存，需要核对每个视图的底层存储、偏移和步幅。仅凭第一个视图的起点和所有视图的字节总数，无法确定这段区域是否有效。
 
+<PhysicalMemoryLayoutInteractive
+  client:visible
+  title="图 8：5D stride、CUDA VMM 与昇腾非连续物理显存池"
+/>
+
 部分模型同时包含全注意力与 **SWA（Sliding Window Attention，滑动窗口注意力）**（典型如 `gemma4_text`）。默认逐层独立缓冲会让两组持有互不重叠的显存，因此 `NPUWorker` 必须按分组页和缩减可用预算[^npu-worker-mem][^attn-utils-alloc]。
 
-当模型满足 `can_share_full_and_sliding_kv_cache`（`vllm_ascend/worker/v2/attn_utils.py:893-928`）的条件时，两组可以共享缓存池。具体条件包括 `model_type == "gemma4_text"`、`FP16/BF16` 无量化、无 KV 传输、无上下文并行、`BLHNC` 布局、全组 `page_size_bytes` 相等无填充且 `head_size == head_size_v`。满足后，`allocate_shared_attention_kv_cache` 把每层片区对半切为连续 `K` 与 `V` 视图（图 7），调度器也因而保留全额 HBM 预算[^attn-utils-alloc]。
+当模型满足 `can_share_full_and_sliding_kv_cache`（`vllm_ascend/worker/v2/attn_utils.py:893-928`）的条件时，两组可以共享缓存池。具体条件包括 `model_type == "gemma4_text"`、`FP16/BF16` 无量化、无 KV 传输、无上下文并行、`BLHNC` 布局、全组 `page_size_bytes` 相等无填充且 `head_size == head_size_v`。满足后，`allocate_shared_attention_kv_cache` 把每层片区对半切为连续 `K` 与 `V` 视图（图 9），调度器也因而保留全额 HBM 预算[^attn-utils-alloc]。
 
-![左侧展示默认逐层独立缓冲导致 Full 与 SWA 互不重叠并触发预算缩放；右侧展示 gemma4_text 满足无填充、等页等宽门禁时对半切出 K/V 视图并保留 100% 可用 HBM](./diagrams/03-swa-ascend-backing-pool.drawio '图 7：默认逐层独立缓冲与 gemma4_text 共享 KV 显存池对比')
+![左侧展示默认逐层独立缓冲导致 Full 与 SWA 互不重叠并触发预算缩放；右侧展示 gemma4_text 满足无填充、等页等宽门禁时对半切出 K/V 视图并保留 100% 可用 HBM](./diagrams/03-swa-ascend-backing-pool.drawio '图 9：默认逐层独立缓冲与 gemma4_text 共享 KV 显存池对比')
 
-![上方展示 2 MiB 对齐的物理显存池通过 as_strided 切出 K/V、对齐填充与 Mamba 状态视图；下方展示 KVPP 四卡分层持久持有目标层并复用 Scratch 0 与 Scratch 1 双暂存缓冲重叠广播](./diagrams/03-shared-pool-and-kvpp.drawio '图 8：物理显存池跨 stride 视图与 KVPP 分层持久及双暂存重叠机制')
+![上方展示 2 MiB 对齐的物理显存池通过 as_strided 切出 K/V、对齐填充与 Mamba 状态视图；下方展示 KVPP 四卡分层持久持有目标层并复用 Scratch 0 与 Scratch 1 双暂存缓冲重叠广播](./diagrams/03-shared-pool-and-kvpp.drawio '图 10：物理显存池跨 stride 视图与 KVPP 分层持久及双暂存重叠机制')
 
-若暂存区只有两个槽，第 3 层复用第 1 层的槽位前必须等待该层的全部读取完成。图 8 中，跨层驻留和轮换策略决定缓冲区的生命周期，块内维度顺序决定元素偏移，需要分别验证。
+若暂存区只有两个槽，第 3 层复用第 1 层的槽位前必须等待该层的全部读取完成。图 10 中，跨层驻留和轮换策略决定缓冲区的生命周期，块内维度顺序决定元素偏移，需要分别验证。
 
-## 滑动窗口释放与共享块引用计数
+## 共享块如何影响下次准入
+
+有了整个池的容量，还要问一个请求能腾出多少块。[引擎卷第 06 章](../../vllm/06-kv-cache-manager-and-scheduler-protocol/#请求准入与空闲块容量检查)讨论了准入时如何预留空间。滑动窗口移过旧位置，只有最后一位使用者释放的真实块才会增加空闲容量。
 
 请求 A 的滑动窗口块表包含三个条目。B0 是空块哨兵，B4 由 A 和 B 共享，B5 只属于 A。A 释放这段历史后，B0 不计入实际容量，B4 的引用计数从 2 降为 1，只有 B5 回到空闲队列。因此池中可分配的物理块只增加一个。
 
@@ -207,9 +324,9 @@ torch_npu.npu_scatter_pa_kv_cache(
 
 在 `vllm/v1/core/single_type_kv_cache_manager.py:322-346` 看 `len(self.req_to_blocks.get(request_id, ()))` 的取值。昇腾给滑窗和局部注意力的管理器打了补丁，对已有块表从尾部扫描，遇到空块停止，只计 `ref_cnt == 1` 的块。首次准入没有旧表，走另一条处理跳过前缀的分支[^patch-admission]。
 
-<AdmissionRefcntInteractive client:visible title="图 9：滑动窗口块引用计数与准入预留量" />
+<AdmissionRefcntInteractive client:visible title="图 11：滑动窗口块引用计数与准入预留量" />
 
-把图 9 切到“还缺 1 块”。即使上限还剩 2，也只要预留 1 块。用下面的 Python 复现这两个结果，再让请求 B 释放 B4，看第三条断言为什么成立。
+把图 11 切到“还缺 1 块”。即使上限还剩 2，也只要预留 1 块。用下面的 Python 复现这两个结果，再让请求 B 释放 B4，看第三条断言为什么成立。
 
 ```python
 def reserve(refs, cap, demand):
@@ -227,44 +344,13 @@ assert reserve([None, 1, 1], 3, 4) == 1
 
 这段代码只模拟已有块表时的截断。补丁仍交给上游函数计算未加上限的实际需求，保留前缀命中、淘汰和推测位置等逻辑。若把判断改为 `count >= 1`，第一条断言会失败。
 
+### 多个缓存组怎样确定恢复位置
+
+容量足够以后，各组还要按[引擎卷第 07 章](../../vllm/07-hybrid-kv-cache-and-hma/#混合缓存组的公共恢复位置)寻找共同起点。昇腾的 `AscendHybridKVCacheCoordinator` 要同时考虑不同组的块长和压缩尾部的对齐要求。全注意力的命中给出上界，其他组可能把起点往前推。若前一组依赖滑动窗口，起点改变后还要确认它需要的历史仍然存在。[^groups-npu]
+
+启用 EAGLE 校验时还要看 KV 的来源。没有传输配置的单实例以及只生产 KV 的预填充端会跳过末块丢弃。消费端和兼任收发的实例可能接收外部内容，仍保留相应的尾块保护。判断依据是本进程的角色，不能只看模型名称。跨实例交接见[第 05 章](../05-ascend-pd-p2p-transfer/)。[^groups-npu]
+
 在环形缓冲管理上，昇腾控制面也增加了独立覆写：`AscendCircularBufferManager`（`vllm_ascend/core/single_type_kv_cache_manager.py:10-37`）继承上游 `CircularBufferManager`，但将 `_record_new_block_ids` 设为 `needs_kv_cache_zeroing`[^ascend-ring]。因为昇腾复用刚从物理池回收的块时，可能承接了前一任注意力组留下的脏页，必须把环形块号也送入 `AscendV2KVBlockZeroer` 清零。
-
-## 算子块映射与填充槽识别
-
-![上方展示逻辑块在 AttentionGroup 中展开为算子块并产出 int32 slot_mappings；下方展示 FULL 图混合批下追加虚拟请求将 query_start_loc 末位从 3 补齐至 4 以对齐 hidden_states 首维](./diagrams/03-block-table-and-fia-padding.drawio '图 10：块表双粒度展开、int32 槽位与 FIA 边界填充')
-
-物理块拆成多个算子块时，先按[引擎卷的块长转换](../../vllm/04-kv-cache-memory-vmm-and-block-tables/)验证拆分前后逻辑槽一致。然后在真实行末、静态图尾和分窗交界处放三个不同的标记，确认尾部不会被当成请求的最后一个词。
-
-<details>
-<summary>对照分窗收集、整数范围和有效行截断</summary>
-
-1. **乘减替代取模**：用 `block_offsets = local_positions - kv_block_size * block_indices` 替代 `%` 运算，规避 NPU 上整型取模触发的标量回退。
-2. **连续分窗 + `float32` Gather**：NPU Triton 不支持直接对整型块表做向量 `tl.gather`，因此算子先把当前瓦片覆盖的连续块号窗口加载到寄存器并转为 `float32`（要求逻辑块 ID 不超出 `float32` 精确整数范围），`tl.gather` 查表后再转回 `int32` 计算槽位。
-
-```python
-# vllm_ascend/ops/triton/block_table/compute_slot_mappings.py:92-112 (NPU Triton 乘减避模与 float32 分窗 gather)
-block_indices = local_positions // kv_block_size
-block_offsets = local_positions - kv_block_size * block_indices
-INT32_MAX = 2147483647
-valid_block_indices = tl.where(valid, block_indices, INT32_MAX)
-block_idx_base = tl.min(valid_block_indices, axis=0)
-window_offsets = block_idx_base + block_table_offsets
-block_table_window = tl.load(
-    block_table_ptr + req_state_idx * block_table_stride + window_offsets,
-    mask=(window_offsets < block_table_stride) & is_real_req, other=0,
-).to(tl.float32)
-relative_block_indices = tl.where(valid & is_local, block_indices - block_idx_base, 0)
-block_numbers = tl.gather(block_table_window, relative_block_indices, 0).to(tl.int32)
-slot_ids = block_numbers * kv_block_size + block_offsets
-```
-
-面向混合打包缓存与分层稀疏卸载，NPU 算子层还扩展了两条专用通道。`packed_cache_slot_mapping.py:16-48` 在 Full Graph 静态载体下以 `valid_end = min(request_end, num_actual_tokens)` 截断掩码，防止历史重放残留槽位覆写压缩与 SWA 平面[^ascend-packed-slot]。而 `vllm_ascend/hisparse/cache_ops.py:1-45` 通过编译期 AscendC 算子 `hisparse_resolve_residency` 在 NPU 端直接解析驻留，让 ACL Graph 重放期无需回退主机[^ascend-hisparse]。
-
-</details>
-
-![上方对比 GPU 直接离散 int64 读取与昇腾 NPU 按 BLOCK_TABLE_WINDOW_SIZE 连续加载转 float32 gather 再转 int32 槽位的算子路径；下方展示 MLA Component-Major 单块连续缓冲与开启 PCP/SFA/indexer 时回退 (k_nope, k_pe) 双张量的门禁分流](./diagrams/03-ascend-triton-window.drawio '图 11：昇腾 Triton 分窗 gather 与 MLA 单块连续缓冲分流门槛')
-
-单块连续缓冲路径还要确认每段分量的起始偏移。若只有第二个分量组开始出错，优先查分区步幅。若每到新页才错，优先查页宽展开。若只在请求退出后出错，查旧行号和暂存区的复用。
 
 ## GPU 与 NPU 的缓存实现对照
 
@@ -283,14 +369,14 @@ flowchart TB
   P --> A["ACL 图执行"]
 ```
 
-下表按四个核心工程维度并排对照双端实现差异：
+下表把一次执行中最容易混淆的几处职责放在一起。
 
-| 对照维度       | `vLLM`（GPU）                                      | `vLLM-Ascend`（NPU）                                                     |
-| :------------- | :------------------------------------------------- | :----------------------------------------------------------------------- |
-| 启动与规划扩展 | `DefaultKVCacheConfigBuilder` 与原生 `UvaBuffer`   | `AscendKVCacheConfigBuilder` 元数据透传；无 UVA 时脏行异步拷贝兜底       |
-| 物理建池与对齐 | `NHD/HND` 四维物理显存池；支持 `ExtensibleKVCache` | `BSND`/`BNSD` 至 `PA_NZ`（$z=16/32$）；$2\text{ MiB}$ 对齐、拒 VMM、KVPP |
-| 准入与槽位算子 | 已有缓存记录时按表长扣减；`int64` `slot_mappings`  | 仅计 `ref_cnt == 1`；Triton `float32` 分窗 `int32` 槽位与 FIA `+2` 对齐  |
-| 图重放与守卫   | `ModelCudaGraphManager` 捕获；采样直接校验         | `ModelAclGraphManager` 配 `update_stream`；`AscendAsyncOutput` 延迟校验  |
+| 对照维度       | `vLLM`（GPU）                                      | `vLLM-Ascend`（NPU）                                                       |
+| :------------- | :------------------------------------------------- | :------------------------------------------------------------------------- |
+| 启动与规划扩展 | `DefaultKVCacheConfigBuilder` 与原生 `UvaBuffer`   | `AscendKVCacheConfigBuilder` 元数据透传；无 UVA 时脏行异步拷贝兜底         |
+| 物理建池与对齐 | `NHD/HND` 四维物理显存池；支持 `ExtensibleKVCache` | `BSND`/`BNSD` 至 `PA_NZ`（$z=16/32$）；$2\text{ MiB}$ 对齐、拒 VMM、KVPP   |
+| 准入与槽位算子 | 已有缓存记录时按表长扣减；`int64` `slot_mappings`  | 仅计 `ref_cnt == 1`；Triton `float32` 分窗 `int32` 槽位与 FIA 查询边界补齐 |
+| 图重放与回传   | `ModelCudaGraphManager` 与 `AsyncOutput`           | `ModelAclGraphManager` 更新图参数。诊断启用时可在输出进程加一层检查        |
 
 ### 缓存模块与变更依赖
 
@@ -345,7 +431,7 @@ vllm_ascend/
 
 > [!NOTE] 运行互斥、版本兼容与开闭源边界
 >
-> 1. **特性互斥矩阵**：`KVPP` 仅支持单一全注意力组及 Eager / `PIECEWISE`，不支持 `FULL` 图、DCP 与混排模型[^kvpp-placement]；`enable_kv_nz` 仅限非稀疏 `MLA` 的 PD Decode 消费端；`310P` MRV2 拒绝 MLA、PP、DP、CP、EP 与 KV 传输[^mr-310p]。
+> 1. `KVPP` 仅支持单一全注意力组及 Eager / `PIECEWISE`，不支持 `FULL` 图、DCP 与混排模型[^kvpp-placement]。`enable_kv_nz` 仅限非稀疏 `MLA` 的 PD Decode 消费端。`310P` MRV2 拒绝 MLA、PP、DP、CP、EP 与 KV 传输[^mr-310p]。
 > 2. **开闭源核验边界**：`vllm_ascend/core/kv_cache_config_builder.py`、`patch/platform/patch_kv_cache_admission.py`、`ops/triton/block_table/compute_slot_mappings.py` 及全部 Python 块表与视图逻辑均已在仓库开源并实读核验；而 `aclnnScatterPaKvCache`、`npu_kv_rmsnorm_rope_cache`、`mla_prolog` 与 `npu_fused_infer_attention_score` 底层执行属 CANN 闭源二进制算子，核验止步于 Python 与 C++ 绑定分发层。
 
 先在安装好依赖的 vllm-ascend 仓库运行 `pytest tests/ut/patch/platform/test_patch_kv_cache_admission.py -k shared_held_blocks`。`tests/ut/conftest.py` 提供设备模拟。核对测试里上限为 10、只有 2 块独占时返回 8，尾部只差 1 块时返回 1。再扩到以下测试，本文未实测。
@@ -359,7 +445,19 @@ pytest tests/ut/worker/test_worker_inheritance.py \
        tests/ut/worker/test_kvpp.py
 ```
 
-单卡执行器与物理 KV 布局就绪后，集群通信域划分、`HCCL_BUFFSIZE` 旁路、量化归约与上下文并行通信流将在[04 HCCL 通信域、量化归约与并行流](../04-hccl-parallel-groups-and-comm/)继续拆解。
+回到最初的八行输入。R1 只贡献了一行，也只写入它自己的槽 14。若执行分散到多张卡，接下来还要判断每张卡实际持有哪些行，以及哪些结果需要归并。[第 04 章](../04-hccl-parallel-groups-and-comm/#上下文分片与注意力结果归并)沿着这批输入继续。
+
+[^runner-step]: `vllm-ascend@b776261`，`vllm_ascend/worker/v2/model_runner.py:153, 745-798, 919-979, 1198-1207`。上游 `vllm/v1/worker/gpu/model_runner.py:1315-1396, 1865`，Apache-2.0。
+
+[^fia-batch]: `vllm_ascend/worker/v2/model_runner.py:1005-1027, 1571-1624` 与 `tests/ut/worker/test_model_runner_v2.py:448-507`，混合批、均匀解码和自适应验证，Apache-2.0。
+
+[^sample-npu]: `vllm_ascend/worker/v2/model_runner.py:381-408, 1117-1130, 1231-1306`，词表投影、掩码和采样。`tests/ut/worker/test_model_runner_v2.py:176, 2785-2800`，Apache-2.0。
+
+[^guard-npu]: `vllm/v1/worker/gpu/model_runner.py:2377-2418`、`vllm/v1/worker/gpu/async_utils.py:192-244` 与 `vllm_ascend/observability/runtime_guard/hooks.py:149-155, 319-346`，Apache-2.0。
+
+[^mc2-probe]: `vllm_ascend/worker/v2/model_runner.py:859-888`，按通信方法决定额外试跑，Apache-2.0。
+
+[^groups-npu]: `vllm_ascend/patch/platform/patch_kv_cache_coordinator.py:42-61, 258-307, 362-423`，组对齐与末块保护。`tests/ut/patch/platform/test_patch_kv_cache_coordinator.py:221`，角色测试，Apache-2.0。
 
 [^npu-platform]: `vllm_ascend/platform.py:130-131`（Apache-2.0），`NPUPlatform.get_kv_cache_config_builder_cls` 注册插件化 KV 规划器。
 

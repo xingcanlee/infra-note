@@ -1,6 +1,6 @@
 ---
 title: '05 昇腾 PD 传输：Mooncake 与 SFA'
-description: '从同一段历史的两个落点出发，推导逐层传输的最早完成时间，检查异构张量并行下的头重排和多路通知条件。'
+description: '跟踪一条请求从预填充端交给解码端的过程，区分远端命中、本地分配和源页释放，再比较逐层推送、主机中转和混合页注册。'
 series: { id: vllm-ascend, order: 6 }
 pubDate: 2026-10-13
 draft: false
@@ -16,7 +16,21 @@ import MooncakePdFlowInteractive from './interactive/mooncake-pd-flow';
   <code>vllm-ascend@b776261</code>
 </div>
 
-预填充端发出第 0 层的键值缓存后，传输完成通知只确认对应的传输阶段。源端回收缓存、解码设备读取本层数据、整条请求进入执行队列，分别依赖不同的完成条件。
+[引擎卷第 13 章](../../vllm/13-pd-disaggregation-and-nixl/)把预填充和解码交给两个实例。预填充端（P）算出了提示的 KV，解码端（D）要用自己的块表读到它。即使两端的块号碰巧相同，它们指向的也是各自的内存。连接器必须确定 D 还缺哪段历史、写到哪里，以及 P 最早何时可以收回原页。
+
+## Mooncake 如何接手一条远端预填充请求
+
+[第 01 章](../01-oot-plugin-and-patch-architecture/)介绍了插件注册。在这里，配置名还要经过一次选择。`MooncakeConnectorV2` 默认创建拉取连接器 `MooncakePullConnector`，打开 `use_layerwise` 后才创建推送连接器。先沿默认路径走一条请求。沿用[引擎卷第 06 章的调度接口](../../vllm/06-kv-cache-manager-and-scheduler-protocol/#kv-connector-如何把外部-kv-接入调度)，远端字段和完成通知按 Mooncake 的实现解释。[^pull-request]
+
+1. **查询缺口。** D 收到带 `do_remote_prefill` 的请求。假设连接器算出的可用长度为 12，本地已经算过 8 个位置，查询返回 `(4, True)`。4 是可异步加载的增量。若本地进度已到 12，差值截到零，返回 `(0, False)`。
+2. **分配目的块。** 调度器先在 D 上保留空间。`update_state_after_alloc` 检查远端块号、引擎、主机、端口和请求标识，把本地各组的块号连同远端信息记入待接收表。现在可以构造读任务，注意力还不能读这四个位置。
+3. **执行读取。** 调度器把待接收记录写进本轮元数据。D 上的 Worker 在 `start_load_kv` 中按远端引擎提交任务。完成请求与失效块分开回报，调度器据此判断有多少历史真正可用。[^pull-lifecycle]
+
+如果请求在分配前被拒绝，D 根本不会提交读任务。此时远端块和通知地址齐全，D 可直接通知 P 结束。若读取已经开始，就要等相关 Worker 退出读取。两种情况下，P 关心的都是还有没有人会读原页。图 1 再改变接收位置，看看这个时刻和 D 可以执行的时刻相差多远。
+
+[^pull-request]: `vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/connector.py:117-130,312-324`、`mooncake/base_scheduler.py:562-587`。可用长度由 `_state_prefill_token_count` 计算。
+
+[^pull-lifecycle]: 同目录 `pull_scheduler.py:527-603,605-642`、`pull_worker.py:1377-1407`，对照 `vllm/v1/core/sched/scheduler.py:3675-3724`。
 
 ```mermaid caption="图 1：解码端的设备直传与主机中转路径"
 flowchart TB
@@ -28,7 +42,7 @@ flowchart TB
   R --> F["P 端释放源块"]
 ```
 
-直传解码设备时，接收端必须等待对应层和分片就绪。经主机中转时，第一段传输完成后，源端可以归还已无在途读取的页，此时主机到设备的传输可能仍在排队。比较两种路径需要分别记录源页释放、首层可读和请求可执行的时间。
+设备直传时，D 等待所需层和分片写完。经主机中转时，只要第一段传输已经读完源页，P 就可能归还该页，此时主机到设备的拷贝甚至还在排队。两条路径都需要从块号找到可以交给传输引擎的字节区间。
 
 ## KV 缓存的地址注册与传输范围
 
@@ -88,7 +102,15 @@ sequenceDiagram
 
 ![左侧按逻辑张量逐层注册会在超过 256 段后触发报错，右侧按底层存储分组并合并相邻视图后将段数压进上限以内并配合 2 MiB 对齐](./diagrams/06-register-region-merge.drawio '图 4：HCCL 256 区域上限约束与存储合并及 2 MiB 对齐机制')
 
-以 100 层为例，若每层各注册独立的键、值、索引三段，就有 300 段。把多个视图合并前必须检查是否真的同属一段底层存储、覆盖范围有没有越出注册区。把任意两个起点相近的张量当作连续区域，会把中间别人的数据也纳入范围。
+若 100 层分别注册键、值和索引，就有 300 段。减少注册次数的前提是这些张量确实共享底层存储。两个张量即使形状和步幅相同，首地址也可能来自两次独立分配。
+
+### 混合缓存中的共享物理页
+
+[第 03 章的混合缓存池](../03-npu-worker-runner-and-kv-layout/#跨层内存连续性与混合缓存池共享)允许多个层视图指向同一物理页。设页宽为 4096 字节，两个分量从页内偏移 0 和 3072 开始。两者推进一页都要跳过 4096 字节。若把第二个分量的起点也当作独立整页的起点，最后一次传输会越过池尾。
+
+单独注册的 `MooncakeHybridConnector` 用缓存描述符和运行时偏移还原页范围。排查时先找底层分配，再把每个分量的起点和长度标在页内。若换成两段独立分配，即使步幅仍为 4096，也要分别验证注册范围。[^hybrid-page]
+
+[^hybrid-page]: `vllm_ascend/distributed/kv_transfer/__init__.py:109-113`、`kv_p2p/mooncake_hybrid_connector.py:111-141,1857`，对照 `tests/ut/kv_offload/test_mooncake_hybrid_connector.py:733-800`。
 
 <details>
 <summary>定位底层区域、对齐和注册</summary>
@@ -121,7 +143,7 @@ self._unique_id = f"{hostname}:{advertised_rpc_port}"
 
 ## 逐层传输与计算重叠的时延上限
 
-取四层，每层计算 2 ms，单链路每层传 1.5 ms，握手和首个解码步骤暂不计入。整批串行要 14 ms。逐层传输时第 $i$ 层既要等自己的计算，也要等前一层让出链路。设这两个完成时刻为 $C_i$ 与 $D_{i-1}$，则 $D_i=\max(C_i,D_{i-1})+1.5$。
+前面由 D 发起读取。如果让 P 算完一层就推送一层，后续计算可以遮住多少传输时间？取四层，每层计算 2 ms，单链路每层传 1.5 ms，握手和首个解码步骤暂不计入。整批串行要 14 ms。逐层传输时第 $i$ 层既要等自己的计算，也要等前一层让出链路。设这两个完成时刻为 $C_i$ 与 $D_{i-1}$，则 $D_i=\max(C_i,D_{i-1})+1.5$。
 
 ```python
 # a05_pipe.py
@@ -202,13 +224,13 @@ def save_kv_layer(self, layer_name, kv_layer, attn_metadata, connector_metadata,
 
 ### Mooncake D2RH 的两阶段传输
 
-当 Decode 节点高并发导致 HBM 容量不足时，`MooncakeD2RHConnectorV1` 用 `HUGEPAGE_SIZE_2M` 在 D 端开辟 Host 暂存池[^mooncake-d2rh]。如图 7 所示，Hop 1 先把 P 端 KV 拉入 D 侧大页 DRAM 并释放 P 显存。Hop 2 再异步回迁 D 端 HBM；命中 `HostCacheKey` 时则直接走本地 H2D，跳过跨机传输[^mooncake-d2rh]。
+主机中转改变了第一段传输的终点。当 Decode 节点高并发导致 HBM 容量不足时，`MooncakeD2RHConnectorV1` 用 `HUGEPAGE_SIZE_2M` 在 D 端开辟 Host 暂存池[^mooncake-d2rh]。如图 7 所示，Hop 1 先把 P 端 KV 拉入 D 侧大页 DRAM 并释放 P 显存。Hop 2 再异步回迁 D 端 HBM；命中 `HostCacheKey` 时则直接走本地 H2D，跳过跨机传输[^mooncake-d2rh]。
 
 ![冷未命中时 D2RH 先经 Hop 1 把 4 层 KV 拉入 D 侧 2 MiB 大页内存并在 14.5 ms 释放 P 端，随后异步通过 Hop 2 回迁 D 显存；前缀命中时直接本地 H2D 加载并在 5.5 ms 首字解码](./diagrams/06-d2rh-two-hop.drawio '图 7：MooncakeD2RHConnectorV1 两跳解耦与 Host 前缀命中路径')
 
 ### 不同 TP 度下的 KV 头映射
 
-设四个独立 KV 头在源端按每卡一个头分布，目标端每卡两个头。目标卡 0 接收源卡 0、1 的数据，目标卡 1 接收源卡 2、3 的数据。用 `100 * 层号 + 头号` 填充每个头，可以检测仅检查字节数无法发现的头顺序错误。
+即便目标显存充足，两端的张量并行度也可能不同。此时还要把源页里的头重新分给目标卡。设四个独立 KV 头在源端按每卡一个头分布，目标端每卡两个头。目标卡 0 接收源卡 0、1 的数据，目标卡 1 接收源卡 2、3 的数据。用 `100 * 层号 + 头号` 填充每个头，可以检测仅检查字节数无法发现的头顺序错误。
 
 在 $P_{\text{tp}} = 4 \to D_{\text{tp}} = 2$、$H_{\text{kv}} = 4$ 的例子中，非 MLA 模型在 `AscendConfig` 中强制校验 $P_{\text{tp}} \ge D_{\text{tp}}$ 且 $P_{\text{tp}} \bmod D_{\text{tp}} = 0$，推导出三项参数[^ascend-cfg]：
 
@@ -247,7 +269,7 @@ ret = self.engine.batch_transfer_sync_write(session_id, transfer_meta.src, trans
 
 ## 稀疏 KV 传输的完成通知与暂存槽复用
 
-图 9 展示连接的建立过程，图 10 展示逐层拉取的时序。设物理暂存槽数为 $B$。第 $i+B$ 层复用第 $i$ 层的槽位之前，必须确认第 $i$ 层的全部读取均已完成。
+前面判断的是一个源块何时可以归还。稀疏注意力还可能用少量暂存槽轮流接收许多层，槽号会在同一请求内重复出现。图 9 展示连接的建立过程，图 10 展示逐层拉取的时序。设物理暂存槽数为 $B$。第 $i+B$ 层复用第 $i$ 层的槽位之前，必须确认第 $i$ 层的全部读取均已完成。
 
 ```mermaid caption="图 9：SfaRemoteD2HConnector 的端口映射与首次握手"
 sequenceDiagram
@@ -295,9 +317,9 @@ if n_main:
     peer_chunks.append(cp); local_chunks.append(cl); length_chunks.append(coalesced_lengths)
 ```
 
-在释放生命周期上，`SFAPDRD2HScheduler.request_finished_all_groups()` 对开启卸载且绑定了 `Copy-SFA` 槽位的请求返回延迟释放（`True`），把条目记入 `_d2h_pending_releases`；直到 `SFAPDRD2HConsumerWorker.get_finished()` 确认 `offload_manager.d2h_slot_releasable(slot)` 满足、所有延迟 D2H 批次均已退场后，才回收槽位并通过 `finished_sending` 通知调度器彻底释块[^sfa-sched][^sfa-worker]。
-
 </details>
+
+就算请求已经结束，暂存槽也可能仍在使用。启用卸载并绑定 `Copy-SFA` 槽时，`request_finished_all_groups()` 返回延迟释放，把请求记入 `_d2h_pending_releases`。消费端 Worker 等设备到主机的拷贝都退出，确认 `d2h_slot_releasable(slot)` 后才回收槽，并通过 `finished_sending` 通知调度器释块。[^sfa-sched][^sfa-worker]
 
 ### DSparkContextReceiver 的上下文接收与同步
 
@@ -307,7 +329,7 @@ if n_main:
 - **D 端 `DSparkContextReceiver` 准入**：`begin_direct_transfer` 判定 `ACCEPTED`、`BACKPRESSURE` 或 `STALE` 并防止重复拷贝。通过后按最多 1024 描述符分批执行 MemFabric 读取并回复 ACK[^sfa-read][^dspark-kv]。
 - **双路径与全 TP 汇总**：`get_finished()` 先通过 `ready_requests()` 汇合目标 KV 与 Draft KV 状态。随后在 `tp_group.cpu_group` 执行 `all_gather_object`，全卡就绪才释放准入名额[^sfa-worker][^dspark-ctx]。
 
-给每次完成通知同时附上请求、层号、分片和路径。如果目标模型已就绪而草稿仍缺一张卡，不应把整条请求误报为可执行。[缓存池](../06-ascend-kv-pool-and-offloading/)会把这个问题扩展到同一页的多个读者。
+因此，一条完成通知至少要能对应到请求、层、分片和传输路径。目标模型已就绪而草稿仍缺一张卡时，两者还不能一起继续。[第 12 章](../12-ascend-speculative-decoding-mtp-dspark/)会追踪这份草稿历史怎样进入下一轮提议。
 
 ## GPU 与 NPU 的 PD 传输路径对照
 
@@ -374,7 +396,7 @@ vllm_ascend/distributed/kv_transfer/
 > [!NOTE] 开闭源边界、版本兼容与上游单测
 >
 > 1. **开闭源核验边界**：`vllm_ascend/distributed/kv_transfer/kv_p2p/` 与 `utils/` 下的连接器调度、区域合并、异构重排及 `sfa_pd_rd2h/` 均在仓库开源并实读核验；底层 `mooncake.engine.TransferEngine`、`memfabric_hybrid`、`HIXL` 与 `ADXL` 属外部或闭源二进制组件，核验止步于 Python 接口契约。
-> 2. **硬件与图模式约束**：`SfaRemoteD2HConnector` 稀疏解码卸载当前依赖 Atlas A3 的 `vllm_ascend_C` 扩展与 `memfabric_hybrid`，暂不支持在 950PR/950DT 上启用稀疏解码卸载[^sfa-worker]；CANN 8.5.rc1 之前的 ADXL 在非重排路径调 `current_event.synchronize()` 存在挂起风险[^mooncake-layerwise]。
+> 2. `SfaRemoteD2HConnector` 稀疏解码卸载当前依赖 Atlas A3 的 `vllm_ascend_C` 扩展与 `memfabric_hybrid`。暂不支持在 950PR/950DT 上启用稀疏解码卸载[^sfa-worker]。CANN 8.5.rc1 之前的 ADXL 在非重排路径调 `current_event.synchronize()` 存在挂起风险[^mooncake-layerwise]。
 
 在具备对应依赖的 `vllm-ascend` 仓库根目录下，可执行下列 CPU 侧单测验证上述连接器逻辑。无 NPU 真机环境下，以下命令均**未实测**：
 
@@ -394,7 +416,7 @@ pytest tests/ut/kv_offload/test_sfa_pd_rd2h_connector.py \
        tests/ut/kv_offload/test_sfa_pd_slot_admission.py
 ```
 
-点对点直传解决了 Prefill 到 Decode 的单次请求迁移，但多轮前缀跨实例复用、SSD 冷热分层与本地抢占卸载仍需统一缓存池体系接管。我们将在下一章[06 昇腾 KV 缓存池：MemCache 与多后端](../06-ascend-kv-pool-and-offloading/)继续拆解。
+本次交接结束后，P 可以释放源页。若下一条请求带着相同前缀到达，谁还保留这段历史？如果同时启用了点对点传输和外部缓存，又该等谁读完才可以覆盖原页？[第 06 章](../06-ascend-kv-pool-and-offloading/#多个连接器如何选择读取来源)分别讨论读取来源和写回完成条件。
 
 [^kv-utils]: `vllm_ascend/distributed/kv_transfer/utils/utils.py:19-25, 61-96, 406-483`（Apache-2.0），`MAX_HCCL_REGISTER_REGIONS = 256`、`REGISTER_MERGE_GAP_BYTES = 4096`、`collect_storage_merged_register_regions`、`align_memory` 与 `kv_alltoall_and_rearrange`。
 

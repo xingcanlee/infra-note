@@ -15,7 +15,9 @@ import { AsyncStepOverlapInteractive } from './interactive/async-step-overlap';
   <code>vllm@99b0b0b0</code>
 </div>
 
-采样结果从设备复制到主机时，下一轮前向计算可能已经开始。普通解码可以直接读取设备上的 token。若合法词表依赖主机对该 token 的解析，下一次采样仍需等待。判断主机拷贝是否阻塞执行，必须区分前向计算和采样各自的依赖。
+[第 08 章](../08-worker-and-model-runner-v2/)的采样结果有两个去向。GPU 要把它当作下一次前向的输入，主机要把它交给调度器和用户。设备已经有这个词时，若主机仍坚持等复制结束才提交下一批，解码时间线上就可能多出一段空白。
+
+普通解码可以提前安排下一轮的位置和缓存空间。若合法词表依赖主机对刚生成的词的解析，下一次采样仍需等待。判断主机拷贝是否阻塞执行，必须区分前向计算和采样各自的依赖。
 
 ```mermaid caption="图 1：解码结果的设备复用与主机回传"
 flowchart TB
@@ -26,6 +28,8 @@ flowchart TB
 ```
 
 ## 主机提交间隔与设备执行空闲时间
+
+连续两轮之间有空隙，先看主机有没有及时提交工作，再看设备是否需要等数据。两者都能让 GPU 空闲，但只有前者能靠提前发射来掩盖。
 
 设主机每隔 $c$ 个时间单位准备好一轮，设备每轮工作 $g$ 个单位。假设设备依赖已在同一队列排好，主机可以无限提前准备。第 $i$ 轮最早完成时间为
 
@@ -81,6 +85,21 @@ def _cpu_copy_stall_reason(
 
 </details>
 
+## 在途批次与流水线深度
+
+提前提交要求引擎能保存多个尚未返回的结果。`batch_queue` 的一个条目保存一整批的计划和结果句柄。单条请求尚未返回几个词，则记在请求自己的状态里。一个批次含有多条请求，两个计数的单位不同。
+
+令 $p$ 为[流水线并行](../10-runtime-topology-and-collectives/)的级数，$d$ 为异步调度深度。`VllmConfig.max_concurrent_batches` 关闭异步调度时为 $p$，开启时为 $p+d-1$。只有上限大于 1，`EngineCore` 才创建批次队列。[^vllm-cfg][^vllm-core]
+
+| 流水线级数 | 异步调度     | 在途批次上限 | 为什么需要这些位置               |
+| ---------- | ------------ | ------------ | -------------------------------- |
+| 1          | 关闭         | 1            | 本轮返回后再调度                 |
+| 1          | 打开，深度 2 | 2            | 可以在上一轮尚未回传时提交下一轮 |
+| 2          | 关闭         | 2            | 两个阶段可以分别处理不同批次     |
+| 2          | 打开，深度 2 | 3            | 填充流水线之外再留一个批次的位置 |
+
+即使上限相同，第二行和第三行也不保证同一条请求能以相同方式前进。流水线可以靠不同请求填满。如果要提前安排同一请求，调度器还得知道下一轮将有几个位置可算。
+
 ## 异步调度的输出占位与进度更新
 
 CPU 可以预测普通解码下一轮需要一个输入槽。它可以先发请求号、逻辑位置和页号，暂时不用知道词号。调度器记录的是尚待兑现的占位，执行器保留未来结果的句柄。设备侧真正读这个槽以前仍必须等采样完成。
@@ -129,7 +148,7 @@ classDiagram
 <details>
 <summary>查阅同步步进和带队列的步进如何取结果</summary>
 
-同步模式下，`EngineCore.step()` 发起 `execute_model` 后在 `_wait_for_output(future)` 处阻塞[^vllm-core]。主线程必须等本轮结果回传落地，才能进入下一轮 `schedule()`。切换到 `step_with_batch_queue()` 后，控制循环优先填满在途队列[^vllm-core]：
+`EngineCore` 根据是否有批次队列选择步进函数。没有队列时，`step()` 在本轮取回结果。存在队列时，`step_with_batch_queue()` 可以保留还未完成的工作。调度器是否提前为同一条请求预留下一词，则取决于异步调度和具体的数据依赖。[^vllm-core]
 
 ```python
 # vllm/v1/engine/core.py:772-826 (step_with_batch_queue 优先填充在途队列)
@@ -156,7 +175,7 @@ future, scheduler_output, exec_model_fut = batch_queue.pop()
 model_output = self._wait_for_output(future)
 ```
 
-只要队列 `batch_queue` 尚未装满，调度循环就在提交 Step $n$ 后直接返回 `None`。下一轮循环立刻规划 Step $n+1$，把 CPU 调度与组装隐藏进 Step $n$ 的 GPU 计算窗。队列达到上限 $2$ 时，再弹出队尾最老的 `future` 并等待结果。
+没有等待语法的延迟采样步骤时，引擎把新任务放入队首。队列还有空间，且刚执行了模型或仍有请求可调度，才可以先返回。否则取队尾最早的一批等待结果。队列深度为 2 的示例只覆盖其中一种配置。
 
 因为 Step $n$ 尚未完成采样，调度器还拿不到新生成的 token ID 和投机 Draft token。`AsyncScheduler` 因此跳过未完成的 `is_prefill_chunk`，累加 `num_output_placeholders += self.num_sampled_tokens_per_step + cur_num_spec_tokens`，并将 `spec_token_ids` 预填为 `-1` 数组[^vllm-async-sched]。调度器校验 `max_tokens` 时扣除尚未返回的占位数，再加上在途步骤至少会生成的 token 数，越界即跳过调度[^vllm-sched]。
 
@@ -176,7 +195,7 @@ stateDiagram-v2
   Deferred --> Queued : 共享请求批排空，取 Draft 算掩码后补发 sample_tokens
   Queued --> Reconciled : pop 并收到 update_from_output()
   Queued --> StalePreempted : 在途期间请求被抢占
-  StalePreempted --> Reconciled : 转存 num_stale_output_tokens，滞后输出仅排空计数
+  StalePreempted --> Reconciled : 结清旧计数，按抢占策略处理输出
   Reconciled --> [*] : 扣除拒收位并核销占位，满足 defer_block_free 栅栏后释放块
 ```
 
@@ -184,9 +203,11 @@ stateDiagram-v2
 
 > [!WARNING] 抢占后如何处理尚未返回的结果
 >
-> 若请求在途期间被抢占，调度器将未完成数转存至 `num_stale_output_tokens` 并清零占位，滞后结果仅扣减计数而不污染新状态。配合异步 KV 传输时，须启用 `defer_block_free` 栅栏拦截未写完的物理块回收[^vllm-sched]。
+> [第 02 章](../02-continuous-batching-and-scheduler/#执行结果提交与调度进度回退)区分普通抢占和需要丢弃旧输出的抢占。两者都要扣减 `num_stale_output_tokens`，旧批次也都不能修改重置后的占位。只有进入 `drop_stale_output` 分支才直接丢弃该旧结果。物理块能否归还，还要看相关的在途访问是否结束。[^vllm-sched]
 
-对于 `req_1` 这类带结构化约束的请求，语法 **FSM（Finite State Machine，有限状态机）** 必须拿到 Step $n$ 的真实 token 才能计算 Step $n+1$ 的词表掩码。只要 `req_1` 存在未兑现占位，`AsyncScheduler` 就将 `pending_structured_output_tokens` 设为 `True`[^vllm-async-sched]。`EngineCore` 仍先下发 `execute_model` 跑完前向，但将采样挂起在 `deferred_step`，直到队列里不再有与它共享请求的在途批，再取回 `take_draft_token_ids()`、计算 `get_grammar_bitmask()` 并补发 `sample_tokens()`[^vllm-core]。
+若请求还带有[第 20 章的语法约束](../20-structured-outputs-and-parsing/)，有限状态机需要用第 $n$ 轮实际提交的词来确定下一轮合法集合。`pending_structured_output_tokens` 提醒引擎，前向可以先发出，采样要暂存到 `deferred_step`。等依赖的旧批次完成，主机再取得候选、生成位掩码并发出 `sample_tokens()`。[^vllm-async-sched][^vllm-core]
+
+至此，控制面已经允许两轮工作交错。设备端还要解决另一个问题。下一轮写入某个缓冲区时，上一轮是否已经读完？
 
 ## 缓冲区生命周期与同步事件
 
@@ -262,13 +283,13 @@ sequenceDiagram
 
 ## 异步调度的限制与排查方法
 
-异步调度能在大部分解码稳态下隐藏主机调度与 D2H 拷贝延迟，遇到下列五类明确边界时会自动关闭或局部退化：
+如果没有看到预期的重叠，先查配置是否允许异步，再查运行时依赖把等待留在了哪一步。
 
-- **池化模型禁用**：`runner_type` 为 `"pooling"` 时切换开销高于收益，默认关闭 `async_scheduling`[^vllm-cfg]。
+- **池化模型**。该基线的 `pooling` 路径默认关闭 `async_scheduling`。[^vllm-cfg]
 - **后端不支持报错**：执行器不支持或 ROCm 开启 DBO 配 `deepep_high_throughput` 时，显式启用抛 `ValueError`[^vllm-cfg]。
 - **结构化输出门控**：存在未兑现占位时，`pending_structured_output_tokens` 触发 `deferred_step` 推迟采样[^vllm-core]。
 - **外部同步中断**：`CUDA_LAUNCH_BLOCKING=1` 退回串行；热路径 `.item()` 或分页拷贝触发同步检测[^vllm-sync-debug]。
-- 异构插件适配：昇腾侧调度与后置校验封装见[03 NPUWorker、MRV2 与 KV 物理格式](../../vllm-ascend/03-npu-worker-runner-and-kv-layout/)。
+- 在昇腾上，打分行和请求行如何对应，见[采样结果回传](../../vllm-ascend/03-npu-worker-runner-and-kv-layout/#打分行与采样结果如何返回请求)。
 
 <details>
 <summary>展开源码目录树与核心入口（vLLM 异步执行模块）</summary>
@@ -316,7 +337,7 @@ VLLM_GPU_SYNC_CHECK=error pytest tests/v1/e2e/general/test_async_scheduling.py
 
 排查步间气泡或隐式同步时，导出 `VLLM_GPU_SYNC_CHECK=error` 可直接报错定位 `.item()` 或分页拷贝位置；传入 `--no-async-scheduling` 可回退到同步基线，调大 `--async-scheduling-depth` 则用于观察跨节点低批量解码下的额外掩盖收益。
 
-单个实例可以让调度和结果回传与 GPU 计算重叠。多卡部署还需要协调各进程的通信顺序，并决定如何切分长序列。两部分分别见[10 运行拓扑、并行映射与集合通信](../10-runtime-topology-and-collectives/)与[11 上下文并行：PCP 与 DCP](../11-context-parallel-pcp-and-dcp/)。
+一张卡上，提前调度能否奏效取决于哪一步必须等待真实结果。把模型拆成两段以后，还多了阶段之间的激活传递。[第 10 章](../10-runtime-topology-and-collectives/)从同一份调度计划和两段不同的输入开始。
 
 [^vllm-sync-debug]: `vllm/utils/gpu_sync_debug.py:42-83, 268-309, 386-403` 与 `vllm/v1/worker/gpu_worker.py:1285-1287, 1507-1515`（Apache-2.0），`VLLM_GPU_SYNC_CHECK` 启用 `torch.cuda.set_sync_debug_mode("warn")`，拦截显式同步与非固定页或非稠密 `non_blocking` 拷贝。
 

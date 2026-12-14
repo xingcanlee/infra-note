@@ -1,6 +1,6 @@
 ---
 title: '15 昇腾 DeepSeek-V4.1 与异步分桶'
-description: 'DeepSeek-V4.1 的启动配置决定可用的重叠路径。图重放需要隔离批次事件和有效行，缓存布局变更还需验证物理内容与请求输出。'
+description: '沿 DeepSeek-V4.1 的启动与前向过程，区分图内查表和图外事件，在同一张图上检查长批、短批和空副本各自能读到哪些历史。'
 series: { id: vllm-ascend, order: 16 }
 pubDate: 2026-10-23
 draft: false
@@ -14,9 +14,15 @@ toc: true
   <code>vllm-ascend@b776261</code>
 </div>
 
-两个长度不同的请求先后使用同一张计算图。若第二次重放读取了上一批的数据，排查应覆盖两个方面。启动配置决定哪些并行路径实际生效，运行时的写入范围和事件依赖决定本批能否安全复用缓冲区。
+[第 03 章](../03-npu-worker-runner-and-kv-layout/#静态图如何补齐查询边界)里，为了让融合推理注意力（FIA）接受完整图的输入形状，运行器可以在真实请求后追加一个虚拟段。把同一批输入交给 DeepSeek-V4.1，Engram 是否也该给这个段查一份历史？
+
+分析一次前向执行时，先核对配置约束和查表操作的提交顺序，再比较同一图规格下不同批次的有效行数。
+
+[模型卷的有效前缀示例](../../deepseek/10-architecture-synthesis/#投机验证后的提交位置与缓存回退)区分了已提交的位置与有效 KV。静态图还可能包含填充行，因此图的输入容量不能直接作为这两种长度。
 
 ## 启动阶段的 DBO 与异步执行配置校验
+
+[引擎卷第 23 章](../../vllm/23-deepseek-v41-and-dbo-overlap/)讨论了双微批重叠（DBO）。是否能在昇腾上继续执行，取决于哪一步先处理配置。图 1 中，上游校验在平台钩子之前。
 
 ```mermaid caption="图 1：上游配置校验与昇腾平台的 DBO 参数重置"
 flowchart TB
@@ -28,7 +34,7 @@ flowchart TB
   F --> H["继续初始化"]
 ```
 
-双微批重叠（DBO）需要隔离两个微批的暂存数据，Engram 的整批准备则使用共享事件和地址。上游配置校验若已拒绝该组合，昇腾平台钩子中的参数重置分支就不会执行。
+双微批重叠需要隔离两个微批的暂存数据，Engram 的整批准备则使用共享事件和地址。上游配置校验若已拒绝该组合，昇腾平台钩子中的参数重置分支就不会执行。
 
 在 `vllm/config/parallel.py:841-842`，`enable_dbo=True` 和 `ubatch_size > 1` 任一成立就会启用微批。`vllm/config/vllm.py:1652` 触发的 Engram 检查见同文件 1543–1552 行，调用平台钩子的位置在 2176 行。假设其他检查均能通过，可以用三组配置区分处理阶段。
 
@@ -64,34 +70,52 @@ if ubatch_size != 0:
 
 </details>
 
+## 查表在图内还是图外执行
+
+假设已经通过配置校验。和[第 14 章](../14-ascend-engram-host-offload/#异步预取与门控计算的同步时机)一样，查表写入固定缓冲，主计算流在使用前等它完成。要找到这个等待的来源，先检查运行器能否把生成查表结果的操作一并捕获，再检查本轮实际执行模式。[^capture-conditions]
+
+| 本轮执行条件                              | 前向前准备什么                       | 本轮在哪里查表                                               |
+| ----------------------------------------- | ------------------------------------ | ------------------------------------------------------------ |
+| MRV2 已准备图内查表输入，实际运行 FULL 图 | 回看词、固定地址的请求边界和有效行数 | 前向图内启动查表、等待结果并汇合辅助流                       |
+| 采用图外准备，FULL 图使用外部事件         | 填入本轮数据，关联捕获时的事件       | 图外准备流查表，主图在消费点等待                             |
+| 实际执行模式为 PIECEWISE 或 NONE          | 按模式和重叠配置准备                 | 可以走主流，也可能走辅助流。本轮不消费 FULL 图捕获的外部等待 |
+
+图内路径要求本机有 Engram 和哈希实现、启用重叠、没有远程读取器且不使用槽缓存。还要关闭序列并行，流水并行度为 1，每个本地记忆层的表 DP 和 TP 都为 1。只看整机卡数无法判定这些条件。
+
+满足条件且进入第一行时，`EngramModelState` 写好 `engram_query_start_loc` 和 `engram_valid_token_count` 就返回。`forward` 在 `captured_engram_inputs` 中启动生产与消费。此时如果 Python 也提前提交一次哈希查表或记录图外事件，同一轮就会出现两次提交。[^capture-conditions]
+
+[^capture-conditions]: `vllm_ascend/models/deepseek_v41/model.py:1616-1636,2126-2162`、`engram/model_state.py:102-115,257-315`，对照 `tests/ut/models/test_engram_v2_model_state.py:367-417,508-571`。
+
 ## DeepSeek-V4.1 前向计算与跨流依赖
 
-在 `vllm_ascend/models/deepseek_v41/model.py` 中，单步前向按图 2 的时序把前文各模块串成完整调用链[^v41-model]。若运行在带有因果编码器与解码器前缀重放的配置下，循环走到 `decoder_replay_start` 时还会切换到 `torch.ops.vllm.dsv41_decoder_replay_forward` 统一回放前段隐藏状态与辅助特征[^v41-model]。
+现在打开[第 04 章的序列并行](../04-hccl-parallel-groups-and-comm/#序列并行中的-reducescatter-与-allgather)，图内查表的条件随之失效。图 2 取第二条路径，保留 FULL 图和异步重叠。跟踪同一个位置，分别标出掩码、表向量和四流隐藏状态的第一次读取。[^v41-model]
 
-```mermaid caption="图 2：DeepseekV41Model 单步前向与跨流同步时序"
+```mermaid caption="图 2：图外查表时掩码、两层记忆与末层残差的消费顺序"
 sequenceDiagram
   autonumber
   participant RUN as NPUModelRunner (V1 / V2)
   participant ENG as _engram_prepare_stream
   participant MOD as DeepseekV41Model 主计算流
-  participant LYR as 解码层栈 (L0..L14)
-  RUN->>ENG: prepare_engram_inputs() 异步查表写固定缓冲
-  RUN->>MOD: 进入 forward()，按 FULL 模式决定是否保留 ExternalEvent
-  alt 开启 SP 且未禁用 Engram
-    MOD->>ENG: 等待 mask_ready_event 后切分 token_mask
+  RUN->>ENG: 使用本轮历史准备掩码与查表结果
+  RUN->>MOD: 进入 FULL 图
+  ENG-->>MOD: 掩码就绪，按序列切分
+  MOD->>LYR: 切分四流残差，计算 L0
+  ENG-->>LYR: L1 等待第一份记忆并进行门控
+  LYR-->>MOD: 推进 L2 至 L13
+  ENG-->>MOD: L14 等待第二份记忆
+  alt 存在 MTP 隐藏缓冲
+    MOD->>MOD: 收集四流与混合系数，保存四流后折叠
+  else 只需主模型结果
+    MOD->>MOD: 本地折叠后收集单流
   end
-  MOD->>LYR: sp_shard() 切分 4 路残差并进入 L0（mHC + CSA2 + FusedMC2）
-  ENG-->>LYR: wait_lookup(L1) 消费 L1 Engram 门控（L0 已掩盖 H2D）
-  LYR-->>MOD: 推进 L2-L13 计算窗口并用 MegaMoE 重叠 MoE 通信
-  ENG-->>MOD: wait_lookup(L14) 消费 L14 Engram 门控
-  MOD->>RUN: 末层输出至 hc_collapse + norm，按需写入 _mtp_hidden_buffer
+  MOD->>RUN: 归一化输出
 ```
 
-第一处是按请求收集回看词，记录有效行和图规格。第二处是 L1 与 L14 消费记忆，各自确认本轮查表已经完成。第三处是末层折叠，检查主模型和草稿各自收到多少行。对比两次调用，先找第一处数据差异。若第一处就错，后面的事件即使全部按时完成也只会交付错误输入。
+如果 L1 的结果来得晚，主流可能在 L1 等待，L14 有更多时间与前面各层重叠。两份查表结果都正确，草稿仍不对，就沿[第 13 章](../13-ascend-mhc-residual-fusion/#末层残差折叠与-allgather-的执行顺序)检查折叠前是否保存了完整四流。
 
 ## 图重放中的事件复用与批次隔离
 
-捕获一张图时，等待动作与某个事件对象建立联系。重放需要找到兼容的同一个对象，但必须为本轮更新就绪状态。另一张图的事件即使名字相同，也不能随意代替它。图外工作通过外部事件（ExternalEvent）把新的完成信号交给图内消费者。
+下面只追踪图 2 中的图外准备。捕获时，主图的等待动作已经指向一个具体事件。再次运行同一规格时，要找回这个对象，让它表示本轮写入已完成。若误用另一个对象，生产者发出信号后主图仍可能一直等下去。
 
 ![上方展示 FULL 图模式按 padded_tokens 分桶并由 prime=True 预热防止首次等待死锁，非 FULL 模式清空事件字典；下方展示空闲 DP 卡跳过真实哈希与 engram_valid_token_count 屏蔽填充槽](./diagrams/08-ascend-external-event-buckets.drawio '图 3：ExternalEvent 按静态图分桶预热与 Dummy Batch 防护')
 
@@ -100,9 +124,9 @@ sequenceDiagram
 - **V1 路径按 `batch_descriptor` 分桶**：在前向上下文内部由 `prepare_engram_graph_inputs` 调用，直接取当前上下文的 `batch_descriptor` 索引事件对 `(mask_ready, {1: e1, 14: e14})`。
 - **V2 路径按 `padded_tokens` 分桶**：V2 早期调用 `prime_engram_v2_graph_inputs`，以 `padded_tokens` 为键注册并与 `FULL` 重放对齐。
 
-由于静态图捕获与预热阶段没有真实的后台辅助流生产者发射记录，如果主图内直接执行 `wait_lookup` 就会在首次执行时永久挂死。因此捕获期必须传入 `prime=True`，先在当前主计算流对每个 `ExternalEvent` 执行一次 `event.record(torch.npu.current_stream())` 完成打点预热[^engram-ext-event]。
+捕获和预热时没有真正的图外查表任务，主图却已经安排了等待。`prime=True` 会在当前流上为掩码和各层事件分别记录一次信号，让这次等待能够结束。真实重放则由本轮生产者在写完数据后记录。[^engram-ext-event]
 
-而到了图重放与降级边界，V2 早期绑定并不知道实际运行图模式是否退化为 `PIECEWISE` 或 `NONE`。一旦进入 `forward()` 检测到当前并非 `CUDAGraphMode.FULL`，系统立即清空 `engram_pending` 与 `engram_mask_ready_event` 并把 `engram_graph_events` 置 `False`，防止静态图编译器在分段追踪中误捕获流控原语[^engram-ext-event][^engram-model-prep]：
+V2 提前绑定事件时还不知道最终的执行模式。若进入 `forward()` 后发现本轮没有运行 FULL 图，就要放弃这组等待。下面的判断只清除完整图的事件引用。即使本轮是即时执行，准备函数仍可能提交异步工作。[^engram-ext-event][^engram-model-prep]
 
 ```python
 # vllm_ascend/models/deepseek_v41/model.py:1902-1907（非 FULL 模式清空事件字典防编译器追踪）
@@ -114,14 +138,35 @@ if engram_graph_events and not (
     engram_mask_ready_event = None
 ```
 
-### 同一图规格下的有效行更新
+## 同一图规格下的有效行更新
 
-令一张图能容纳八行。第一批填满，第二批只有三行，第三批本卡没有请求但仍参与通信。第二批的五行和第三批的八行都要被遮住。若填充沿用了上一批的词号，即使不向用户返回那些行，也可能污染记忆读取或专家统计。
+现在回到第一条路径，关掉序列并行，用四行完整图做一次缩小的复验。先跑满四行，再只送入两条请求，分别占两行和一行。此时 FIA 的累计边界为 `[0,2,3,4]`。最后一段把查询数补到四，但只有前两段来自真实请求。
 
-- **空请求卡旁路哈希**：通过 `query_start_loc.numel() > 1` 与块表行数非空校验，把空闲 DP 卡直接切入上游 `dummy_hashes()` 分支（无共享内存时仍同步参与 DP 集合通信但写入空哈希）。
+Engram 单独维护五个边界槽。它先用真实行数 3 填满缓冲，再复制两条请求的三个边界。若下一轮是[仍须参与协调的空副本](../04-hccl-parallel-groups-and-comm/#空副本何时仍要同步批次)，有效行数为零，整张边界表也必须归零。[^graph-bounds]
+
+```python
+# a15_bounds.py
+query = [-99] * 5
+
+def prepare(fia, real_requests, valid):
+    query[:] = [valid] * len(query)
+    if valid:
+        query[:real_requests+1] = fia[:real_requests+1]
+    return query[:], valid
+
+assert prepare([0, 2, 4], 2, 4) == ([0, 2, 4, 4, 4], 4)
+assert prepare([0, 2, 3, 4], 2, 3) == ([0, 2, 3, 3, 3], 3)
+assert prepare([], 0, 0) == ([0, 0, 0, 0, 0], 0)
+```
+
+[^graph-bounds]: `tests/ut/models/test_engram_v2_model_state.py:367-397,545-570`。三行和空副本的断言来自测试，首轮四行用于给缓冲留下旧值。
+
+如果把 FIA 末尾的 4 复制给记忆层，就会为填充行多查一次历史。两种路径处理无效行的方式可以分别检查。
+
+- 图外准备遇到空副本时，检查请求边界和块表，按分支生成占位哈希。即使还要参加集合通信，也不应读取真实历史。
 - **静态桶尾部 `dead` 掩码**：`FULL` 重放期输入按桶填充，`engram_valid_token_count` 把 `[valid_token_count, padded)` 标为 `dead`，隔离尾部填充位[^engram-guard]。
 
-以下源码切片展示这两道护栏的精确校验条件[^engram-guard]：
+对照源码时，先看空请求怎样绕开真实哈希，再看有效行数怎样控制尾部掩码。[^engram-guard]
 
 ```python
 # vllm_ascend/models/deepseek_v41/model.py:1464-1482 & 1505-1509（Dummy Batch 越界拦截与有效计数掩码）
@@ -142,13 +187,23 @@ if valid_token_count is not None:
 
 在上游测试中跟踪三次调用。首次捕获时记录 3 次预热调用，同一描述符用 `prime=False` 重放后累计仍为 3。换成 `large` 描述符后累计为 6。比较对象身份时，同一描述符复用事件，不同描述符各有自己的就绪事件，但查表缓冲仍能共享。这里的次数取自测试替身，不能当作整网的事件总数。
 
+第二版运行器要换一个检查方法。固定补齐行数，改变真实输入长度，检查同一档位能否找回捕获时绑定的对象。再让后台准备失败，检查已预热的事件能否重置。若切回图内路径，准备函数应完全跳过外部提交，即使前向抛出异常也要汇合辅助流。[^v2-event-tests]
+
+[^v2-event-tests]: `tests/ut/models/test_engram_v2_model_state.py:191-246,368-398,508-544,635`。
+
 在 vllm-ascend 仓库根目录执行，本文未实测。
 
 ```bash
 pytest tests/ut/models/test_engram_multistream.py::test_graph_events_are_reused_per_descriptor_and_primed_only_at_capture
+pytest tests/ut/models/test_engram_v2_model_state.py -k 'prime or failed_producer or graph_producer or full_lookup'
 ```
 
-## 分量优先的 KV 布局实现与回归测试
+## 从请求边界复查到物理布局
+
+上面的复验能查出谁多读了一行。若有效行全都正确，仍有个别分量不对，可以回到导览的 CPU 实验，固定调度和输出，再单独检查每页的元素排列。
+
+<details>
+<summary>分量优先的 KV 布局与回归测试</summary>
 
 沿用[昇腾导览](../)的 `model.py`、`engine.py` 和 `layout.py`，将页内布局改为分量优先。前四个元素存储四个位置的第一分量，后四个元素存储第二分量。每页容量、读写接口和输出 token ID 保持不变。测试同时检查物理内容、不同调度预算下的输出和请求释放后的引用。
 
@@ -183,6 +238,8 @@ print("8 budgets, 3 layouts")
 
 导览中的地址函数按分组宽度划分槽位，再将分量轴排列在组内位置之前。宽度等于页长时，一组恰好覆盖一页。若将宽度改回 2，输出 ID 仍可能正确，物理内容断言却会失败。用两页数据还能检测遗漏页基址的错误。
 
+</details>
+
 ### 设备后端的集成验证
 
 集成测试可用[地址测试](../03-npu-worker-runner-and-kv-layout/)核对形状、步幅和哨兵，用[异长重放](../09-ascend-sparse-attention-sfa/)检查请求间隔离，再覆盖同一规格换批、跨规格切换后返回和整批无效的情况。回归记录应包含首次出现偏差的坐标、修复涉及的对象和未覆盖的设备路径。上述程序仅验证 CPU 上的逻辑行为，设备内核、事件同步和性能仍需在对应环境中测试。
@@ -191,12 +248,12 @@ print("8 budgets, 3 layouts")
 
 表 1 从并行重叠路线、事件同步分桶与空卡护栏三个维度汇总 `vLLM` 与 `vLLM-Ascend` 在 DeepSeek-V4.1 整网调度上的核心差异；相关源码落点收在下方折叠块中。
 
-| 对照维度         | `vLLM`（GPU，[第 23 篇](../../vllm/23-deepseek-v41-and-dbo-overlap/)） | `vLLM-Ascend`（NPU，本章）                                                 |
-| :--------------- | :--------------------------------------------------------------------- | :------------------------------------------------------------------------- |
-| 微批配置         | V4.1 含 Engram 层时拒绝微批                                            | 若到达平台钩子，关闭 DBO 并清零微批大小                                    |
-| 静态图跨流同步   | CUDA Event 与分段图                                                    | `_get_engram_external_events` 按 `batch_descriptor` / `padded_tokens` 分桶 |
-| 捕获期与降级保护 | 标准图捕获前预热                                                       | `prime=True` 预打点防挂死；非 `FULL` 模式清空 `engram_pending`             |
-| DP 空闲副本防护  | 常规填充槽屏蔽                                                         | `query_start_loc.numel() > 1` 转 `dummy_hashes` + `valid_token_count`      |
+| 对照维度         | `vLLM`（GPU，[第 23 篇](../../vllm/23-deepseek-v41-and-dbo-overlap/)） | `vLLM-Ascend`（NPU，本章）                                       |
+| :--------------- | :--------------------------------------------------------------------- | :--------------------------------------------------------------- |
+| 微批配置         | V4.1 含 Engram 层时拒绝微批                                            | 若到达平台钩子，关闭 DBO 并清零微批大小                          |
+| 静态图跨流同步   | CUDA Event 与分段图                                                    | 可在完整图内捕获查表。使用外部事件时，分别按描述符或补齐行数登记 |
+| 捕获期与降级保护 | 标准图捕获前预热                                                       | 图外路径在捕获期预打点。非 FULL 执行不消费相应等待               |
+| DP 空闲副本防护  | 常规填充槽屏蔽                                                         | 图内有效行归零，图外按条件生成占位哈希                           |
 
 <details>
 <summary>展开昇腾 DeepSeek-V4.1 整网与异步分桶核心目录树（text）</summary>
@@ -215,7 +272,9 @@ vllm-ascend/
 >
 > `vllm_ascend/platform.py`、`expert_offload_config.py` 与 `models/deepseek_v41/model.py` 均在仓内开源并经源码实读核验；底层的 `torch.npu.ExternalEvent` 运行时调度与 CANN 图捕获二进制实现核验止步于 Python 接口契约。受无真机卡环境限制，本章全部单批流水重叠收益与高并发重放延迟均**未实测**。
 
-至此，[《vLLM-Ascend 插件底座与昇腾实现》](../)十五章正文已全部展开。如需深入 `ExternalEvent` 与 `UpdatableGraph` 的底层任务描述符流转，可参阅[《推理执行图：CUDA Graph 与 ACL Graph》](../../execgraph/)；如需查询线上环境变量与错误码排查路径，可继续阅读[《部署配置与故障排查手册》](../../ops/)。
+回到开头的问题。FIA 可以看到补出的第四行，Engram 只应为前三行读取历史。无论静态图复用了多少地址，用户仍然只有两条请求。这也解释了[第 03 章](../03-npu-worker-runner-and-kv-layout/#从真实查询定位写入槽)中，五行输入扩成八行后，R1 为什么仍然写槽 14。
+
+继续追踪图捕获和任务更新，可查[执行图系列](../../execgraph/)。部署配置和错误排查见[部署手册](../../ops/)。
 
 [^v41-model]: `vllm_ascend/models/deepseek_v41/model.py:1868-2015`（Apache-2.0），`DeepseekV41Model.forward` 整网编排、`dsv41_decoder_replay_forward` 与流间同步消费。
 

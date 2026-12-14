@@ -31,19 +31,19 @@
 
 专注论文机制推导、微型数字手算与算法动机；GPU 工程源码落地收归系列三 `vllm`，昇腾适配收归系列四 `vllm-ascend`。
 
-| `order` | 目录 / 篇目                 | 核心讲解与硬件动机                                             |
-| :-----: | :-------------------------- | :------------------------------------------------------------- |
-|   `1`   | `deepseek/index.mdx`        | DeepSeek V2 → V4.1 五代模型核心机制演进路线                    |
-|   `2`   | `01-mla`                    | MLA 矩阵吸收推导、Prefill/Decode 分流拐点与字节对比            |
-|   `3`   | `02-swa-and-nsa`            | Attention Sink 热力分布、NSA 三分支融合门控与 GQA 硬件对齐分块 |
-|   `4`   | `03-dsa`                    | V3.2 Lightning Indexer、Top-K 稀疏收集与混合精度字节对比       |
-|   `5`   | `04-csa-and-hca`            | V4 $m=4$ 条件分组压缩 CSA 与跨层指针复用 HCA                   |
-|   `6`   | `05-csa2-and-ced`           | V4.1 NVFP4 `288 B` CSA2、分层索引与上下文编码解码 CED 前缀重播 |
-|   `7`   | `06-moe`                    | 无辅助损失动态偏置平衡、`moe_align_block_size` 与通信重叠动机  |
-|   `8`   | `07-mhc`                    | 三代残差对照、Sinkhorn 投影、`10d` 访存下界与融合动机          |
-|   `9`   | `08-engram`                 | N-gram 哈希查表、上下文门控、$1d/4d$ 比例与异步 Prefetch 窗口  |
-|  `10`   | `09-mtp-and-dspark`         | 无损拒绝采样分布守恒、MTP/DFlash 到 DSpark 校准                |
-|  `11`   | `10-architecture-synthesis` | V4.1 单 token 全链路整合、KV 收敛曲线与集群级重叠收益          |
+| `order` | 目录 / 篇目                 | 核心讲解与硬件动机                                                 |
+| :-----: | :-------------------------- | :----------------------------------------------------------------- |
+|   `1`   | `deepseek/index.mdx`        | DeepSeek V2 → V4.1 五代模型核心机制演进路线                        |
+|   `2`   | `01-mla`                    | MLA 矩阵吸收推导、Prefill/Decode 分流拐点与字节对比                |
+|   `3`   | `02-swa-and-nsa`            | Attention Sink 热力分布、NSA 三分支融合门控与 GQA 硬件对齐分块     |
+|   `4`   | `03-dsa`                    | V3.2 Lightning Indexer、Top-K 稀疏收集与混合精度字节对比           |
+|   `5`   | `04-csa-and-hca`            | V4 重叠压缩与筛选 CSA、非重叠高压缩 HCA 和局部窗口                 |
+|   `6`   | `05-csa2-and-ced`           | V4.1 CSA2 跨层复用、分层索引、因果编码器–解码器 CED 与两种有界重放 |
+|   `7`   | `06-moe`                    | 无辅助损失动态偏置平衡、`moe_align_block_size` 与通信重叠动机      |
+|   `8`   | `07-mhc`                    | 三代残差对照、Sinkhorn 投影、`10d` 访存下界与融合动机              |
+|   `9`   | `08-engram`                 | N-gram 哈希查表、上下文门控、$1d/4d$ 比例与异步 Prefetch 窗口      |
+|  `10`   | `09-mtp-and-dspark`         | 无损拒绝采样分布守恒、MTP/DFlash 到 DSpark 校准                    |
+|  `11`   | `10-architecture-synthesis` | V4.1 预填充与投机验证、全局 KV 增量和下一轮有效前缀                |
 
 ---
 

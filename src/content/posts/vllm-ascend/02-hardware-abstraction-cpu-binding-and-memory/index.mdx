@@ -16,9 +16,9 @@ import NumaCpuBindInteractive from './interactive/NumaCpuBindInteractive';
   <code>vllm-ascend@b776261</code>
 </div>
 
-服务加载 32 GiB 权重后，长提示词的探测批次可以正常执行，第一批短请求却可能超过显存预算。输入长度无法单独决定峰值显存，还需要考虑不同批次选择的算子和通信路径。
+[第 01 章](../01-oot-plugin-and-patch-architecture/)确定了执行模型的 Worker。它在第一条请求到来前就要回答[引擎卷第 04 章](../../vllm/04-kv-cache-memory-vmm-and-block-tables/#kv-缓存显存预算与请求并发上限)的容量问题，加载权重后，还能拿出多少显存给 KV？在昇腾上，最大的输入批次未必覆盖所有会申请常驻内存的算子。
 
-如果长提示词绕过了小批次使用的通信路径，探测结果就不会包含该路径首次执行时分配的常驻缓冲。定位差额需要核对芯片型号、实际执行分支和分配器记录。
+例如一个混合专家模型，长提示经过探测可以正常执行，第一批短请求却可能超过显存预算。两批输入如果走了不同的通信路径，探测就可能漏掉短批次首次使用的通信缓冲。要找到这笔差额，先确定本机有哪些实现可用，再核对探测实际覆盖了哪些分支。
 
 ## SoC 构建目标与运行时芯片校验
 
@@ -71,7 +71,7 @@ classDiagram
   NPUWorker <|-- NPUWorker310 : COMPATIBILITY
 ```
 
-如果在导入 `vllm_ascend` 时就调用 `torch_npu.npu.get_soc_version()`，会提前拉起 **NPU（Neural Processing Unit，神经网络处理器）** 运行时上下文，破坏主进程拉起 Worker 子进程时的设备隔离。为此，硬件发现拆为构建期静态生成与运行期真卡校验两步（图 2）[^ascend-hw-id][^ascend-dev-cfg]：
+如果导入 `vllm_ascend` 时就调用 `torch_npu.npu.get_soc_version()`，主进程可能在 Worker 启动前就创建神经网络处理器（NPU）的运行时上下文。图 2 将识别拆成构建和运行两个时刻。构建目标限定包内的实现，Worker 绑定物理卡以后才校验设备。[^ascend-hw-id][^ascend-dev-cfg]
 
 ```mermaid caption="图 2：构建期静态锁定与运行期 SoC 校验路由流程"
 flowchart TB
@@ -114,7 +114,7 @@ def get_device_adaptor() -> type["BaseDeviceAdaptor"]:
 
 </details>
 
-完成平台配置校准后，每个 Worker 进程按图 3 时序完成设备初始化、权重入池、MC2 显存探测、图热身与尾部绑核（`worker.py:1019-1151`）[^ascend-worker-init][^ascend-cpu-migrate]：
+设备校验通过后，Worker 先测量模型和通信需要的内存，再热身和捕获计算图，最后按配置绑定工作线程。图 3 中有两件事容易混在一起。芯片支持某种算子，意味着探测时可能需要覆盖它。线程后来绑在哪个核上，则决定主机怎样向设备提交任务。[^ascend-worker-init][^ascend-cpu-migrate]
 
 ```mermaid caption="图 3：从配置校准到权重入池、MC2 显存探测与尾部绑核的初始化调用时序"
 sequenceDiagram
@@ -137,11 +137,110 @@ sequenceDiagram
   Note over WRK,CPU: 排在最后以覆盖 acl_thread、release_thread 与 UVA 表
 ```
 
+## 显存分配器与内存统计路径
+
+同一张卡上的占用有不同来源。权重和激活通常可以从张量分配器的统计中找到，通信库却可能直接向驱动申请空间。只减去分配器里可见的权重和激活，就会把这部分空间也算给 KV 池。图 4 先跟踪一笔张量分配，再看池外的变化。
+
+```mermaid caption="图 4：torch_npu NPUCachingAllocator.alloc_block() 内存池分流与可扩展段冲突路径"
+flowchart TB
+  REQ["alloc_block(params)<br/>显存分配请求"] --> CHK{"NPUAllocatorConfig::<br/>expandable_segments()?"}
+  CHK -->|True| EXP["try_allocate_expandable_block()<br/>预留 1.125x VA 后直接 return"]
+  EXP -.->|完全绕过| BYP["PrivatePool 自定义回调失效<br/>CaMemAllocator<br/>无法追踪句柄"]
+  CHK -->|False| PRV{"owner_PrivatePool 且<br/>allocator() 非空?"}
+  PRV -->|是| MY["调用 my_malloc (CaMemAllocator)<br/>aclrtMallocPhysical + aclrtMapMem + 按 tag 记账"]
+  PRV -->|否| DEF["AclrtMallocAlign32<br/>进入默认 2<br/>MB / 20 MB 缓存池"]
+```
+
+把设备上看到的占用对照框架分配器记录。通信库在框架外申请的内存也会占用设备，不能只用张量字节相加。另一方面，分配器保留待复用的内存也不能再次当作新增峰值扣掉。
+
+<details>
+<summary>查阅扩展段与私有分配回调的优先级</summary>
+
+对照 `torch_npu` 与 `CaMemAllocator` 源码可以看到冲突根因：`expandable_segments` 分支排在 `PrivatePool` 回调之前，因此 `CaMemAllocator` 在构造时直接断言禁用该参数（`NPUCachingAllocator.cpp:3063-3081`、`camem.py:128-135`）[^torch-npu-alloc][^ascend-camem]：
+
+```cpp
+// torch_npu/csrc/core/npu/NPUCachingAllocator.cpp:3063-3081（可扩展段截断 PrivatePool 分流）
+if (NPUAllocatorConfig::expandable_segments()) {
+  p.block = try_allocate_expandable_block(p.device(), p.stream(), p.pool, p.size(), ctx);
+  // ... 直接赋 err 并 return，完全绕过下方的 PrivatePool 回调
+  return bool(p.block);
+} else {
+  if (p.pool->owner_PrivatePool && p.pool->owner_PrivatePool->allocator()) {
+    ptr = p.pool->owner_PrivatePool->allocator()->raw_alloc(size);
+    p.err = ptr ? ACL_ERROR_NONE : ACL_ERROR_RT_MEMORY_ALLOCATION;
+  } else {
+    // 默认池走 AclrtMallocAlign32
+```
+
+```python
+# vllm_ascend/device_allocator/camem.py:128-135（构造期拦截冲突配置）
+def __init__(self):
+    conf = os.environ.get("PYTORCH_NPU_ALLOC_CONF", "")
+    assert "expandable_segments:True" not in conf, (
+        "Expandable segments are not compatible with memory pool. "
+        "Please track https://github.com/pytorch/pytorch/issues/147851 "
+        "for the latest updates."
+    )
+    super().__init__()
+    self.current_tag: str = CaMemAllocator.default_tag
+```
+
+</details>
+
+### MC2 通信缓冲的首次分配与显存探测
+
+执行混合专家（MoE）层时，若选中了计算与通信融合路径（MC2），首次执行会申请通信窗口。驱动分配的这部分内存要通过 `non_torch_increase` 等统计核对。下面假设它占 1.5 GiB，只用于解释记账时机。[^ascend-worker-profile]
+
+![上半部分对比无 MC2 预热时将 20.5 GiB 划给 KV 池，运行期小批量触发 MC2 补申 1.5 GiB 后超过 57.6 GiB 目标预算，可能引发 OOM；下半部分展示先关闭图编译并按 mc2_tokens_capacity 预热锁定 1.5 GiB，再测 4.2 GiB 激活峰值，最终安全切分出 19.0 GiB KV 缓存池](./diagrams/02-mc2-hbm-budget.drawio '图 5：MC2 缓冲预留对 57.6 GiB 单卡 HBM 预算切分的影响')
+
+以 64 GiB 的设备和 90% 目标占用为例。权重、激活峰值、图池分别假设为 32、4.2、0.9 GiB，且没有重复统计。把额外缓冲建在探测前后，算两次能给历史留下多少空间。
+
+```python
+# a02_profile.py
+from decimal import Decimal as D
+
+budget = D(64) * D("0.9")
+fixed = D(32) + D("4.2") + D("0.9")
+late = D("1.5")
+before, after = budget-fixed, budget-fixed-late
+assert before == D("20.5") and after == D("19.0")
+assert fixed+before+late > budget
+print(before, after)
+```
+
+这里超过的是配置目标，并不单独证明设备必然发生物理内存不足。若还有其他进程、碎片或临时工作区，才可能转成分配失败。预热要覆盖具有独立常驻分配的分支，不能只拿最大形状跑一次。
+
+`NPUModelRunner.profile_run()` 会检查两个条件。常规探测行数要大于 `mc2_tokens_capacity`，而且在容量边界选择的确实是 `MC2` 或 `FUSED_MC2`。满足时，先按这个较小的规格试跑，跳过注意力和专家负载均衡，再做标准峰值探测。这样在决定 KV 预算时，通信窗口已经占用了自己的空间。选择方法的细节见[第 10 章](../10-ascend-megamoe-and-mc2/#通信策略与专家算子的分派条件)。[^ascend-mr-profile]
+
+```python
+# vllm_ascend/worker/v2/model_runner.py:869-893（关闭图编译并按 mc2_tokens_capacity 预热锁定通信缓冲）
+mc2_tokens_capacity = get_mc2_tokens_capacity()
+global_tokens = self.max_num_tokens
+profile_tokens = get_pcp_profile_num_tokens(self.vllm_config, self.max_num_tokens, self.max_num_reqs)
+with override_mrv2_in_profile_run(True):
+    if (
+        mc2_tokens_capacity is not None
+        and profile_tokens > mc2_tokens_capacity
+        and select_moe_comm_method(mc2_tokens_capacity, self.vllm_config) in {MoECommType.MC2, MoECommType.FUSED_MC2}
+    ):
+        with disable_compilation(self.get_model()):
+            self._dummy_run(mc2_tokens_capacity, skip_attn=True, skip_eplb=True, is_profile=True, **profile_kwargs)
+    self.max_num_tokens = profile_tokens
+    try:
+        super().profile_run(**profile_kwargs)
+    finally:
+        self.max_num_tokens = global_tokens
+```
+
+退出 `memory_profiling` 上下文前，`determine_available_memory()` 会主动读取 `allocated_bytes.all.peak`，避免后续 ACL Graph 捕获池重复扣减激活峰值；`compile_or_warm_up_model()` 还会额外扣留 $150\text{ MiB}$ 安全余量并输出 `--kv-cache-memory` 建议值（`worker.py:1095-1133`）[^ascend-worker-profile]。在 310P 上，`NPUWorker310` 会将可用 KV 预算减半留给算子工作区（`RC` 模式再扣除系统已用内存）[^ascend-310p]。
+
+现在可以把开头的故障分成两类。若首批小请求到来时设备空闲显存突然减少，回查预热时的通信分支。若内存足够，设备却时常空等，就要沿[引擎卷第 09 章](../../vllm/09-async-execution-and-launch-wall/#主机提交间隔与设备执行空闲时间)区分主机发射晚和设备计算慢。
+
 ## CPU 绑核与线程任务分配
 
 提交设备任务、处理中断、整理内存和执行 Python 调度都会占用主机 CPU。若这些角色争抢同一个核心，设备可能在等待新任务。绑核前先看操作系统实际允许当前进程访问的核集合，再看卡与内存所在的非一致内存访问（NUMA）节点。
 
-```mermaid caption="图 4：A3 global_slice 四角色切分与 A2 topo_affinity 跨进程防重叠流程"
+```mermaid caption="图 6：A3 global_slice 四角色切分与 A2 topo_affinity 跨进程防重叠流程"
 flowchart LR
   subgraph A3["A3 GLOBAL_SLICE 模式（8 卡均分 192 核 → 每卡 24 核）"]
     direction TB
@@ -191,106 +290,17 @@ self.npu_cpu_pool = {npu: final[npu] for npu in self.device_info.running_npu_lis
 - **A3 双芯中断坐标换算**：A3 的寻址模式为 `DUAL_CHIP_CARD`，写 `smp_affinity` 前将逻辑卡号换算为板卡号 `npu // 2` 与芯片号 `npu % 2` 查询 PCIe 地址，停用 `irqbalance` 后绑定触发与完成队列中断。
 - **NUMA 页迁移收尾**：若宿主机存在 `migratepages` 且未因 Engram 卸载禁用迁移，`bind_memory()`（`cpu_binding.py:639-671`）把进程已分配主机页统一迁往本卡核心池所在的 NUMA 节点[^ascend-cpu-migrate]。
 
-<NumaCpuBindInteractive client:visible title="图 5：NUMA 跨 Socket 访问惩罚与亲和核绑核拓扑追踪" />
+<NumaCpuBindInteractive client:visible title="图 7：NUMA 跨 Socket 访问惩罚与亲和核绑核拓扑追踪" />
 
-图 5 中需要区分工作线程绑定的 NUMA 节点与主机页首次访问时所在的节点。迁移线程后，已分配的主机页可能仍在原节点。比较吞吐时应固定请求长度、并发数和设备绑定，分别记录主机提交间隔与设备空闲区间。
+### 线程迁移后，内存页还在原处吗
 
-## 显存分配器与内存统计路径
+`compile_or_warm_up_model()` 在热身和图捕获之后检查 `enable_cpu_binding`。这样，运行期创建的工作线程也已经存在。绑定 CPU 与迁移内存页由不同条件控制。若 [Engram 表](../14-ascend-engram-host-offload/#arm-numa-共享内存与跨机池路由)已通过 CPU 卸载驻留主机，Worker 仍可绑定线程，但会把 `migrate_memory` 设为假，避免整进程迁移重新处理已注册、可能跨节点共享的页。[^pin-after]
 
-```mermaid caption="图 6：torch_npu NPUCachingAllocator.alloc_block() 内存池分流与可扩展段冲突路径"
-flowchart TB
-  REQ["alloc_block(params)<br/>显存分配请求"] --> CHK{"NPUAllocatorConfig::<br/>expandable_segments()?"}
-  CHK -->|True| EXP["try_allocate_expandable_block()<br/>预留 1.125x VA 后直接 return"]
-  EXP -.->|完全绕过| BYP["PrivatePool 自定义回调失效<br/>CaMemAllocator<br/>无法追踪句柄"]
-  CHK -->|False| PRV{"owner_PrivatePool 且<br/>allocator() 非空?"}
-  PRV -->|是| MY["调用 my_malloc (CaMemAllocator)<br/>aclrtMallocPhysical + aclrtMapMem + 按 tag 记账"]
-  PRV -->|否| DEF["AclrtMallocAlign32<br/>进入默认 2<br/>MB / 20 MB 缓存池"]
-```
-
-把设备上看到的占用对照框架分配器记录。通信库在框架外申请的内存也会占用设备，不能只用张量字节相加。另一方面，分配器保留待复用的内存也不能再次当作新增峰值扣掉。
-
-<details>
-<summary>查阅扩展段与私有分配回调的优先级</summary>
-
-对照 `torch_npu` 与 `CaMemAllocator` 源码可以看到冲突根因：`expandable_segments` 分支排在 `PrivatePool` 回调之前，因此 `CaMemAllocator` 在构造时直接断言禁用该参数（`NPUCachingAllocator.cpp:3063-3081`、`camem.py:128-135`）[^torch-npu-alloc][^ascend-camem]：
-
-```cpp
-// torch_npu/csrc/core/npu/NPUCachingAllocator.cpp:3063-3081（可扩展段截断 PrivatePool 分流）
-if (NPUAllocatorConfig::expandable_segments()) {
-  p.block = try_allocate_expandable_block(p.device(), p.stream(), p.pool, p.size(), ctx);
-  // ... 直接赋 err 并 return，完全绕过下方的 PrivatePool 回调
-  return bool(p.block);
-} else {
-  if (p.pool->owner_PrivatePool && p.pool->owner_PrivatePool->allocator()) {
-    ptr = p.pool->owner_PrivatePool->allocator()->raw_alloc(size);
-    p.err = ptr ? ACL_ERROR_NONE : ACL_ERROR_RT_MEMORY_ALLOCATION;
-  } else {
-    // 默认池走 AclrtMallocAlign32
-```
-
-```python
-# vllm_ascend/device_allocator/camem.py:128-135（构造期拦截冲突配置）
-def __init__(self):
-    conf = os.environ.get("PYTORCH_NPU_ALLOC_CONF", "")
-    assert "expandable_segments:True" not in conf, (
-        "Expandable segments are not compatible with memory pool. "
-        "Please track https://github.com/pytorch/pytorch/issues/147851 "
-        "for the latest updates."
-    )
-    super().__init__()
-    self.current_tag: str = CaMemAllocator.default_tag
-```
-
-</details>
-
-### MC2 通信缓冲的首次分配与显存探测
-
-当模型包含 **MoE（Mixture of Experts，混合专家）** 层时，**MC2（Matmul-Communication Fusion，矩阵乘通信融合）** 算子首次执行会申请驱动通信窗。其大小受 `HCCL_BUFFSIZE` 控制（样本中占 `1.5 GiB`），并计入 `non_torch_increase`[^ascend-worker-profile]。
-
-![上半部分对比无 MC2 预热时将 20.5 GiB 划给 KV 池，运行期小批量触发 MC2 补申 1.5 GiB 后冲破 57.6 GiB 上限导致 OOM；下半部分展示先关闭图编译并按 mc2_tokens_capacity 预热锁定 1.5 GiB，再测 4.2 GiB 激活峰值，最终安全切分出 19.0 GiB KV 缓存池](./diagrams/02-mc2-hbm-budget.drawio '图 7：MC2 缓冲预留对 57.6 GiB 单卡 HBM 预算切分的影响')
-
-以 64 GiB 的设备和 90% 目标占用为例。权重、激活峰值、图池分别假设为 32、4.2、0.9 GiB，且没有重复统计。把额外缓冲建在探测前后，算两次能给历史留下多少空间。
-
-```python
-# a02_profile.py
-from decimal import Decimal as D
-
-budget = D(64) * D("0.9")
-fixed = D(32) + D("4.2") + D("0.9")
-late = D("1.5")
-before, after = budget-fixed, budget-fixed-late
-assert before == D("20.5") and after == D("19.0")
-assert fixed+before+late > budget
-print(before, after)
-```
-
-这里超过的是配置目标，并不单独证明设备必然发生物理内存不足。若还有其他进程、碎片或临时工作区，才可能转成分配失败。预热要覆盖具有独立常驻分配的分支，不能只拿最大形状跑一次。
-
-为此，`NPUModelRunner.profile_run()` 在标准峰值探测前插入禁用图编译的 `Dummy Run` 预热（`vllm_ascend/worker/v2/model_runner.py:869-893`）[^ascend-mr-profile]：
-
-```python
-# vllm_ascend/worker/v2/model_runner.py:869-893（关闭图编译并按 mc2_tokens_capacity 预热锁定通信缓冲）
-mc2_tokens_capacity = get_mc2_tokens_capacity()
-global_tokens = self.max_num_tokens
-profile_tokens = get_pcp_profile_num_tokens(self.vllm_config, self.max_num_tokens, self.max_num_reqs)
-with override_mrv2_in_profile_run(True):
-    if (
-        mc2_tokens_capacity is not None
-        and profile_tokens > mc2_tokens_capacity
-        and select_moe_comm_method(mc2_tokens_capacity, self.vllm_config) in {MoECommType.MC2, MoECommType.FUSED_MC2}
-    ):
-        with disable_compilation(self.get_model()):
-            self._dummy_run(mc2_tokens_capacity, skip_attn=True, skip_eplb=True, is_profile=True, **profile_kwargs)
-    self.max_num_tokens = profile_tokens
-    try:
-        super().profile_run(**profile_kwargs)
-    finally:
-        self.max_num_tokens = global_tokens
-```
-
-退出 `memory_profiling` 上下文前，`determine_available_memory()` 会主动读取 `allocated_bytes.all.peak`，避免后续 ACL Graph 捕获池重复扣减激活峰值；`compile_or_warm_up_model()` 还会额外扣留 $150\text{ MiB}$ 安全余量并输出 `--kv-cache-memory` 建议值（`worker.py:1095-1133`）[^ascend-worker-profile]。在 310P 上，`NPUWorker310` 会将可用 KV 预算减半留给算子工作区（`RC` 模式再扣除系统已用内存）[^ascend-310p]。
+图 7 中需要区分工作线程绑定的 NUMA 节点与主机页首次访问时所在的节点。迁移线程后，已分配的主机页可能仍在原节点。比较吞吐时应固定请求长度、并发数和设备绑定，分别记录主机提交间隔与设备空闲区间。
 
 ## 休眠唤醒后的地址映射与数据恢复
+
+主机线程停止提交工作时，显存里的权重和通信缓冲仍可能占着空间。休眠若要把这部分容量让给其他任务，就需要知道哪些对象只要保留虚拟地址，哪些内容必须在唤醒时重新装入，哪些通信注册必须重建。
 
 ```mermaid caption="图 8：二级休眠与分阶段唤醒在 Worker、SleepWakeupManager 与 CANN VMM 间的调用时序"
 sequenceDiagram
@@ -431,7 +441,9 @@ pytest tests/ut/device/test_device_config.py \
        tests/ut/worker/test_sleep_parameter_retention.py
 ```
 
-硬件抽象、ARM 绑核与显存分配池就位后，模型执行期还要解决查询长度补齐、五维 `PA_NZ` 缓存排布与多卡层并行冗余。我们将在[03 NPUWorker、MRV2 与 KV 物理格式](../03-npu-worker-runner-and-kv-layout/)继续追踪前向运行通路。
+最后回到 KV 预算。把图 5 中的通信开销计入探测，给历史留下的空间就从 20.5 GiB 降到 19 GiB。这个字节数还要经过缓存组规划，才能换算成每层可用的块数。[第 03 章](../03-npu-worker-runner-and-kv-layout/)先跟一轮已经建好池的请求，再回查物理视图是怎样分配的。
+
+[^pin-after]: `vllm_ascend/worker/worker.py:1138-1150`，线程亲和性与已注册主机页的迁移条件，Apache-2.0。
 
 [^ascend-hw-id]: `vllm_ascend/device/hardware.py:16-76`（Apache-2.0），纯标准库定义 `AscendDeviceType` 及构建期与运行期 SoC 编号映射。
 

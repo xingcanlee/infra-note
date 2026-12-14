@@ -1,6 +1,6 @@
 ---
 title: 'vLLM-Ascend 插件底座与昇腾实现'
-description: '以分页缓存布局为例，区分引擎槽号和设备字节地址。独立的内存布局测试可识别读写偏移同时出错却输出正确的情况。'
+description: '沿一份 vLLM 调度计划追踪昇腾插件如何选择实现、准备批次、读写 KV 并回传结果，再按问题进入通信、缓存和模型专题。'
 series: { id: vllm-ascend, order: 1 }
 pubDate: 2026-10-24
 draft: false
@@ -8,9 +8,35 @@ tags: [vLLM-Ascend, Ascend, OOT, HCCL, MemCache, Mooncake]
 toc: true
 ---
 
-保持模型和调度器不变，将存储后端换成新的缓存布局。两个请求仍然输出 `[3, 0]` 和 `[1, 1]`。如果写入和读取使用了相同的错误偏移，端到端测试也会得到这组结果，其他按约定布局读取的算子却会取错数据。
+[vLLM 引擎卷](../vllm/)追踪了一条请求从入队到产生输出的过程。把模型迁到昇腾后，调度器仍要决定本轮计算哪些位置，运行器仍要把采样结果交回原请求。变化发生在两者之间。例如引擎交来五行输入，设备可能执行八行。多出来的三行该由哪个请求读取，又该写到哪里？
 
-下面用八个整数在 CPU 上模拟设备内存，分别验证每个分量的物理地址和整个请求的输出。迁移到昇腾算子时还需要按实际张量核对维度、步幅、数据类型和对齐要求。
+vLLM-Ascend 通过仓外插件（Out-of-Tree，OOT）接入 vLLM。平台插件选择 Worker、注意力后端等实现，部分行为还会由进程内补丁调整。要判断一条上游结论在昇腾上是否成立，先找出实际执行的类，再沿着同一批数据检查位置、布局和完成时刻。[^ascend-docs]
+
+## 从一次执行进入昇腾实现
+
+在[引擎卷第 08 章](../vllm/08-worker-and-model-runner-v2/#批次输入组装与物理槽位映射)的混合批次里，R1 写入物理槽 14。在昇腾上，若块长和块表不变，增加填充行不会改变 R1 的槽号。即便槽号正确，设备算子按另一套维度顺序读取时仍会取错数。图 1 从最早可能发生分歧的地方开始排查。
+
+```mermaid caption="图 1：根据首个数值偏差定位设备后端故障"
+flowchart TB
+  R["记录实际平台与 Worker"] --> A{"实现选对了？"}
+  A -->|否| P["核对插件发现<br/>和子进程导入"]
+  A -->|是| S["对照位置与槽号"]
+  S --> L["用已知值读原始缓冲"]
+  L --> E["检查写完、读取<br/>与下次复用的顺序"]
+```
+
+第一次阅读可以沿 [01 插件注册](./01-oot-plugin-and-patch-architecture/) → [02 设备与显存](./02-hardware-abstraction-cpu-binding-and-memory/) → [03 批次执行](./03-npu-worker-runner-and-kv-layout/) 走一轮。再看 [08 普通注意力](./08-ascend-mla-and-swa-attention/) 怎样消费这一批输入。其余专题可以直接从各自的问题进入。
+
+| 要解释的现象                                 | 引擎卷已给出的条件                                                                                                                                                    | 在昇腾上继续追踪                                                                                                                                                                                    |
+| -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 计划里只有三条请求，设备为什么看到四段查询？ | [计算配额](../vllm/02-continuous-batching-and-scheduler/#调度计划与请求状态更新)、[混合批次](../vllm/08-worker-and-model-runner-v2/#批次输入组装与物理槽位映射)       | [03 查询补齐与采样回传](./03-npu-worker-runner-and-kv-layout/#静态图如何补齐查询边界)                                                                                                               |
+| 本卡已经算完，还在等谁？                     | [流水段](../vllm/10-runtime-topology-and-collectives/)、[上下文分片](../vllm/11-context-parallel-pcp-and-dcp/)、[副本协调](../vllm/12-dp-coordination-and-wave-sync/) | [04 通信组与分片](./04-hccl-parallel-groups-and-comm/)，专家通信再看 [10 MoE](./10-ascend-megamoe-and-mc2/) 和 [11 负载均衡](./11-ascend-dynamic-eplb/)                                             |
+| 跨机器读 KV，源页什么时候可以释放？          | [连接器如何接入调度](../vllm/06-kv-cache-manager-and-scheduler-protocol/#kv-connector-如何把外部-kv-接入调度)                                                         | 同一请求交接看 [05 PD 传输](./05-ascend-pd-p2p-transfer/)，后续请求复用或抢占后恢复看 [06 缓存池](./06-ascend-kv-pool-and-offloading/)                                                              |
+| 权重和 KV 形状都对，结果为什么偏了？         | [权重加载](../vllm/01-vllm-v1-architecture/#在线服务启动与进程连接)、[块内寻址](../vllm/04-kv-cache-memory-vmm-and-block-tables/)                                     | 权重看 [07 量化与重排](./07-modelslim-quantization-and-custom-ops/)，读取历史看 [08 注意力](./08-ascend-mla-and-swa-attention/) 与 [09 稀疏筛选](./09-ascend-sparse-attention-sfa/)                 |
+| 草稿有三个候选，下一轮能沿用几行？           | [拒绝后的输出](../vllm/19-speculative-decoding-and-mtp/#首次拒绝后的输出提交与缓存回退)、[语法掩码](../vllm/20-structured-outputs-and-parsing/)                       | [12 MTP 与 DSpark](./12-ascend-speculative-decoding-mtp-dspark/) 对照目标和草稿各自保留的行                                                                                                         |
+| 第一次执行正确，换个短批次却读到旧值？       | [残差更新](../vllm/21-mhc-residual-fusion/)、[查表预取](../vllm/22-engram-host-offload-and-prefetch/)、[整网执行](../vllm/23-deepseek-v41-and-dbo-overlap/)           | [13 四流残差](./13-ascend-mhc-residual-fusion/) 与 [14 主机查表](./14-ascend-engram-host-offload/) 分别追踪数据来源，[15 整网重放](./15-ascend-deepseek-v41-and-external-event/) 检查两者的消费时刻 |
+
+如果想先动手验证一处差异，下面的实验沿用引擎卷的 `engine.py`，只替换页内布局。在 CPU 上就能看到，两个后端生成的词完全相同，底层数据却可能排错了。熟悉实验的读者可以直接查[章节对照表](#昇腾后端源码与上游模块对照)。
 
 ## 物理槽号、分量排列与设备寻址
 
@@ -29,7 +55,7 @@ $$
 
 例如 $s=3,f=0$，跳过一组再右移一列，地址为 5，里面是 13。调度器只关心槽号 3。把槽号换成地址 5 的责任在物理布局这一侧。若存储类型是两字节，地址 5 对应的字节偏移还要乘 2。
 
-```mermaid caption="图 1：位置、槽号和分量地址属于三套坐标"
+```mermaid caption="图 2：位置、槽号和分量地址属于三套坐标"
 flowchart TB
   A["请求位置 11"] --> B["块长 4<br/>逻辑块 2，偏移 3"]
   B --> C["假设表项指向物理页 0<br/>槽号 3"]
@@ -108,38 +134,27 @@ else:
 
 在上游，逻辑位置先经过请求行和页表，得到物理槽。昇腾的 `vllm_ascend/ops/triton/block_table/compute_slot_mappings.py:92-112` 同样先算块内偏移，查块表，最后把物理块号乘块长再加偏移。槽号标识缓存位置。设备读写双方还需按相同的缓存视图计算各分量的字节地址[^ascend-repo]。
 
-刚才我们通过 `Pool(8, Tiles)` 注入实现。真实服务由仓外插件（Out-of-Tree，OOT）接入上游预留的入口，少数未提供接口的地方还会在进程内打补丁[^ascend-docs]。如果结果错了，可以沿以下三个方向逐步缩小范围。
-
-```mermaid caption="图 2：根据首个数值偏差定位设备后端故障"
-flowchart TB
-  R["记录实际平台与 Worker"] --> A{"实现选对了？"}
-  A -->|否| P["核对插件发现<br/>和子进程导入"]
-  A -->|是| S["对照位置与槽号"]
-  S --> L["用已知值读原始缓冲"]
-  L --> E["检查写完、读取<br/>与下次复用的顺序"]
-```
-
-先做[插件发现](./01-oot-plugin-and-patch-architecture/)和[共享块准入](./03-npu-worker-runner-and-kv-layout/)。然后在[MLA 布局](./08-ascend-mla-and-swa-attention/)比较同一行的内容与位置向量。若相同数据在同步执行时正确，重放后出错，跳到[草稿索引的填充边界](./12-ascend-speculative-decoding-mtp-dspark/)和[事件的有效期](./15-ascend-deepseek-v41-and-external-event/)。此时除了字节顺序，还要检查生产者是否已经写完、上一批的消费者是否仍在读。
+示例中 `Pool(8, Tiles)` 直接指定了读写方法。真实服务里，前端和执行计算的 Worker 可能属于不同进程。若读写双方选到了不同实现，先回到[第 01 章](./01-oot-plugin-and-patch-architecture/)核对注册发生在哪个进程，再查页内偏移。
 
 ## 昇腾后端源码与上游模块对照
 
-| 章节                                                                                 | 核心机制                                          | 对应 `vLLM` 章节                                             |
-| :----------------------------------------------------------------------------------- | :------------------------------------------------ | :----------------------------------------------------------- |
-| [01 OOT 插件机制与双进程补丁](./01-oot-plugin-and-patch-architecture/)               | `entry_points`、六大钩子与双进程补丁隔离          | [vLLM 01](../vllm/01-vllm-v1-architecture/)                  |
-| [02 硬件抽象、ARM 绑核与显存管理](./02-hardware-abstraction-cpu-binding-and-memory/) | 四代芯片规格、NUMA 绑核、`CaMem` 休眠             | [vLLM 08](../vllm/08-worker-and-model-runner-v2/)            |
-| [03 NPUWorker、Runner 与 KV 排布](./03-npu-worker-runner-and-kv-layout/)             | `PA_NZ`、2 MiB 非连续池、准入补丁与 Triton 槽位   | [vLLM 03–08](../vllm/03-paged-attention-and-block-kv-cache/) |
-| [04 HCCL 通信域、量化归约与并行流](./04-hccl-parallel-groups-and-comm/)              | 专属 HCCL 域、`HCCL_BUFFSIZE` 旁路与量化归约      | [vLLM 10/11](../vllm/10-runtime-topology-and-collectives/)   |
-| [05 昇腾 PD 传输：Mooncake 与 SFA](./05-ascend-pd-p2p-transfer/)                     | Mooncake V1/V2/D2RH、非对称 TP 与 `SfaRemoteD2H`  | [vLLM 13](../vllm/13-pd-disaggregation-and-nixl/)            |
-| [06 昇腾 KV 缓存池：MemCache 与多后端](./06-ascend-kv-pool-and-offloading/)          | `AscendStore`（MemCache/Mooncake/Yuanrong）与 UCM | [vLLM 14](../vllm/14-kv-offloading-and-external-pools/)      |
-| [07 ModelSlim 量化、重排与自定义算子](./07-modelslim-quantization-and-custom-ops/)   | `FRACTAL_NZ` 重排、ATB/AscendC 与 Triton UB 分块  | —                                                            |
-| [08 昇腾 MLA 与混合滑窗注意力后端](./08-ascend-mla-and-swa-attention/)               | `AscendMLAImpl`、`UpdatableGraph` 与 FIA 掩码     | [vLLM 15](../vllm/15-attention-backends-and-mla/)            |
-| [09 昇腾稀疏注意力：DSA、CSA2 与 CED](./09-ascend-sparse-attention-sfa/)             | `AscendSFABackend`、HSI 候选折叠与稀疏重放        | [vLLM 16](../vllm/16-sparse-attention-dsa-csa-ced/)          |
-| [10 昇腾 MegaMoE 路由与 MC2 融合](./10-ascend-megamoe-and-mc2/)                      | 四代通信分发、`FusedMC2` 与 507057 对称缓冲守卫   | [vLLM 17](../vllm/17-moe-routing-and-deepep/)                |
-| [11 昇腾动态 EPLB：HIXL 与 Gloo 迁移](./11-ascend-dynamic-eplb/)                     | STAIR 规划、HIXL 2 MB 合并直传与 Gloo `NZ` 回退   | [vLLM 18](../vllm/18-dynamic-eplb-load-balancing/)           |
-| [12 昇腾投机解码：MTP 与 DSpark](./12-ascend-speculative-decoding-mtp-dspark/)       | ACLGraph 持久 Draft 缓冲与回退槽位重写            | [vLLM 19](../vllm/19-speculative-decoding-and-mtp/)          |
-| [13 昇腾 mHC 成对融合与序列并行](./13-ascend-mhc-residual-fusion/)                   | 成对融合算子、序列并行切分与退出坍缩顺序          | [vLLM 21](../vllm/21-mhc-residual-fusion/)                   |
-| [14 昇腾 Engram 主机大表与异步流水](./14-ascend-engram-host-offload/)                | `HostUvaBuffer`、`E8M0` 解码与后台 Prefetch 同步  | [vLLM 22](../vllm/22-engram-host-offload-and-prefetch/)      |
-| [15 昇腾 DeepSeek-V4.1 与异步分桶](./15-ascend-deepseek-v41-and-external-event/)     | 单批异步流水、`ExternalEvent` 分桶与图重放边界    | [vLLM 23](../vllm/23-deepseek-v41-and-dbo-overlap/)          |
+| 章节                                                                                 | 核心机制                                   | 对应 `vLLM` 章节                                                                                                                                                                                                                                                                             |
+| :----------------------------------------------------------------------------------- | :----------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [01 OOT 插件机制与双进程补丁](./01-oot-plugin-and-patch-architecture/)               | 平台发现、模型注册、子进程初始化           | [vLLM 01](../vllm/01-vllm-v1-architecture/)                                                                                                                                                                                                                                                  |
+| [02 硬件抽象、ARM 绑核与显存管理](./02-hardware-abstraction-cpu-binding-and-memory/) | 芯片校验、显存探测、绑核与休眠             | [vLLM 08](../vllm/08-worker-and-model-runner-v2/)                                                                                                                                                                                                                                            |
+| [03 NPU 运行器与 KV 排布](./03-npu-worker-runner-and-kv-layout/)                     | 查询补齐、写入槽、输出裁剪与建池           | [04 地址](../vllm/04-kv-cache-memory-vmm-and-block-tables/)、[06 分配](../vllm/06-kv-cache-manager-and-scheduler-protocol/)、[07 多组恢复](../vllm/07-hybrid-kv-cache-and-hma/)、[08 运行器](../vllm/08-worker-and-model-runner-v2/)、[09 回传](../vllm/09-async-execution-and-launch-wall/) |
+| [04 HCCL 通信域、量化归约与并行流](./04-hccl-parallel-groups-and-comm/)              | 组复用、分片、跨副本同步                   | [10 拓扑](../vllm/10-runtime-topology-and-collectives/)、[11 上下文并行](../vllm/11-context-parallel-pcp-and-dcp/)、[12 副本协调](../vllm/12-dp-coordination-and-wave-sync/)                                                                                                                 |
+| [05 昇腾 PD 传输](./05-ascend-pd-p2p-transfer/)                                      | Mooncake 拉取、推送、主机中转与混合页      | [06 接口](../vllm/06-kv-cache-manager-and-scheduler-protocol/)、[13 实例交接](../vllm/13-pd-disaggregation-and-nixl/)                                                                                                                                                                        |
+| [06 昇腾 KV 缓存池](./06-ascend-kv-pool-and-offloading/)                             | 联合命中、抢占恢复与暂存槽复用             | [05 前缀](../vllm/05-block-pool-and-prefix-caching/)、[14 外部池](../vllm/14-kv-offloading-and-external-pools/)                                                                                                                                                                              |
+| [07 ModelSlim 量化、重排与自定义算子](./07-modelslim-quantization-and-custom-ops/)   | 权重分片、格式与设备分派                   | [01 模型加载](../vllm/01-vllm-v1-architecture/)、[17 专家计算](../vllm/17-moe-routing-and-deepep/)                                                                                                                                                                                           |
+| [08 昇腾 MLA 与混合滑窗注意力后端](./08-ascend-mla-and-swa-attention/)               | 普通注意力、滑窗掩码、MLA 与图重放         | [vLLM 15](../vllm/15-attention-backends-and-mla/)                                                                                                                                                                                                                                            |
+| [09 昇腾稀疏注意力：DSA、CSA2 与 CED](./09-ascend-sparse-attention-sfa/)             | `AscendSFABackend`、HSI 候选折叠与稀疏重放 | [vLLM 16](../vllm/16-sparse-attention-dsa-csa-ced/)                                                                                                                                                                                                                                          |
+| [10 昇腾 MegaMoE 路由与 MC2 融合](./10-ascend-megamoe-and-mc2/)                      | 专家分发、共享分支与对称缓冲定容           | [vLLM 17](../vllm/17-moe-routing-and-deepep/)                                                                                                                                                                                                                                                |
+| [11 昇腾动态 EPLB：HIXL 与 Gloo 迁移](./11-ascend-dynamic-eplb/)                     | 初始布槽、负载重排与迁移切表               | [vLLM 18](../vllm/18-dynamic-eplb-load-balancing/)                                                                                                                                                                                                                                           |
+| [12 昇腾投机解码](./12-ascend-speculative-decoding-mtp-dspark/)                      | 目标校验、草稿提议和图缓冲                 | [19 投机解码](../vllm/19-speculative-decoding-and-mtp/)、[20 输出约束](../vllm/20-structured-outputs-and-parsing/)                                                                                                                                                                           |
+| [13 昇腾 mHC 成对融合与序列并行](./13-ascend-mhc-residual-fusion/)                   | 残差写回、序列分片与末层折叠               | [vLLM 21](../vllm/21-mhc-residual-fusion/)                                                                                                                                                                                                                                                   |
+| [14 昇腾 Engram 主机大表与异步流水](./14-ascend-engram-host-offload/)                | 请求回看、主机查表、E8M0 解码与预取        | [vLLM 22](../vllm/22-engram-host-offload-and-prefetch/)                                                                                                                                                                                                                                      |
+| [15 昇腾 DeepSeek-V4.1 与异步分桶](./15-ascend-deepseek-v41-and-external-event/)     | 图内查表、图外事件与空批重放               | [vLLM 23](../vllm/23-deepseek-v41-and-dbo-overlap/)                                                                                                                                                                                                                                          |
 
 本册使用固定提交。单元测试里的替身可以验证调用和参数，真实吞吐、内核正确性及平台兼容性仍要在对应环境验证。图捕获基础见[执行图系列](../execgraph/)，服务参数见[部署手册](../ops/)。
 

@@ -366,6 +366,7 @@ function EplbRackSvg({
                     width={rect.w}
                     height={rect.h}
                     rx={3}
+                    pointerEvents="all"
                     fill={showPending ? hatch('active') : toneFillVar(tone)}
                     stroke={isInspect || isSrc ? 'var(--wisp-accent)' : toneStrokeVar(tone)}
                     strokeWidth={isInspect || isSrc ? 2.2 : 1.15}
@@ -445,17 +446,21 @@ function EplbRackSvg({
         );
       })}
 
-      {/* Migration source -> target FlowPath when inspecting a migrated slot */}
+      {/* The line crosses the slot centers. Keep pointer events on the slots below. */}
       {srcPos && (
-        <FlowPath
-          d={`M ${srcPos.x + srcPos.w / 2} ${srcPos.y + srcPos.h / 2} C ${srcPos.x + srcPos.w + 30} ${srcPos.y + 19}, ${dstPos.x - 26} ${dstPos.y + 19}, ${dstPos.x + dstPos.w / 2} ${dstPos.y + dstPos.h / 2}`}
-          tone={stage.key === 'swap' ? 'done' : 'active'}
-          active={beat >= 1}
-          dimmed={beat === 0}
-          dashed={beat === 0}
-          flow={beat >= 1 && (stage.key === 'copy' || stage.key === 'plan' || stage.key === 'swap')}
-          strokeWidth={beat >= 1 ? 2 : 1.2}
-        />
+        <g pointerEvents="none">
+          <FlowPath
+            d={`M ${srcPos.x + srcPos.w / 2} ${srcPos.y + srcPos.h / 2} C ${srcPos.x + srcPos.w + 30} ${srcPos.y + 19}, ${dstPos.x - 26} ${dstPos.y + 19}, ${dstPos.x + dstPos.w / 2} ${dstPos.y + dstPos.h / 2}`}
+            tone={stage.key === 'swap' ? 'done' : 'active'}
+            active={beat >= 1}
+            dimmed={beat === 0}
+            dashed={beat === 0}
+            flow={
+              beat >= 1 && (stage.key === 'copy' || stage.key === 'plan' || stage.key === 'swap')
+            }
+            strokeWidth={beat >= 1 ? 2 : 1.2}
+          />
+        </g>
       )}
 
       {/* Vertical divider */}

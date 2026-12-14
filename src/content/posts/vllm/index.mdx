@@ -1,6 +1,6 @@
 ---
 title: 'vLLM 引擎核心架构与 GPU 实现'
-description: '一个可在 CPU 上运行的分页引擎展示多请求调度、前缀复用和缓存回收。相同的请求状态在 vLLM 中由前端、引擎和执行器分别维护。'
+description: '跟踪一条请求从入队到生成下一词的过程，再按问题查阅 KV Cache、多卡通信、注意力与 MoE、投机解码和 DeepSeek 整网实现。附可在 CPU 上运行的分页引擎。'
 series: { id: vllm, order: 1 }
 pubDate: 2026-10-30
 draft: false
@@ -8,9 +8,33 @@ tags: [vLLM, Architecture, PagedAttention, Scheduler, MoE]
 toc: true
 ---
 
-请求 B 包含 12 个输入 token，请求 C 在相同前缀后多一个 token。即使两者使用相同模型、采样方式和输出长度，C 也可能先返回首个 token。请求的执行顺序还取决于前缀命中范围、本轮计算预算和可用缓存块。
+客户端提交一次提示词，推理引擎却要反复决定接下来算哪些位置。一条长提示可能经过几轮前向才产生首个输出，已经生成的词也要等到下一轮才写入 KV Cache。理解 vLLM 的一个好起点，是跟踪同一条请求在前端、调度器和设备上的进度。
 
-下文用逐步数值对照验证调度的正确性。调度器可以任意改变两条请求的交错顺序，但每次采样前的完整词表分数，必须与单独从头运行这条请求时一致。这里固定权重和确定性计算，不涉及随机采样或会随批次改变的近似算子。
+```mermaid caption="图 1：单副本服务中，请求提交一次，引擎逐轮调度 Worker"
+flowchart TB
+  F["前端<br/>分词并接收输出"]
+  E["引擎<br/>分配配额与缓存块"]
+  W["Worker<br/>前向计算与采样"]
+  F -->|提交请求| E
+  E -->|本轮计划| W
+  W -->|采样结果| E
+  E -->|增量输出| F
+```
+
+## vLLM 源码阅读路径
+
+图 1 画出单副本在线服务中的三种职责[^vllm-repo]。第一次读，可以顺着箭头走一个来回。带着具体问题查源码时，从对应的分支进入即可。
+
+| 要解释的现象                               | 阅读顺序                                                                                                                                                                                                                                                                                                                   |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 请求已经执行，客户端为什么还没收到词？     | [01 请求生命周期](./01-vllm-v1-architecture/) → [02 调度预算](./02-continuous-batching-and-scheduler/) → [03～07 分页和复用](./03-paged-attention-and-block-kv-cache/) → [08 组装输入与采样](./08-worker-and-model-runner-v2/) → [09 异步回传](./09-async-execution-and-launch-wall/)                                      |
+| 多张卡中有一张空闲，其他卡为何还在等？     | [10 通信组](./10-runtime-topology-and-collectives/)之后，长序列看 [11 上下文并行](./11-context-parallel-pcp-and-dcp/)，跨副本同步看 [12 DP 协调](./12-dp-coordination-and-wave-sync/)                                                                                                                                      |
+| 历史 KV 在另一台机器上，谁负责把它取回来？ | 从 [06 KV Connector](./06-kv-cache-manager-and-scheduler-protocol/#kv-connector-如何把外部-kv-接入调度) 出发，同一请求跨实例交接看 [13 PD 分离](./13-pd-disaggregation-and-nixl/)，后续请求复用看 [14 外部缓存池](./14-kv-offloading-and-external-pools/)                                                                  |
+| 一层模型的时间花在哪里？                   | [08 前向输入](./08-worker-and-model-runner-v2/)交给 [15 注意力后端](./15-attention-backends-and-mla/)和 [16 稀疏索引](./16-sparse-attention-dsa-csa-ced/)。专家通信从 [10 拓扑](./10-runtime-topology-and-collectives/)进入 [17 MoE 路由](./17-moe-routing-and-deepep/)和 [18 负载均衡](./18-dynamic-eplb-load-balancing/) |
+| 为什么算了多行分数，最终只能输出几个词？   | 先看 [08 普通采样](./08-worker-and-model-runner-v2/)，再按条件读 [19 投机校验](./19-speculative-decoding-and-mtp/)或 [20 语法约束和流式输出](./20-structured-outputs-and-parsing/)                                                                                                                                         |
+| 哪些计算可以安全地重叠？                   | 沿 [21 残差融合](./21-mhc-residual-fusion/)和 [22 主机查表](./22-engram-host-offload-and-prefetch/)追踪数据何时就绪，在 [23 整网执行](./23-deepseek-v41-and-dbo-overlap/)核对双微批限制                                                                                                                                    |
+
+没有 GPU 也可以先做下方实验。一个小型 Python 引擎把三种职责放到同一进程里。`Request` 保存分词后的输入，`serve` 安排执行，`Pool.scores` 把缓存交给模型。只想查具体实现，可以直接看[章节索引](#章节索引)。
 
 ## 前向计算、采样与请求状态更新
 
@@ -26,27 +50,16 @@ toc: true
 
 因此每条请求至少要分开记录 `tokens`、`done` 和 `left`。前两者相减，得到还有几个输入位置可以计算。只有追上末尾才能采样。把这个差值截到本轮剩余预算，长输入就可以跨轮处理。真实 vLLM 还要处理推测位置和在途批次，这里先同步执行。
 
-```mermaid caption="图 1：单副本服务中，请求提交一次，引擎逐轮调度 Worker"
-flowchart TB
-  F["前端<br/>分词并接收输出"]
-  E["引擎<br/>分配配额与缓存块"]
-  W["Worker<br/>前向计算与采样"]
-  F -->|提交请求| E
-  E -->|本轮计划| W
-  W -->|采样结果| E
-  E -->|增量输出| F
-```
-
-图 1 是 vLLM 单副本在线服务的三种职责[^vllm-repo]。下面把它们缩在同一个 Python 进程。`Request` 代表前端已经编码好的输入，`serve` 安排执行，`Pool.scores` 把本次请求的缓存交给模型。在多进程实现中，三个对象对应的状态需要通过进程间消息传递。
-
 ## 前缀完全命中时的末尾 token 重算
+
+现在加入三条有共同开头的请求。A 和 B 都有 12 个输入 token，C 在同一前缀后多一个。若 A 已经计算过这段前缀，B 和 C 谁能先拿到首词？
 
 请求 A 结束后，块池保留了三个完整块，每块覆盖 4 个 token，共覆盖位置 0 至 11。缓存中只有历史向量，没有位置 11 的词表分数。请求 B 需要用这些分数选择首个输出，因此至少需要重新计算最后一个输入位置。
 
-设请求长 $L$，可复用的连续前缀长 $H$，块长 $b$。普通文本生成、只复用整块、需要重算最后一行时，
+设提示词长 $L$，可复用的连续前缀长 $H$，块长 $b$。普通文本生成只复用整块，且需要重算最后一行时，实际能跳过的位置数为
 
 $$
-C=b\left\lfloor\frac{\min(H,L-1)}{b}\right\rfloor .
+N=b\left\lfloor\frac{\min(H,L-1)}{b}\right\rfloor .
 $$
 
 B 最多跳过 11 个位置，按整块向下取整后只能复用 8 个，还需计算 4 个。C 的最后一个输入位于位置 12，可以复用 A 的全部三个块，只需计算 1 个。输入多一个 token，计算量反而减少了三个位置。
@@ -63,6 +76,8 @@ flowchart TB
 B 和 C 在写入前同时查询缓存。C 已引用页 2，B 即使要写入相同内容，也不能直接将页 2 作为可写尾块。分配器为 B 分配新页 3。相同内容因此可以对应多个物理页号。
 
 ## 带分页缓存的最小推理引擎
+
+允许请求交错执行后，怎样确认调度器没有读错别人的历史？这里固定模型权重，使用确定性计算。每次采样前，把缓存路径算出的完整词表分数与单条请求从头重算的结果对照。两者应当一致。
 
 在同一目录保存[模型册导览里的 model.py](../deepseek/)和下面的 `engine.py`。只需要 Python 3.10 以上版本。先运行 `python model.py` 确认输出 `12 3`，再运行 `python engine.py`。
 
@@ -213,35 +228,39 @@ if __name__ == "__main__":
 
 在源码工作树里，打开 `tests/v1/core/test_prefix_caching.py` 的 `test_prefill`。在 `get_computed_blocks` 返回前记下允许命中的上限与实际命中长度，再对照调度计划中的新位置数。最后改变块边界前的一个词，预测应该在哪一块停止命中。没有设备时，先对 `Pool.attach` 做同样的实验。两边选中的物理页号可以不同。
 
-## vLLM 源码阅读路径
+## 章节索引
 
-一次请求的主要执行环节包括 [请求入口](./01-vllm-v1-architecture/)、[本轮配额](./02-continuous-batching-and-scheduler/)、[页表寻址](./04-kv-cache-memory-vmm-and-block-tables/)、[块的释放和命中](./05-block-pool-and-prefix-caching/)与[输入行组装](./08-worker-and-model-runner-v2/)。将实验中的 `Rows` 换成[设备册里的 Tiles](../vllm-ascend/)。这一替换只改变物理地址映射，`serve` 的请求调度逻辑保持不变。
+从[请求入口](./01-vllm-v1-architecture/)到[本轮配额](./02-continuous-batching-and-scheduler/)，调度器先要决定哪些请求有机会进入批次。第 03 到 07 章沿着两条共享前缀的请求，解释每轮计算需要哪些 KV，以及这些 KV 是否已经可用。
 
-| 章节                                                                                 | 核心机制                              | 适用场景                        |
-| :----------------------------------------------------------------------------------- | :------------------------------------ | :------------------------------ |
-| [01 vLLM V1 总体架构与请求生命周期](./01-vllm-v1-architecture/)                      | 进程分工、启动握手与权重分片          | 定位分词阻塞与加载时的显存不足  |
-| [02 连续批处理、Chunked Prefill 与统一调度](./02-continuous-batching-and-scheduler/) | 每轮 token 预算、分块预填充与抢占恢复 | 分析长请求对解码延迟的影响      |
-| [03 PagedAttention：显存瓶颈与分页算法](./03-paged-attention-and-block-kv-cache/)    | 分页分配、分块注意力与写时复制        | 估算连续预留造成的显存浪费      |
-| [04 KV Cache 页表、槽位与显存规划](./04-kv-cache-memory-vmm-and-block-tables/)       | 页表读写、显存规划与 CUDA VMM         | 从 token 位置找到显存槽位       |
-| [05 前缀缓存与物理块回收](./05-block-pool-and-prefix-caching/)                       | 整块匹配、链式哈希与引用计数          | 判断能复用哪些 KV               |
-| [06 KV Cache 的按需分配与调度](./06-kv-cache-manager-and-scheduler-protocol/)        | 计算预算、按需分配与外部 KV           | 区分命中数、计算量和块数        |
-| [07 混合注意力 KV 缓存与多组协调（HMA）](./07-hybrid-kv-cache-and-hma/)              | KV 分组、滑动窗口与前缀匹配           | 确定多种注意力层共用的计算起点  |
-| [08 Worker 启动与 ModelRunner V2](./08-worker-and-model-runner-v2/)                  | 显存峰值、请求行与块表增量更新        | 跟踪请求进出批次的过程          |
-| [09 异步执行模型与 CPU 发射瓶颈](./09-async-execution-and-launch-wall/)              | 输出占位与 `AsyncOutput` 延迟回传     | 定位解码步骤之间的等待          |
-| [10 运行拓扑、并行映射与集合通信](./10-runtime-topology-and-collectives/)            | 通信组、共享内存广播与 AllReduce      | 计算进程数并核对各组成员        |
-| [11 上下文并行：PCP 与 DCP](./11-context-parallel-pcp-and-dcp/)                      | PCP 首尾配对与 DCP 交错分片           | 分摊长序列的计算与存储          |
-| [12 DP 副本协调与静态图同步](./12-dp-coordination-and-wave-sync/)                    | 副本唤醒、图模式同步与空批次          | 排查空闲副本引起的通信等待      |
-| [13 PD 分离传输与 NIXL 租约机制](./13-pd-disaggregation-and-nixl/)                   | 延迟回收、心跳续租与块裁剪            | 确认 P 端何时能归还源块         |
-| [14 多级 KV 卸载与外部缓存池](./14-kv-offloading-and-external-pools/)                | 主机缓存、二级存储与外部连接器        | 比较读回 KV 与重新计算的成本    |
-| [15 注意力后端选择与 MLA 实现](./15-attention-backends-and-mla/)                     | 后端优先级、权重吸收与滑窗掩码        | 选择与 GPU 和缓存布局相符的后端 |
-| [16 稀疏注意力：DSA、CSA 与 CED](./16-sparse-attention-dsa-csa-ced/)                 | Top-k 筛选、压缩缓存与 CED 重放       | 定位前缀命中后仍需重算的位置    |
-| [17 MoE 路由、模块化算子与 DeepEP](./17-moe-routing-and-deepep/)                     | 分组路由、激活量化与专家通信          | 分析通信与共享专家计算的重叠    |
-| [18 动态 EPLB 负载均衡与热迁移](./18-dynamic-eplb-load-balancing/)                   | 负载统计、专家副本分配与权重迁移      | 缓解热点专家造成的负载不均      |
-| [19 投机解码、MTP 与 DSpark](./19-speculative-decoding-and-mtp/)                     | 候选生成、拒绝采样与游标回退          | 核对候选被拒后的 KV 状态        |
-| [20 结构化输出、采样与工具解析](./20-structured-outputs-and-parsing/)                | 语法编译、位掩码与采样顺序            | 排查 JSON 和流式工具调用错误    |
-| [21 mHC 四流残差与算子延迟融合](./21-mhc-residual-fusion/)                           | 残差融合、权重重排与跨卡归约          | 估算四路残差的显存读写量        |
-| [22 Engram 查表与异步 Prefetch](./22-engram-host-offload-and-prefetch/)              | 跨块哈希、主机大页与后台查表          | 减少 GPU 查表时的等待           |
-| [23 DeepSeek-V4.1 前向计算与 DBO 调度](./23-deepseek-v41-and-dbo-overlap/)           | 前向计算、双微批调度与配置限制        | 检查 DBO 与其他优化能否同时使用 |
+[第 03 章](./03-paged-attention-and-block-kv-cache/)给请求 A 追加一个不连续的物理块，[第 04 章](./04-kv-cache-memory-vmm-and-block-tables/)把 A 的位置 8 换算到各层的显存地址。请求 B 带着相同的开头到达后，[第 05 章](./05-block-pool-and-prefix-caching/)查找可以复用的块，[第 06 章](./06-kv-cache-manager-and-scheduler-protocol/)检查空闲容量，并通过 [KV Connector](./06-kv-cache-manager-and-scheduler-protocol/#kv-connector-如何把外部-kv-接入调度) 补回外部缓存。若模型各层保留的历史不同，[第 07 章](./07-hybrid-kv-cache-and-hma/)还要找到所有组都能恢复的位置。
+
+调度器确定进度和块号后，[第 08 章](./08-worker-and-model-runner-v2/)的运行器据此组装模型输入。把实验中的 `Rows` 换成[昇腾导览的 Tiles](../vllm-ascend/)，可以在保持 `serve` 调度逻辑不变的条件下比较两种物理排布。
+
+| 章节                                                                                 | 核心机制                              | 适用场景                         |
+| :----------------------------------------------------------------------------------- | :------------------------------------ | :------------------------------- |
+| [01 vLLM V1 总体架构与请求生命周期](./01-vllm-v1-architecture/)                      | 进程分工、启动握手与权重分片          | 定位分词阻塞与加载时的显存不足   |
+| [02 连续批处理、Chunked Prefill 与统一调度](./02-continuous-batching-and-scheduler/) | 每轮 token 预算、分块预填充与抢占恢复 | 分析长请求对解码延迟的影响       |
+| [03 PagedAttention：显存瓶颈与分页算法](./03-paged-attention-and-block-kv-cache/)    | 分页分配、分块注意力与写时复制        | 估算连续预留造成的显存浪费       |
+| [04 KV Cache 页表、槽位与显存规划](./04-kv-cache-memory-vmm-and-block-tables/)       | 页表读写、显存规划与 CUDA VMM         | 从 token 位置找到显存槽位        |
+| [05 前缀缓存与物理块回收](./05-block-pool-and-prefix-caching/)                       | 整块匹配、链式哈希与引用计数          | 判断能复用哪些 KV                |
+| [06 KV Cache 的按需分配与调度](./06-kv-cache-manager-and-scheduler-protocol/)        | 请求准入、块分配与 KV Connector       | 判断外部 KV 何时可读、何时能释放 |
+| [07 混合注意力 KV 缓存与多组协调（HMA）](./07-hybrid-kv-cache-and-hma/)              | KV 分组、滑动窗口与前缀匹配           | 确定多种注意力层共用的计算起点   |
+| [08 Worker 启动与 ModelRunner V2](./08-worker-and-model-runner-v2/)                  | 显存峰值、请求行与块表增量更新        | 跟踪请求进出批次的过程           |
+| [09 异步执行模型与 CPU 发射瓶颈](./09-async-execution-and-launch-wall/)              | 输出占位与 `AsyncOutput` 延迟回传     | 定位解码步骤之间的等待           |
+| [10 运行拓扑、并行映射与集合通信](./10-runtime-topology-and-collectives/)            | 通信组、共享内存广播与 AllReduce      | 计算进程数并核对各组成员         |
+| [11 上下文并行：PCP 与 DCP](./11-context-parallel-pcp-and-dcp/)                      | PCP 首尾配对与 DCP 交错分片           | 分摊长序列的计算与存储           |
+| [12 DP 副本协调与静态图同步](./12-dp-coordination-and-wave-sync/)                    | 副本唤醒、图模式同步与空批次          | 排查空闲副本引起的通信等待       |
+| [13 PD 分离传输与 NIXL 租约机制](./13-pd-disaggregation-and-nixl/)                   | 延迟回收、心跳续租与块裁剪            | 确认 P 端何时能归还源块          |
+| [14 多级 KV 卸载与外部缓存池](./14-kv-offloading-and-external-pools/)                | 主机缓存、二级存储与外部连接器        | 比较读回 KV 与重新计算的成本     |
+| [15 注意力后端选择与 MLA 实现](./15-attention-backends-and-mla/)                     | 后端优先级、权重吸收与滑窗掩码        | 选择与 GPU 和缓存布局相符的后端  |
+| [16 稀疏注意力：DSA、CSA 与 CED](./16-sparse-attention-dsa-csa-ced/)                 | Top-k 筛选、压缩缓存与 CED 重放       | 定位前缀命中后仍需重算的位置     |
+| [17 MoE 路由、模块化算子与 DeepEP](./17-moe-routing-and-deepep/)                     | 分组路由、激活量化与专家通信          | 分析通信与共享专家计算的重叠     |
+| [18 动态 EPLB 负载均衡与热迁移](./18-dynamic-eplb-load-balancing/)                   | 负载统计、专家副本分配与权重迁移      | 缓解热点专家造成的负载不均       |
+| [19 投机解码、MTP 与 DSpark](./19-speculative-decoding-and-mtp/)                     | 候选生成、拒绝采样与游标回退          | 核对候选被拒后的 KV 状态         |
+| [20 结构化输出、采样与工具解析](./20-structured-outputs-and-parsing/)                | 语法编译、位掩码与采样顺序            | 排查 JSON 和流式工具调用错误     |
+| [21 mHC 四流残差与算子延迟融合](./21-mhc-residual-fusion/)                           | 残差融合、权重重排与跨卡归约          | 估算四路残差的显存读写量         |
+| [22 Engram 查表与异步 Prefetch](./22-engram-host-offload-and-prefetch/)              | 跨块哈希、主机大页与后台查表          | 减少 GPU 查表时的等待            |
+| [23 DeepSeek-V4.1 前向计算与 DBO 调度](./23-deepseek-v41-and-dbo-overlap/)           | 前向计算、双微批调度与配置限制        | 检查 DBO 与其他优化能否同时使用  |
 
 跨节点实验先读[并行与分离](../foundations/08-parallelism-and-disaggregation/)。已经有可运行的服务时，可以直接做[重复请求的命中实验](./05-block-pool-and-prefix-caching/)，再按[部署手册](../ops/)核对实际启动参数。
 

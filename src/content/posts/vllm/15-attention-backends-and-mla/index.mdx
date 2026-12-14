@@ -15,9 +15,9 @@ import PrefillFlopsInteractive from './interactive/PrefillFlopsInteractive';
   <code>vllm@99b0b0b0</code>
 </div>
 
-长度为 4096 的提示词命中前 3072 个 token 的缓存后，只需计算剩余 1024 个查询。查询数量降至原来的四分之一，注意力计算量却不会按相同比例减少。
+[第 08 章](../08-worker-and-model-runner-v2/)的运行器按批次排好查询行，为每组 KV 给出块表和写槽。注意力层还要决定怎样使用这些数据。普通注意力可以直接读取历史键值，多头潜在注意力（MLA）则把历史压成潜向量。同一份潜向量可以先展开再算，也可以把投影挪到查询和输出一侧，直接读取压缩记录。
 
-在注意力矩阵中，行对应查询，列对应可见的键。前缀命中省去了前 3072 行查询，后 1024 行仍需访问前缀对应的列。多头潜在注意力（MLA）读取这些列的成本还取决于算子支持的缓存表示。
+选择有两层。启动时，后端必须支持当前设备、精度和缓存布局。执行时，已经选中的实现还要根据这一批有多少新查询、多少可复用的历史来安排计算。前缀命中正好能把这两个数量分开。
 
 ```mermaid caption="图 1：一次后端选择，两种 MLA 计算路径"
 flowchart TB
@@ -28,9 +28,22 @@ flowchart TB
   H --> D["逐步解码<br/>可读压缩 KV"]
 ```
 
+## 普通注意力如何读取一份混合批次
+
+先固定使用 FlashAttention 后端的普通因果自注意力，不做上下文分片。沿用[第 08 章的混合批次](../08-worker-and-model-runner-v2/#注意力需要哪些批次元数据)。R0 和 R1 各算一个位置，R2 算三个位置。即使五行查询在内存里紧挨着，R1 也不能读 R0 的历史。
+
+| 时刻       | 对象与职责                                                       | R1 的例子                                 |
+| ---------- | ---------------------------------------------------------------- | ----------------------------------------- |
+| 初始化     | `AttentionBackend` 提供元数据构造类和执行类                      | 选定支持的缓存形状与读写实现              |
+| 每轮组批   | `FlashAttentionMetadataBuilder.build` 将公共信息转换为后端元数据 | 查询边界为 `[0,1,2,5]`，R1 取区间 `[1,2)` |
+| 更新 KV    | `do_kv_cache_update` 根据 `slot_mapping` 分散写入                | 写入 R1 的位置 2，教学页表中对应槽 14     |
+| 计算注意力 | `FlashAttentionImpl.forward` 使用查询边界、序列长度和块表        | R1 可见长度为 3，只读它自己的位置 0～2    |
+
+这里的两格小块仅用于复算索引，实际块长必须满足选中的后端要求。写入只需一个槽号，读取要沿块表找三行历史。若把 R1 放到批次首行，查询边界发生变化，已有历史不应变化。若 R1 的块被重新分配，即便查询边界没动，写槽和读表也要一起更新。[^dense-path]
+
 ## 注意力后端的选择与算子分派
 
-`vLLM` 把“物理内存怎么排布”和“算子如何计算”隔离在两层抽象之中。`AttentionBackend`（`vllm/v1/attention/backend.py:57-250`）作为静态描述符，向规划器申报受支持的 `block_size`、`head_size`、量化 KV 格式与图捕获能力，并在启动时提供 `get_builder_cls()` 和 `get_impl_cls()`[^vllm-attn-base]。
+刚才假定后端可用。真正启动时，`AttentionBackend` 声明能够接受的块长、头宽和缓存精度。`get_builder_cls()` 与 `get_impl_cls()` 分别交出构造每批元数据和执行算子的类。后端无法解释已有的布局时，即使设备能运行底层算子，也不能直接使用。[^vllm-attn-base]
 
 在 MLA 模型中，`MLAAttention` 宿主层（`vllm/model_executor/layers/attention/mla_attention.py:447-735`）统一调用后端[^vllm-mla-layer]。在构造阶段，`MLAAttention` 同时绑定负责 Decode 吸收路径的 `self.impl`（继承自 `MLAAttentionImpl`）与负责 Prefill 展开路径的 `self.prefill_backend`，对外提供同一个前向计算接口。
 
@@ -53,7 +66,7 @@ flowchart TB
   SM89 --> FILT
 ```
 
-图 2 中的选择顺序来自 `vllm/platforms/cuda.py:82-180`。下表列出不同 GPU 架构上标准注意力和稠密 MLA 的优先级与限制[^vllm-cuda][^vllm-fa][^vllm-fi]。
+图 2 展示 CUDA 平台的候选顺序。下表只列常见候选的前几项，假设没有手动指定后端，也没有特殊的多模态前缀。实际选择还要经过各后端的能力检查。[^vllm-cuda][^vllm-fa][^vllm-fi]
 
 | GPU 架构代际         | 标准 Paged 注意力优先序                | 稠密 MLA 优先序                                     | 关键代际能力约束                                   |
 | :------------------- | :------------------------------------- | :-------------------------------------------------- | :------------------------------------------------- |
@@ -64,7 +77,11 @@ flowchart TB
 
 ## MLA 的矩阵吸收与计算路径选择
 
+普通注意力的页里能直接取出各头需要的 K 和 V。MLA 的页里存的是各头共享的压缩表示。若每步都把整段历史解压到各个头，省下了常驻容量，却仍要为过去的每一行做上投影。
+
 [模型卷的吸收推导](../../deepseek/01-mla/)把历史一侧的上投影移到当前查询和加权结果一侧。只有少数新查询时，这省去了逐行展开旧历史。但若有许多查询能共同使用一段展开结果，较窄的头维度又可能让展开更有利。
+
+因此长提示通常适合让一批查询共用一次展开，短查询则可以先变换查询向量，在压缩空间里完成加权，最后只为输出做投影。两种算法读相同的逻辑历史，区别在于把投影的工作量放在哪个维度上。
 
 ```mermaid caption="图 3：MLA 的 Prefill 与 Decode 计算路径"
 sequenceDiagram
@@ -120,6 +137,8 @@ replace_parameter(self, "W_UK_T", W_UK.permute(1, 2, 0))
 
 ### 前缀命中后的有效查询键对数量
 
+长度为 4096 的提示词命中前 3072 个位置后，只剩 1024 行查询。这些行对应序列尾部，每一行仍要读很长的前缀。想知道注意力还剩多少工作，得数查询和键的有效配对。
+
 设命中 $h$ 行，新增 $q$ 行。第一行新查询能看 $h+1$ 个位置，最后一行看 $h+q$ 个位置。把它们加起来得到
 
 $$
@@ -139,7 +158,7 @@ print(live, round(live/pairs(n), 4))
 
 配对数仍约占 43.75%。若沿展开路径执行，旧位置的紧凑记录仍需读出并转换，只有新词的前馈部分最接近线性下降。
 
-`forward_mha` 调用 `kv_b_proj` 展开本轮新增的 $q$ 个位置。`_compute_prefill_context` 分块读取并展开命中的 $pS$ 个位置（`mla_attention.py:3241-3329, 3520-3589`）。两部分加起来仍有 $S$ 个位置。
+在展开路径上，`forward_mha` 调用 `kv_b_proj` 展开本轮新增的 $q$ 行。`_compute_prefill_context` 分块读取并展开命中的 $h$ 行。两部分合计仍有 $h+q$ 行。比较这两项开销时还要分开看读取的字节数和投影的计算量。[^vllm-mla-layer]
 
 图 4 用 DeepSeek-V3 的参数（$D = 7168$、$n_h = 128$、$d_c = 512$）估算一个 MoE 层的计算量。选择 **4K**，把命中率调到 **75%**。这时只需计算 1024 个新查询，MoE 的计算量降到原来的四分之一。再看 Q/KV 投影，KV 展开仍要处理 4096 个位置，所以这一项保留的计算量超过四分之一。
 
@@ -149,6 +168,8 @@ print(live, round(live/pairs(n), 4))
 />
 
 ## FlashMLA 的分块加载与计算流水线
+
+展开路径让多个查询共享历史。换成逐词解码，每次只多一个查询时，即使采用吸收路径，也得等历史记录从显存搬到计算单元。此时可以让下一部分数据的搬运与当前计算重叠。
 
 图 5 的 Hopper 路径把一段 576 维记录切成九个 64 维片段。第一片就绪即可开始相应部分的计算。若要改流水深度，先检查一片的最后一次读取与下一轮写入是否重叠，再估算额外寄存器会不会减少可并行的线程块。[^flashmla-doc]
 
@@ -196,7 +217,7 @@ else:
 
 ### 窗口边界的无效值与 NaN 传播
 
-当 GPU 注意力算子以整块 Tile（例如 $64$ token）加载窗口左边界时，跨起点的 Tile 可能把窗外已释放复用的物理块一并读入寄存器。哪怕 Softmax 权重掩码已置 $0$，在 IEEE 754 规则下 $0 \times \text{NaN}$ 仍等于 $\text{NaN}$，结果中仍可能出现 `NaN`[^vllm-bt]。
+分块加载扩大了每次读入的范围。对滑动窗口注意力（SWA），逻辑窗口从某一行开始，实际搬运的块却可能从更早的行开始。当 GPU 注意力算子以整块 Tile（例如 $64$ token）加载窗口左边界时，跨起点的 Tile 可能把窗外已释放复用的物理块一并读入寄存器。哪怕 Softmax 权重掩码已置 $0$，在 IEEE 754 规则下 $0 \times \text{NaN}$ 仍等于 $\text{NaN}$，结果中仍可能出现 `NaN`[^vllm-bt]。
 
 ![上方展示调度器仅释放块时，跨越左边界的 Tile 一并读入已复用块 5 中的 NaN，导致 0 乘 NaN 污染整行；下方展示 gather_block_tables 二次防护把窗外槽位强制指回全 0 只读物理块 0](./diagrams/08-swa-nan-tile-leak.drawio '图 6：滑窗左边界的 NaN 来源与零块映射')
 
@@ -293,9 +314,11 @@ pytest tests/kernels/attention/test_attention_selector.py::test_backend_selectio
 pytest tests/v1/worker/test_gpu_block_table.py
 ```
 
-[16 稀疏注意力：DSA、CSA 与 CED](../16-sparse-attention-dsa-csa-ced/)介绍了 DeepSeek-V3.2 至 V4.1 的稀疏索引、压缩环形状态与有界重放。昇腾 NPU 上对等的 `AscendMLAImpl` 与双掩码防护见[08 昇腾 MLA 与滑窗注意力][asc-attn]。
+前缀命中减少了要算的查询行，MLA 减少了每个历史位置的存储量。若查询仍要遍历所有历史，长度增长依然会推高读取成本。[第 16 章](../16-sparse-attention-dsa-csa-ced/)让索引器先选择主注意力需要精读的位置。昇腾对应实现见[昇腾 MLA 与滑窗注意力][asc-attn]。
 
-[asc-attn]: ../../vllm-ascend/08-ascend-mla-and-swa-attention/
+[^dense-path]: vLLM，`vllm/v1/worker/gpu/attn_utils.py:540-551, 567-587` 和 `vllm/v1/attention/backends/flash_attn.py:510-514, 909-976, 1383-1387, 1524-1554`。表中分别列出读写接口，省略图捕获和共享 KV 分支。
+
+[asc-attn]: ../../vllm-ascend/08-ascend-mla-and-swa-attention/#普通注意力如何读取混合批次
 
 [^vllm-attn-base]: `vllm/v1/attention/backend.py:57-250, 1036-1141`（Apache-2.0），`AttentionBackend` 能力查询契约与 `MLAAttentionImpl` `forward_mha`/`forward_mqa`/`do_kv_cache_update` 接口。
 

@@ -15,11 +15,19 @@ import DeepEpDispatchInteractive from './interactive/DeepEpDispatchInteractive';
   <code>vllm@99b0b0b0</code>
 </div>
 
-一个 token 选中的两个专家位于同一张远端卡上。按专家打包会产生两条路由任务。按目的卡去重后，网络只需传输一行输入，接收端再将其展开为两条任务。聚合阶段仍需分别计入两个专家的加权输出。
+[第 08 章的稠密前馈层](../08-worker-and-model-runner-v2/#从模型前向到词表分数)用同一组权重处理整批输入。混合专家（MoE）层先为每个 token 选择少量专家，再把输入送到持有相应权重的设备，最后按原来的行号合并结果。输入顺序、网络传输顺序和专家处理顺序可以完全不同。
+
+[第 12 章](../12-dp-coordination-and-wave-sync/)里，空闲副本也要参加通信，原因就在这里。它可能没有本地请求，却持有其他请求需要的专家。要估算一次分发的代价，既要知道选中了哪些专家，也要知道这些专家分别在哪张卡上。
 
 ## MoE 路由任务、传输行数与物理槽位
 
+一个 token 选中的两个专家位于同一张远端卡上。按专家打包会产生两条路由任务。按目的卡去重后，网络只需传输一行输入，接收端再将其展开为两条任务。聚合阶段仍需分别计入两个专家的加权输出。
+
 设两行输入的路由是 `[[0,1],[1,2]]`。专家 0、1 在卡 A，专家 2 在卡 B。输入行数为 2，路由任务数为 4，按输入和目的卡去重后有 3 对。若每个专家预留两行，还有 6 个物理槽。四个数都正确，不能互相替代。
+
+[昇腾卷的通信对照实验](../../vllm-ascend/10-ascend-megamoe-and-mc2/#moe-通信路径的输出等价性)沿用这两行输入，比较全收集和按目的卡分发的逐行结果。
+
+把四个量分开，才知道算子之间应该传递什么。路由器输出专家编号与权重，通信模块决定怎样打包，专家计算需要分清有效行和占位行，最后的聚合还要保留每条任务原来的输入行号。
 
 ```mermaid caption="图 1：MoE 路由器、专家算子与 DeepEP 通信模块"
 classDiagram
@@ -78,13 +86,31 @@ classDiagram
     FusedMoEPrepareAndFinalizeModular <|-- DeepEPV2PrepareAndFinalize
 ```
 
-图 1 中分发和回收由一对接口负责，中间的专家算子消费它们约定的格式。更换通信实现之前，先查返回布局、实际长度放在哪里、缩放数据跟哪一行同行。只核对隐藏维度会漏掉所有这类差异。
+## 分组路由怎样选择专家和权重
 
-以 DeepSeek 系列常用的 `GroupedTopKRouter` 为例，路由计算在 `_compute_routing()` 中先校验分组整除性，再根据 `VLLM_USE_FUSED_MOE_GROUPED_TOPK` 与硬件限制分流[^vllm-grouped-router]。当 `num_expert_group <= 32`、$k \le 32$ 且存在 `e_score_correction_bias` 时，系统走融合 CUDA Kernel 路径，`ops.grouped_topk` 在单次启动中完成 `sigmoid` 激活、加偏置组内 Top-2 求和筛选以及按未加偏置的分数计算路由权重[^vllm-grouped-router]。
+先看图 1 的路由器。它要为每行输入输出两个等长列表，`topk_ids` 决定交给谁，`topk_weights` 决定每份结果占多大权重。使用分组路由时会先缩小候选组，再从入选组中取专家。
+
+以 `GroupedTopKRouter` 的带校正偏置路径为例。在激活分数上加偏置，用每组前两名的分数之和给组排序，再从保留的组中选出专家。计算路由权重时回到未加偏置的分数，按配置决定是否重新归一化。没有校正偏置的参考分支使用组内最大值，不能套用同一条求和规则。[^vllm-grouped-router][^routing]
+
+假设同一组中两位候选的原始分数为 0.6 和 0.4，第二位另有 0.3 的选择偏置。只选一位时，第二位能以 0.7 入选。若两位都保留并做归一化，参与加权的仍是 0.6 和 0.4。只比较入选编号，发现不了错误使用偏置后分数的实现。
 
 为适配 CUDA Graph 批对齐填充，路由器通过 `get_moe_padding_mask()` 读取前向上下文里的 `is_padding` 标记。填充行的 `topk_weights` 会被置为 $0$、`topk_ids` 置为 `-1`，防止无效 `token` 触发跨卡分发或挤占专家槽位[^vllm-base-router]。若启用动态负载重排，`BaseRouter._apply_eplb_mapping()` 还会把逻辑编号映射为物理专家槽位，映射与热迁移细节见[18 动态 EPLB 负载均衡与热迁移](../18-dynamic-eplb-load-balancing/)。
 
+## 模块化 FusedMoE 如何组装一次前向
+
+路由结果说明“该交给谁”，但专家算子未必能直接读取原批次。通信实现可能按目的卡去重，也可能按专家预留一段定长缓冲。`FusedMoEKernelModularImpl` 把这部分差异放在专家计算前后的适配接口里。以通常在本轮完成合并的路径为例，跟踪前面两行输入。[^assembly]
+
+| 阶段             | 消费什么                       | 这一阶段结束后要保留什么                                           |
+| ---------------- | ------------------------------ | ------------------------------------------------------------------ |
+| `_prepare`       | 两行激活、四条路由的编号和权重 | 按目的卡打包时有三对输入和目的地。还要保留尺度、有效长度和路由信息 |
+| `_fused_experts` | 本地收到的输入与专家权重       | 按四个逻辑任务完成计算，允许实现提前完成部分加权或归并             |
+| `_finalize`      | 专家输出、权重和返回信息       | 把贡献送回原请求所在设备，恢复为两行结果                           |
+
+这里的三步描述接口职责。整体实现可以在一个内核内部完成更多工作，模块化实现也允许把部分归并延后。无论选哪种实现，一项专家贡献都只能加权一次。替换 DeepEP 适配器之前，先对照专家算子接受的布局、有效长度和缩放格式。
+
 ### 接收端的路由展开与加权聚合
+
+下面把专家 $e$ 的计算简化成乘以 $e+1$。用输入行与目的卡作键保存传输内容，另用任务列表保留四份权重。故意反序返回，验证最终结果依然回到最初的两行。
 
 ```python
 # v17_dispatch.py
@@ -108,6 +134,8 @@ print(out)
 
 ## 量化激活与路由元数据的同步传输
 
+当 `_prepare` 选择低精度分发，接收端需要靠缩放因子恢复数值。若激活按专家重排，缩放因子也要跟着相同的行映射走。即便收到了正确的 token 和专家编号，错配的尺度仍会改变输出。
+
 在量化路径上，`moe_kernel_quantize_input`（`vllm/model_executor/layers/fused_moe/utils.py:312-421, 621-645`）负责将激活压至 `FP8`、`NVFP4`、`MXFP4` 或 `MXFP8`[^vllm-moe-utils]：
 
 | 激活量化格式 | 缩放粒度与存储形式             | 通信分发前的打包或屏蔽处理                             |
@@ -124,6 +152,8 @@ print(out)
 若每 32 个分量有一个缩放值，宽度 128 的一行恰好产生四个缩放字节。把它们打包成一个整数只改变运输单位，接收端必须按位拆回。交换两行激活时忘记交换缩放，比形状错误更难发现。测试时让两行幅度相差一个数量级。
 
 ### 共享专家与路由专家的结果合并条件
+
+路由分支要等远端专家返回，所有输入都要经过的共享专家却可能在本地计算。让两者在不同流上运行，可以利用等待通信的时间。最后相加时，必须确保两个结果已经就绪，且共享部分没有在多条路由中重复计入。
 
 图 3 画出共享计算与路由通信能重叠的范围。给本地分支和远端分支各填一个已知常数，先分别关闭其中一路，再同时打开。最终应各加一次。若同时打开才错，检查归并回调和等待点。
 
@@ -161,13 +191,17 @@ receiver()
 
 变长分发希望按实际到达量处理。若主机要知道精确长度才能分配输出，就可能在中间等设备。定长布局预留每个专家的最大容量，避免了这次等待，代价是冷专家有大量空位。第三条路径用容量上界分桶，设备自己保留实际接收长度。
 
-在容量规划上，`_do_dispatch()` 从所有 **DP（Data Parallelism，数据并行）** 副本的批大小上界 `n` 出发。按序列并行切分后，它将其向上取整至最近的二次幂 $2^{\lceil \log_2 n \rceil}$ 作为接收上界，既消灭主机同步，又把 `DeepEP` 的 JIT 编译特化数量压在对数级[^vllm-deepep-v2]。
+### DeepEP V2 如何在固定容量中表示变长结果
+
+`_do_dispatch()` 先根据各数据并行副本的批大小和序列并行切分确定容量上界，再向上取整到二次幂。比如切分后的上界是 17，就申请对应 32 的规格。后面的算子仍需知道实际收到几行，不能把容量当作有效长度。[^vllm-deepep-v2]
 
 为处理接收缓冲尾部可能残留的未初始化槽位，`_globalize_recv_topk_idx_kernel` Triton 算子直接在设备侧读取前缀和末尾 `num_recv = tl.load(psum_ptr + P - 1)`[^vllm-deepep-v2]。它将合法本地专家编号加上 `rank_expert_offset` 转为全局编号，并把越界行与非本地槽统一写为 `-1`。若后续 `HummingIndexedExperts` 自带编号全局化，`FusedMoEKernelModularImpl` 会置位 `defer_globalize = True` 跳过此次独立核发射[^vllm-modular]。
 
 对于 `MXFP8` 量化，`DeepEP` 将缩放因子作为 4 字节不透明块 `sf_pack_t` 传输。分发前，`_pack_mxfp8_scale()` 通过 `.view(torch.int32)` 把行序 `[M, K/32]` 的 `uint8` 缩放因子打包成 `[M, K/128]` 随激活发送[^vllm-deepep-v2]。到达对端 `_receiver()` 后，`_unpack_mxfp8_scale()` 解包回 `uint8` 并执行 `F8_128x4` 跨 $128$ 行交错重排（因交错依赖对端收齐后的整块行号，无法提前完成）。
 
-图 4 可交互对比 Normal 变长路由与 Low-Latency 无锁对称缓冲的数据落位与 Combine 生命周期。点击或悬停任意专家单元，即可追踪该专家在两张卡间的本地命中与跨卡搬运路径。
+### 变长、定长和容量分桶的取舍
+
+图 4 对比变长和定长两种方案。固定输入行数，改变热点分布，观察同一专家从冷变热以后，实际接收量和预留容量分别怎样变化。
 
 <DeepEpDispatchInteractive client:visible title="图 4：DeepEP 两种通信模式的缓冲区使用方式" />
 
@@ -179,7 +213,7 @@ receiver()
 | `DeepEPLLPrepareAndFinalize` | `BatchedExperts` | 零主机同步           | 全程支持   | `IBGDA` 对称缓冲；`masked_amax_scale` 防脏读 |
 | `DeepEPV2PrepareAndFinalize` | `PaddedStandard` | 零主机同步（`psum`） | 全程支持   | 二次幂分桶、`_globalize` 核与 `MXFP8` 打包   |
 
-在图 4 固定输入行数，只改变热点分布。变长模式先看偏斜后的最大实际长度，定长模式看峰值有没有突破单专家容量。比较内存时还要包含索引、缩放和回收缓冲。若同一专家持续拖慢整轮，再考虑[增加副本和迁移权重](../18-dynamic-eplb-load-balancing/)。
+变长方案首先看最忙设备实际收到多少行，定长方案还要检查单专家上限，分桶方案则要同时记录桶的容量和有效计数。估算内存还需包含路由下标、尺度和返回缓冲。若三种实现都在等同一张卡，下一步就该检查专家放置。
 
 ## 源码索引与配置限制
 
@@ -217,7 +251,7 @@ vllm/model_executor/layers/fused_moe/
 
 > [!NOTE] 维度限制与静态图支持
 >
-> 1. **维度与对齐约束**：`DeepEPHT` 与 `DeepEPV2` 要求隐藏层字节数满足 $512\text{ B}$ 对齐；`DeepEPLL` 要求隐藏维度位于 `{2048, 2560, 3072, 4096, 5120, 6144, 7168, 8192}` 且开启 `FP8` 分发时需被 $128$ 整除；`DeepEPV2` 传递 `MXFP8` 缩放因子同样要求隐藏维度被 $128$ 整除[^vllm-deepep-ht][^vllm-deepep-ll][^vllm-deepep-v2]。
+> 1. **维度与对齐**。`DeepEPHT` 和 `DeepEPV2` 检查隐藏行字节数的 512 B 对齐。`DeepEPLL` 支持的隐藏维度为 `{2048, 2560, 3072, 4096, 5120, 6144, 7168, 8192}`，FP8 分发还要求能被 128 整除。V2 的 MXFP8 缩放打包也要求隐藏维度能被 128 整除。[^vllm-deepep-ht][^vllm-deepep-ll][^vllm-deepep-v2]
 > 2. **静态图支持**：`DeepEPHT` 需要把计数返回主机，且张量形状会变化，因此无法纳入 CUDA Graph。
 
 先检查带偏置的专家选择，再检查 DeepEP 通信与合并。后者还要满足测试的分布式设备和依赖要求。以下命令在 vLLM 根目录执行，本文未实测。
@@ -227,7 +261,11 @@ pytest tests/kernels/moe/test_fused_topk.py::test_fused_topk_bias
 pytest tests/kernels/moe/test_deepep_moe.py::test_deep_ep_moe
 ```
 
-如果许多 token 都选中了同一批专家，其他 GPU 就要等待最忙的 GPU。[18 动态 EPLB 负载均衡与热迁移](../18-dynamic-eplb-load-balancing/)介绍了如何统计专家负载、增加热点专家的副本并逐层迁移权重。
+[第 18 章](../18-dynamic-eplb-load-balancing/)保持路由器选中的逻辑专家不变，通过复制和迁移权重改变每张卡实际收到的任务。若要跟踪专家输出怎样并入残差，见[第 21 章](../21-mhc-residual-fusion/)。两路通信与计算如何跨微批交错，见[第 23 章](../23-deepseek-v41-and-dbo-overlap/)。
+
+[^routing]: vLLM，`vllm/model_executor/layers/fused_moe/router/grouped_topk_router.py:126-173`，分组打分与原始权重的选取。
+
+[^assembly]: vLLM，`vllm/model_executor/layers/fused_moe/modular_kernel.py:337-369, 1525-1550, 1688-1748, 1807-1827`，模块化和整体实现的调用顺序。
 
 [^vllm-modular]: `vllm/model_executor/layers/fused_moe/modular_kernel.py:91-142, 1226-1744, 1883-2061`（Apache-2.0），`FusedMoEActivationFormat`、`FusedMoEKernelModularImpl`、`_finalize` 与 `FusedMoEKernel`。
 
