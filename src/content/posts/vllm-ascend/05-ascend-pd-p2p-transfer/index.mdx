@@ -1,6 +1,6 @@
 ---
 title: '05 昇腾 PD 传输：Mooncake 与 SFA'
-description: '昇腾集群 PD 分离面对 HBM 久占、异构 TP 重排与稀疏解码按需卸载瓶颈。本文沿 4 层 TP4 转 TP2 样本与真实源码，拆解 Mooncake PD 家族与 SfaRemoteD2HConnector 异步拉取。'
+description: '从同一段历史的两个落点出发，推导逐层传输的最早完成时间，检查异构张量并行下的头重排和多路通知条件。'
 series: { id: vllm-ascend, order: 6 }
 pubDate: 2026-10-13
 draft: false
@@ -16,40 +16,21 @@ import MooncakePdFlowInteractive from './interactive/mooncake-pd-flow';
   <code>vllm-ascend@b776261</code>
 </div>
 
-在[06 KV Cache 的按需分配与调度](../../vllm/06-kv-cache-manager-and-scheduler-protocol/)与[13 PD 分离传输与 NIXL](../../vllm/13-pd-disaggregation-and-nixl/)中，上游 `vLLM` 通过 `KVConnectorBase_V1` 与 `SupportsHMA` 划分出控制面和执行面双角色钩子。节点间的异步搬运则由 `NixlConnector` 和 `MooncakeConnector` 完成。
+预填充端发出第 0 层的键值缓存后，传输完成通知只确认对应的传输阶段。源端回收缓存、解码设备读取本层数据、整条请求进入执行队列，分别依赖不同的完成条件。
 
-把这套接口落到昇腾集群时，点对点（P2P）直传必须跨越三道硬件门槛：
-
-- **显存久占**：Prefill 算完须锁定 **HBM（High Bandwidth Memory，高带宽显存）** 块，直到 Decode 读完才能释放。
-- **异构 TP 偏移**：Prefill 常配更大 **TP（Tensor Parallelism，张量并行）**，跨机写回须对齐头组或切分块区间。
-- **稀疏解码非对称性**：**SFA（Sparse Flash Attention，稀疏闪电注意力）** 超长上下文无法在 Decode 端全量留驻 HBM，必须将主 **MLA（Multi-Head Latent Attention，多头潜变量注意力）** KV 直接跨机拉入 CPU Pinned 缓冲池。
-
-为此，`vllm-ascend` 在 `distributed/kv_transfer/kv_p2p/` 下沉淀出两条点对点传输链路：`Mooncake` PD 家族与 `SfaRemoteD2HConnector`（至于跨节点共享池与本地分级卸载，收归[06 昇腾 KV 缓存池：MemCache 与多后端](../06-ascend-kv-pool-and-offloading/)）。图 1 展示这两条链路从启动注册到运行期推拉的整体骨架。
-
-```mermaid caption="图 1：Mooncake PD 家族与 SfaRemoteD2HConnector 点对点传输全局链路"
+```mermaid caption="图 1：解码端的设备直传与主机中转路径"
 flowchart TB
-  subgraph INIT["启动期：连接器接管、区域合并与底层引擎"]
-    direction TB
-    REG["register_connector<br/>双键注册<br/>覆盖 MultiConnector 与别名"] --> MRG["collect_storage_merged_register_regions<br/>合并相邻视图至 ≤ 256 段并 2 MiB 对齐"]
-    MRG --> TE["GlobalTE (Mooncake)<br/>GlobalMemfabricTE (SFA / MemFabric)"]
-  end
-  subgraph MK["Mooncake PD 家族（kv_p2p/mooncake*）"]
-    direction TB
-    MK1["V1 Pull / V2 Pull-Push<br/>metaserver + done_ack 无 delay_free"] --> MK2["Layerwise / D2RH / Hybrid<br/>NPU Event 打点 · 2 MiB 大页 · _SharedPage"]
-  end
-  subgraph SFA["SFA 非对称 RD2H（kv_p2p/sfa_pd_rd2h/）"]
-    direction TB
-    SF1["P 端暴露常规分页 HBM<br/>on_kv_cache_written 发 READ_READY_BATCH"] --> SF2["D 端 MemFabric 拉取<br/>主 KV 入 CPU 池 · Indexer 留 HBM · DSpark 直传"]
-  end
-  INIT --> MK
-  INIT --> SFA
+  P["P 端保留源块"] --> D{"D 端落点"}
+  D -->|显存| M["Mooncake<br/>直传本地块"]
+  D -->|主机| S["稀疏注意力<br/>写锁页缓冲"]
+  M --> R["确认读取完成"]
+  S --> R
+  R --> F["P 端释放源块"]
 ```
 
-## 启动期：连接器接管、256 区域合并与引擎初始化
+直传解码设备时，接收端必须等待对应层和分片就绪。经主机中转时，第一段传输完成后，源端可以归还已无在途读取的页，此时主机到设备的传输可能仍在排队。比较两种路径需要分别记录源页释放、首层可读和请求可执行的时间。
 
-### 连接器工厂接管与类体系
-
-插件启动时，`register_connector()`（`vllm_ascend/distributed/kv_transfer/__init__.py:57-162`）通过 **OOT（Out-of-Tree，独立硬件插件）** 机制把全部点对点连接器挂入 `KVConnectorFactory`[^ascend-reg]（插件机制见[01 OOT 插件机制与双进程补丁](../01-oot-plugin-and-patch-architecture/)）。由于 `MultiConnector` 按 `__class__.__name__` 重建统计指标，助手函数 `_register_with_class_name_alias` 会同时登记配置名与类名，避免状态恢复时报错[^ascend-reg]。
+## KV 缓存的地址注册与传输范围
 
 ```mermaid caption="图 2：vllm-ascend 点对点传输连接器类体系"
 classDiagram
@@ -82,17 +63,6 @@ classDiagram
   KVConnectorBase_V1 <|-- SfaRemoteD2HConnector
 ```
 
-| 连接器类名                   | 源码落点                          | 传输方向与控制协议                        | 核心适用场景                               |
-| :--------------------------- | :-------------------------------- | :---------------------------------------- | :----------------------------------------- |
-| `MooncakeConnector`（V1）    | `mooncake_connector.py`           | D 端 Pull，`GET_META_MSG` / `DONE`        | 标准非逐层 PD 分离与 MLA 副本抽样          |
-| `MooncakeConnectorV2`        | `mooncake/connector.py`           | `Pull` 或 `Push`（`done_ack`）            | V2 模块化底座，正常完成不置 `delay_free`   |
-| `MooncakeLayerwiseConnector` | `mooncake_layerwise_connector.py` | P 端逐层 Push，`resharding_stream`        | 算传掩盖、异构 TP 重排与 Mamba 混合模型    |
-| `MooncakeD2RHConnectorV1`    | `mooncake_d2rh_connector.py`      | 跨机拉取到 D 大页 DRAM，再本地 H2D        | D 端显存拥堵隔离与 Host 前缀复用           |
-| `MooncakeHybridConnector`    | `mooncake_hybrid_connector.py`    | 重建 `_SharedPage` 后再逐槽位拉取         | 共享槽位与多组件跨步混合注意力布局         |
-| `SfaRemoteD2HConnector`      | `sfa_pd_rd2h/connector.py`        | P 发 `READ_READY_BATCH`，D MemFabric Pull | SFA 超长序列主 KV 远端拉入 CPU 池 + DSpark |
-
-### 256 段物理合并、`GlobalTE` 与 `GlobalMemfabricTE`
-
 连接器在建池收尾调用 `register_kv_caches()` 注册显存地址。若直接按模型层数逐张注册 K、V 与 Indexer 张量，注册段数会迅速突破 `MAX_HCCL_REGISTER_REGIONS = 256` 限制并报错[^kv-utils]。为此，`collect_storage_merged_register_regions()` 按底层存储基址归组，把间隔不超过 `REGISTER_MERGE_GAP_BYTES = 4096` 字节的相邻视图合并为连续物理段，再经 `validate_register_region_count()` 校验段数上限[^kv-utils]。
 
 ```mermaid caption="图 3：Worker 启动期区域合并注册与底层引擎握手时序"
@@ -118,6 +88,11 @@ sequenceDiagram
 
 ![左侧按逻辑张量逐层注册会在超过 256 段后触发报错，右侧按底层存储分组并合并相邻视图后将段数压进上限以内并配合 2 MiB 对齐](./diagrams/06-register-region-merge.drawio '图 4：HCCL 256 区域上限约束与存储合并及 2 MiB 对齐机制')
 
+以 100 层为例，若每层各注册独立的键、值、索引三段，就有 300 段。把多个视图合并前必须检查是否真的同属一段底层存储、覆盖范围有没有越出注册区。把任意两个起点相近的张量当作连续区域，会把中间别人的数据也纳入范围。
+
+<details>
+<summary>定位底层区域、对齐和注册</summary>
+
 在底层传输引擎封装上，Mooncake 家族调用 `GlobalTE`（`utils/mooncake_transfer_engine.py:4-90`），以单例锁防止初始化失败泄漏并支持休眠注销与恢复[^mooncake-te]。`SfaRemoteD2HConnector` 则绑定 `GlobalMemfabricTE`（`utils/memfabric_transfer_engine.py:16-221`），不在运行期探测芯片型号，而是由配置字段 `memfabric_transfer_protocol` 显式选定 `sdma`、`device_rdma` 或 `device_urma`[^memfabric-te]：
 
 ```python
@@ -142,20 +117,32 @@ advertised_rpc_port = raw_engine.get_rpc_port()
 self._unique_id = f"{hostname}:{advertised_rpc_port}"
 ```
 
-## Mooncake PD 家族：Pull、Push、D2RH 与 Hybrid
+</details>
 
-为把时延算式与异构切片讲透，本节锁定一个 4 层（$L_0\text{–}L_3$）、总 KV 头数 $H_{\text{kv}} = 4$、`block_size = 16`、$P_{\text{tp}} = 4 \to D_{\text{tp}} = 2$ 的缩小贯穿样本（实际生产多为 60 层以上、$P_{\text{tp}} = 8 \to D_{\text{tp}} = 4$）。设定单层计算 $t_{\text{comp}} = 2.0\text{ ms}$（全层 $8.0\text{ ms}$），单层跨机网络传输 $t_{\text{net}} = 1.5\text{ ms}$（全层 $6.0\text{ ms}$），路由握手 $0.5\text{ ms}$，本地 H2D 拷贝全层 $4.0\text{ ms}$，首字解码 $1.0\text{ ms}$：
+## 逐层传输与计算重叠的时延上限
 
-- **V1 Pull**：P 算完 $8.0\text{ ms}$ 后置 `delay_free` 锁块，等 D 拉完 $6.0\text{ ms}$ 才解锁，P 持块 $14.5\text{ ms}$、TTFT $15.5\text{ ms}$[^mooncake-pull]。
-- **V2 / Layerwise Push**：D 预分配后，P 边算边推掩盖前 3 层传输，P 持块降至 $9.5\text{ ms}$、TTFT $11.5\text{ ms}$[^mooncake-v2-push]。
-- **D2RH 两跳**：D 显存排队拥堵 $3.0\text{ ms}$ 时，Hop 1 先拉入 D 侧 2 MiB 大页 DRAM 并于 $14.5\text{ ms}$ 释放 P 端[^mooncake-d2rh]。
-- **Host 前缀命中**：命中 `HostCacheKey` 时直接本地 H2D 加载，于 $5.5\text{ ms}$ 完成首字解码[^mooncake-d2rh]。
+取四层，每层计算 2 ms，单链路每层传 1.5 ms，握手和首个解码步骤暂不计入。整批串行要 14 ms。逐层传输时第 $i$ 层既要等自己的计算，也要等前一层让出链路。设这两个完成时刻为 $C_i$ 与 $D_{i-1}$，则 $D_i=\max(C_i,D_{i-1})+1.5$。
+
+```python
+# a05_pipe.py
+def pipeline(compute, send):
+    ready, link, trace = 0, 0, []
+    for c, s in zip(compute, send, strict=True):
+        ready += c
+        link = max(link, ready) + s
+        trace.append(link)
+    return trace
+
+assert pipeline([2]*4, [1.5]*4) == [3.5, 5.5, 7.5, 9.5]
+assert pipeline([2]*4, [3]*4)[-1] == 14
+print(pipeline([2]*4, [1.5]*4))
+```
+
+第一种只剩最后一层的 1.5 ms 暴露在计算之外。第二种网络更慢，链路开始排队。图 5 另外计入握手、设备排队等假设开销。用相同的起止事件比较，别拿第一跳结束时间和首词到达时间直接相减。
 
 切换图 5 的四模式标签并拖动时间轴，可以观察 P 显存、跨机链路与 D 端缓冲之间的占用差异。
 
 <MooncakePdFlowInteractive client:visible title="图 5：Mooncake PD 分离四模式时序交互实验" />
-
-### 逐层异步 Push、NPU Event 打点与 V2 `done_ack`
 
 `MooncakeLayerwiseConnector` 与 `MooncakeConnectorV2`（开启 `use_layerwise=True` 时实例化为 `MooncakePushConnector`）沿图 6 所示流水将层内计算与跨机写出重叠[^mooncake-v2-push][^mooncake-layerwise]。较新的 V1 Runner 可能把 `start_load_kv()` 延后到目标前向之后，因此连接器必须在 `bind_connector_metadata()` 阶段先调用 `prepare_layerwise_step()` 重置 `current_layer`[^mooncake-layerwise]。
 
@@ -182,11 +169,8 @@ sequenceDiagram
   TX->>DW: 末层完成发送 DONE_SENDING_MSG / DONE ACK
 ```
 
-注意力算子写完 KV 后立即触发 `notify_kv_cache_written(layer_name)`，让 `on_kv_cache_written()` 在主计算流尽早记录 `torch.npu.Event()`，从而把后续 O/MLP/MoE 计算全部让给后台重排与发送线程重叠[^attn-hooks][^mooncake-layerwise]。旧版 `MooncakeLayerwiseConnector` 末层发送带 3 次重试的 ZMQ `DONE_SENDING_MSG`；新版 `MooncakePushConnector` 改由 `MooncakeDecodeListenerThread` 监听 `done_ack`，正常完成不置 `delay_free`，仅在请求提前取消时保留延迟释放[^mooncake-v2-push]。
-
-> [!WARNING] CANN 8.5.rc1 之前的 ADXL 同步缺陷
->
-> 为绕开 CANN 8.5.rc1 之前 **ADXL（Ascend Direct Transfer Library）** 调用 `current_event.synchronize()` 偶发挂起的缺陷，Worker 在异构重排路径改为显式同步 `resharding_stream`[^mooncake-layerwise]。
+<details>
+<summary>检查事件记录与异构分片搬运的提交</summary>
 
 ```python
 # vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_layerwise_connector.py:1869-1934 (逐层 Event 打点与流切换)
@@ -212,28 +196,36 @@ def save_kv_layer(self, layer_name, kv_layer, attn_metadata, connector_metadata,
     self.kv_send_layer_thread.send_queue.put(layer_send_task)
 ```
 
-### `D2RH` 两跳解耦与 `Hybrid` 共享页重建
+</details>
 
-当 Decode 节点高并发导致 HBM 吃紧时，`MooncakeD2RHConnectorV1` 用 `HUGEPAGE_SIZE_2M` 在 D 端开辟 Host 暂存池[^mooncake-d2rh]。如图 7 所示，Hop 1 先把 P 端 KV 拉入 D 侧大页 DRAM 并释放 P 显存。Hop 2 再异步回迁 D 端 HBM；命中 `HostCacheKey` 时则直接走本地 H2D，跳过跨机传输[^mooncake-d2rh]。
+## 主机中转与跨 TP 分片重排
+
+### Mooncake D2RH 的两阶段传输
+
+当 Decode 节点高并发导致 HBM 容量不足时，`MooncakeD2RHConnectorV1` 用 `HUGEPAGE_SIZE_2M` 在 D 端开辟 Host 暂存池[^mooncake-d2rh]。如图 7 所示，Hop 1 先把 P 端 KV 拉入 D 侧大页 DRAM 并释放 P 显存。Hop 2 再异步回迁 D 端 HBM；命中 `HostCacheKey` 时则直接走本地 H2D，跳过跨机传输[^mooncake-d2rh]。
 
 ![冷未命中时 D2RH 先经 Hop 1 把 4 层 KV 拉入 D 侧 2 MiB 大页内存并在 14.5 ms 释放 P 端，随后异步通过 Hop 2 回迁 D 显存；前缀命中时直接本地 H2D 加载并在 5.5 ms 首字解码](./diagrams/06-d2rh-two-hop.drawio '图 7：MooncakeD2RHConnectorV1 两跳解耦与 Host 前缀命中路径')
 
-针对同时包含全注意力、滑窗与 Mamba 状态的混合模型，`MooncakeHybridConnector`（`kv_p2p/mooncake_hybrid_connector.py:111-188`）在注册阶段执行 `_reconstruct_shared_pages()`[^mooncake-hybrid]：
+### 不同 TP 度下的 KV 头映射
 
-- **`layer_stride == 0` 兼容 `shared_by`**：多逻辑层共用同一独立底层张量时，按最小 `data_ptr()` 还原 `page_base` 并记录各层偏移。
-- **非零步幅槽位合并**：对于把 K、Indexer 与 Scale 摆在同一物理槽不同偏移的单例描述符，按 `(stride, base)` 归并到同一个 `_SharedPage`，防止内部组件被当成独立整页重复传输[^mooncake-hybrid]。
+设四个独立 KV 头在源端按每卡一个头分布，目标端每卡两个头。目标卡 0 接收源卡 0、1 的数据，目标卡 1 接收源卡 2、3 的数据。用 `100 * 层号 + 头号` 填充每个头，可以检测仅检查字节数无法发现的头顺序错误。
 
-### 非对称 TP 重排、MLA 副本抽样与 Mamba 偏移
+在 $P_{\text{tp}} = 4 \to D_{\text{tp}} = 2$、$H_{\text{kv}} = 4$ 的例子中，非 MLA 模型在 `AscendConfig` 中强制校验 $P_{\text{tp}} \ge D_{\text{tp}}$ 且 $P_{\text{tp}} \bmod D_{\text{tp}} = 0$，推导出三项参数[^ascend-cfg]：
 
-回到 $P_{\text{tp}} = 4 \to D_{\text{tp}} = 2$、$H_{\text{kv}} = 4$ 贯穿样本，非 MLA 模型在 `AscendConfig` 中强制校验 $P_{\text{tp}} \ge D_{\text{tp}}$ 且 $P_{\text{tp}} \bmod D_{\text{tp}} = 0$，推导出三项参数[^ascend-cfg]：
-
-$$\text{pd\_tp\_ratio} = \frac{P_{\text{tp}}}{D_{\text{tp}}} = 2, \quad \text{num\_head\_replica} = \max\left(1,\; \left\lfloor \frac{P_{\text{tp}}}{H_{\text{kv}}} \right\rfloor\right) = 1, \quad \text{pd\_head\_ratio} = \frac{\min(P_{\text{tp}}, H_{\text{kv}})}{\min(D_{\text{tp}}, H_{\text{kv}})} = 2$$
+$$
+\text{pd\_tp\_ratio} = \frac{P_{\text{tp}}}{D_{\text{tp}}} = 2, \quad \text{num\_head\_replica} = \max\left(1,\; \left\lfloor \frac{P_{\text{tp}}}{H_{\text{kv}}} \right\rfloor\right) = 1, \quad \text{pd\_head\_ratio} = \frac{\min(P_{\text{tp}}, H_{\text{kv}})}{\min(D_{\text{tp}}, H_{\text{kv}})} = 2
+$$
 
 面对这个拓扑，Push 路径在 `p_tp` 通信组上做 `kv_alltoall_and_rearrange`。P0/P1 与 P2/P3 先各自聚拢，再写入 D0 的头 `[0, 1]` 与 D1 的头 `[2, 3]`。Pull 路径则由 D0 与 D1 直接把远端 `block_len` 切半拉取，并拼入本地 **HND（Heads-NumTokens-Dim）** 槽位[^mooncake-pull][^mooncake-layerwise]。
 
 到了 **MLA** 场景，潜变量头仅 1 个，P0 至 P3 存有 4 份全同副本。两端按请求 ID 的 SHA-256 哈希抽样各选 1 张源卡，省去一半跨机带宽。`MambaSpec` 混合模型则把卷积状态拆成 Q、K、V 三段偏移，SSM 状态按 $\text{tp\_rank} \bmod \text{tp\_ratio}$ 计算偏移（图 8）[^mooncake-pull][^mooncake-layerwise]。
 
 ![GQA 样本下 P0/P1 合并至 D0 的头 [0,1]、P2/P3 合并至 D1 的头 [2,3]，Push 路径在 resharding_stream 上做 AllToAll 后写入 2 MiB 中转缓冲，MLA 则按请求哈希抽样消除冗余副本](./diagrams/06-asymmetric-tp-reshard.drawio '图 8：TP4 转 TP2 异构头重排与 MLA 副本抽样及 Mamba 分段偏移')
+
+共享潜变量表示可能在源端已有多份相同副本，不能再按独立头逐份拼接。状态空间层也需要按其状态分区处理。图 8 的换算取决于各个头是独立分片还是冗余副本。
+
+<details>
+<summary>追踪异构头与状态切片</summary>
 
 ```python
 # vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_layerwise_connector.py:488-559 (异构 TP 字节偏移与同步写出)
@@ -251,20 +243,11 @@ if self.pd_head_ratio > 1:
 ret = self.engine.batch_transfer_sync_write(session_id, transfer_meta.src, transfer_meta.dst, transfer_meta.length)
 ```
 
-## `SfaRemoteD2HConnector` 深度拆解：非对称卸载与 DSpark 协同
+</details>
 
-当模型切入 **SFA** 超长上下文推理（算法细节见[09 昇腾稀疏注意力与 SFA 实现](../09-ascend-sparse-attention-sfa/)）时，Decode 端若把全量 BF16 主 MLA KV 放进 HBM，单机并发会被迅速打穿。为此，`vllm_ascend/distributed/kv_transfer/kv_p2p/sfa_pd_rd2h/` 构造了一套严格非对称的远程 D2H（Device-to-Host）拉取连接器 `SfaRemoteD2HConnector`[^sfa-conn]：
+## 稀疏 KV 传输的完成通知与暂存槽复用
 
-- **P 端（`kv_producer`）**：构造期断言 `sparse_kv_offload_config.enabled == False`，在 HBM 中维持常规分页的主 MLA KV 与 `Indexer` 缓存，只负责暴露物理基址并在写完一层时发通知。
-- **D 端（`kv_consumer`）**：断言 `sparse_kv_offload_config.enabled == True` 并绑定 `SparseKVOffloadManager` CPU 池。主 MLA KV 跨机拉入 CPU 内存，仅将量化 `Indexer` 与热槽留驻 HBM[^sfa-conn][^sfa-worker]。
-
-### 控制面握手、`MF_META` 与 `READ_READY_BATCH` 逐层拉取
-
-在控制面，`SFAPDRD2HScheduler`（D 端）向 `metaserver` 只发送 `do_remote_decode=True`、`side_channel_host` 与基础端口 `kv_port + dp_rank * tp_size`[^sfa-sched]。D 端不把目标块号发给 P 端，而是在本地按 `req_id` 查找目标块。
-
-P 端的 `SFAPDRD2HProducerWorker.bind_connector_metadata()` 按 `prefill_tp_rank // (p_tp // d_tp)` 映射目标 D 卡，将端口偏移为 `base + remote_tp_rank` 并写入 `tp_ratio` 与 `group_member_idx`。它同时覆写 `update_decoder_info()` 跳过 `GET_META` 探测，避免淹没 D 端 ZMQ `ROUTER`[^sfa-worker]。
-
-图 9 展示首次通信时的握手。P 端用 `MF_META` 发送 `p_session`、`layer_metadata` 和 PP 拓扑，D 端回复 `MF_META_ACK` 与协议版本 `SFAPD_PROTOCOL_VERSION=1`。
+图 9 展示连接的建立过程，图 10 展示逐层拉取的时序。设物理暂存槽数为 $B$。第 $i+B$ 层复用第 $i$ 层的槽位之前，必须确认第 $i$ 层的全部读取均已完成。
 
 ```mermaid caption="图 9：SfaRemoteD2HConnector 的端口映射与首次握手"
 sequenceDiagram
@@ -277,26 +260,6 @@ sequenceDiagram
   PW->>D: 发送线程提交 MF_META
   D-->>PW: 读取线程回复 MF_META_ACK
 ```
-
-```python
-# vllm_ascend/distributed/kv_transfer/kv_p2p/sfa_pd_rd2h/worker.py:750-766, 1179-1197 (P端 TP 映射与槽位复用门控)
-remote_tp_rank = self._map_prefill_rank_to_decode_rank(
-    prefill_tp_size=self.tp_size, decode_tp_size=remote_tp_size, prefill_tp_rank=self.tp_rank,
-)
-tp_ratio = self.tp_size // remote_tp_size
-req_meta.tp_ratio = tp_ratio
-req_meta.group_member_idx = self.tp_rank % tp_ratio
-req_meta.remote_port = req_meta.remote_port + remote_tp_rank
-# ... wait_for_layer_load() 调用 wait_for_layer_send() 防止 D 未读完前 P 覆写复用槽位：
-for slot_id in self.layer_storage_slots[layer_idx]:
-    self._wait_for_pd_read_completion(
-        self.kv_send_layer_thread.get_storage_send_event(slot_id),
-        lambda slot_id=slot_id: self.kv_send_layer_thread.get_storage_error(slot_id),
-        f"physical KV storage slot {slot_id} for layer {layer_idx}",
-    )
-```
-
-握手完成后，每层写入由 `on_kv_cache_written()` 记录 Event，并把槽位置为未就绪。图 10 中的 `READ_READY_BATCH` 携带 `p_main_ids`、`p_indexer_ids` 和 `group_member_idx`。P 端通过 `storage_send_done_events` 等待读取结果，`wait_for_layer_load()` 调用 `wait_for_layer_send()`，确认完成后才能覆写该槽位。
 
 ```mermaid caption="图 10：MemFabric 逐层拉取与物理槽位复用"
 sequenceDiagram
@@ -312,11 +275,8 @@ sequenceDiagram
   ST-->>PW: 通知结果并检查错误
 ```
 
-D 端收到 `READ_READY_BATCH` 后，`MembPullReadThread._build_req_descriptors()`（`sfa_pd_rd2h/read_thread.py:785-1015`）把单层拉取拆成三条互斥且互补的 DMA 描述符流[^sfa-read]：
-
-1. **主 MLA KV 拉入共享 CPU 池**：只有 `group_member_idx == 0` 的 P 卡触发拉取，其余跳过。D 端用 `_tp_block_range` 把块区间轮转均分给各 D TP rank 写入 CPU 池，避免小 chunk 集中到 TP0[^sfa-read]。
-2. **Indexer 与 LIC8 Scale 拉入局部 HBM**：`Indexer` 缓存在各 D 卡局部留驻。若 `tp_ratio > 1`，则由 `_tp_block_range(..., group_member_idx, ratio)` 按贡献 P 卡切分负载，并校验 Scale 步长[^sfa-read]。
-3. **Copy-SFA 尾部环与短提示全量直通**：`_append_copy_sfa_tail_descriptors()` 把未满尾部 D2D 拉入每请求专属 `topk_buffers`。短提示满足 `kv_tokens <= hot_tokens` 时直接整段搬入热区[^sfa-read][^copy-sfa]。
+<details>
+<summary>查看设备事件与逐层拉取的实现</summary>
 
 ```python
 # vllm_ascend/distributed/kv_transfer/kv_p2p/sfa_pd_rd2h/read_thread.py:858-895 (主 MLA KV 分片与连续合并直拉 CPU 池)
@@ -337,7 +297,9 @@ if n_main:
 
 在释放生命周期上，`SFAPDRD2HScheduler.request_finished_all_groups()` 对开启卸载且绑定了 `Copy-SFA` 槽位的请求返回延迟释放（`True`），把条目记入 `_d2h_pending_releases`；直到 `SFAPDRD2HConsumerWorker.get_finished()` 确认 `offload_manager.d2h_slot_releasable(slot)` 满足、所有延迟 D2H 批次均已退场后，才回收槽位并通过 `finished_sending` 通知调度器彻底释块[^sfa-sched][^sfa-worker]。
 
-### 衔接 `DSpark` 投机解码：`DSparkContextReceiver` 与双端汇总
+</details>
+
+### DSparkContextReceiver 的上下文接收与同步
 
 当系统同时开启 **DSpark** 投机解码时（参见[12 昇腾投机解码：MTP 与 DSpark](../12-ascend-speculative-decoding-mtp-dspark/)），D 端只把目标主 KV 拉入 CPU。如果重新计算目标全网只为生成 DSpark 辅助上下文，就会抵消卸载收益。为此，`dspark_kv.py` 与 `dspark_context.py` 在最后一个 PP 阶段打通了 Draft KV 直传路径[^dspark-kv][^dspark-ctx]：
 
@@ -345,7 +307,9 @@ if n_main:
 - **D 端 `DSparkContextReceiver` 准入**：`begin_direct_transfer` 判定 `ACCEPTED`、`BACKPRESSURE` 或 `STALE` 并防止重复拷贝。通过后按最多 1024 描述符分批执行 MemFabric 读取并回复 ACK[^sfa-read][^dspark-kv]。
 - **双路径与全 TP 汇总**：`get_finished()` 先通过 `ready_requests()` 汇合目标 KV 与 Draft KV 状态。随后在 `tp_group.cpu_group` 执行 `all_gather_object`，全卡就绪才释放准入名额[^sfa-worker][^dspark-ctx]。
 
-## 双端对照、源码导航与验证边界
+给每次完成通知同时附上请求、层号、分片和路径。如果目标模型已就绪而草稿仍缺一张卡，不应把整条请求误报为可执行。[缓存池](../06-ascend-kv-pool-and-offloading/)会把这个问题扩展到同一页的多个读者。
+
+## GPU 与 NPU 的 PD 传输路径对照
 
 图 11 汇总了 `vLLM`（GPU）与 `vLLM-Ascend`（NPU）在 PD 点对点传输四个执行阶段的核心分叉。
 
@@ -432,8 +396,6 @@ pytest tests/ut/kv_offload/test_sfa_pd_rd2h_connector.py \
 
 点对点直传解决了 Prefill 到 Decode 的单次请求迁移，但多轮前缀跨实例复用、SSD 冷热分层与本地抢占卸载仍需统一缓存池体系接管。我们将在下一章[06 昇腾 KV 缓存池：MemCache 与多后端](../06-ascend-kv-pool-and-offloading/)继续拆解。
 
-[^ascend-reg]: `vllm_ascend/distributed/kv_transfer/__init__.py:22-162`（Apache-2.0），`_register_with_class_name_alias` 与 `register_connector()` 接管双键别名及 OOT 工厂注册。
-
 [^kv-utils]: `vllm_ascend/distributed/kv_transfer/utils/utils.py:19-25, 61-96, 406-483`（Apache-2.0），`MAX_HCCL_REGISTER_REGIONS = 256`、`REGISTER_MERGE_GAP_BYTES = 4096`、`collect_storage_merged_register_regions`、`align_memory` 与 `kv_alltoall_and_rearrange`。
 
 [^mooncake-te]: `vllm_ascend/distributed/kv_transfer/utils/mooncake_transfer_engine.py:4-90`（Apache-2.0），`GlobalTE` 单例锁与休眠注销恢复。
@@ -448,21 +410,13 @@ pytest tests/ut/kv_offload/test_sfa_pd_rd2h_connector.py \
 
 [^mooncake-layerwise]: `vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_layerwise_connector.py:214-575, 1869-2184`（Apache-2.0），逐层 `on_kv_cache_written` NPU Event 打点、`resharding_stream` 重排与 ADXL 同步兜底。
 
-[^attn-hooks]: `vllm_ascend/attention/utils.py:657-695`（Apache-2.0），`maybe_save_kv_layer_to_connector` 与 `notify_kv_cache_written`。
-
 [^mooncake-d2rh]: `vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_d2rh_connector.py:79-87, 1666-1736`（Apache-2.0），`HUGEPAGE_SIZE_2M` 两跳中转与 `HostCacheKey` 复用。
-
-[^mooncake-hybrid]: `vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_hybrid_connector.py:106-188`（Apache-2.0），`_SharedPage` 与 `_reconstruct_shared_pages` 共享槽及跨步描述符重建。
-
-[^sfa-conn]: `vllm_ascend/distributed/kv_transfer/kv_p2p/sfa_pd_rd2h/connector.py:48-309`（Apache-2.0），`SfaRemoteD2HConnector` 非对称 `sparse_kv_offload_config` 校验与 `wait_for_layer_load`。
 
 [^sfa-sched]: `vllm_ascend/distributed/kv_transfer/kv_p2p/sfa_pd_rd2h/scheduler.py:81-235, 238-632`（Apache-2.0），`SFAPDRD2HProducerScheduler`、`SFAPDRD2HScheduler`、`CopySfaTopkSlotAllocator` 与延迟释放。
 
 [^sfa-worker]: `vllm_ascend/distributed/kv_transfer/kv_p2p/sfa_pd_rd2h/worker.py:117-470, 508-1212` 与 `send_thread.py:65-575`（Apache-2.0），`SFAPDRD2HConsumerWorker`、`SFAPDRD2HProducerWorker`、`MembPullSendingThread`、`MF_META` 与物理槽复用事件门控。
 
 [^sfa-read]: `vllm_ascend/distributed/kv_transfer/kv_p2p/sfa_pd_rd2h/read_thread.py:72-1129`（Apache-2.0），`MembPullReadThread`、`_tp_block_range` 分片、`_coalesce_desc`、`_append_copy_sfa_tail_descriptors` 与 `_append_copy_sfa_dense_descriptors`。
-
-[^copy-sfa]: `vllm_ascend/distributed/kv_transfer/sparse_kv_offload/copy_sfa_topk_slots.py:18-65`（Apache-2.0），`copy_sfa_prefill_dest_geometry` 判定短提示 `-3` 全量直通或循环尾部。
 
 [^dspark-kv]: `vllm_ascend/distributed/kv_transfer/kv_p2p/sfa_pd_rd2h/dspark_kv.py:20-199`（Apache-2.0），`apply_dspark_resident_kv_specs` 与 `build_draft_kv_read_batches`（`MAX_DRAFT_KV_READ_DESCRIPTORS = 1024`）。
 

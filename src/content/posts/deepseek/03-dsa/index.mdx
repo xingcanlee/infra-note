@@ -1,6 +1,6 @@
 ---
 title: '03 DSA：Lightning Indexer 与稀疏筛选'
-description: '单头 MLA 在 128K 上下文下面临平方级全量扫描瓶颈。本文按前向数据流拆解 DeepSeek-V3.2 DSA 的双路切片缓存、ReLU 缩放折叠、非对称稀疏 MQA 与 Hopper 双 CTA 反量化互换，并附 PyTorch 参考实现。'
+description: '从一次 Top-k 误选推导候选分数的安全间隔，区分索引排序、主注意力和缓存成本，再用两个独立对照定位精度问题。'
 series: { id: deepseek, order: 4 }
 pubDate: 2026-10-25
 tags: [DeepSeek, Sparse Attention, DSA, MLA, Quantization, vLLM]
@@ -9,97 +9,80 @@ toc: true
 
 import DsaLightningIndexInteractive from './interactive/dsa-lightning-index';
 
-[02 SWA、Attention Sink 与 NSA 块稀疏](../02-swa-and-nsa/) 展示过，NSA 用多组共享把 64K 访存压低一个量级。但在 DeepSeek-V3.1-Terminus 中，MLA 已将 128K 上下文压缩到单头共享的 576 维潜空间。若退回多组 KV，会直接抵消 MLA 的显存收益。
+索引分数的微小偏差可能改变 Top-k 结果。假设只选一个位置，两条记录的索引分数为 0.51 和 0.49，对应的值为 0 和 100。前者降低 0.02、后者升高 0.02，排名就会反转。主注意力对唯一入选位置的权重为 1，输出因此从 0 变为 100。
 
-要在单头 MLA 底座上把主注意力复杂度从 $O(L^2)$ 降至 $O(Lk)$，DeepSeek-V3.2 引入 **DSA（DeepSeek Sparse Attention，DeepSeek 稀疏注意力）**[^ds32]。DSA 把“粗筛历史位置”和“精算加权聚合”拆给两个计算量悬殊的阶段（图 1）。下文统一采用列向量与 0-based 下标 $t \in \{0, \dots, L-1\}$，核心符号汇总如下：
+定位这种误差需要区分两次打分。索引分数决定候选集合，主注意力分数决定集合内各位置的权重。
 
-| 符号                                              | 含义                                          | 张量形状 / V3.2 生产取值                              |
-| :------------------------------------------------ | :-------------------------------------------- | :---------------------------------------------------- |
-| $L,\; k$                                          | 历史上下文长度、稀疏保留位置数                | $L \le 131{,}072$，生产 $k = 2048$                    |
-| $n_h,\; d_c,\; d_h,\; d_r$                        | 主干头数、KV 潜维、单头内容维、解耦 RoPE 维   | $n_h = 128,\; d_c = 512,\; d_h = 128,\; d_r = 64$     |
-| $H^I,\; d^I,\; d_r^I,\; m_{\text{scale}}$         | 索引头数、索引维、索引 RoPE 维、YaRN 温度因子 | $H^I = 64,\; d^I = 128,\; d_r^I = 64$                 |
-| $\mathbf{q}_{t,j}^I,\; \mathbf{k}_s^I$            | 索引查询头（复用 $\mathbf{c}_t^Q$）、索引键   | $\mathbb{R}^{d^I}$、$\mathbb{R}^{d^I}$（132 B/token） |
-| $w_{t,j}^I,\; \tilde{w}_{t,j}^I,\; I_{t,s}$       | 原始头权重、折叠缩放头权重、总索引分          | 标量、$\mathcal{S}_t = \operatorname{Top-}k(I_{t,:})$ |
-| $\bar{\mathbf{c}}_s^{KV},\; \hat{\mathbf{k}}_s^R$ | 主干潜向量（无 RoPE）、位置键（带 RoPE）      | 合存 656 B/token（`fp8_ds_mla` 格式）                 |
+## DSA 的索引缓存与主 KV 缓存
+
+DeepSeek-V3.2 在多头潜在注意力上增加了 **DSA（DeepSeek Sparse Attention）**。每个新位置写入一条窄索引键和一条主缓存。来了一次查询，Lightning Indexer 扫过可见的索引键，返回一组位置编号。主注意力带着自己的查询，去这些位置重新算分[^ds32]。
 
 ![DeepSeek-V3.2 在单头 MLA 底座上接入双路投影、64×128 FP8 ReLU 索引粗筛、主缓存离散 Gather 与非对称稀疏 MQA 的完整数据流](./diagrams/03-dsa-dual-path-arch.drawio '图 1：DeepSeek-V3.2 在单头 MLA 底座上实例化 DSA 的双路投影、索引粗筛与非对称稀疏 MQA 流程')
 
-## 层入口双路投影与异构旋转位置编码
+图 1 里从索引器送往主干的是编号。把所有索引分数乘上同一个正数，只要精度足够且没有改变并列处理，入选名单不变，输出也应不变。若把主注意力分数乘以同一个正数，softmax 的尖锐程度会改变。这个区别可以直接用来排查把分数张量接错的实现。
 
-### 融合投影与两套归一化
+### 单个 token 的混合精度存储开销
 
-DeepSeek-V3.2 直接在预训练好的 671B V3.1 MLA 底座上外挂 **Lightning Indexer**[^ds32][^vllm-v32]。主干沿用原有 **RMSNorm（Root Mean Square Layer Normalization，均方根归一化）**。主干位置编码继续采用 GPT-J 交错布局，索引器则改用 FP32 `LayerNorm` 与前 64 维 NeoX 位置编码。
+为方便比较，以下采用图 2 中的混合精度布局，单位都是每层每位置。不同格式要重新计数[^vllm-v32][^flashmla]。
 
-在注意力层入口，两个融合线性算子把输入隐状态 $\mathbf{h}_t \in \mathbb{R}^{7168}$ 映射并切分为五路张量[^vllm-v32]：
-
-$$
-[\mathbf{z}_t^Q;\; \mathbf{z}_t^{KV};\; \mathbf{k}_t^{R,\text{raw}}] = W^{QKV_a}\mathbf{h}_t \in \mathbb{R}^{2112}, \qquad [\mathbf{k}_t^{I,\text{raw}};\; \mathbf{w}_t^{I,\text{raw}}] = W^{I,kw}\mathbf{h}_t \in \mathbb{R}^{192}
-$$
-
-左侧 `fused_qkv_a_proj` 切出查询潜向量 $\mathbf{z}_t^Q \in \mathbb{R}^{1536}$、主干潜向量 $\mathbf{z}_t^{KV} \in \mathbb{R}^{512}$ 与主干位置键 $\mathbf{k}_t^{R,\text{raw}} \in \mathbb{R}^{64}$。右侧 `wk_weights_proj` 切出索引键 $\mathbf{k}_t^{I,\text{raw}} \in \mathbb{R}^{128}$ 与索引头权重 $\mathbf{w}_t^{I,\text{raw}} \in \mathbb{R}^{64}$。两路分别经过不同的归一化算子：
-
-$$
-\operatorname{RMSNorm}(\mathbf{x}) = \frac{\mathbf{x}}{\sqrt{\frac{1}{D_x}\|\mathbf{x}\|_2^2 + \epsilon}} \odot \boldsymbol{\gamma}, \qquad \operatorname{LayerNorm}(\mathbf{x}) = \frac{\mathbf{x} - \mu_k}{\sqrt{\sigma_k^2 + \epsilon}} \odot \boldsymbol{\gamma}^I + \boldsymbol{\beta}^I
-$$
-
-主干 $\mathbf{z}_t^{KV}$ 过不减均值的 `RMSNorm` 得 $\bar{\mathbf{c}}_t^{KV}$。索引键 $\mathbf{k}_t^{I,\text{raw}}$ 由 `k_norm` 执行先减均值 $\mu_k$ 再除标准差的 FP32 `LayerNorm`，消除通道直流偏置后单块 FP8 量化更稳定。
-
-### 656 B 主缓存与 132 B 索引缓存切片
-
-给定位置 $p$ 与角速度 $\theta_i$，二维平面旋转矩阵均满足正交可加律 $\mathbf{R}(a)^\top = \mathbf{R}(-a)$ 与 $\mathbf{R}(a)\mathbf{R}(b) = \mathbf{R}(a+b)$。两路缓存选择相反的切片位置、旋转配对与量化粒度[^vllm-v32]（图 2）：
-
-- 主缓存每 token 占 656 B。512 维 $\bar{\mathbf{c}}_t^{KV}$ 分 4 块量化为 512 B FP8 与 16 B 缩放，尾 64 维做 GPT-J 旋转存为 128 B BF16。
-- 索引缓存每 token 占 132 B。`LayerNorm` 输出保留后 64 维，前 64 维跨半区配对做 NeoX 旋转，整条按单块 `UE8M0` 量化：
-
-$$
-\bar{\mathbf{k}}_t^I = \begin{bmatrix} \mathbf{R}_{\text{NeoX}}(t)\,\big(\operatorname{LayerNorm}(\mathbf{k}_t^{I,\text{raw}})\big)_{0:64} \\ \big(\operatorname{LayerNorm}(\mathbf{k}_t^{I,\text{raw}})\big)_{64:128} \end{bmatrix} \in \mathbb{R}^{128}
-$$
-
-其中 `UE8M0` 是仅保留 8 位无符号二次幂指数（无尾数）的块缩放格式，指数由 $e_b = \lceil \log_2(\max(\|\mathbf{x}_b\|_\infty, 10^{-4}) / 448)\rceil$ 计算，占 4 B 缩放空间（`vLLM` 中 OCP FP8 E4M3 满量程取 448.0）[^vllm-v32]。
+| 缓冲   | 内容                                                     | 字节             |
+| ------ | -------------------------------------------------------- | ---------------- |
+| 主缓存 | 512 个 FP8 内容分量、4 个 FP32 缩放、64 个 BF16 位置分量 | $512+16+128=656$ |
+| 索引键 | 128 个 FP8 分量与该布局的缩放区                          | $128+4=132$      |
+| 合计   | 两份记录都要保留                                         | 788              |
 
 ![主干缓存 576 维（656 B，4 组 128 维 FP8 加尾 64 维 BF16 GPT-J）与索引缓存 128 维（132 B，前 64 维 NeoX 加单块 UE8M0）切片对照](./diagrams/03-dsa-dual-rope-slices.drawio '图 2：主缓存采用 656 B 尾 64 维 GPT-J 布局，索引键采用 132 B 前 64 维 NeoX 布局')
 
-## Lightning Indexer 与 ReLU 缩放折叠
+两路投影可以在同一次矩阵乘里产生，但分割后还得按各自的归一化和旋转约定处理。主路位置分量在末尾，索引路在开头。把两边一律切最后 64 维，得到的张量形状完全合法，候选位置却可能全错。对照 `vllm/models/deepseek_v32/attention.py` 的 `DeepseekV32Indexer` 和 `fused_qkv_a_proj`，先写出各切片代表什么，再看量化[^vllm-v32]。
 
-### Query 共享瓶颈与正齐次缩放折叠
+## 多头索引打分与因果掩码
 
-两路查询共同从归一化后的 $\mathbf{c}_t^Q = \operatorname{RMSNorm}(\mathbf{z}_t^Q) \in \mathbb{R}^{1536}$ 分叉生成。主干分支经 `q_b_proj` 拆出内容段与位置段，内容段右乘吸收矩阵 $(W_h^{UK})^\top$ 并拼接施以 GPT-J 旋转的位置段，组成 128 头吸收查询 $\mathbf{q}_{t,h}^{\text{MQA}} \in \mathbb{R}^{576}$。
-
-索引器分支则将 $\mathbf{c}_t^Q$ 送入 `wq_b` 映射出 $H^I = 64$ 个 128 维头，前 64 维施以 NeoX 旋转，再除以每头动态正缩放 $s_{t,j}^Q > 0$ 得到纯 FP8 查询 $\bar{\mathbf{q}}_{t,j}^I$[^vllm-v32]。为了让底层矩阵乘只吃纯 FP8 张量而不在点积循环内读取伴随缩放，融合算子 `fused_q` 利用 $\operatorname{ReLU}(c\cdot x) = c\cdot \operatorname{ReLU}(x)$（$c > 0$）的正齐次性，把 $s_{t,j}^Q$、维度缩放 $(d^I)^{-1/2}$ 与头数缩放 $(H^I)^{-1/2}$ 全部折进头权重[^vllm-v32]：
+令 $r_{h,j}$ 表示第 $h$ 个索引查询与位置 $j$ 的共享索引键做完位置处理后的点积，$w_h$ 表示当前查询给这个头的权重。对查询位置 $t$，从合法位置中取分数最大的 $k$ 个。
 
 $$
-\tilde{w}_{t,j}^I = w_{t,j}^{I,\text{raw}} \cdot s_{t,j}^Q \cdot (d^I)^{-\frac{1}{2}} \cdot (H^I)^{-\frac{1}{2}}
+I_j=\sum_h w_h\max(0,r_{h,j}),\qquad
+\mathcal{S}_t=\operatorname{TopK}_{j\le t}(I_j).
 $$
 
-这一步折叠使 FP8 矩阵乘与全精度带缩放路径在代数上完全等价（图 3 上区）。
+这里的 ReLU 作用在每个头的点积上。令两个头的分数分别为 4 和 −3，权重都为 1。先相加再截负得到 1，先截负再相加得到 4。未来位置也不能只把点积设成负无穷再走 ReLU，因为它会变成 0，可能和合法位置并列甚至排在前面。应在选取时排除这些位置。尚不足 $k$ 个合法位置时，只能让真实存在的位置参与后续归一化。
 
 ![上区展示将查询缩放与维度头数缩放折入头权重以使点积仅吃纯 FP8，下区以 8 槽短句样本算出总分并选出 Top-3](./diagrams/03-dsa-relu-folding-score.drawio '图 3：ReLU 正齐次缩放折叠路径与 8 槽短句样本手工算例')
 
-### 因果掩码打分与 17 倍算力压缩
-
-历史下标 $s$ 必须满足因果约束 $s \in \{0, \dots, t\}$（未来位置置 $-\infty$）。记 $\bar{\mathbf{k}}_{s,\text{rope}}^{I,\text{pre}}$ 为旋转前的前 64 维归一化索引键，$\bar{\mathbf{k}}_{s,\text{nope}}^I$ 为后 64 维无旋转段。第 $j$ 个索引头内积通过正交可加律消为相对距离 $s - t$，经 $\operatorname{ReLU}$ 截负后按 $\tilde{w}_{t,j}^I$ 对 $H^I = 64$ 个头求和，取最高分前 $k = 2048$ 个下标[^ds32]：
-
-$$
-r_{t,j,s} = (\bar{\mathbf{q}}_{t,j,\text{rope}}^I)^\top \mathbf{R}_{\text{NeoX}}(s - t)\,\bar{\mathbf{k}}_{s,\text{rope}}^{I,\text{pre}} + (\bar{\mathbf{q}}_{t,j,\text{nope}}^I)^\top \bar{\mathbf{k}}_{s,\text{nope}}^I, \qquad I_{t,s} = \sum_{j=0}^{H^I-1} \tilde{w}_{t,j}^I \cdot \operatorname{ReLU}(r_{t,j,s})
-$$
-
-选用“64 头共享 1 份 FP8 索引键 + ReLU 激活”同时兼顾显存、算术与矩阵单元[^ds32]。`ReLU` 免去全序列 Softmax 的指数与分母归约，单份索引键仅增加 132 B/token。单步解码时 64 头恰好凑足 $64 \times 128$ 块填满 Hopper `wgmma` 与昇腾 Cube 矩阵单元。
-
-对比 128 头吸收 MLA，每个历史 token 需 $128 \times (576 + 512) = 139{,}264$ 次乘加。索引器将其压至 $64 \times 128 = 8{,}192$ 次 FP8 乘加，算术次数降至 1/17。叠加 Hopper FP8 翻倍的 Tensor Core 峰值后，总算力开销降超 30 倍。
-
-用 8 槽短句 `"The secret key was locked inside the vault"`（$t=7$）手算这一筛选流程（图 3 下区）。取 $H^I = 2$ 个索引头、折算头权重 $\tilde{w} = [1.0, 0.5]$，两头原始点积分别为：
-
-- 索引头 0：`[-1.2, 3.2, 0.4, 4.1, -0.8, 2.0, -0.5, 3.8]`（截负后保留 $s_1, s_2, s_3, s_5, s_7$）。
-- 索引头 1：`[-0.4, 1.2, -0.6, 2.0, -1.5, 1.2, 0.4, 1.0]`（截负后保留 $s_1, s_3, s_5, s_6, s_7$）。
-
-按权重相加得到 $I_{7,:} = [0.0,\; 3.8,\; 0.4,\; 5.1,\; 0.0,\; 2.6,\; 0.2,\; 4.3]$。若取 $k=3$，仅 $\{s_1, s_3, s_7\}$ 进入主注意力；放大到 128K（$L = 131{,}072,\; k = 2048$）时，128 个主头仅读取 1.56% 的历史记录。图 4 逐阶段拆解了上述 8 槽数据的演化。
+图 3 的两个头分别乘 1 和 0.5。位置 1 得分 $3.2+0.5\times1.2=3.8$，位置 3 得 5.1，位置 7 得 4.3。按分数降序为 3、7、1，按原文顺序列出同一集合则是 1、3、7。比较两个实现前，要先约定比较集合还是元素顺序。
 
 <DsaLightningIndexInteractive
   client:visible
   title="图 4：DSA Lightning Indexer 8 槽位打分与稀疏 Gather 分步推演"
 />
 
-## 非对称稀疏 MQA 聚合与伏笔对照
+### Top-k 选择对分数误差的敏感性
+
+令排序后第 $k$ 名与下一名的差为 $\Delta$，每个**最终索引分数**的绝对误差不超过 $\varepsilon$。最坏情况下，入选者下降 $\varepsilon$，落选者上升 $\varepsilon$。所以 $\Delta>2\varepsilon$ 是Top-k 集合不变的充分条件。等号成立时还取决于同分排序规则。图中第三名 3.8、第四名 2.6，差 1.2，每项的扰动幅度小于 0.6 时，前三名的集合不变。该界限不能直接用于单个 FP8 分量的误差。
+
+```python
+# d03_rank.py
+from itertools import product
+
+scores = [0., 3.8, .4, 5.1, 0., 2.6, .2, 4.3]
+
+def selected(values):
+    return sorted(sorted(range(len(values)), key=values.__getitem__,
+                         reverse=True)[:3])
+
+base = selected(scores)
+assert base == [1, 3, 7]
+for eps in (.59, .61):
+    changes = 0
+    for delta in product((-eps, eps), repeat=len(scores)):
+        changed = selected([x + dx for x, dx in zip(scores, delta)])
+        changes += changed != base
+    print(eps, changes)
+    assert (changes == 0) == (eps < .6)
+```
+
+再看缩放折叠。正数 $s$ 满足 $\max(0,sx)=s\max(0,x)$，可以把查询的正缩放移到头权重中。负数不成立，实际量化的舍入也不能靠这一等式消除。下方张量实验里 `fold_ok` 只检查相同输入下变换位置的等价性。
+
+## 候选位置上的稀疏注意力计算
 
 拿到稀疏下标集 $\mathcal{S}_t$ 后，主注意力算子按下标从 656 B 主缓存离散 Gather 出 $k$ 条历史记录并反量化左 512 维 $\bar{\mathbf{c}}_s^{KV}$。记缩放系数为 $\tau = (d_h + d_r)^{-1/2} \cdot m_{\text{scale}}^2$（含 YaRN 长文本温度补偿），第 $h$ 个头的点积、Softmax 与输出聚合为：
 
@@ -111,27 +94,15 @@ $$
 \tilde{\mathbf{o}}_{t,h} = \sum_{s \in \mathcal{S}_t} \alpha_{t,h,s}\,\bar{\mathbf{c}}_s^{KV} \in \mathbb{R}^{512}, \qquad \mathbf{u}_t = W^O \operatorname{Concat}_{h=0}^{127}\!\big(W_h^{UV}\tilde{\mathbf{o}}_{t,h}\big) \in \mathbb{R}^{7168}
 $$
 
-如图 5 所示，携带绝对位置旋转角的 $\hat{\mathbf{k}}_s^R$ 只参与 Key 路 576 维点积，Value 路直接截断尾 64 维并仅聚合左 512 维 NoPE。因此输出 $\tilde{\mathbf{o}}_{t,h}$ 不含绝对位置旋转残余，省去输出端逆 RoPE。下一篇的 V4 CSA 为了将单条缓存压缩至 584 B 并让 $\hat{\mathbf{c}}_s$ 兼任 Key 与 Value，输出端才不得不补回逆向旋转。
+点积读取整条 576 维键。加权累加时只取其中的 512 维内容，另外 64 维只决定匹配程度。若把索引器的 128 维键拿来做这里的值，既用错了数据，也用错了训练目标。
 
 ![非对称稀疏 MQA：Key 使用全部 576 维算点积，Value 仅聚合左 512 维 NoPE 免去输出逆 RoPE，与 V4 CSA 形成对照](./diagrams/03-dsa-asymmetric-mqa.drawio '图 5：Key 用全 576 维算点积，Value 仅聚合左 512 维 NoPE 免除输出端逆 RoPE')
 
-下表汇总 DSA 前向全流程各阶段的张量形状与核心变换：
+[上一章](../02-swa-and-nsa/)推导过删去若干行造成的输出变化。若把主注意力在完整历史上的权重记作 $p$，入选集合的质量 $m=\sum_{j\in \mathcal{S}_t}p_j$ 比“命中多少个编号”更能说明保留了多少注意力。它仍不能单独保证输出正确，还要看被删去的值。
 
-| 阶段           | 输入形状                     | 核心算子 / 坐标变换                                                                     | 输出形状                                                             |
-| :------------- | :--------------------------- | :-------------------------------------------------------------------------------------- | :------------------------------------------------------------------- |
-| 步 1A 主缓存   | $\mathbf{h}_t: (7168,)$      | `RMSNorm` + 4 块 FP8 + 尾 64 维 GPT-J($t$)                                              | 656 B/token（512 FP8 + 16 + 128）                                    |
-| 步 1B 索引缓存 | $\mathbf{h}_t: (7168,)$      | FP32 `LayerNorm` + 前 64 维 NeoX($t$) + 单块 `UE8M0`                                    | 132 B/token（128 FP8 + 4）                                           |
-| 步 2A/2B 查询  | $\mathbf{c}_t^Q: (1536,)$    | $W^{UK}$ 吸收 + GPT-J($t$)；前 64 维 NeoX($t$) + $s^Q$ 折叠                             | $\mathbf{q}^{\text{MQA}}: (128,576)$；$\bar{\mathbf{q}}^I: (64,128)$ |
-| 步 3 索引筛选  | $(64,128) \times (128, t+1)$ | 相对距离 $s-t$ + `ReLU` + $\tilde{w}$ 求和 + Top-$k$                                    | $\mathcal{S}_t$（$k=2048$ 个下标）                                   |
-| 步 4 精算输出  | $(128,576)$ 与 $k$ 条 Gather | Softmax($\tau\,\mathbf{q}\cdot\mathbf{k}$) 聚合 $\bar{\mathbf{c}}_s^{KV}$ + $W^{UV}W^O$ | $\mathbf{u}_t: (7168,)$（无逆 RoPE）                                 |
+### 离散选块与索引器的训练信号
 
-## 两阶段 KL 蒸馏与长文本成本收益
-
-把已经训练到 128K 的稠密 V3.1-Terminus 底座切入 $k=2048$ 稀疏模式，DeepSeek-V3.2 采用两阶段继续预训练[^ds32]（图 6）。
-
-第一阶段（Dense Warm-up）冻结 671B 主干，把全 128 头注意力概率求和并做 $L_1$ 归一得教师分布 $p_{t,:}$。随后以 $10^{-3}$ 学习率用 KL 散度预热索引器 1,000 步。每步包含 16 条 128K 序列，总计 2.1B token。
-
-第二阶段（Sparse Training）开启 Top-2048 筛选，以 $7.3 \times 10^{-6}$ 学习率联合训练 15,000 步（每步 480 条 128K 序列，共 943.7B token）。索引器输入经 `detach()` 切断梯度回流，仅在子集 $\mathcal{S}_t$ 上接收 KL 监督，防止低比特噪声污染主干表征。
+直接从离散下标很难知道第 $k+1$ 名差了多少。论文先在稠密注意力下冻结主干，把主注意力各头的概率聚合成教师分布，让索引器学习它。切入稀疏训练后，主注意力只对入选位置给出分数，索引监督也随之缩到这个子集[^ds32]。
 
 $$
 \mathcal{L}_{\text{warm}}^I = \sum_{t} \mathbb{D}_{\mathrm{KL}}\!\big(p_{t,:} \,\|\, \operatorname{Softmax}(I_{t,:})\big), \qquad \mathcal{L}_{\text{sparse}}^I = \sum_{t} \mathbb{D}_{\mathrm{KL}}\!\big(p_{t,\mathcal{S}_t} \,\|\, \operatorname{Softmax}(I_{t,\mathcal{S}_t})\big)
@@ -139,31 +110,27 @@ $$
 
 ![Stage 1 冻结 671B 主干预热索引器 2.1B token，Stage 2 通过 detach 隔离梯度并在子集 S_t 上完成 943.7B token 稀疏联合训练](./diagrams/03-dsa-two-stage-distill.drawio '图 6：两阶段 KL 蒸馏预热、梯度隔离与稀疏联合训练架构')
 
-在 H800 集群成本评测中（按每卡时 2 美元计），DeepSeek-V3.2-Exp 在 Prefill 与 Decode 阶段均随序列拉长压低单 token 成本[^ds32]。在长上下文区间，它与 V3.1-Terminus 形成明确成本交叉拐点。
+这里的 $p_{t,:}$ 是归一化的教师分布，$I_{t,:}$ 是索引分数，$\mathcal{S}_t$ 是已选位置。训练索引器时计算分布散度，线上挑选时只比较顺序。把训练中的归一化和推理中的前 $k$ 项选择区分开，才容易读懂图里的梯度隔离。
 
-同时，模型在短文本与人类盲测上保持了基准持平[^ds32]。推理模式下 AA-LCR 反超 4 分，ChatbotArena 与 V3.1-Terminus 持平，Fiction.liveBench 也持续领先。
+## 索引开销与 KV 读取量的权衡
 
-## Hopper 2-CTA DSMEM 互换与双端调度
+先假定朴素稠密实现每行只读主记录一次，稀疏实现把索引全读一遍，再精读 $k$ 行。忽略索引结果本身、页表、反量化和缓存命中，单个查询的字节模型为
 
-按索引离散 Gather 让每条缓存字节数直接卡住 HBM（High Bandwidth Memory，高带宽显存）访存上限。`fp8_ds_mla` 将每条主缓存从 BF16 的 1,152 B 压至 656 B；算上 132 B 索引键合计 788 B/token。计入 **MTP（Multi-Token Prediction，多 token 预测）**共 62 层后，单条 128K 主缓存从 8.72 GiB 降至 4.96 GiB。若仅算 61 个常规层，占用由 8.58 GiB 降至 4.88 GiB[^flashmla]。
+$$
+B_{\text{dense}}=656L,\qquad B_{\text{sparse}}=132L+656\min(k,L).
+$$
 
-压缩字节数后，算子立刻撞上反量化算力墙[^flashmla]。Hopper H800 单个 **SM（Streaming Multiprocessor，流式多处理器）**每周期可执行 4,096 FLOPs（$989\text{ TFLOPS} / 1830\text{ MHz} / 132\text{ SMs}$）。单个 **CTA（CUDA Thread Block，CUDA 线程块）**算完 64 个查询头仅需约 34 周期 MMA。但 H800 缺少 FP8 E4M3 直转 BF16 指令，CUDA Core 需经四步转换反量化 512 维潜向量，耗时 50 周期，把朴素稀疏算子锁死在 250 TFLOPS[^flashmla]。图 7 对比了单 CTA 瓶颈与 2-CTA DSMEM 协同方案。
+取 $k=2048$，只有 $L>656\times2048/524$，即至少 2,564 个位置，这笔读流量才变小。若只数点积与加权乘加，每条历史的粗排代价是 $64\times128$，精读代价是 $128\times(576+512)$，两者相差 17 倍。一次前向还要做两部分工作，这个比值不能当成加速比。整段预填充若每个查询都要扫索引，粗排总量仍随长度平方增长。
+
+图 7 再加入真实硬件限制。两个线程块分别承担一半反量化，交换已经转换的结果，换取更少的重复计算。图中 H800 的交叉点是 FlashMLA 技术笔记给定负载下的比较结果。上面的字节平衡点不能用作后端切换阈值[^flashmla]。
 
 ![上区对比单 CTA 50 周期反量化瓶颈与 2-CTA 各自反量化 256 维后经 DSMEM 互换推至 410 TFLOPS，下区展示 L 约 3000 token 的吞吐交叉尺](./diagrams/03-dsa-2cta-crossover.drawio '图 7：Hopper 2-CTA DSMEM 互换打破反量化瓶颈，以及 L 约 3,000 token 的吞吐交叉尺')
 
-因为 128 个查询头共享同一份低秩潜向量，FlashMLA 将两个各管 64 头的 CTA 编入同一 Cluster，分两步协同打破瓶颈[^flashmla]：
+## 索引选择与注意力计算的误差定位
 
-1. CTA 0 与 CTA 1 用 128-bit 只读加载指令各自取回一半 256 维 FP8 切片并行反量化，耗时由 50 周期腰斩至 25 周期。
-2. 两者写入本地共享内存的同时，经 **DSMEM（分布式共享内存）**用 `st.async` 直写搭档内存并同步拼齐 512 维 BF16。
+先让两条路径使用同一个候选列表。若此时仍不同，逐层比较反量化后的主键、位置分数和加权输出。若此时相同，再放开候选选择，记录每一行的入选集合和边界分差。最后检查下一轮能否选中上轮没选的行。提前释放落选行会在这个阶段暴露。
 
-> [!TIP] 2-CTA 吞吐表现与长短序列回退拐点
-> 2-CTA Crossover 在 H800 SXM5（`batch_size=128, topk=2048`）跑出 410 TFLOPS（`topk=32768` 可达 460 TFLOPS），在 $L \approx 3000$ token 处与 BF16 稠密实现打平；短序列 Prefill 会回退 Masked Dense MHA，超过 3,000 token 再切入稀疏路径[^ds32][^flashmla][^vllm-v32]。
-
-在具体代码落地中，`vLLM` 的 `DeepseekV32Attention`、`DeepseekV32Indexer` 与 Hopper 2-CTA 调度见[16 稀疏注意力：DSA、CSA 与 CED](../../vllm/16-sparse-attention-dsa-csa-ced/)。`vllm-ascend` 的 `AscendSFABackend` 昇腾双流静态图实现见[09 昇腾稀疏注意力：DSA、CSA2 与 CED](../../vllm-ascend/09-ascend-sparse-attention-sfa/)。
-
-## PyTorch 参考实现与数值核验
-
-下面给出独立 PyTorch 缩微参考实现（$L=128, H^I=8, d^I=96$；主干 $d_c=16, d_h=16, d_v=16, d_r=8$，默认 $m_{\text{scale}}=1.0$），集中验证前 64 维 NeoX 旋转、ReLU 正齐次折叠等价性、8 槽打分与非对称稀疏 MQA 形状。本环境未安装 `torch`，等价 Python 算术脚本已核验正齐次折叠最大误差为 `4.44e-16 < 1e-12`：
+下面给出独立 PyTorch 缩微参考实现（$L=128, H^I=8, d^I=96$；主干 $d_c=16, d_h=16, d_v=16, d_r=8$，默认 $m_{\text{scale}}=1.0$），集中验证前 64 维 NeoX 旋转、ReLU 正齐次折叠等价性、8 槽打分与非对称稀疏 MQA 形状。先检查 ex_topk 是否为 `[1, 3, 7]`，再看 fold_ok。
 
 <details>
 <summary>展开可运行验证代码（57 行）：NeoX 前 64 维旋转、ReLU 缩放折叠等价性与稀疏 MQA 核验</summary>
@@ -234,7 +201,7 @@ if __name__ == "__main__":
 ex_scores=[0.0, 3.8, 0.4, 5.1, 0.0, 2.6, 0.2, 4.3] ex_topk=[1, 3, 7] fold_ok=True out=(4, 16)
 ```
 
-DSA 将主注意力计算复杂度压至 $O(Lk)$，但序列短于约 3,000 token 时仍需回退稠密模式。更重要的是，DSA 没有减少历史缓存条目数，61 层全长 $L$ 条 `656 B + 132 B` 缓存仍需 48,068 B/token 的 $O(L)$ 显存。要让百万 token 上下文真正放进单机显存，下一篇[04 序列压缩注意力（上）：V4 CSA 与 HCA](../04-csa-and-hca/)将直接压缩序列长度 $L$。
+在具体代码落地中，`vLLM` 的 `DeepseekV32Attention`、`DeepseekV32Indexer` 与 Hopper 2-CTA 调度见[16 稀疏注意力：DSA、CSA 与 CED](../../vllm/16-sparse-attention-dsa-csa-ced/)。`vllm-ascend` 的 `AscendSFABackend` 昇腾双流静态图实现见[09 昇腾稀疏注意力：DSA、CSA2 与 CED](../../vllm-ascend/09-ascend-sparse-attention-sfa/)。
 
 [^ds32]: DeepSeek-AI，“DeepSeek-V3.2: Pushing the Frontier of Open Large Language Models”，2025。[arXiv:2512.02556](https://arxiv.org/abs/2512.02556)，§2.1–2.3（式 (1)–(4)、两阶段继续预训练、成本与长文本评测对比）。
 

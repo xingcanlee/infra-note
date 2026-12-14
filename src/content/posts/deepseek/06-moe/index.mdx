@@ -1,6 +1,6 @@
 ---
 title: '06 DeepSeekMoE：细粒度专家与无辅助损失负载均衡'
-description: '把稠密 FFN 扩到 671B 会让每步权重访存放大近十倍。本文按前向数据流拆解 DeepSeekMoE 的细粒度切分与共享隔离、无辅助损失偏置路由、块对齐填充与 Wave 重叠，并对照 V3 与 V4.1 规格附参考实现。'
+description: 'MoE 按路由分数选择专家，按设备和专家重排输入，再根据原始 token 行号加权聚合。负载均衡与分块填充会影响实际计算量。'
 series: { id: deepseek, order: 7 }
 pubDate: 2026-10-28
 tags: [DeepSeek, MoE, Roofline, Quantization, vLLM, Ascend]
@@ -9,103 +9,20 @@ toc: true
 
 import MoeRoutingAlignInteractive from './interactive/MoeRoutingAlignInteractive';
 
-把稠密 Transformer 模型的参数规模从 70B 放大到 671B，推理每个 token 的 FFN（Feed-Forward Network，前馈网络）算力与权重访存都会同步放大近十倍。每生成 1 个 token，硬件都必须把整层 FFN 权重从 HBM（High Bandwidth Memory，高带宽显存）完整读入片上 SRAM（静态随机存储器）再计算一遍。
+四个 token 各选择两个专家，产生八条路由记录。按专家分组执行后，输出仍有八行，但相邻的两行可能来自不同的 token。直接两两相加能得到预期形状，却会混合不同 token 的输出。路由实现必须保留每条记录的来源和权重。
 
-**MoE（Mixture-of-Experts，混合专家架构）** 用稀疏激活打破了这笔线性访存墙。模型保持数千亿总参数提供知识容量，但每次前向只激活少数专家参与矩阵乘。从 DeepSeek-V3[^v3-paper] 演进到多模态长程推理的 DeepSeek-V4.1-Flash[^v41-paper]，DeepSeekMoE 核心骨架一脉相承，同时把路由专家数进一步推高至 384 个。
+## 从稠密 FFN 到稀疏专家路由
 
-沿用 [01 MLA](../01-mla/) 的记号约定，全篇统一对照 DeepSeek-V3（61 层）与 DeepSeek-V4.1-Flash（40 层全 MoE）两代生产规格。V4.1-Flash 将路由专家扩至 384 个，下表列出核心符号与维度（$\sigma$ 为逻辑 Sigmoid 函数）：
+把一个中间宽度为 $m$ 的前馈层沿中间维切成四段，连同下投影的列一起切。由于下投影是线性的，四段结果相加仍等于原输出。以一行输入 $x$ 和第 $i$ 段权重为例，令
 
-<details>
-<summary>展开本文核心符号与 V3 / V4.1-Flash 规格对照（8 项）</summary>
+$$
+E_i(x)=D_i\big(\operatorname{SiLU}(G_i x)\odot U_i x\big),\qquad
+F(x)=\sum_{i=0}^{3} E_i(x).
+$$
 
-| 符号 / 规格项                      | 物理含义                            | DeepSeek-V3（61 层，后 58 层 MoE）                     | DeepSeek-V4.1-Flash（40 层全 MoE）                  |
-| :--------------------------------- | :---------------------------------- | :----------------------------------------------------- | :-------------------------------------------------- |
-| $T,\; d,\; d_m$                    | 批内 token 数、隐藏维、单专家中间维 | $d = 7168,\; d_m = 2048$                               | $d = 5120,\; d_m = 2304$（SwiGLU 限幅 10）          |
-| $N_s,\; N_r,\; K_r$                | 常驻共享专家、路由专家总数、激活数  | $N_s = 1,\; N_r = 256,\; K_r = 8$                      | $N_s = 1,\; N_r = 384,\; K_r = 6$                   |
-| $M_{\text{grp}},\; K_{\text{grp}}$ | 路由专家节点组数、保留组数          | $M_{\text{grp}} = 8,\; K_{\text{grp}} = 4$（32/组）    | 按部署拓扑分组限制                                  |
-| $\mathbf{u}_t,\; \mathbf{h}'_t$    | 注意力输出向量、MoE 层输出向量      | $\mathbf{u}_t, \mathbf{h}'_t \in \mathbb{R}^{7168}$    | $\mathbf{u}_t, \mathbf{h}'_t \in \mathbb{R}^{5120}$ |
-| $E,\; \mathbf{e}_i,\; s_{i,t}$     | 质心矩阵、第 $i$ 路由质心、原始分   | $s_{i,t} = \sigma(\mathbf{u}_t^\top \mathbf{e}_i)$     | 同左，多模态分文本/图像双偏置                       |
-| $b_i,\; \gamma,\; \eta$            | 专家偏置、更新步长、门控缩放因子    | $\gamma = 0.001$（末 500B 置 0），$\eta = 2.5$         | $\gamma = 0.001$（文本与图像独立更新）              |
-| $c_i,\; \bar{c}$                   | 批内专家 $i$ 命中数、批平均负载     | $\Delta b_i = \gamma \operatorname{sign}(\bar{c}-c_i)$ | 同左，辅以 $\alpha=10^{-4}$ 序列均衡损失            |
-| 总参数 / 单 token 激活参数         | 模型总容量与前向算力开销            | 671B 总参数 / 37B 激活（5.5%）                         | 552B 骨干 + 196B Engram / 8B–16B 激活               |
-
-</details>
-
-## 细粒度专家切分与共享专家隔离
-
-早期 Mixtral 8×7B 等粗粒度 MoE 采用 8 个大专家、每次选 2 个（Top-2），组合空间只有 $\binom{8}{2} = 28$ 种。当不同领域的 token 都要用到“标点搭配”“主谓语法”或高频常识时，这些共性知识被迫冗余存进多个大专家内部，挤占了细分领域的专精容量。
-
-DeepSeekMoE[^deepseekmoe] 首先引入**细粒度专家切分**（如图 1 下半区所示）。在不增加总参数与激活 FLOPs 的前提下，架构把单个专家的中间隐藏维缩小至 $1/m$，专家总数扩充至 $mN$ 个，单 token 激活数同步增至 $mK$ 个。
+若只算其中两段，等式一般就不成立了。混合专家（MoE）把选择哪几段也交给模型学习。细分专家能在相同激活宽度下提供更多组合，另留始终运行的共享专家承接常用计算。共享路径不参与下面的二选路由。[^deepseekmoe]
 
 ![对照粗粒度 Top-2 路由（共性知识冗余存于各专家）与 DeepSeekMoE（1/m 细粒度切分与常驻共享专家隔离）](./diagrams/06-moe-finegrained-shared.drawio '图 1：粗粒度 Top-2 路由与 DeepSeekMoE 细粒度切分及共享专家隔离对比')
-
-以论文算例 $N=16,\; K=2$ 为例，粗粒度只有 $\binom{16}{2} = 120$ 种组合；按 $m=4$ 切细成 64 选 8 后，组合空间跃升至 $\binom{64}{8} = 4{,}426{,}165{,}368$ 种。到了 V3 的 256 选 8 与 V4.1-Flash 的 384 选 6，有效组合数分别达到 $4.10 \times 10^{14}$ 与 $4.28 \times 10^{12}$。
-
-随后，DeepSeekMoE 划出 $N_s$ 个常驻 **Shared Expert（共享专家）** 隔离共性知识。共享专家跳过路由器直连所有 token，路由专家数则相应缩减以维持总计算量恒定。论文消融显示，若撤掉共享专家并多激活 1 个路由专家维持相同 FLOPs，模型在 Pile 上的评估损失会从 1.808 恶化至 2.414[^deepseekmoe]。
-
-## 分组限制 Top-K 与无辅助损失路由
-
-细粒度切分把专家总数推到数百个，路由器随即面临两个现实难题：如何在 256 个候选中避免全局概率互相挤压，以及如何把跨机通信锁在有限节点内同时不损害模型精度。
-
-### Sigmoid 亲和度与节点组限制 8×32 掩码
-
-传统 MoE 使用 Softmax 归一化全部路由分数，当专家数达到 256 个时，个别高分专家会压低其余候选项的梯度与概率。DeepSeek-V3 改用独立逻辑 **Sigmoid** 计算原始亲和度 $s_{i,t} = \sigma(\mathbf{u}_t^\top \mathbf{e}_i) \in (0, 1)$，各专家打分互不挤压[^v3-paper]。
-
-在集群通信层面，V3 的 2048 卡 H800 集群单机内 NVLink 带宽为 160 GB/s，跨机 IB（InfiniBand）带宽为 50 GB/s，二者呈 3.2 倍带宽差[^v3-paper]。为控制 IB 链路拥塞，V3 把 256 个路由专家均分为 $M_{\text{grp}} = 8$ 个节点组（每组 32 个专家），按五步流程完成选路[^v3-paper][^vllm-router]：
-
-1. **计算原始亲和度**：经 Sigmoid 算出 $s_{i,t} = \sigma(\mathbf{u}_t^\top \mathbf{e}_i)$，整批形状 $[T, 256]$。
-2. **叠加偏置并分组**：算出 $\tilde{s}_{i,t} = s_{i,t} + b_i$ 并重排为 $[T, 8, 32]$，每组取前 2 高之和。
-3. **节点组掩码屏蔽**：保留组得分最高的 $K_{\text{grp}} = 4$ 组，把其余 128 个专家分数置为 $-\infty$。
-4. **挑出全局 Top-8 下标**：在合法的 128 个分数里选出 $\mathcal{T}_t = \operatorname{Top-}8(\{\tilde{s}_{j,t}\})$，随后丢弃偏置 $b_j$。
-5. **无偏归一与汇合**：按 $\mathcal{T}_t$ 重取原始分 $s_{j,t}$ 归一并乘 $\eta = 2.5$，再与残差及共享分支相加：
-
-$$
-g_{j,t} = \eta \cdot \frac{s_{j,t}}{\sum_{k \in \mathcal{T}_t} s_{k,t}}, \qquad \mathbf{h}'_t = \mathbf{u}_t + \sum_{i=1}^{N_s} \mathrm{FFN}_i^{(s)}(\mathbf{u}_t) + \sum_{j \in \mathcal{T}_t} g_{j,t}\,\mathrm{FFN}_j^{(r)}(\mathbf{u}_t)
-$$
-
-步骤 3 把每个 token 的跨节点目标限制在至多 4 个节点内，恰好契合 NVLink 相对于 IB 的 3.2 倍带宽窗口（4 节点可并发掩盖 $4 \times 3.2 \approx 13$ 个专家的通信）。图 2 展示了分组 8×32 掩码以及“偏置选路、无偏加权”双轨分离的完整流向。
-
-![DeepSeek-V3 分组限制 8×32 掩码与“偏置选路、无偏加权”双轨分离数据流](./diagrams/06-moe-routing-and-align-grid.drawio '图 2：DeepSeek-V3 分组限制 8×32 选路矩阵与偏置/无偏双轨分工')
-
-### 免梯度符号反馈与 4-token 微型算例
-
-早期 MoE 依靠辅助均衡损失 $\mathcal{L}_{\text{Bal}}$ 惩罚热点，但均衡损失的梯度直接叠加在质心矩阵 $E$ 上，会强迫路由器把语义相近的 token 拆散到无关专家。**无辅助损失负载均衡（Auxiliary-Loss-Free Load Balancing）** 把均衡职责彻底移出反传梯度[^v3-paper]。
-
-每个训练步结束后，训练框架统计全批各专家命中次数 $c_i$ 与批均值 $\bar{c}$，按免梯度符号规则原地更新偏置：
-
-$$
-b_i \leftarrow b_i + \gamma \operatorname{sign}(\bar{c} - c_i)
-$$
-
-过载专家（$c_i > \bar{c}$）下调 $\gamma$，冷门专家（$c_i < \bar{c}$）上调 $\gamma$，更新步长与偏差幅度无关。V3 在前 14.3T token 取 $\gamma = 0.001$，最后 500B token 将 $\gamma$ 置为 $0$ 冻结路由以稳定收敛[^v3-paper]。
-
-为防止单个长序列内部失衡，V3 与 V4.1 保留了权重极小的序列均衡损失（$\alpha = 0.0001$）[^v3-paper][^v41-paper]。在多模态 V4.1-Flash 中，图像与文本 token 分布差异显著，路由器因此为两类模态各自维护独立的偏置向量 $b_i^{\text{text}}$ 与 $b_i^{\text{img}}$ 并分别更新[^v41-paper]。
-
-下面用一组可手算的 **4 token × 6 专家**（Top-2 选路，总激活 $8$ 次，批均值 $\bar{c} = 8/6 \approx 1.33$）贯穿示例追踪收敛过程。设 $T_0$ 的 Sigmoid 原始亲和度为 $s_0 = [0.84, 0.72, 0.41, 0.56, 0.49, 0.36]$，其余 token 同样偏好组 0（$E_0\text{–}E_2$）：
-
-1. **零偏置热点拥堵**：初始零偏置下组 1 被掩码，4 个 token 全命中 $E_0$，负载为 `[4, 2, 2, 0, 0, 0]`。
-2. **符号反馈分流**：$E_0\text{–}E_2$ 每次减 $\gamma$、$E_3\text{–}E_5$ 每次加 $\gamma$，迭代后偏置向量 $b$ 收敛到
-
-   $$
-   [-0.14, -0.07, +0.11, +0.18, +0.12, +0.17]
-   $$
-
-3. **重查无偏权重**：$T_0$ 按 $\tilde{s}_0 = s_0 + b$ 选中 $\{E_0, E_3\}$，再取原始分 $[0.84, 0.56]$ 归一得 $[0.60, 0.40]$，整批均衡为 `[2, 2, 1, 1, 1, 1]`。
-
-图 3 概括了上述符号更新方向与数值收敛，图 4 的交互步进演示允许逐阶段观察偏置条、负载矩阵与后续分块填充的联动变化。
-
-![4 token × 6 专家算例如何通过免梯度符号更新从热点 [4, 2, 2, 0, 0, 0] 收敛到均衡 [2, 2, 1, 1, 1, 1]](./diagrams/06-moe-bias-sign-feedback.drawio '图 3：4 token × 6 专家无辅助损失符号反馈收敛过程')
-
-<MoeRoutingAlignInteractive
-  client:visible
-  title="图 4：DeepSeekMoE 无辅助损失偏置路由与块对齐交互推演"
-/>
-
-## 专家 SwiGLU 与块对齐填充
-
-路由器只产出了离散专家编号与门控标量，接下来真正消耗算力与显存带宽的是专家前馈计算。由于每个专家命中的 token 数量在每批之间动态变化，现代硬件无法靠固定形状的矩阵乘法直接执行。
-
-### 单专家 SwiGLU 与 Grouped GEMM 对齐动机
 
 DeepSeekMoE 中每个路由专家与共享专家均采用无偏置 **SwiGLU** 结构。在 V3（$d=7168,\; d_m=2048$）下，门控与升维权重合并为单个矩阵 $W_{\text{gate,up}} \in \mathbb{R}^{4096 \times 7168}$。
 
@@ -117,65 +34,90 @@ $$
 
 按此规格计算，V3 单专家含 $3 \times 7168 \times 2048 = 44{,}040{,}192$ 约 44.0M 参数；V4.1-Flash 单专家含 $3 \times 5120 \times 2304 = 35{,}389{,}440$ 约 35.4M 参数，并在激活前限幅于 10[^v41-paper]。
 
-为了避免按专家编号发起 256 次零散发射，硬件后端（NVIDIA DeepGEMM、Triton 与昇腾 `npu_grouped_matmul`）都采用 **Grouped GEMM（分组矩阵乘法）** 合并批量发射。该算子要求每个专家接收的输入行数必须对齐到硬件分块尺寸 `block_size`（常用 16 或 64）。
+## 专家选择分数与输出权重
 
-### 块对齐三表生成与双哨兵区分
+设六个专家中排名前三的原始亲和度为 0.84、0.60、0.56。选择两个专家时，第三名加上 0.10 的路由偏置就会超过第二名。入选专家的输出权重仍由原始分数 0.84 和 0.56 归一化得到，分别为 0.6 和 0.4。若误用 0.66 参与归一化，专家选择相同，聚合结果却会变化。
+
+V3 还限制一行最多访问多少组。下面令 $t$ 表示 token 行，$i$ 表示专家，$\mathbf{u}_t$ 是输入，$\mathbf e_i$ 是路由器的专家向量。取 256 个路由专家，分成 8 组。[^v3-paper][^vllm-router]
+
+1. **计算原始亲和度**：经 Sigmoid 算出 $s_{i,t} = \sigma(\mathbf{u}_t^\top \mathbf{e}_i)$，整批形状 $[T, 256]$。
+2. **叠加偏置并分组**：算出 $\tilde{s}_{i,t} = s_{i,t} + b_i$ 并重排为 $[T, 8, 32]$，每组取前 2 高之和。
+3. **节点组掩码屏蔽**：保留组得分最高的 $K_{\text{grp}} = 4$ 组，把其余 128 个专家分数置为 $-\infty$。
+4. **挑出全局 Top-8 下标**：在合法的 128 个分数里选出 $\mathcal{T}_t = \operatorname{Top-}8(\{\tilde{s}_{j,t}\})$，随后丢弃偏置 $b_j$。
+5. **无偏归一与汇合**：按 $\mathcal{T}_t$ 重取原始分 $s_{j,t}$ 归一并乘 $\eta = 2.5$，再与残差及共享分支相加：
+
+$$
+g_{j,t} = \eta \cdot \frac{s_{j,t}}{\sum_{k \in \mathcal{T}_t} s_{k,t}}, \qquad \mathbf{h}'_t = \mathbf{u}_t + \sum_{i=1}^{N_s} \mathrm{FFN}_i^{(s)}(\mathbf{u}_t) + \sum_{j \in \mathcal{T}_t} g_{j,t}\,\mathrm{FFN}_j^{(r)}(\mathbf{u}_t)
+$$
+
+![DeepSeek-V3 分组限制 8×32 掩码与“偏置选路、无偏加权”双轨分离数据流](./diagrams/06-moe-routing-and-align-grid.drawio '图 2：DeepSeek-V3 分组限制 8×32 选路矩阵与偏置/无偏双轨分工')
+
+组级筛选可能排除单项得分最高的专家。例如两个组各自最高的两项分数为 $(0.99,0.01)$ 和 $(0.60,0.59)$。按两项之和只保留一组时，第二组以 1.19 超过第一组的 1.00。定位路由差异需要同时记录组掩码和候选分数，仅凭最终八个专家编号无法区分偏置错误与掩码错误。
+
+### 路由偏置与负载均衡
+
+训练时统计一个批次内各专家被选中的次数 $c_i$，平均次数为 $\bar c$。每步按 $b_i\gets b_i+\gamma\operatorname{sign}(\bar c-c_i)$ 调整，过载的下次少一点优势。它不需要对离散下标求导。推理时读取训练所得的偏置，不能按当前服务批次自行更新。序列级的弱辅助约束仍可保留。[^v3-paper]
+
+![4 token × 6 专家算例如何通过免梯度符号更新从热点 [4, 2, 2, 0, 0, 0] 调整到均衡 [2, 2, 1, 1, 1, 1]](./diagrams/06-moe-bias-sign-feedback.drawio '图 3：4 token × 6 专家无辅助损失符号反馈收敛过程')
+
+图 3 中，8 次激活分给 6 个专家，最均匀的整数分布是两个专家各处理两条任务，其余四个专家各处理一条。图 4 对照同一 token 的路由记录在分块对齐前后的位置。偏置更新依据当前负载，下一批次的实际分布还取决于输入。
+
+<MoeRoutingAlignInteractive
+  client:visible
+  title="图 4：DeepSeekMoE 无辅助损失偏置路由与块对齐交互推演"
+/>
+
+## MoE 路由的逆映射与加权聚合
+
+设每个 token 选择 $K$ 个专家。将 token 行号 $t$ 和选择序号 $j$ 编码为路由编号 $r=tK+j$。按专家重排时保留 $r$，聚合时用 $t=\lfloor r/K\rfloor$ 恢复目标行，用 $j=r\bmod K$ 找到对应的路由权重。
+
+```python
+# d06_combine.py
+ids = [[0, 3], [1, 4], [2, 5], [0, 1]]
+weights = [0.6, 0.4]
+jobs = [(expert, 2*t+j) for t, row in enumerate(ids)
+        for j, expert in enumerate(row)]
+def combine(jobs, wrong=False):
+    out = [0.] * len(ids)
+    for i, (expert, r) in enumerate(jobs):
+        y = (expert + 1) * (r // 2 + 1)
+        t, j = divmod(i if wrong else r, 2)
+        out[t] += weights[j] * y
+    return [round(x, 2) for x in out]
+
+truth = combine(jobs)
+assert combine(sorted(jobs)) == truth == [2.2, 6.4, 12.6, 5.6]
+assert combine(sorted(jobs), True) != truth
+print(sorted(jobs), truth)
+```
+
+这里用乘法代替专家。把所有权重设成相同，交换同一行内的两个结果便很难暴露错误。再把所有专家换成恒等函数，连选错专家都可能通过。测试分发需要同时区分输入行、专家和选择序号。
+
+### 专家负载分布与块对齐开销
+
+假设核函数每块处理同一个专家的 $B$ 行。则实际槽数是 $\sum_i B\lceil c_i/B\rceil$。当 $B=4$ 时，热点分布 $[4,2,2,0,0,0]$ 用 12 槽，均衡后用了 24 槽。最忙专家的工作减半，空槽反而从 4 增到 16。分布式尾延迟和单核有效行占比需要分别测量。
+
+![八个任务按专家重排为六块，填充编号 8 不对应真实输入，块编号表末尾的负一表示无专家](./diagrams/06-moe-align-block-layout.drawio '图 5：从八条任务到六个对齐块，再按原行累加')
 
 在 `vLLM` 中，对齐工作由 `moe_align_block_size` 完成[^vllm-align]。该函数接收路由下标 `topk_ids`（形状 `[T, K]`）与 `block_size`，输出三张索引表并刻意区分两种哨兵值（如图 5 所示）：
 
-1. `sorted_token_ids` 按专家编号稳定重排展平后的行下标。若命中行数不足整数倍，空槽填越界哨兵 `topk_ids.numel()` 供算子跳过。
+1. `sorted_token_ids` 按专家编号重排展平后的行下标。若命中行数不足整数倍，空槽填越界哨兵 `topk_ids.numel()` 供算子跳过。
 2. `expert_ids` 为每个长度 `block_size` 的连续块记录归属专家编号。超出有效槽位的预分配尾块，以及经 `expert_map` 判定不属于本卡 EP 分片的远端专家块，均标为 `-1` 以直接跳过矩阵乘。
 3. `num_tokens_post_padded` 是对齐后的有效总槽数标量，保证等于 `block_size` 的整数倍，用来界定 Grouped GEMM 需要遍历的块数上限。
 
-沿用前文的 4 token × 6 专家均衡结果（`topk_ids = [[0,3], [1,4], [2,5], [0,1]]`，`numel = 8`），取 `block_size = 4`。6 个专家各占 1 块，最终 `num_tokens_post_padded = 24`（8 个有效槽 + 16 个 `numel = 8` 填充槽）。
+练习时只检查每条有效任务恰好出现一次、归属正确、填充槽不读取输入。不要把同一专家内部的某种行序写进接口要求。不同的分组矩阵乘法后端也可以用长度数组描述变长组。
 
-在后文 **64 token × 256 专家（Top-8，`block_size = 16`）** 的随机路由算例下，512 条有效激活落入 224 个不同专家，对齐后膨胀至 $224 \times 16 = 3{,}584$ 槽。实际有效率仅 $512 / 3584 \approx 14.3\%$，这也说明 Decode 小批量比 Prefill 大批量更容易受填充开销拖累。
+## 专家并行下的跨卡分发与聚合
 
-![moe_align_block_size 将 4 token × 6 专家路由重排为 6 个 block_size=4 分块，并展示 sorted_token_ids 的 numel=8 哨兵与 expert_ids 的 -1 哨兵](./diagrams/06-moe-align-block-layout.drawio '图 5：moe_align_block_size 生成的三张对齐表与双哨兵机制')
-
-## EP 跨卡通信与 MegaMoE Wave 流水
-
-当单层专家总参数量达到数百 GB 时，单卡无法容纳全部专家权重，必须启用 **EP（Expert Parallelism，专家并行）** 把路由专家切分到多张加速卡上。
-
-### 三路并发汇合与 PD 分离部署差异
-
-在 EP 集群中，上游注意力层按 DP（Data Parallelism，数据并行）与 SP（Sequence Parallelism，序列并行）输出本地 token $\mathbf{u}_t$。进入 MoE 层后，计算沿三条路径展开并在末尾相加汇合（如图 6 所示）：
-
-1. **残差直连分支**：$\mathbf{u}_t$ 留在本卡显存，零通信开销。
-2. **共享专家辅助流**：常驻共享专家在各卡保有副本，本卡直接算 SwiGLU 掩盖部分延迟。
-3. **路由专家 EP 主干**：经 FP8 `Dispatch`、Grouped GEMM SwiGLU 与 BF16 `Combine` 回传累加[^v3-paper]。
-
-在生产部署上，DeepSeek-V3 为 Prefill（预填充）与 Decode 配置了不同的 EP 拓扑[^v3-paper]。Prefill 最小单元为 4 节点 32 卡，采用 32 路 EP，每卡除 8 个原始专家外再托管 1 个周期性更新的热点冗余专家（全节点共 32 个冗余专家），并靠双微批交叠掩盖通信。
-
-Decode 最小单元扩至 40 节点 320 卡，把共享专家视为第 9 个必选路由专家部署。其中 256 张卡各放 1 个路由专家，其余 64 张卡专责托管共享专家与冗余专家，通过 IBGDA（InfiniBand GPU Direct Async）点对点传输压低通信延迟[^v3-paper]。
+把专家放到不同设备上就是专家并行（EP）。在图 6 的放置方案里，残差留在原卡，共享专家有本地副本。路由结果决定目的卡，分发时可以把同一输入发往多地，合并时必须带回原来的行身份。
 
 ![EP 专家并行前向三路汇合：残差跳连、共享专家本地辅助流与路由专家 Dispatch/Combine 跨卡通信](./diagrams/06-moe-ep-dispatch-combine.drawio '图 6：DeepSeekMoE 残差跳连、共享专家辅助流与 EP Dispatch/Combine 三路汇合')
 
-### MegaMoE Wave 波次级通算重叠
-
-在 RL（Reinforcement Learning，强化学习）采样或低延迟推理的小批量场景下，双微批重叠的收益有限。若仍按整层粒度执行“全员 `Dispatch` → 全员 `SwiGLU` → 全员 `Combine`”，通信延迟依然会暴露在关键路径两端。
-
-DeepSeek-V4 提出的 `MegaMoE` 算子把同层数百个专家进一步切分为多个 **Wave（波次）**[^v4-paper]。只要第 $w$ 波次的少数专家收齐激活数据，计算立即启动，不必等待其余专家完成传输。进入稳态后，第 $w$ 波次的 `SwiGLU` 计算、第 $w+1$ 波次拉取式 RDMA `Dispatch` 读取以及第 $w-1$ 波次 `Combine` 回传三条流水完全并发（如图 7 所示）。
-
-当集群算力带宽比满足 $C/B \le V_{\text{comp}}/V_{\text{comm}}$ 时，通信耗时可以完全落入计算窗口内[^v4-paper]。对 DeepSeek-V4-Pro 而言，单条激活含 $6hd$ 计算量与 FP8 `Dispatch` 加 BF16 `Combine` 共 $3h$ 字节通信。该阈值化简为 $C/B \le 2d = 6144\;\text{FLOPs/Byte}$，即每 1 GB/s 互联带宽可掩盖 6.1 TFLOP/s 算力。在 NVIDIA GPU 与华为昇腾 NPU 上，`MegaMoE` 相比未融合基线取得 $1.50\text{–}1.73\times$ 通用加速，在 RL 采样等小批量延迟敏感场景下达到 $1.96\times$[^v4-paper]。
+若发给三组专家的任务相互独立，就能让第二组接收时第一组计算，第三组接收时第一组回传。三段各耗一拍的理想例子里，串行需要九拍，填满和排空流水后共五拍。这是图 7 的假设。真实的 MegaMoE 还要承担分组、同步和争用成本，最后一组特别慢就会拖延整批。[^v4-paper]
 
 ![DeepSeek-V4 MegaMoE Wave 流水重叠等比例时间轴，对比 9 拍未融合串行基线与 5 拍稳态三路并发](./diagrams/06-moe-megamoe-wave.drawio '图 7：DeepSeek-V4 MegaMoE 波次级 EP 通信计算重叠时序')
 
-## 张量形状汇总与参考核验
-
-下表汇总 DeepSeek-V3 生产配置（$d=7168,\; N_r=256,\; K_r=8,\; d_m=2048$）中单个 MoE 层的端到端张量形状变换：
-
-| 执行阶段       | 输入张量与形状               | 核心算子                                                                            | 输出张量与形状                     |
-| :------------- | :--------------------------- | :---------------------------------------------------------------------------------- | :--------------------------------- |
-| 门控打分与分组 | $\mathbf{u}_t: (T, 7168)$    | $\sigma(\mathbf{u}_t E^\top) + b$，按 $8\times 32$ 组取 Top-2                       | 组得分 $(T, 8)$                    |
-| 组掩码与双轨   | 组得分 $(T, 8)$              | Top-4 组掩码 $-\infty$ + 无偏分 Gather 归一乘 $\eta$                                | $\mathcal{T}_t:(T,8),\; g:(T,8)$   |
-| 块对齐重排     | $\mathcal{T}_t: (T, 8)$      | `moe_align_block_size` 按块补 `numel` 哨兵与 `-1` 块标记                            | `sorted_ids`、`expert_ids`、总槽数 |
-| EP 分发与计算  | 对齐激活 $(\text{slots}, d)$ | FP8 `Dispatch` + $W_{\text{gate,up}}\to\operatorname{SiLU}\odot\to W_{\text{down}}$ | 专家输出 $(\text{slots}, d)$       |
-| EP 汇合输出    | 路由输出 + 共享分支 + 残差   | BF16 `Combine` 乘 $g_{j,t}$ 求和 + 共享输出 + $\mathbf{u}_t$                        | $\mathbf{h}'_t: (T, 7168)$         |
-
-`vLLM` 与 `vLLM-Ascend` 围绕 `DeepEP` 通信库、`TokenDispatcherWithMC2` 通算融合与动态 EPLB 迁移的源码细节，可继续阅读对应实现篇[^impl-links]。
-
-下面给出独立的 PyTorch 参考脚本，完整复现 `AuxLossFreeGroupedRouter`（`T=64, E=256, K=8, block_size=16`，取 $\eta=1.0$ 简化）与返回三张表的 `moe_align_block_size`，并对照验证 **4 token × 6 专家**算例。本环境未安装 `torch`，等价 Python 算术脚本已核验 4-token 算例的 24 槽对齐（`numel=8` 哨兵）以及 64-token 算例的 3,584 槽对齐（有效率 14.3%）：
+## 专家分块与填充索引验证
 
 <details>
 <summary>展开可运行验证代码（71 行）：AuxLossFreeGroupedRouter 与 moe_align_block_size 双哨兵核验</summary>
@@ -183,7 +125,6 @@ DeepSeek-V4 提出的 `MegaMoE` 算子把同层数百个专家进一步切分为
 ```python
 import torch
 import torch.nn as nn
-
 
 class AuxLossFreeGroupedRouter(nn.Module):
     """DeepSeek-V3 分组限制无辅助损失路由器（对应 vLLM grouped_topk）。"""
@@ -211,7 +152,6 @@ class AuxLossFreeGroupedRouter(nn.Module):
         counts = torch.bincount(topk_ids.reshape(-1), minlength=self.num_experts).float()
         self.e_score_correction_bias.add_(gamma * torch.sign(counts.mean() - counts))
 
-
 def moe_align_block_size(
     topk_ids: torch.Tensor, num_experts: int, block_size: int = 16, extra_empty_blocks: int = 0
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -234,7 +174,6 @@ def moe_align_block_size(
         padded_tokens.append(torch.full((extra_empty_blocks * block_size,), pad_val, dtype=torch.long))
         expert_ids.extend([-1] * extra_empty_blocks)
     return torch.cat(padded_tokens), torch.tensor(expert_ids, dtype=torch.int32), num_tokens_post_padded
-
 
 if __name__ == "__main__":
     torch.manual_seed(42)
@@ -261,15 +200,7 @@ if __name__ == "__main__":
 [4-tok] padded=24 expert_ids=[0, 1, 2, 3, 4, 5, -1] pad_sentinel=8
 ```
 
-## 论文实验洞察与系列衔接
-
-DeepSeekMoE[^deepseekmoe] 与 DeepSeek-V3[^v3-paper] 的公开实验用三组数据印证了这套架构取舍的实际收益：
-
-- **2T 等效算力**：DeepSeekMoE 16B（2.8B 激活）耗 74.4T FLOPs，以 40.5% 算力追平 7B 稠密（183.5T）[^deepseekmoe]。
-- **228.7B 消融**：Pile BPB 降至 0.652；GSM8K 升至 74.5，MATH 39.6，HumanEval 46.3[^v3-paper]。
-- **批尺度均衡与专精分化**：Pile 语料统计显示领域分化度更高，需配套冗余专家迁移[^v3-paper]。
-
-细粒度 MoE 与前置注意力压缩共同压低了单个子层的算力与显存负担，但标准单流残差通道的容量瓶颈依然存在。下一篇 [07 mHC 流形超连接：用双随机矩阵稳住四流残差](../07-mhc/) 将转向层间残差主干，看 DeepSeek 如何把残差流扩宽至四路并稳住深层连乘增益。
+随机例子中 512 条任务分散到很多专家，按 16 行取整后只用到约七分之一的槽。换一个块宽先重算槽数，再到[引擎的分发与合并](../../vllm/17-moe-routing-and-deepep/)检查自己的后端采用哪一种布局。下一章开始，连保留在本地的残差也会有四行。
 
 [^v3-paper]: DeepSeek-AI, _DeepSeek-V3 Technical Report_, [arXiv:2412.19437](https://arxiv.org/abs/2412.19437)（2024），§2.1 阐述 61 层架构、256 细粒度专家、37B/671B 激活比与无辅助损失偏置负载均衡，§3.2.2 与 §3.4 给出 NVLink/IB 3.2× 带宽窗与 EP32/EP320 部署方案，§4.2 说明前 14.3T token 取 $\gamma = 0.001$（末 500B 置 0），§4.5 展示消融实验 Table 5 与跨领域专精 Figure 9。
 
@@ -282,5 +213,3 @@ DeepSeekMoE[^deepseekmoe] 与 DeepSeek-V3[^v3-paper] 的公开实验用三组数
 [^vllm-align]: `vLLM` 仓库（commit `99b0b0b0`）：`vllm/model_executor/layers/fused_moe/moe_align_block_size.py`（`L55-169` `moe_align_block_size`，其中 `L119-123` `sorted_token_ids` 填充 `numel()` 哨兵、`expert_ids` 填充 `-1`）。
 
 [^v4-paper]: DeepSeek-AI, _DeepSeek-V4: Towards Highly Efficient Million-Token Context Intelligence_, [arXiv:2606.19348](https://arxiv.org/abs/2606.19348)（2026），§3.1 提出基于 Wave 波次的细粒度 EP 通信计算重叠流水线、`MegaMoE` 融合算子与 $C/B \le 2d = 6144\;\text{FLOPs/Byte}$ 临界通算比分析。
-
-[^impl-links]: GPU 工程源码对照见[17 MoE 路由、模块化核与 DeepEP](../../vllm/17-moe-routing-and-deepep/)与[18 动态 EPLB 负载均衡与热迁移](../../vllm/18-dynamic-eplb-load-balancing/)，昇腾源码对照见[10 昇腾 MegaMoE 路由与 MC2 融合](../../vllm-ascend/10-ascend-megamoe-and-mc2/)与[11 昇腾动态 EPLB：HIXL 与 Gloo 迁移](../../vllm-ascend/11-ascend-dynamic-eplb/)。

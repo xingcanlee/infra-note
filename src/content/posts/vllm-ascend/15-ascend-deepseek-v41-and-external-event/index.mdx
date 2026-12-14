@@ -1,6 +1,6 @@
 ---
 title: '15 昇腾 DeepSeek-V4.1 与异步分桶'
-description: '昇腾跑通 DeepSeek-V4.1 时，为何在平台层强制禁用 GPU DBO 双微批？本文对照 vLLM 整网重叠篇，拆解单批异步流水、ExternalEvent 按图桶预热及 DP 空闲卡越界防护。'
+description: 'DeepSeek-V4.1 的启动配置决定可用的重叠路径。图重放需要隔离批次事件和有效行，缓存布局变更还需验证物理内容与请求输出。'
 series: { id: vllm-ascend, order: 16 }
 pubDate: 2026-10-23
 draft: false
@@ -14,38 +14,61 @@ toc: true
   <code>vllm-ascend@b776261</code>
 </div>
 
-前面八章依次拆解了量化分形重排、MLA/SFA 注意力、MegaMoE 通算融合、动态 EPLB、投机解码、mHC 穿层与 Engram 主机流水。把全部组件拼装进 `DeepseekV41Model` 的生产级多卡集群时，最后一公里聚焦于一个调度抉择与两道图重放护栏。
+两个长度不同的请求先后使用同一张计算图。若第二次重放读取了上一批的数据，排查应覆盖两个方面。启动配置决定哪些并行路径实际生效，运行时的写入范围和事件依赖决定本批能否安全复用缓冲区。
 
-对照[vLLM DeepSeek-V4.1 与 DBO 双微批重叠篇](../../vllm/23-deepseek-v41-and-dbo-overlap/)，GPU 通过 **DBO（Dual-Batch Overlap，双微批重叠）** 把单批对半拆开，让一个微批的通信与另一个微批的计算交错。而在华为昇腾 **NPU（Neural Processing Unit，神经网络处理器）** 上，平台校验层却直接把 `enable_dbo` 强制重置为 `False`。
+## 启动阶段的 DBO 与异步执行配置校验
 
-放弃微批交错后，昇腾改走“单批完整计算 + 辅助流异步 `Prefetch`”路线。为了让异步准备流安全进入 `FULL` 模式的 **ACL Graph（Ascend Compute Language Graph，昇腾静态计算图）**，系统须完成 `ExternalEvent` 分桶预热与 `Dummy Batch` 越界防护（图 1）。
-
-```mermaid caption="图 1：昇腾 DeepSeek-V4.1 整网集成、单批异步流水与 ExternalEvent 分桶防护总览"
+```mermaid caption="图 1：上游配置校验与昇腾平台的 DBO 参数重置"
 flowchart TB
-  subgraph CFG["平台校验：禁用 GPU DBO"]
-    direction LR
-    P1["platform.py<br/>重置 enable_dbo=False / ubatch_size=0"] --> P2["保留整批 Cube 利用率<br/>依赖 MegaMoE<br/>单批内通算融合"]
-  end
-  subgraph PIPE["DeepseekV41Model<br/>整网集成栈"]
-    direction LR
-    M1["sp_shard + _engram_prepare_stream<br/>第 0 层前同步启动"] --> M2["L0..L14 mHC 穿层 + CSA2/CED<br/>+ FusedMC2"]
-    M2 --> M3["末层<br/>hc_collapse + DSpark 验证<br/>或 decoder_replay_forward"]
-  end
-  subgraph BUCKET["FULL 图分桶预热<br/>与空闲卡防越界"]
-    direction LR
-    E1["_get_engram_external_events<br/>V1 batch_descriptor / V2 padded_tokens"] --> E2["prime=True 捕获期预打点<br/>非 FULL 清空等待字典"]
-    E2 --> E3["query_start_loc.numel<br/>()>1 护栏<br/>+ engram_valid_token_count 掩码"]
-  end
-  CFG --> PIPE --> BUCKET
+  A["上游配置校验"] --> B{"V4.1 同时用<br/>Engram 和微批？"}
+  B -->|是| C["报错退出"]
+  B -->|否| D["继续校验"]
+  D -->|通过| E["昇腾平台钩子"]
+  E --> F["若 DBO 开启或<br/>微批大小非零<br/>警告并重置"]
+  F --> H["继续初始化"]
 ```
 
-## DeepSeek-V4.1 整网集成与单批异步路线
+双微批重叠（DBO）需要隔离两个微批的暂存数据，Engram 的整批准备则使用共享事件和地址。上游配置校验若已拒绝该组合，昇腾平台钩子中的参数重置分支就不会执行。
 
-### 整网组件串联与单步执行时序
+在 `vllm/config/parallel.py:841-842`，`enable_dbo=True` 和 `ubatch_size > 1` 任一成立就会启用微批。`vllm/config/vllm.py:1652` 触发的 Engram 检查见同文件 1543–1552 行，调用平台钩子的位置在 2176 行。假设其他检查均能通过，可以用三组配置区分处理阶段。
 
-在 `vllm_ascend/models/deepseek_v41/model.py` 中，单步前向按图 2 的时序把前文各模块串成完整调用链[^v41-model]。若运行在带有上下文编码解码前缀重播的配置下，循环走到 `decoder_replay_start` 时还会切换到 `torch.ops.vllm.dsv41_decoder_replay_forward` 统一回放前段隐藏状态与辅助特征[^v41-model]。
+| V4.1 模型配置 | DBO | 微批大小 | 检查结果                               |
+| ------------- | --- | -------- | -------------------------------------- |
+| 有 Engram 层  | 开  | 0        | 上游报错                               |
+| 有 Engram 层  | 关  | 2        | 上游仍报错                             |
+| 无 Engram 层  | 开  | 0        | 若进入昇腾平台钩子，记录警告并关闭 DBO |
 
-```mermaid caption="图 2：DeepseekV41Model 整网单步执行与跨流异步掩盖时序"
+平台钩子还会把非零的 `ubatch_size` 重置为 0[^ascend-no-dbo]。
+
+<details>
+<summary>对照上游条件和昇腾平台的配置修改</summary>
+
+```python
+# vllm_ascend/platform.py:1117-1129（已进入平台钩子）
+if getattr(vllm_config.parallel_config, "enable_dbo", False):
+    logger.warning(
+        "Parameter is currently ignored on Ascend. parameter=enable_dbo, action: resetting to False. "
+    )
+    vllm_config.parallel_config.enable_dbo = False
+
+ubatch_size = getattr(vllm_config.parallel_config, "ubatch_size", 0)
+if ubatch_size != 0:
+    logger.warning(
+        "Parameter is currently ignored on Ascend. parameter=ubatch_size, value=%d, action: resetting to 0. ",
+        ubatch_size,
+    )
+    vllm_config.parallel_config.ubatch_size = 0
+```
+
+`expert_offload_config.py:63` 另有一条限制，序列化专家卸载池与双微批互斥[^offload-no-dbo]。这项检查只说明该池的使用条件。要判断拆分微批对矩阵单元利用率或延迟有什么影响，还需要受支持配置下的设备测量。
+
+</details>
+
+## DeepSeek-V4.1 前向计算与跨流依赖
+
+在 `vllm_ascend/models/deepseek_v41/model.py` 中，单步前向按图 2 的时序把前文各模块串成完整调用链[^v41-model]。若运行在带有因果编码器与解码器前缀重放的配置下，循环走到 `decoder_replay_start` 时还会切换到 `torch.ops.vllm.dsv41_decoder_replay_forward` 统一回放前段隐藏状态与辅助特征[^v41-model]。
+
+```mermaid caption="图 2：DeepseekV41Model 单步前向与跨流同步时序"
 sequenceDiagram
   autonumber
   participant RUN as NPUModelRunner (V1 / V2)
@@ -64,35 +87,11 @@ sequenceDiagram
   MOD->>RUN: 末层输出至 hc_collapse + norm，按需写入 _mtp_hidden_buffer
 ```
 
-### 为什么昇腾不走 GPU DBO 双微批
+第一处是按请求收集回看词，记录有效行和图规格。第二处是 L1 与 L14 消费记忆，各自确认本轮查表已经完成。第三处是末层折叠，检查主模型和草稿各自收到多少行。对比两次调用，先找第一处数据差异。若第一处就错，后面的事件即使全部按时完成也只会交付错误输入。
 
-在硬件与配置层面，`vllm_ascend/platform.py:1117-1129` 在配置校验期直接拦截并忽略用户传入的 `enable_dbo` 与 `ubatch_size`，强制重置为 `False` 与 0[^ascend-no-dbo]。同时，`expert_offload_config.py:63` 也明确声明双微批与序列化专家卸载池互斥[^offload-no-dbo]。
+## 图重放中的事件复用与批次隔离
 
-```python
-# vllm_ascend/platform.py:1117-1129（平台校验期强行关闭 GPU DBO 双微批）
-if getattr(vllm_config.parallel_config, "enable_dbo", False):
-    logger.warning(
-        "Parameter is currently ignored on Ascend. parameter=enable_dbo, action: resetting to False. "
-    )
-    vllm_config.parallel_config.enable_dbo = False
-
-ubatch_size = getattr(vllm_config.parallel_config, "ubatch_size", 0)
-if ubatch_size != 0:
-    logger.warning(
-        "Parameter is currently ignored on Ascend. parameter=ubatch_size, value=%d, action: resetting to 0. ",
-        ubatch_size,
-    )
-    vllm_config.parallel_config.ubatch_size = 0
-```
-
-昇腾放弃 DBO 双微批、改走单批内异步流掩盖，背后由两项物理约束决定[^ascend-no-dbo][^offload-no-dbo]：
-
-- **保住 Cube 算子饱满度与算子内融合**：昇腾依托 `MegaMoE` 与 `FusedMC2` 已在单批内部完成通算融合流水；若强行把批大小对半切分，小批量解码的矩阵乘 M 维过窄，会直接拉低 AI Core 的 Cube 单元利用率。
-- **避免双流并发撞坏静态共享池**：如 `expert_offload_config.py` 所示，双微批并发前向无法安全共享序列化专家卸载池与单套静态缓冲；保持单批主计算流推进、只把 Engram 主机查表拆到辅助流，就能利用 L0 与 L2–L13 窗口天然吸收主机访存延迟。
-
-## ExternalEvent 分桶预热与图重放边界
-
-要把辅助流上的 Engram 准备安全接入 `FULL` ACL Graph，最棘手的是静态图捕获与运行时多桶重放的事件生命周期匹配。为此，`DeepseekV41Model` 引入了按图桶管理的 `ExternalEvent` 字典与三段护栏（图 3 上半部分）[^engram-ext-event]。
+捕获一张图时，等待动作与某个事件对象建立联系。重放需要找到兼容的同一个对象，但必须为本轮更新就绪状态。另一张图的事件即使名字相同，也不能随意代替它。图外工作通过外部事件（ExternalEvent）把新的完成信号交给图内消费者。
 
 ![上方展示 FULL 图模式按 padded_tokens 分桶并由 prime=True 预热防止首次等待死锁，非 FULL 模式清空事件字典；下方展示空闲 DP 卡跳过真实哈希与 engram_valid_token_count 屏蔽填充槽](./diagrams/08-ascend-external-event-buckets.drawio '图 3：ExternalEvent 按静态图分桶预热与 Dummy Batch 防护')
 
@@ -115,11 +114,9 @@ if engram_graph_events and not (
     engram_mask_ready_event = None
 ```
 
-## DP 空闲卡 Dummy Batch 越界防护
+### 同一图规格下的有效行更新
 
-多卡 **DP（Data Parallelism，数据并行）** 开启 `FULL` 图重放时，某个副本可能当前步没有分配到任何真实请求，调度器会下发一个仅含 1 个填充 token、零条请求的 `Dummy Batch`。此时 `query_start_loc.numel() == 1` 且块表为 0 行。
-
-如果这个 `Dummy Batch` 继续走常规哈希核函数，请求索引二分搜索会夹紧到 `-1`，导致哈希算子越界读取块表前一行地址，在设备上直接触发 `GM address ... exceeds 48 bits` 硬件故障[^engram-guard]。为此，`prepare_engram()` 入口立起两道防越界护栏（图 3 下半部分）[^engram-guard]：
+令一张图能容纳八行。第一批填满，第二批只有三行，第三批本卡没有请求但仍参与通信。第二批的五行和第三批的八行都要被遮住。若填充沿用了上一批的词号，即使不向用户返回那些行，也可能污染记忆读取或专家统计。
 
 - **空请求卡旁路哈希**：通过 `query_start_loc.numel() > 1` 与块表行数非空校验，把空闲 DP 卡直接切入上游 `dummy_hashes()` 分支（无共享内存时仍同步参与 DP 集合通信但写入空哈希）。
 - **静态桶尾部 `dead` 掩码**：`FULL` 重放期输入按桶填充，`engram_valid_token_count` 把 `[valid_token_count, padded)` 标为 `dead`，隔离尾部填充位[^engram-guard]。
@@ -141,13 +138,62 @@ if valid_token_count is not None:
     dead = dead | (torch.arange(input_ids.shape[0], device=device) >= valid_token_count)
 ```
 
-## 双端对照、兼容边界与源码导航
+## 图重放的事件复用测试
+
+在上游测试中跟踪三次调用。首次捕获时记录 3 次预热调用，同一描述符用 `prime=False` 重放后累计仍为 3。换成 `large` 描述符后累计为 6。比较对象身份时，同一描述符复用事件，不同描述符各有自己的就绪事件，但查表缓冲仍能共享。这里的次数取自测试替身，不能当作整网的事件总数。
+
+在 vllm-ascend 仓库根目录执行，本文未实测。
+
+```bash
+pytest tests/ut/models/test_engram_multistream.py::test_graph_events_are_reused_per_descriptor_and_primed_only_at_capture
+```
+
+## 分量优先的 KV 布局实现与回归测试
+
+沿用[昇腾导览](../)的 `model.py`、`engine.py` 和 `layout.py`，将页内布局改为分量优先。前四个元素存储四个位置的第一分量，后四个元素存储第二分量。每页容量、读写接口和输出 token ID 保持不变。测试同时检查物理内容、不同调度预算下的输出和请求释放后的引用。
+
+```python
+# a15_backend.py
+from engine import B, Pool, Request, Rows, serve
+from model import PROMPT
+from layout import Tiles
+
+class Columns(Tiles):
+    width = B
+
+def run(cls, budget):
+    pool = Pool(8, cls)
+    serve(pool, [Request("A", list(PROMPT), 1)], budget)
+    jobs = [Request("B", list(PROMPT), 2),
+            Request("C", [*PROMPT, 4], 2)]
+    log = serve(pool, jobs, budget)
+    assert not any(pool.refs)
+    return log, [r.outputs for r in jobs]
+
+buf = Columns(2*B)
+for i in range(2*B):
+    buf.write(i, (10+i, 20+i))
+assert buf.data == [10,11,12,13,20,21,22,23,14,15,16,17,24,25,26,27]
+for n in range(1, 9):
+    expected = run(Rows, n)
+    assert run(Columns, n) == run(Tiles, n) == expected
+    assert expected[1] == [[3, 0], [1, 1]]
+print("8 budgets, 3 layouts")
+```
+
+导览中的地址函数按分组宽度划分槽位，再将分量轴排列在组内位置之前。宽度等于页长时，一组恰好覆盖一页。若将宽度改回 2，输出 ID 仍可能正确，物理内容断言却会失败。用两页数据还能检测遗漏页基址的错误。
+
+### 设备后端的集成验证
+
+集成测试可用[地址测试](../03-npu-worker-runner-and-kv-layout/)核对形状、步幅和哨兵，用[异长重放](../09-ascend-sparse-attention-sfa/)检查请求间隔离，再覆盖同一规格换批、跨规格切换后返回和整批无效的情况。回归记录应包含首次出现偏差的坐标、修复涉及的对象和未覆盖的设备路径。上述程序仅验证 CPU 上的逻辑行为，设备内核、事件同步和性能仍需在对应环境中测试。
+
+## GPU 与 NPU 的并行执行与兼容性
 
 表 1 从并行重叠路线、事件同步分桶与空卡护栏三个维度汇总 `vLLM` 与 `vLLM-Ascend` 在 DeepSeek-V4.1 整网调度上的核心差异；相关源码落点收在下方折叠块中。
 
 | 对照维度         | `vLLM`（GPU，[第 23 篇](../../vllm/23-deepseek-v41-and-dbo-overlap/)） | `vLLM-Ascend`（NPU，本章）                                                 |
 | :--------------- | :--------------------------------------------------------------------- | :------------------------------------------------------------------------- |
-| 整网重叠策略     | DBO 双微批交错 `All-to-All` 与计算                                     | 强制 `enable_dbo=False`，单批 `MegaMoE` + 辅助流异步 `Prefetch`            |
+| 微批配置         | V4.1 含 Engram 层时拒绝微批                                            | 若到达平台钩子，关闭 DBO 并清零微批大小                                    |
 | 静态图跨流同步   | CUDA Event 与分段图                                                    | `_get_engram_external_events` 按 `batch_descriptor` / `padded_tokens` 分桶 |
 | 捕获期与降级保护 | 标准图捕获前预热                                                       | `prime=True` 预打点防挂死；非 `FULL` 模式清空 `engram_pending`             |
 | DP 空闲副本防护  | 常规填充槽屏蔽                                                         | `query_start_loc.numel() > 1` 转 `dummy_hashes` + `valid_token_count`      |

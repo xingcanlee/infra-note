@@ -134,7 +134,7 @@ function inRange(t: number, r: readonly [number, number] | null): boolean {
 }
 
 export function EngramPrefetchOverlapInteractive({
-  title = '图 15：无提前拉取串行等待与双流提前 H2D 掩盖时序对照',
+  title = '图 5：无提前拉取串行等待与双流提前 H2D 掩盖时序对照',
 }: EngramPrefetchOverlapInteractiveProps) {
   assertMaxHues(['active', 'done', 'error']);
 
@@ -160,10 +160,10 @@ export function EngramPrefetchOverlapInteractive({
 
   const depthText =
     overlapDepth === 0
-      ? '0 层 (串行等待)'
+      ? '0 μs (串行)'
       : overlapDepth === 1
-        ? '1 层 (半窗掩盖)'
-        : '2 层 (充分掩盖)';
+        ? '12 μs (部分重叠)'
+        : '24 μs (完全重叠)';
 
   const caption =
     overlapDepth === 0
@@ -176,7 +176,7 @@ export function EngramPrefetchOverlapInteractive({
     <InteractiveFigure
       figureRef={figureRef}
       title={title}
-      label="Engram 主机内存经 PCIe H2D 与主计算流双流提前掩盖的真实时钟推演"
+      label="Engram 主机内存经 PCIe H2D 与主计算流双流提前掩盖的示例时间轴"
       caption={caption}
       onReset={() => {
         setOverlapDepth(2);
@@ -201,7 +201,7 @@ export function EngramPrefetchOverlapInteractive({
       controls={
         <div className="wisp-tl-bar">
           <Slider
-            label="提前掩盖深度"
+            label="搬运提前量"
             min={0}
             max={2}
             step={1}
@@ -268,9 +268,9 @@ function EngramOverlapStageSvg({
                   : '本步前向完成';
 
   const h2dPhaseText = inRange(t, activeSched.l1H2d)
-    ? '搬运 L1 2×8 槽位向量'
+    ? '搬运 L1 3×8 头向量'
     : inRange(t, activeSched.l14H2d)
-      ? '搬运 L14 2×8 槽位向量'
+      ? '搬运 L14 3×8 头向量'
       : t >= activeSched.totalUs
         ? 'Event E1/E2 已放行'
         : '空闲 / 排队等待';
@@ -294,14 +294,14 @@ function EngramOverlapStageSvg({
       },
       {
         id: 'overlap-comp',
-        label: overlapDepth === 0 ? '当前 · 主计算流(0层)' : `双流 · 主计算流(${overlapDepth}层)`,
+        label: overlapDepth === 0 ? '当前 · 串行计算' : `提前 ${overlapDepth * 12}μs · 计算`,
         sublabel: `总 ${activeSched.totalUs}μs · 空泡 ${activeSched.stallTotalUs}μs`,
         blocks: activeSched.computeBlocks,
       },
       {
         id: 'overlap-h2d',
-        label: '双流 · PCIe H2D',
-        sublabel: 'prefetch_stream 掩盖',
+        label: '当前 · PCIe H2D',
+        sublabel: '相对消费时刻提前搬运',
         blocks: activeSched.h2dBlocks,
       },
     ],
@@ -312,7 +312,7 @@ function EngramOverlapStageSvg({
     <SvgStage
       width={700}
       height={346}
-      ariaLabel="Engram Pinned Host DRAM、PCIe H2D 复制流与 Layer L 计算流及四轨壁钟时间轴"
+      ariaLabel="Engram Pinned Host DRAM、PCIe H2D 复制流与 Layer L 计算流及四轨模拟时间轴"
     >
       <SvgLegend x={16} y={10} items={LEGEND_ITEMS} itemGap={142} />
       <SvgTex
@@ -359,7 +359,7 @@ function EngramOverlapStageSvg({
         THP / HostUva / A3 VMM
       </text>
       <text x={26} y={96} className="wisp-svg-note">
-        200 GB 静态表 (L1 + L14)
+        主机侧表 (L1 + L14)
       </text>
       <text x={26} y={110} className="wisp-svg-note">
         64 KB 对齐 · 2 MB 大页映射
@@ -481,13 +481,13 @@ function EngramOverlapStageSvg({
         height={16}
         ratio={activeSched.stallTotalUs / 48}
         label="PCIe 等待空泡"
-        valueText={`${activeSched.stallTotalUs} / 48 μs (${((activeSched.stallTotalUs / activeSched.totalUs) * 100).toFixed(0)}%)`}
+        valueText={`${activeSched.stallTotalUs} / 48 μs (${((activeSched.stallTotalUs / 48) * 100).toFixed(0)}%)`}
         tone={activeSched.stallTotalUs > 0 ? 'error' : 'done'}
         hatched={activeSched.stallTotalUs > 0}
         labelWidth={102}
       />
 
-      {/* 下半区：真实壁钟四轨对比时间轴 */}
+      {/* 下半区：模拟四轨对比时间轴 */}
       <SvgScrubber
         x={16}
         y={178}

@@ -1,6 +1,6 @@
 ---
 title: 'DeepSeek 模型架构演进：压缩与稀疏设计'
-description: '长上下文与大模型推理受限于 KV 带宽、激活计算与残差稳定性。本系列沿 V2 到 V4.1 演进脉络，结合硬件访存动机推导核心架构，并附独立 PyTorch 数值核验。'
+description: '五词表的单头注意力模型提供逐位置数值基准。DeepSeek 的缓存压缩、稀疏注意力、专家路由和投机解码分别改变存储、计算或采样过程。'
 series: { id: deepseek, order: 1 }
 pubDate: 2026-10-22
 featured: true
@@ -8,53 +8,148 @@ tags: [DeepSeek, MLA, MoE, Sparse Attention, KV Cache, Engram]
 toc: true
 ---
 
-当大模型推理进入百万 token 上下文与多轮工具调用阶段，吞吐与部署成本主要卡在三道瓶颈。解码阶段的注意力 **KV Cache（Key-Value Cache，键值缓存）**受限于显存容量与带宽。稠密 **FFN（Feed-Forward Network，前馈网络）**的激活计算量随总参数同步放大。深度网络中的残差信号在跨层传递时也面临数值发散风险。
+给定输入 token ID 序列 `[1, 4]`，一个只有五个词和一个注意力头的模型会选出 ID 1。这个结果可以用两种方式计算。直接实现对整个前缀重新求值，作为数值基准。缓存实现只为每个历史位置保留两个分量，供后续的多请求调度和设备布局实验使用。
 
-本系列聚焦 DeepSeek 从 V2[^ds-v2]、V3[^ds-v3]、V3.2[^ds-v32]、V4[^ds-v4] 到 V4.1[^ds-v41] 的模型结构演进、硬件访存动机推导与独立 PyTorch 数值核验。若需先补充 Roofline 模型、注意力算子、低比特量化或专家并行通信基础，可先阅读[《硬件、算子与分布式基础》](../foundations/)。
+示例直接使用整数 ID 和固定权重，无需分词器、训练或下载模型。单层计算包含因果注意力和词表投影，扩展到多层时还需要区分层间传递的隐藏状态和跨解码步保留的缓存。
 
-```mermaid caption="图 1：DeepSeek 五代模型架构演进路线"
-flowchart TD
-    V1["DeepSeek 7B / 67B<br/>标准 Dense 与 MHA / GQA-8 基线"] --> V2["DeepSeek-V2 (236B)<br/>MLA 低秩压缩 + 细粒度 MoE"]
-    V2 --> V3["DeepSeek-V3 (671B)<br/>无辅助损失负载均衡 MoE + FP8 + MTP"]
-    NSA["NSA (2502.11089)<br/>GQA 三分支硬件对齐稀疏"] -.->|"稀疏思路启发"| V32
-    V3 --> V32["DeepSeek-V3.2<br/>MLA 叠加 DSA Lightning Indexer"]
-    V32 --> V4["DeepSeek-V4<br/>CSA / HCA 序列压缩 + mHC"]
-    V4 --> V41["DeepSeek-V4.1-Flash<br/>CSA2 + CED + Engram + DSpark"]
+## 词表投影与下一 token 预测
+
+| ID     | 0      | 1      | 2       | 3       | 4      |
+| ------ | ------ | ------ | ------- | ------- | ------ |
+| 词向量 | (1, 0) | (0, 1) | (−1, 0) | (0, −1) | (1, 1) |
+
+假如最后得到的向量是 $h=(u,v)$，让它分别和五个词向量做点积，就得到五个分数 $(u,v,-u,-v,u+v)$。这些还没归一化的分数叫 logits。我们每次取分数最大的 ID，平分时取最小的 ID。至此，生成一个 token 的问题只剩下怎样得到 $h$。
+
+让每个输入提供一张“可供匹配的键”和一份“匹配之后取走的值”。最后一个输入还发出一个查询。把 $j$ 位置的词向量记作 $(x_j,y_j)$，最后一个记作 $(a,b)$，规定
+
+$$
+q=(a,b,a-b),\quad k_j=(x_j+2y_j,y_j,x_j-y_j),\quad v_j=(x_j-y_j,x_j+y_j).
+$$
+
+查询和键的点积衡量内容匹配。额外加上 $\cos(t-j)$，让分数也依赖查询位置 $t$ 与历史位置 $j$ 的距离。这个简化位置项保留了相对距离的效果。旋转位置编码的推导见[第 01 章](./01-mla/)。
+
+```mermaid caption="图 1：同一行输入同时提供键和值，最后一行还发出查询"
+flowchart TB
+  T["位置 1 的查询<br/>1、1、0"] --> A["与位置 0 匹配<br/>分数约 3.54"]
+  T --> B["与位置 1 匹配<br/>分数 5"]
+  A --> X["取值 −1、1<br/>权重约 0.19"]
+  B --> Y["取值 0、2<br/>权重约 0.81"]
+  X --> H["加权求和得到 h"]
+  Y --> H
+  H --> V["和五个词向量打分"]
 ```
 
-如图 1 所示，从 V2 到 V4.1 的五代设计始终围绕同一个目标推进：持续提高每字节显存搬运与每单位激活算力的有效信息密度。
+输入 1、4 对应 $(0,1)$、$(1,1)$。两个键分别为 $(2,1,-1)$ 和 $(3,1,0)$，所以分数是 $3+\cos(1)$ 和 $4+\cos(0)$。分数本身可以为负，直接用作权重时，输出尺度还会随序列长度变化。我们取指数，再除以所有指数之和，得到和为 1 的正权重。这一步叫 softmax。
 
-## 两条核心技术主线
+只算第一个权重就够了。$w_0=1/(1+\exp(5-3-\cos(1)))\approx0.1885$，另一个为 $1-w_0$。于是 $h=(-w_0,2-w_0)$，五个分数中最大的约为 1.8115，属于 ID 1。别把刚算出的两个注意力权重和最后五个词表分数混在一起。前者选择从哪里读，后者选择要输出什么。
 
-### 主线一：注意力与 KV 缓存压缩
+## 低秩表示与 KV 缓存压缩
 
-标准 **MHA（Multi-Head Attention，多头注意力）**头数多但缓存重，直接减头的 **GQA（Grouped-Query Attention，分组查询注意力）**会损伤精度。V2 与 V3 改用 **MLA（Multi-Head Latent Attention，多头潜在注意力）**，用低秩投影与矩阵吸收保留完整头数并压缩缓存。
+两个键、值向量加起来，每个位置有五个分量，但都由两个数生成。再把点积展开一步，
 
-面对长序列计算瓶颈，后续几代沿着块稀疏与跨层复用继续压缩：
+$$
+q^\top k_j = a(x_j+2y_j)+b y_j+(a-b)(x_j-y_j)
+=(2a-b)x_j+(a+2b)y_j.
+$$
 
-- **块稀疏与索引**：NSA 面向分组注意力对齐分块，DSA 将索引器引入单头潜空间。
-- **跨序列与跨层**：V4 用 CSA 与 HCA 压缩序列，V4.1 结合 CED 压至 890 B/tok。
+右边的两个系数每轮只算一次。求完权重后，先加权平均所有 $(x_j,y_j)$，再做一次相减、相加，和先对每个位置变换再加权等价。这里用了线性性，softmax 始终留在原位。这个例子里两种执行方式可以共用一份词向量表。真实网络的潜变量还依赖之前各层的输出，不能靠重读 token ID 把它找回来。
 
-### 主线二：稀疏计算、记忆与解码吞吐
+### 直接计算与矩阵吸收的数值对照
 
-后四篇（第 06–09 篇）转向计算稀疏、残差拓扑稳定、条件记忆与解码吞吐，并在第 10 篇汇合：
-
-- **MoE 与 mHC**：细粒度 MoE 把 671B 激活压到 37B，mHC 用双随机稳住四流残差。
-- **Engram 与投机**：Engram 把实体卸载至 $O(1)$ 查表，MTP 与 DSpark 打破单步带宽墙。
-
-> [!TIP] 第 10 篇全链路整合
-> 第 10 篇把上述组件串入单步解码前向流，核算 V4.1-Flash 张量流与存储层级分工，并拆解算子融合、异步 Prefetch 与 Engram 启用时禁用 **DBO（Dual-Batch Overlap，双批次重叠）**的互斥边界。
-
-## 章节路线与核心机制
-
-全系列十篇按“注意力与 KV 压缩 → 稀疏计算与残差主干 → 记忆与解码 → 全链路整合”推进，展开可查看每篇切入的工程瓶颈与核验重点：
+把下面的代码保存为 `model.py`，用 Python 3.10 或更高版本运行。这一组跨册实验只用标准库。本册后面另有针对真实张量形状的 PyTorch 实验。
 
 <details>
-<summary>展开十篇章节路线与核心机制总览（10 篇）</summary>
+<summary>model.py · 从头计算、缓存计算与逐位置对照</summary>
+
+```python
+from math import cos, exp, fsum
+
+# 五个 token 的词表。每个 token 对应一对坐标。
+E = ((1, 0), (0, 1), (-1, 0), (0, -1), (1, 1))
+PROMPT = (1, 4, 2, 3, 0, 4, 2, 1, 3, 1, 0, 2)
+
+def dot(x, y):
+    return fsum(i * j for i, j in zip(x, y, strict=True))
+
+def weighted(scores, values):
+    peak = max(scores)
+    weights = [exp(s - peak) for s in scores]
+    return tuple(dot(weights, col) / fsum(weights)
+                 for col in zip(*values, strict=True))
+
+def logits(value):
+    return tuple(dot(value, row) for row in E)
+
+def reference(tokens):
+    # 每次从头构造键和值。只计算最后一个位置的输出。
+    a, b = E[tokens[-1]]
+    query = (a, b, a - b)
+    scores, values = [], []
+    t = len(tokens) - 1
+    for j, token in enumerate(tokens):
+        x, y = E[token]
+        key = (x + 2*y, y, x - y)
+        scores.append(dot(query, key) + cos(t - j))
+        values.append((x - y, x + y))
+    return logits(weighted(scores, values))
+
+def absorbed(token, history):
+    # history 必须按逻辑位置排列，含当前输入。
+    a, b = E[token]
+    query = (2*a - b, a + 2*b)
+    t = len(history) - 1
+    scores = [dot(query, z) + cos(t - j) for j, z in enumerate(history)]
+    x, y = weighted(scores, history)
+    return logits((x - y, x + y))
+
+def check(actual, expected):
+    error = max(abs(x - y) for x, y in zip(actual, expected, strict=True))
+    assert error < 1e-10, (error, actual, expected)
+
+def pick(scores):
+    return max(range(len(scores)), key=scores.__getitem__)
+
+if __name__ == "__main__":
+    cache = []
+    for i, token in enumerate(PROMPT):
+        cache.append(E[token])
+        check(absorbed(token, cache), reference(PROMPT[:i + 1]))
+    print(len(cache), pick(reference(PROMPT)))
+```
+
+</details>
+
+```bash
+python model.py
+```
+
+输出 `12 3` 表示检查了 12 个前缀，最后一次选中 ID 3。把 `PROMPT` 改成 `(1, 4)` 就会得到 `2 1`。再把 `absorbed` 里的 `a + 2*b` 改成 `a + b`。即使有些位置仍然选中同一个词，`check` 也会报告哪两组分数产生了差异。调试时应定位首次出现分数差异的前缀，避免采样结果的分歧改变后续输入。
+
+## 多层 Transformer 的数据流与缓存状态
+
+同一轮里，上层把隐藏向量传给下层。跨轮时，每层把自己用过的历史键和值留到下一次读取，这部分状态统称 KV Cache。下一轮的新 token 要重新经过所有层。共享权重、共享缓存和传递隐藏状态是三种不同的依赖。
+
+```mermaid caption="图 2：一次常规解码中，隐藏状态逐层传递，历史键值留在各层"
+flowchart TB
+  X["新输入的 token"] --> H["取得隐藏状态"]
+  H --> A["本层注意力<br/>读历史，写当前键值"]
+  A --> M["残差更新与前馈计算"]
+  M --> Q{"还有下一层？"}
+  Q -->|有| A
+  Q -->|无| P["词表打分与采样"]
+  P -.->|继续生成| X
+```
+
+把第一份程序改快，可以有几种不同的目标。
+
+- **等价变换与缓存压缩。** 第 01 章推导矩阵吸收[^ds-v2][^ds-v3]，按位置验证分数误差，并比较展开缓存和读取潜变量的访存量。
+- **注意力范围与历史表示。** 第 02 至 05 章分别讨论滑动窗口、候选筛选、相邻位置压缩和跨层复用[^ds-v32][^ds-v4][^ds-v41]。这些机制改变了模型定义，需要与各自的参考实现比较。
+- **专家路由与残差更新。** 第 06 至 08 章讨论专家选择、四流残差和条件记忆，重点是每个 token 的计算如何分发、聚合并写回隐藏状态。
+- **生成与因果性。** 第 09 章验证采样分布，第 10 章通过扰动未来输入检查历史位置的输出是否保持不变。
 
 | 篇目                                                                     | 核心瓶颈与问题                 | 关键机制与核验重点                                   |
 | :----------------------------------------------------------------------- | :----------------------------- | :--------------------------------------------------- |
-| [01 MLA 多头潜在注意力：低秩压缩与矩阵吸收](./01-mla/)                   | GQA 掉精度，压缩受阻于 RoPE    | 低秩 $c_t^{KV}$、解耦 RoPE 与矩阵吸收                |
+| [01 MLA 多头潜在注意力：低秩压缩与矩阵吸收](./01-mla/)                   | 旋转位置编码与矩阵吸收的冲突   | 低秩 $c_t^{KV}$、解耦 RoPE 与矩阵吸收                |
 | [02 SWA、Attention Sink 与 NSA 块稀疏](./02-swa-and-nsa/)                | 固定滑窗丢失远处关键上下文     | Attention Sink、三分支门控与 GQA 组块                |
 | [03 DSA：Lightning Indexer 与稀疏筛选](./03-dsa/)                        | 静态分块难兼容单头 MLA         | FP8 ReLU Lightning Indexer、Top-$k$ 筛选             |
 | [04 序列压缩注意力（上）：V4 CSA 与 HCA](./04-csa-and-hca/)              | 逐 token 缓存随长度线性增长    | CSA（$m=4$）、HCA（$m'=128$）、环形状态缓冲与逆 RoPE |
@@ -65,18 +160,19 @@ flowchart TD
 | [09 多 token 预测与 DSpark 动态投机解码](./09-mtp-and-dspark/)           | 单步 1 token 浪费权重带宽      | 无损拒绝采样、V3 MTP 与 DSpark Draft Head            |
 | [10 全链路整合：V4.1 单步执行与双硬件协同](./10-architecture-synthesis/) | 多机制单步协同与整网张量流     | V4.1 单步四流张量流、890 B/tok 与算子融合 / 互斥边界 |
 
-</details>
+## 推理引擎与设备布局的验证基准
+
+[vLLM 导览中的 engine.py](../vllm/) 将 `absorbed` 用于非连续的缓存块。调度器可以改变请求的执行顺序，但必须保留每条请求内部的历史顺序。[昇腾导览中的 layout.py](../vllm-ascend/) 改变同一行两个分量的物理排列。两项实验都用 `reference` 逐项核对词表分数。
 
 ## 数值核验与参考仓库
 
-第 01–10 篇每章先用可手算的微型张量算例建立直觉，再完成公式推导与硬件访存分析，文末均附可独立运行的 PyTorch 参考代码。涉及矩阵吸收、在线 Softmax 归约与逆旋转等恒等变换的章节，还提供双精度数值误差核验。
+十章都附有独立的张量实验。在装有 PyTorch 和 NumPy 的 CPU 环境里，把展开后的完整代码保存为 `example.py`，执行 `python example.py`。安装了 uv 的读者也可以运行下列命令。
+
+```bash
+uv run --python 3.15 --with torch==2.15.0 --with numpy==2.5.5 python example.py
+```
 
 模型结构与原生算法部分对照 DeepSeek 官方开源参考仓库，包括 `DeepSeek-V3`[^ds-v3-repo]、`FlashMLA`[^ds-flashmla]、`DeepEP`[^ds-deepep] 与 `Engram`[^ds-engram]，具体提交基线列于文末脚注。
-
-> [!NOTE] 系列分工边界
-> 本系列专注模型架构与算法动机本身，vLLM 的调度与 GPU 源码实现见[《vLLM 引擎核心架构与 GPU 实现》](../vllm/)，昇腾适配细节见[《vLLM-Ascend 插件底座与昇腾实现》](../vllm-ascend/)。
-
-从下一篇[01 MLA 多头潜在注意力：低秩压缩与矩阵吸收](./01-mla/)开始，我们先看 DeepSeek 如何用线性代数把 128 个注意力头的 KV 缓存折叠成一条低秩向量。
 
 [^ds-v2]: DeepSeek-AI，“DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model”，2024。[arXiv:2405.04434](https://arxiv.org/abs/2405.04434)。
 

@@ -1,6 +1,6 @@
 ---
 title: '09 昇腾稀疏注意力：DSA、CSA2 与 CED'
-description: '面向 DeepSeek-V3.2 与 V4.1 的稀疏与压缩注意力，昇腾须解决稀疏索引折叠、环形压缩写回与前缀重播零块污染。本文对照 vLLM 稀疏注意力篇，拆解 AscendSFABackend、HSI 与 CED 适配。'
+description: '候选块、压缩记录和原始位置使用不同的编号。A5 折叠布局还需分别计算索引键与尺度偏移，重放时逐请求限制可见范围。'
 series: { id: vllm-ascend, order: 10 }
 pubDate: 2026-10-17
 draft: false
@@ -14,35 +14,20 @@ toc: true
   <code>vllm-ascend@b776261</code>
 </div>
 
-在[08 昇腾 MLA 与混合滑窗注意力后端](../08-ascend-mla-and-swa-attention/)中，全注意力与固定滑窗依靠完整 KV 块表和静态掩码即可完成计算。当模型步入 DeepSeek-V3.2 的 **DSA（Dynamic Sparse Attention，动态稀疏注意力）** 时，稀疏读取带来了新挑战。随后 DeepSeek-V4.1 的条件分组压缩与上下文编码解码进一步引入三道工程约束。
+稀疏注意力使用多种索引。原始 token 位置 3、压缩记录 3 和候选块 3 分别对应不同的历史范围。三者都能以整数形式传入算子，因此类型检查无法发现索引单位混用。
 
-第一，长历史索引 Key 体积膨胀，直接全量打分带宽吃紧，需要分层候选粗选与硬件折叠布局。第二，压缩比例 `ratio = 2` 的 **CSA2** 状态依赖环形缓冲累积两个 token 后再写入压缩槽。第三，前缀重播 **CED** 丢弃了早期原始 SWA 块，若算子仍按常规窗口向前回溯就会读到空块的全零键并拉偏 softmax 分母。
-
-对照[vLLM 稀疏注意力与 DSA 篇](../../vllm/16-sparse-attention-dsa-csa-ced/)，本章按三段主轴拆解昇腾实现（图 1）。我们先看 SFA 稀疏执行底座与 HSI 分层候选索引，再追踪 A5 八行折叠布局与 CSA2/CED 压缩重播适配。
-
-```mermaid caption="图 1：昇腾稀疏注意力 SFA、分层折叠索引 HSI 与 CSA2/CED 适配主线"
+```mermaid caption="图 1：V4.1 前缀命中后的全局候选筛选与局部窗口重建"
 flowchart TB
-    subgraph SFA["SFA 底座：AscendSFABackend"]
-        direction LR
-        S1["get_builder_cls / get_impl_cls<br/>分派 HiSparse / KVOffload / DCP"] --> S2["Indexer 计算或复用<br/>skip_topk 共享 topk_indices"]
-        S2 --> S3["SparseFlashAttention<br/>TurboQuant / C8 / sparse_mla"]
-    end
-    subgraph HSI["HSI 折叠索引：AscendDSAV41MetadataBuilder"]
-        direction LR
-        H1["L20 粗选候选块<br/>QLI V3 candidate_mode=1/2/3"] --> H2["A5 fold_indexer_cache_rows<br/>8 行打包为 544 B/组"]
-    end
-    subgraph CED["V4.1 压缩缓存与 CED 重播"]
-        direction LR
-        C1["DeepseekV41Compressor<br/>ratio=2 环形缓冲与奇偶槽位"] --> C2["build_replay_swa_visible_lens<br/>限制可见长度防空块污染"]
-    end
-    SFA --> HSI --> CED
+  P["重放位置 97"] --> G["全局分支<br/>查压缩记录"]
+  P --> L["局部窗口<br/>起点 97"]
+  L --> V["只可读 97"]
+  G --> S["稀疏注意力计算"]
+  V --> S
 ```
 
-## AscendSFABackend 与稀疏执行底座
+## 原始位置、压缩记录与候选块编号
 
-### 元数据构建器与实现分流
-
-面向 DeepSeek-V3.2 等标准 DSA 稀疏注意力模型，昇腾注册了独立的 `AscendSFABackend`（`vllm_ascend/attention/sfa_v1.py:362`）[^sfa-backend]。它在构造期按调度特性与上下文并行配置把元数据构建与算子实现拆向四条子路径（图 2）[^sfa-backend]。
+假设每两词生成一条完整记录，每八条记录组成一个候选块。候选块 3 包含记录 24 到 31，对应原始位置 48 到 63。若当前只算到位置 58，最后一条完整记录编号是 28。把整个块无条件展开就可能读到未来。实际模型里压缩比与候选模式按层变化，这里只做单位换算。
 
 ```mermaid caption="图 2：AscendSFABackend 四路后端分派与索引状态复用类关系"
 classDiagram
@@ -76,9 +61,7 @@ classDiagram
   AscendDSAV41MetadataBuilder ..> AscendSFAImpl : 扩展 V4.1 压缩与重播协调
 ```
 
-### 索引共享、异步通知与稀疏算子分发
-
-进入 `AscendSFAImpl.forward()` 后，即使遇到没有本地查询的上下文并行空闲卡，代码依然先执行索引 Key 写入以保持物理缓存最新[^sfa-forward]。随后各层围绕索引复用、PD 写完通知与三路稀疏算子推进前向（图 3）[^sfa-forward][^sfa-exec]。
+从图 2 给当前层写三项属性。它是否写主缓存，是否产生新的排名，是否沿用前一层的候选。内容缓冲可以共享，不代表本层的查询向量、局部窗口或输出也能沿用。
 
 ```mermaid caption="图 3：AscendSFAImpl 索引复用、PD 通知窗口与三路稀疏算子分发时序"
 sequenceDiagram
@@ -105,19 +88,16 @@ sequenceDiagram
   end
 ```
 
-在算子分化上，当启用 **TurboQuant** 4-bit 稀疏量化时，`_turboquant_sfa()` 先调用旋转投影矩阵转换查询，再调用 `torch_npu.npu_kv_quant_sparse_flash_attention`（`layout_kv="PA_BSND"`、`sparse_mode=3`）读取量化 KV 并由 `turboquant.inverse()` 还原输出[^sfa-exec]。若模型属于 NoPE 稀疏变体（`qk_rope_head_dim == 0`）且未启用 C8 量化，则分流至专用 `sparse_mla`；若为 C8 压缩缓存，先按逻辑 `block_size` 重塑物理视图再交由 `DeviceOperator` 执行[^sfa-exec]。
-
-## HSI 分层折叠索引与 A5 八行打包
-
-### QLI V3 三档候选模式与跨层复用
-
-到了 DeepSeek-V4.1，长上下文注意力在 L20 等多尺度结构下引入了分层稀疏索引 **HSI（Hierarchical Sparse Indexer）**。模型先对长历史索引 Key 按每 8 槽分块执行 `Max Pooling` 粗选出候选块，再由精排索引器只对命中的候选块逐槽打分，避免全历史检索带宽打满[^dsa-v41]。
+### 分层候选在索引算子中的传递
 
 在昇腾 `vllm_ascend/models/deepseek_v41/indexer.py` 中，A2 与 A3 平台调用开源绑定算子 `torch.ops._C_ascend.npu_quant_lightning_indexer_v3`，通过三档 `candidate_mode` 在同一算子内复用粗选与精排逻辑[^v41-indexer]：
 
 - `candidate_mode = 1`：候选源层对全历史打分并写回 `candidate_out` 块号供后续层消费。
 - `candidate_mode = 2`：消费层读取共享 `candidates` 固定缓冲，只在候选块内精排 Top-K。
 - `candidate_mode = 3`：未开启候选过滤的常规层执行完整索引打分。
+
+<details>
+<summary>核对索引元数据的生成与派发</summary>
 
 以下源码切片展示了 `AscendDSAV41MetadataBuilder` 在图内异步准备阶段如何区分 A5 与 A2/A3 的索引元数据算子，以及 `indexer.py` 派发 `npu_quant_lightning_indexer_v3` 的核心分支[^dsa-v41][^v41-indexer]：
 
@@ -137,11 +117,13 @@ selected, _, candidate_out = torch.ops._C_ascend.npu_quant_lightning_indexer_v3(
 )
 ```
 
-### A5 八行折叠 544 字节缓存布局
+</details>
 
-面向 A5（950）芯片，`packed_cache_ops` 将原本分离存放的索引 Key 与微缩放因子重组为硬件友好的连续块视图（图 4）[^v41-cache-cfg][^fold-indexer]。
+区分“在候选块里重选”和“直接复用最后的下标”。前者仍然有查询和打分，后者只消费上游结果。把两次查询做成相反方向，若该重选的层始终返回第一份排名，检查候选缓冲和最终下标是否传反。
 
-![上方展示 L20 分层稀疏索引从长历史粗选 16,384 候选槽到精排 Top-512 并共享 INT32 固定缓冲，下方对照昇腾 QLI V3 candidate_mode 与 A5 8 行折叠 544 字节视图](./diagrams/07-hsi-folded-candidate-indexer.drawio '图 4：分层稀疏索引流程、QLI V3 模式与 A5 八行折叠索引视图')
+![候选模式决定哪些块参与复查，A5 将八条键排在 512 字节区，尺度从偏移 512 起，行 3 对应偏移 192 和 524](./diagrams/07-hsi-folded-candidate-indexer.drawio '图 4：候选块参与筛选，八行折叠决定尺度存在哪里')
+
+## A5 折叠布局的索引键与尺度偏移
 
 A2 与 A3 保持非折叠 INT8 `k_cache` 配独立 FP16 缩放；A5 则在 `cache_config.py` 与 Triton 算子 `fold_indexer_cache.py` 中启用 `INDEX_FOLD_ROWS = 8` 折叠规格[^v41-cache-cfg][^fold-indexer]。设索引头宽 `INDEX_HEAD_DIM = 128`、微缩放分组为 32：
 
@@ -149,9 +131,7 @@ A2 与 A3 保持非折叠 INT8 `k_cache` 配独立 FP16 缩放；A5 则在 `cach
 - `fold_indexer_cache_rows` 将连续 8 个 token 的 Key（$8 \times 64 = 512\text{ B}$）与 8 份微缩放因子（$8 \times 4 = 32\text{ B}$）紧挨写入同一折叠组，形成 `544 B/组` 视图[^fold-indexer]。
 - `make_folded_index_cache_spec()` 强制校验 `block_size` 必须被 8 整除，保证整组 8 槽数据在候选粗选阶段单次读入[^v41-cache-cfg]。
 
-## V4.1 压缩布局、CSA2 与 CED 重播适配
-
-### 压缩缓存规格与 CSA2 环形写回
+总字节数相同也可能有两种排布。一种把每行内容和尺度紧挨放置，另一种先放八行内容再放八行尺度。后一种视图里组内第 3 行的内容从偏移 192 开始，尺度从 $512+3\times4=524$ 开始。若按 68 逐行跨步，会从偏移 204 误读内容。
 
 对照[vLLM 稀疏注意力篇](../../vllm/16-sparse-attention-dsa-csa-ced/)中的 **CSA2** 与 **CED** 机制，DeepSeek-V4.1 在同一层栈里混合了 SWA 原始缓存、长期压缩潜缓存、索引缓存与状态环形缓存四类张量[^v41-cache-cfg][^v41-comp]。昇腾在 `cache_config.py` 中通过 `uses_a5_packed_cache()` 按芯片代际切换四种物理格式[^v41-cache-cfg]：
 
@@ -166,15 +146,35 @@ A2 与 A3 保持非折叠 INT8 `k_cache` 配独立 FP16 缩放；A5 则在 `cach
 
 在物理槽位分配上，`AscendDSAV41MetadataBuilder._build_cache_slots()` 对压缩层执行两步转换[^dsa-v41-slots]。第一步用 `compressed_slot_mapping(active_slots, compress_ratio)` 折叠槽号；第二步在 `compress_ratio == 2` 时通过 `req.positions.remainder(2) == 1` 仅保留奇数位（组内第二个 token 到达时才写回压缩物理槽），偶数位置槽号置 `-1` 跳过写入，从而使压缩态严格对齐已完成分组[^dsa-v41-slots]。
 
-### CED 前缀重播与 SWA 空块污染防护
+## CED 重放的逐请求窗口边界
 
-启用 **CED（Context Encoding and Decoding）** 前缀重播时，命中压缩前缀的请求会从 `replay_start` 恢复生成。比 `replay_start` 更早的原始 SWA 历史块已被调度器释放并替换为全零空块（null block）[^dsa-v41-replay]。
+启用 **CED（Causal Encoder-Decoder，因果编码器与解码器）** 前缀重播时，命中压缩前缀的请求会从 `replay_start` 恢复生成。比 `replay_start` 更早的原始 SWA 历史块已被调度器释放并替换为全零空块（null block）[^dsa-v41-replay]。
 
 如果稀疏注意力算子仍按 `sliding_window` 向左满额回溯，超出 `replay_start` 的查询窗口就会读进这些全零幻觉键。它们虽不泄露其他请求数据，却会在 softmax 中分走正常注意力权重。为此，昇腾针对 A2/A3 与 A5 设计了两条防护路线[^dsa-v41][^dsa-v41-replay]：
 
 - **A2 / A3 显式重切片**：存在 `replay_block_table` 时，`dsa_v41.py:749-755` 用 `replay_cache_blocks` 与偏移重整 `swa_cache` 视图，再进 `npu_sparse_flash_mla`[^dsa-v41]。
-- **设备端可见长度夹紧**：`build_replay_swa_visible_lens()` 在设备端算出每 token 允许回溯的精确条数 `position - floor + 1` 并写入 `ori_topk_length`[^dsa-v41-replay]。
-- **A5 显式索引通道**：`packed_cache_ops.qsmla` 直接消费按 `max(start_pos, replay_start)` 截断后的显式索引列表，无需重切片 `swa_cache` 即可隔离空块[^dsa-v41][^dsa-v41-replay]。
+
+令窗口宽为 4，`query_start_loc=[0,1,5]` 把批次切成一行和四行。`seq_lens=[11,101]` 说明第一条请求正在算位置 10，第二条正在算 97 到 100。两条重放起点分别是 7、97。
+
+用 `query_start_loc` 相邻两项相减得到每条请求的新增行数。再用序列长度减去新增行数得到首行位置。扣除不可见前缀时，还要把当前查询本身算进去。
+
+```python
+# a09_visible.py
+def lengths(cuts, ends, replay, width):
+    result = []
+    for i, end in enumerate(ends):
+        n = cuts[i+1]-cuts[i]
+        for t in range(end-n, end):
+            result.append(min(width, max(0, t-replay[i]+1)))
+    return result
+
+a = lengths([0,1,5], [11,101], [7,97], 4)
+b = lengths([0,4,5], [101,11], [97,7], 4)
+assert a == [4,1,2,3,4] and b == a[1:]+a[:1]
+print(a, b)
+```
+
+这里输出一维数组便于阅读。设备参考值为五行一列。交换批次中两个请求的位置，结果也应整段交换。若第二条请求第一行读出了四行，优先查重放起点用的是哪条请求的编号。
 
 以下源码切片展示设备端无主机同步计算 `replay_start` 可见长度的核心不变量[^dsa-v41-replay]：
 
@@ -192,7 +192,13 @@ floors = torch.clamp_min(positions - (window_size - 1), replay_start[req_ids])
 return (positions - floors + 1).clamp_min(0).to(torch.int32)
 ```
 
-## 源码导航与双端核心对照
+在 vllm-ascend 仓库根目录执行，本文未实测。
+
+```bash
+pytest tests/ut/attention/test_decoder_replay_swa_indices.py::test_replay_swa_visible_lengths_bound_history
+```
+
+## GPU 与 NPU 的稀疏注意力实现对照
 
 表 1 从稀疏后端架构、分层索引与折叠布局、CSA2 状态与 CED 重播四个维度汇总 `vLLM` 与 `vLLM-Ascend` 差异；核心目录树收在下方折叠块中。
 
@@ -230,12 +236,6 @@ vllm-ascend/
 > `vllm_ascend/attention/{sfa_v1,dsa_v41}.py`、`vllm_ascend/models/deepseek_v41/` 与 `vllm_ascend/ops/triton/fold_indexer_cache.py` 均在仓内开源并经源码核验；`_C_ascend.npu_quant_lightning_indexer_v3`、`npu_sparse_flash_mla`、`torch_npu.npu_kv_quant_sparse_flash_attention` 与 A5 `packed_cache_ops` 外部二进制算子核验止步于 Python 调用契约。受限于无真实昇腾 NPU 硬件环境，上述稀疏索引与重播分支性能均**未实测**。
 
 至此，量化、自定义算子与三类昇腾注意力后端已全部打通。下一章[10 昇腾 MegaMoE 路由与 MC2 融合](../10-ascend-megamoe-and-mc2/)将进入 MoE 计算与通信层，拆解四代芯片路由派发、三合一 MC2 融合核、共享专家双流重叠与对称缓冲 507057 防护。
-
-[^sfa-backend]: `vllm_ascend/attention/sfa_v1.py:362-420`（Apache-2.0），`AscendSFABackend` 元数据构建器与实现类四路分派。
-
-[^sfa-forward]: `vllm_ascend/attention/sfa_v1.py:2250-2320`（Apache-2.0），`AscendSFAImpl.forward` 索引计算/复用、`notify_kv_cache_written` 与 `attention_transfer_window`。
-
-[^sfa-exec]: `vllm_ascend/attention/sfa_v1.py:1765-1845`（Apache-2.0），`_turboquant_sfa`、`sparse_mla` 与 `DeviceOperator.execute_sparse_flash_attention_process` 分发。
 
 [^dsa-v41]: `vllm_ascend/attention/dsa_v41.py:660-780, 1744-1805`（Apache-2.0），`AscendDSAV41MetadataBuilder` 候选索引、QLI 元数据与 `npu_sparse_flash_mla` 调度。
 

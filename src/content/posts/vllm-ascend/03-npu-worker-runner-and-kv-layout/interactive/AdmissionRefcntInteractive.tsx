@@ -1,3 +1,4 @@
+import './held-blocks.css';
 import { useRef, useState } from 'react';
 import { type Step } from '@/interactive/kit';
 import {
@@ -28,13 +29,12 @@ export function buildAdmissionRefcntSteps(): Step<AdmissionStepState>[] {
   assertMaxHues(['error', 'done', 'highlight']);
   return [
     {
-      label: '上游误判',
+      label: '上游按表长',
       state: {
         mode: 'naive',
-        formulaTex:
-          '$\\text{rem} = \\text{cap}(3) - \\text{non\\_null}(2) = 1\\;(\\text{错扣共享块 } B_4)$',
+        formulaTex: '$3 - 3 = 0$',
       },
-      caption: '上游直接把全部非空块计入可回收额度，误将 ref_cnt=2 的共享块算作可释放容量。',
+      caption: '上游先限制总块数，再扣掉已有表长 3，结果为 0。',
     },
     {
       label: '昇腾 ref==1 修复',
@@ -68,7 +68,7 @@ const BLOCKS: readonly BlockItem[] = [
     refCnt: 0,
     isNull: true,
     tone: 'neutral',
-    note: '滑窗空块哨兵，逆序遇到即 break 停止扫描。',
+    note: '空块只占表项，昇腾补丁在这里停止扫描。',
   },
   {
     id: 4,
@@ -78,7 +78,7 @@ const BLOCKS: readonly BlockItem[] = [
     refCnt: 2,
     isNull: false,
     tone: 'highlight',
-    note: '被兄弟请求 Req B 共同持有，释放仅降为 ref_cnt=1 而并未回池。',
+    note: 'A 和 B 共同持有。A 释放后还剩 1 个引用，块仍留在 B 的表里。',
   },
   {
     id: 5,
@@ -88,7 +88,7 @@ const BLOCKS: readonly BlockItem[] = [
     refCnt: 1,
     isNull: false,
     tone: 'done',
-    note: '仅 Req A 持有，释放即可立即归还空闲队列。',
+    note: '只有 A 持有，释放后立即回到空闲队列。',
   },
 ];
 
@@ -108,13 +108,14 @@ export default function AdmissionRefcntInteractive({
   const [mode, setMode] = useState<AdmissionMode>('patched');
   const [selBlock, setSelBlock] = useState<number>(4);
   const [hoverBlock, setHoverBlock] = useState<number | null>(null);
+  const [tail, setTail] = useState<'long' | 'short'>('long');
   const [tourPlaying, setTourPlaying] = useState<boolean>(false);
 
   const seq = usePhaseSequence({
     beats: 4,
     beatMs: 1200,
     holdMs: 2400,
-    resetKey: `${mode}-${selBlock}`,
+    resetKey: `${mode}-${tail}-${selBlock}`,
     autoPlay: true,
     observeRef: figureRef,
     onCycleEnd: tourPlaying
@@ -131,14 +132,18 @@ export default function AdmissionRefcntInteractive({
   const effBeat = hoverBlock !== null ? seq.totalBeats - 1 : seq.beat;
 
   const isNaive = mode === 'naive';
-  const recyclable = isNaive ? 2 : 1;
-  const remaining = 3 - recyclable;
+  const demand = tail === 'long' ? 4 : 1;
+  const deduction = isNaive
+    ? BLOCKS.length
+    : BLOCKS.filter((b) => !b.isNull && b.refCnt === 1).length;
+  const remaining = Math.min(demand, Math.max(0, 3 - deduction));
   const inspectId = hoverBlock ?? selBlock;
   const sel = BLOCKS.find((b) => b.id === inspectId) ?? BLOCKS[1];
 
-  const caption = isNaive
-    ? `上游误判（$\\text{cap}(3) - |\\{B_4, B_5\\}| = 1$）：把全部非空块算作可回收容量，而当前检查 ${sel.title}（$\\text{ref\\_cnt}=${sel.refCnt}$）——${sel.note}`
-    : `昇腾修复（$\\text{cap}(3) - \\sum[\\text{ref}=1] = 2$）：尾部倒序遍历跳过共享块并遇 $B_0$ 早停，当前检查 ${sel.title}（$\\text{ref\\_cnt}=${sel.refCnt}$）——${sel.note}`;
+  const basis = isNaive
+    ? '上游扣掉表长 3，连哨兵也占一项。'
+    : '从右往左，只有 B5 能由 A 单独归还。';
+  const caption = `${basis}本次还需预留 ${remaining} 块，池中若只剩 1 块，${remaining > 1 ? '容量不足' : '通过这项检查'}。选中 ${sel.title}。${sel.note}`;
 
   return (
     <InteractiveFigure
@@ -160,13 +165,14 @@ export default function AdmissionRefcntInteractive({
       onReset={() => {
         setTourPlaying(false);
         setMode('patched');
+        setTail('long');
         setSelBlock(4);
         setHoverBlock(null);
         seq.restart();
       }}
       headerExtra={
         <Segmented
-          ariaLabel="切换准入配额计算方式"
+          ariaLabel="切换准入计算方式"
           value={mode}
           onChange={(nextMode) => {
             setTourPlaying(false);
@@ -176,31 +182,72 @@ export default function AdmissionRefcntInteractive({
             else setMode(nextMode);
           }}
           options={[
-            { id: 'naive', label: '上游误判（计全部非空块）' },
-            { id: 'patched', label: '昇腾修复（仅计 ref_cnt==1）' },
+            { id: 'naive', label: '上游按表长' },
+            { id: 'patched', label: '昇腾只扣独占块' },
           ]}
         />
       }
       controls={
         <div className="wisp-step-meta" style={{ width: '100%' }}>
           <div className="wisp-step-meta__controls">
-            <span className="wisp-stage-hint">悬停或点击块表单元检查扫描路径与引用计数</span>
+            <Segmented
+              ariaLabel="未加上限时还需要的块数"
+              value={tail}
+              options={[
+                { id: 'long', label: '还缺 4 块' },
+                { id: 'short', label: '还缺 1 块' },
+              ]}
+              onChange={(next) => {
+                setTourPlaying(false);
+                setTail(next);
+              }}
+            />
           </div>
-          <span className="wisp-play-status">{`cap = 3 · 可回收 = ${recyclable} · 余量 = ${remaining}`}</span>
+          <span className="wisp-play-status">{`上限 3 · 扣减 ${deduction} · 预留 ${remaining} 块`}</span>
         </div>
       }
     >
-      <AdmissionSvg
-        mode={mode}
-        beat={effBeat}
-        inspectId={inspectId}
-        onSelectBlock={(id) => {
-          setTourPlaying(false);
-          setSelBlock(id);
-        }}
-        onHoverBlock={setHoverBlock}
-        remaining={remaining}
-      />
+      <div className="held-blocks-chart">
+        <AdmissionSvg
+          mode={mode}
+          beat={effBeat}
+          inspectId={inspectId}
+          onSelectBlock={(id) => {
+            setTourPlaying(false);
+            setSelBlock(id);
+          }}
+          onHoverBlock={setHoverBlock}
+          deduction={deduction}
+          demand={demand}
+          remaining={remaining}
+        />
+      </div>
+      <div className="held-blocks-rows">
+        <strong>请求 A 的块表</strong>
+        {BLOCKS.map((b) => (
+          <button
+            type="button"
+            key={b.id}
+            aria-pressed={inspectId === b.id}
+            onClick={() => {
+              setTourPlaying(false);
+              setHoverBlock(null);
+              setSelBlock(b.id);
+            }}
+          >
+            <span>B{b.id}</span>
+            <span>
+              {b.isNull ? '空块哨兵' : b.refCnt === 1 ? '独占 · 1 个引用' : '共享 · 2 个引用'}
+            </span>
+            <span>
+              {isNaive ? '计入表长' : b.isNull ? '停止' : b.refCnt === 1 ? '可回收' : '跳过'}
+            </span>
+          </button>
+        ))}
+        <span>
+          预留 {remaining} 块，取 {demand} 和 (3 − {deduction}) 中的较小值
+        </span>
+      </div>
     </InteractiveFigure>
   );
 }
@@ -211,6 +258,8 @@ function AdmissionSvg({
   inspectId,
   onSelectBlock,
   onHoverBlock,
+  deduction,
+  demand,
   remaining,
 }: {
   mode: AdmissionMode;
@@ -218,6 +267,8 @@ function AdmissionSvg({
   inspectId: number;
   onSelectBlock: (id: number) => void;
   onHoverBlock: (id: number | null) => void;
+  deduction: number;
+  demand: number;
   remaining: number;
 }) {
   const { hatch } = useSvgDefs();
@@ -247,54 +298,58 @@ function AdmissionSvg({
         anchor="end"
         size={12.5}
         tone={isNaive ? 'error' : 'done'}
-        tex={
-          isNaive
-            ? '\\text{cap}(3) - |\\{B_4,B_5\\}| = 1'
-            : '\\text{cap}(3) - \\sum[\\text{ref}=1] = 2'
-        }
+        tex={`\\min(${demand},3-${deduction})=${remaining}`}
       />
 
-      {/* Reverse sweep arrows: B5 -> B4 -> B0 */}
-      <FlowPath
-        d="M 582 88 C 582 54, 350 54, 350 88"
-        tone={isNaive ? 'error' : 'done'}
-        active={beat >= 1}
-        dimmed={beat < 1}
-        flow={beat >= 1}
-        strokeWidth={1.9}
-      />
-      <g className="wisp-svg-fade" opacity={beat >= 1 ? 1 : 0.25}>
-        <SvgTex
-          x={466}
-          y={52}
-          width={190}
-          size={12}
-          tone={isNaive ? 'error' : 'done'}
-          text={isNaive ? '非空全计 ($+1,+1$)' : '计 $B_5$，跳过 $B_4$ ($\\text{ref}=2$)'}
-        />
-      </g>
+      {!isNaive && (
+        <>
+          <FlowPath
+            d="M 582 88 C 582 54, 350 54, 350 88"
+            tone="done"
+            active={beat >= 1}
+            dimmed={beat < 1}
+            flow={beat >= 1}
+            strokeWidth={1.9}
+          />
+          <g className="wisp-svg-fade" opacity={beat >= 1 ? 1 : 0.25}>
+            <SvgTex
+              x={466}
+              y={52}
+              width={190}
+              size={12}
+              tone={isNaive ? 'error' : 'done'}
+              text={'计 $B_5$，跳过 $B_4$ ($\\text{ref}=2$)'}
+            />
+          </g>
 
-      <FlowPath
-        d="M 350 88 C 350 54, 118 54, 118 88"
-        tone={isNaive ? 'error' : 'highlight'}
-        active={beat >= 2}
-        dimmed={beat < 2}
-        flow={beat >= 2}
-        dashed
-        strokeWidth={1.6}
-      />
-      <g className="wisp-svg-fade" opacity={beat >= 2 ? 1 : 0.25}>
-        <SvgTex x={234} y={52} width={150} muted size={12} text="遇 $B_0$ (null) 早停" />
-      </g>
+          <FlowPath
+            d="M 350 88 C 350 54, 118 54, 118 88"
+            tone="highlight"
+            active={beat >= 2}
+            dimmed={beat < 2}
+            flow={beat >= 2}
+            dashed
+            strokeWidth={1.6}
+          />
+          <g className="wisp-svg-fade" opacity={beat >= 2 ? 1 : 0.25}>
+            <SvgTex x={234} y={52} width={150} muted size={12} text="遇 $B_0$ (null) 早停" />
+          </g>
 
-      {/* Req A horizontal chain connectors */}
+          {/* Req A horizontal chain connectors */}
+        </>
+      )}
+      {isNaive && (
+        <text x={350} y={65} className="wisp-svg-title" textAnchor="middle">
+          表长 3，包含 B0 和 B4
+        </text>
+      )}
       <line x1={204} y1={115} x2={264} y2={115} stroke="var(--wisp-border)" strokeWidth={1.2} />
       <line x1={436} y1={115} x2={496} y2={115} stroke="var(--wisp-border)" strokeWidth={1.2} />
 
       {/* Three compact physical block cards */}
       {BLOCKS.map((blk) => {
         const isInspect = inspectId === blk.id;
-        const countedWrong = isNaive && blk.id === 4;
+        const countedWrong = isNaive && blk.id !== 5;
         const boxTone: AnyTone = countedWrong ? 'error' : blk.tone;
         const isBeatTarget =
           (beat === 0 && blk.id === 5) ||
@@ -352,7 +407,9 @@ function AdmissionSvg({
               muted={blk.isNull}
               text={
                 blk.id === 0
-                  ? '哨兵块 → break'
+                  ? isNaive
+                    ? '哨兵也占一项'
+                    : '遇哨兵停止'
                   : blk.id === 4
                     ? isNaive
                       ? '$\\text{ref}=2$（误计 $-1$）'
@@ -420,9 +477,9 @@ function AdmissionSvg({
           labelWidth={112}
           maxWidth={410}
           height={16}
-          ratio={(3 - remaining) / 3}
-          label="算入可回收块数"
-          valueText={`${3 - remaining} / 3 块`}
+          ratio={deduction / 3}
+          label="上限扣减项"
+          valueText={`${deduction} / 3 块`}
           tone={isNaive ? 'error' : 'done'}
           hatched={isNaive}
         />
@@ -433,7 +490,7 @@ function AdmissionSvg({
           maxWidth={410}
           height={16}
           ratio={remaining / 3}
-          label="放行新请求余量"
+          label="当前请求预留"
           valueText={`${remaining} / 3 块`}
           tone={isNaive ? 'error' : 'done'}
         />

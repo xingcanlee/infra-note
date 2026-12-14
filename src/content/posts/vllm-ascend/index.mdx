@@ -1,6 +1,6 @@
 ---
 title: 'vLLM-Ascend 插件底座与昇腾实现'
-description: '直接分叉 vLLM 主仓会引发持续合并冲突。本系列对照 vllm-ascend 源码，按单主题拆解十五章 OOT 底座、MemCache 与 Multi-Backend KV 池及模型适配。'
+description: '以分页缓存布局为例，区分引擎槽号和设备字节地址。独立的内存布局测试可识别读写偏移同时出错却输出正确的情况。'
 series: { id: vllm-ascend, order: 1 }
 pubDate: 2026-10-24
 draft: false
@@ -8,29 +8,120 @@ tags: [vLLM-Ascend, Ascend, OOT, HCCL, MemCache, Mooncake]
 toc: true
 ---
 
-把 vLLM 部署到华为昇腾 **NPU（Neural Processing Unit，神经网络处理器）** 时，直接分叉修改上游主仓会带来高昂的维护代价。每次上游重构调度器或 **MRV2（Model Runner V2，设备常驻模型运行器）**，分叉分支都会面对大面积合并冲突。
+保持模型和调度器不变，将存储后端换成新的缓存布局。两个请求仍然输出 `[3, 0]` 和 `[1, 1]`。如果写入和读取使用了相同的错误偏移，端到端测试也会得到这组结果，其他按约定布局读取的算子却会取错数据。
 
-为此，`vllm-ascend` 采用 **OOT（Out-of-Tree，独立硬件插件）** 路线，在不修改上游安装源码的前提下完成全栈适配[^ascend-repo][^ascend-docs]。插件借助 `entry_points`、`PrivateUse1` 分发键与双进程补丁挂载到 vLLM 主干，覆盖四代芯片抽象、HBM 布局、HCCL、PD 与 KV 池、量化算子、MoE 与前沿模型执行。
+下面用八个整数在 CPU 上模拟设备内存，分别验证每个分量的物理地址和整个请求的输出。迁移到昇腾算子时还需要按实际张量核对维度、步幅、数据类型和对齐要求。
 
-## 插件栈四段十五章架构总览
+## 物理槽号、分量排列与设备寻址
 
-阅读本系列前，可先在[《vLLM 引擎核心架构与 GPU 实现》](../vllm/)建立通用的进程边界、PagedAttention 与 MRV2 心智模型。本系列按执行栈自底向上分十五章逐一拆解，整体分层如图 1 所示：
+[引擎册](../vllm/)里，一个物理页有 4 个槽，每槽保存一对数。假设一个算子一次要取相邻两个槽的第一个分量。按行存时，10 和 11 之间隔着 20。若把两个槽放进一组，再在组内按分量排，10 和 11 就挨在一起。
 
-```mermaid caption="图 1：vllm-ascend 在 vLLM 主干之下的四段十五章插件体系"
+| 物理地址   | 0   | 1   | 2   | 3   | 4   | 5   | 6   | 7   |
+| ---------- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 逐行存放   | 10  | 20  | 11  | 21  | 12  | 22  | 13  | 23  |
+| 每两槽一组 | 10  | 11  | 20  | 21  | 12  | 13  | 22  | 23  |
+
+用 $s$ 表示物理槽号，$f$ 表示分量号，组宽为 $w$。前面已有 $\lfloor s/w\rfloor$ 个完整组，每组 $2w$ 个数。在当前组内先跳过 $f$ 行，再找到本槽的列。因此
+
+$$
+\operatorname{addr}(s,f)=2w\lfloor s/w\rfloor+fw+(s\bmod w).
+$$
+
+例如 $s=3,f=0$，跳过一组再右移一列，地址为 5，里面是 13。调度器只关心槽号 3。把槽号换成地址 5 的责任在物理布局这一侧。若存储类型是两字节，地址 5 对应的字节偏移还要乘 2。
+
+```mermaid caption="图 1：位置、槽号和分量地址属于三套坐标"
 flowchart TB
-    UP["vLLM 上游主干<br/>AsyncLLM · Scheduler · MRV2"] --> P1["第一段（01–04）：<br/>底座与互联<br/>OOT/双进程补丁 · ARM绑核/CaMem · NPUWorker/PA_NZ · HCCL"]
-    P1 --> P2["第二段（05–06）：PD 与分层 KV 池<br/>Mooncake/SFA-RD2H PD · AscendStore（MemCache/Mooncake/Yuanrong）"]
-    P2 --> P3["第三段（07–11）：量化、注意力与 MoE<br/>ModelSlim/NZ · MLA/SWA · SFA/DSA · MegaMoE/MC2 · 动态 EPLB"]
-    P3 --> P4["第四段（12–15）：投机解码与 V4.1<br/>MTP/DSpark · mHC/SP · Engram/HostUva · V4.1/ExternalEvent"]
+  A["请求位置 11"] --> B["块长 4<br/>逻辑块 2，偏移 3"]
+  B --> C["假设表项指向物理页 0<br/>槽号 3"]
+  C --> X["第 0 分量<br/>地址 5，值 13"]
+  C --> Y["第 1 分量<br/>地址 7，值 23"]
 ```
 
-第一段覆盖 OOT 接入边界、310P/A2/A3/A5 四代硬件画像、ARM NUMA 绑核、`PA_NZ` 分形排布及 HCCL 通信域。第二段把 **PD 点对点传输** 与 **分层 KV 缓存池及卸载** 拆开深挖，重点补全 `AscendStore` 下的 `MemCache`、`Mooncake`、`Yuanrong` 三后端与本地零拷贝卸载器。
+## 缓存布局的独立验证与端到端对照
 
-第三段把 `ModelSlim` 量化与自定义算子从注意力后端彻底解耦，并独立成篇拆解 `AscendMLA`、SFA 稀疏注意力、`MegaMoE` 通算融合与 `EPLB` 迁移。第四段则聚焦投机解码 `MTP/DSpark`、`mHC`、`Engram` 与 `V4.1 ExternalEvent` 流水。
+在同一目录放好[model.py](../deepseek/)、[engine.py](../vllm/)和下面的 `layout.py`，执行 `python layout.py`。第一项检查把原始缓冲区与事先写好的地址表对比，第二项比较两种后端的完整执行记录与输出。
 
-## 十五章导览与 GPU/NPU 双端映射
+<details>
+<summary>layout.py · 给同一个引擎换一套读写地址</summary>
 
-关于 **ACL Graph（Ascend Compute Language Graph，昇腾静态计算图）**，可阅读[《推理执行图：CUDA Graph 与 ACL Graph》](../execgraph/)第 5 至第 7 章。昇腾启动配置、环境变量与错码排查见[《部署配置与故障排查手册》](../ops/)。全系列十五章索引与上游 `vLLM` 对应关系如下：
+```python
+from engine import B, Rows, demo
+
+class Tiles:
+    width = 2
+
+    def __init__(self, size):
+        assert size % B == 0 and B % self.width == 0
+        self.data = [None] * (2 * size)
+
+    def address(self, slot, feature):
+        tile, lane = divmod(slot, self.width)
+        return (tile * 2 + feature) * self.width + lane
+
+    def write(self, slot, pair):
+        for feature, value in enumerate(pair):
+            self.data[self.address(slot, feature)] = value
+
+    def read(self, slot):
+        return tuple(self.data[self.address(slot, f)] for f in range(2))
+
+def inspect_layout(cls):
+    buf = cls(B)
+    for j in range(B):
+        buf.write(j, (10 + j, 20 + j))
+    # 布局约定独立写出，不能调用 address 来生成预期值。
+    assert buf.data == [10, 11, 20, 21, 12, 13, 22, 23], buf.data
+    for j in range(B):
+        assert buf.read(j) == (10 + j, 20 + j)
+
+if __name__ == "__main__":
+    inspect_layout(Tiles)
+    assert demo(Tiles) == demo(Rows)
+    print("layout OK", demo(Tiles)[1:])
+```
+
+</details>
+
+两项检查通过时，程序输出 `layout OK ([3, 0], [1, 1])`。下面的 `wrong.py` 让读写函数同时采用错误的逐行布局，以比较两种测试对同一错误的检测能力。
+
+```python
+from engine import Rows, demo
+from layout import Tiles, inspect_layout
+
+class Wrong(Tiles):
+    def address(self, slot, feature):
+        return 2 * slot + feature
+
+assert demo(Wrong) == demo(Rows)
+print("same output")
+try:
+    inspect_layout(Wrong)
+except AssertionError as e:
+    print("wrong buffer", e)
+else:
+    raise AssertionError("layout mismatch escaped")
+```
+
+第一项为什么还能通过？把写入时做的排列记作 $P$。同一个类读回时执行了 $P^{-1}$，最终得到 $P^{-1}P x=x$。如果下一层是另一个团队实现的内核，它会按约定的排列 $Q$ 取数，结果变成 $Q^{-1}P x$。测试里让两条路径共用同一个地址函数，恰好抹掉了要检查的差异。换成全零输入也会漏检，所以上面的每个槽、每个分量都用了不同数字。
+
+## vLLM 的槽号映射与昇腾算子的地址计算
+
+在上游，逻辑位置先经过请求行和页表，得到物理槽。昇腾的 `vllm_ascend/ops/triton/block_table/compute_slot_mappings.py:92-112` 同样先算块内偏移，查块表，最后把物理块号乘块长再加偏移。槽号标识缓存位置。设备读写双方还需按相同的缓存视图计算各分量的字节地址[^ascend-repo]。
+
+刚才我们通过 `Pool(8, Tiles)` 注入实现。真实服务由仓外插件（Out-of-Tree，OOT）接入上游预留的入口，少数未提供接口的地方还会在进程内打补丁[^ascend-docs]。如果结果错了，可以沿以下三个方向逐步缩小范围。
+
+```mermaid caption="图 2：根据首个数值偏差定位设备后端故障"
+flowchart TB
+  R["记录实际平台与 Worker"] --> A{"实现选对了？"}
+  A -->|否| P["核对插件发现<br/>和子进程导入"]
+  A -->|是| S["对照位置与槽号"]
+  S --> L["用已知值读原始缓冲"]
+  L --> E["检查写完、读取<br/>与下次复用的顺序"]
+```
+
+先做[插件发现](./01-oot-plugin-and-patch-architecture/)和[共享块准入](./03-npu-worker-runner-and-kv-layout/)。然后在[MLA 布局](./08-ascend-mla-and-swa-attention/)比较同一行的内容与位置向量。若相同数据在同步执行时正确，重放后出错，跳到[草稿索引的填充边界](./12-ascend-speculative-decoding-mtp-dspark/)和[事件的有效期](./15-ascend-deepseek-v41-and-external-event/)。此时除了字节顺序，还要检查生产者是否已经写完、上一批的消费者是否仍在读。
+
+## 昇腾后端源码与上游模块对照
 
 | 章节                                                                                 | 核心机制                                          | 对应 `vLLM` 章节                                             |
 | :----------------------------------------------------------------------------------- | :------------------------------------------------ | :----------------------------------------------------------- |
@@ -50,7 +141,7 @@ flowchart TB
 | [14 昇腾 Engram 主机大表与异步流水](./14-ascend-engram-host-offload/)                | `HostUvaBuffer`、`E8M0` 解码与后台 Prefetch 同步  | [vLLM 22](../vllm/22-engram-host-offload-and-prefetch/)      |
 | [15 昇腾 DeepSeek-V4.1 与异步分桶](./15-ascend-deepseek-v41-and-external-event/)     | 单批异步流水、`ExternalEvent` 分桶与图重放边界    | [vLLM 23](../vllm/23-deepseek-v41-and-dbo-overlap/)          |
 
-建议从[01 OOT 插件机制与双进程补丁](./01-oot-plugin-and-patch-architecture/)开始顺序阅读。对照双端特性时，请直接使用上表第 3 列跳转对应的 GPU 章节，或结合[《DeepSeek 模型架构演进》](../deepseek/)核对算法动机。
+本册使用固定提交。单元测试里的替身可以验证调用和参数，真实吞吐、内核正确性及平台兼容性仍要在对应环境验证。图捕获基础见[执行图系列](../execgraph/)，服务参数见[部署手册](../ops/)。
 
 [^ascend-repo]: 华为昇腾插件仓库 `vllm-project/vllm-ascend`，本系列源码路径与行号核验自提交 `b776261`（Apache-2.0 协议）。
 

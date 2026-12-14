@@ -1,6 +1,6 @@
 ---
 title: '14 昇腾 Engram 主机大表与异步流水'
-description: '数百 GiB 的 Engram 静态嵌入表无法塞入显存，昇腾通过 HostUvaBuffer 零拷贝直读主机内存。本文对照 vLLM 主机卸载，拆解 64 KB 对齐、ARM NUMA 共享、E8M0 修复与 ACL Graph 同步。'
+description: 'Engram 预取涉及主机表项寻址、E8M0 指数解码和跨流同步。符号扩展与事件顺序错误分别影响缩放值和数据就绪时间。'
 series: { id: vllm-ascend, order: 15 }
 pubDate: 2026-10-22
 draft: false
@@ -16,37 +16,24 @@ import EngramPrefetchOverlapInteractive from './interactive/EngramPrefetchOverla
   <code>vllm-ascend@b776261</code>
 </div>
 
-上一章把 4 路超连接残差压缩在序列并行切片内流转。进入第 1 层与第 14 层时，DeepSeek-V4.1 还须查询数百 GiB 规模的 Engram 静态 N-gram 嵌入表。这张表远超单卡 **HBM（High Bandwidth Memory，高带宽显存）** 容量，只能卸载到主机 **DRAM（Dynamic Random-Access Memory，动态随机存取内存）**。
+排查第 1 层的记忆注入偏差时，可以固定门控系数，依次对照表行号、主机原始字节和反量化结果。如果行号和字节都一致，缩放值却只差一个负号，需检查指数扩宽时是否发生了符号扩展。
 
-对照[vLLM Engram 主机卸载与 Prefetch 篇](../../vllm/22-engram-host-offload-and-prefetch/)，GPU 侧依赖 CUDA UVA 大页与 PTX 原语从主机直读。搬上华为昇腾 **NPU（Neural Processing Unit，神经网络处理器）** 后，系统必须解决四道工程问题（图 1）。它们分别是主机地址对齐、ARM NUMA 共享防迁移、`E8M0` 符号扩展修复，以及跨计算流与静态图的同步切换。
-
-```mermaid caption="图 1：昇腾 Engram 主机大表存储、ARM NUMA 共享、E8M0 解码与异步流同步主轴"
+```mermaid caption="图 1：第 1 层门控计算与查表就绪事件"
 flowchart TB
-  subgraph MEM["存储与共享层：HostUvaBuffer 与四级共享池"]
-    direction LR
-    H1["HostUvaBuffer<br/>64 KB 对齐 + 2^22 分块 ptrs"] --> H2["ARM NUMA 共享<br/>LocalSharedVmm / SharedUva + 禁 migrate_memory"]
-    H2 --> H3["跨机扩展<br/>SharedPoolOwner / HIXL RemoteReader"]
-  end
-  subgraph PREP["前置准备与 E8M0 修复"]
-    direction LR
-    P1["EngramModelState<br/>_gather_lookback_kernel<br/>收回溯"] --> P2["engram_lookup.py<br/>_decode_e8m0 & 0xFF 防符号扩展"]
-  end
-  subgraph SYNC["异步流水与 ACL<br/>Graph 同步分流"]
-    direction LR
-    S1["L0 掩盖 L1 / L2-L13 掩盖 L14<br/>fused_engram_gate 分流"] --> S2["图内捕获 / FULL ExternalEvent / 同步退回"]
-  end
-  MEM --> PREP --> SYNC
+  T["输入就绪"] --> M["主计算流<br/>执行第 0 层"]
+  T --> A["准备流<br/>查表与掩码"]
+  A -->|就绪事件| W["主流等待结果"]
+  M --> W
+  W --> Y["第 1 层注入记忆"]
 ```
 
-## HostUvaBuffer 存储与 ARM NUMA 共享
+## Engram 表项的主机内存寻址
 
-### 物理对齐、分块指针表与 A5 注册标志
-
-为了避免逐行发 PCIe H2D 拷贝，昇腾在 `engram/npu.py` 中构造 `HostUvaBuffer` 让设备算子按虚拟地址直接远程读取[^engram-uva]。实际落地须跨过四道硬件与运行时陷阱（图 2）。
+离散词号先决定要读哪几行，见[跨块回看](../../vllm/22-engram-host-offload-and-prefetch/)。为避免每次复制整张表，设备可以通过注册过的主机地址访问所需行。整个表的字节偏移可能超过 32 位整数范围，即使单个行号还很小。
 
 ![左栏展示 HostUvaBuffer 经 64 KB 对齐与 2^22 行切块映射给设备指针表 ptrs，右栏展示 level-2 休眠唤醒恢复机制与 A5 拒绝 PINNED 标志的 107000 报错边界](./diagrams/08-engram-host-storage.drawio '图 2：HostUvaBuffer 物理对齐、分块指针表与 A5 注册标志差异')
 
-四项工程防御对应以下真实约束[^engram-uva][^engram-flags]：
+令每段有 $C=2^{22}$ 行，行宽为 $b$ 字节。把行号 $r$ 分成段号和段内偏移，地址为 $\mathrm{ptrs}[\lfloor r/C\rfloor]+(r\bmod C)b$。分别测试 $C-1,C,C+1$ 三行。若跨段时才错，查指针表和地址乘法的整数宽度。
 
 - **64 KB 物理对齐**：A3 与 CANN 9.2 下非对齐主机内存会触发设备错读，构造器按 `64 * 1024` 向上取整基址并保留原始指针[^engram-uva]。
 - **2^22 行分块指针表**：3.84 亿行大表会溢出 Triton 32 位偏移，构造器每 `CHUNK_ROWS = 1 << 22` 行生成一段设备端 `int64` `ptrs` 查表[^engram-uva]。
@@ -61,17 +48,34 @@ flowchart TB
 - **ARM NUMA 防迁移护栏**：多卡共享大表往往横跨多个 ARM NUMA 节点。`NPUWorker` 调用 `bind_cpus()` 时传 `migrate_memory=not cpu_offload`，禁止绑核迁移已注册的共享大页[^worker-numa]。
 - **跨机共享池**：A3 超节点可通过 `SharedPoolOwner`（MemFabric BM `SDMA`）零拷贝共享池；A2 与 A5 则通过 `shared_rdma.py` 的 `RemoteReader` 经 **HIXL（Huawei Intelligent Interconnect Library，华为智能互联库）** 对接远端只读服务端池[^engram-pool][^engram-rdma]。
 
-## 前置计算与 E8M0 符号扩展修复
+## E8M0 指数的符号扩展与缩放值解码
 
-GPU 端在首层前直接发起哈希查找，昇腾则通过 `EngramModelState` 的前置钩子 `_prepare_engram_before_forward` 在进入第 0 层前完成槽位与回溯窗口准备[^engram-state]。
+微缩放格式 E8M0 把指数存成一个字节。对普通编码，指数的八位要放到 FP32 的第 23 到 30 位，最高的符号位必须是零。原始字节 `0x80` 表示 128，带偏置的指数是 $128-127=1$，应当得到 2。
 
-执行 `prepare_engram_inputs()` 期间，`_gather_lookback_kernel` 先在设备端收集每条请求的前置 `lookback_token_ids`，随后把 N-gram 哈希计算与主机表 Gather 派发到 `_engram_prepare_stream`[^engram-state][^engram-model-prep]。启用序列并行 SP 时，主线程必须先等待 `engram_mask_ready_event` 与 `engram_pending` 就绪后再对 `lookup` 执行 `sp_shard()`，防止切片拷贝读到未写完的查表行[^engram-sp-wait]。
+若先把它当成带符号八位数，扩宽时就会变成 `0xFFFFFF80`。左移 23 位取低 32 位得到 `0xC0000000`。指数仍是 128，符号却变成负，读出来是 **−2.0**。先与 `0xFF` 做按位与就能只留下原字节。[^e8m0-fix]
 
-对 `MXFP8` 量化存储的 Engram 表，Triton-Ascend 解码 `E8M0` 指数缩放因子时曾出现隐蔽的符号扩展故障（图 3）。
+![同一个字节 0x80 分别经符号扩展和按位与处理后左移，两个结果的指数相同，符号位不同，分别读作负二和正二](./diagrams/08-engram-e8m0-signext.drawio '图 3：昇腾 E8M0 无符号字节符号扩展故障与位域掩码修复')
 
-![上方展示 MSB 为 1 的 E8M0 字节 0x80，中栏展示直接转 int32 触发符号扩展导致左移 23 位后符号位变 1 且指数归零得到错误负零，下栏展示先与 0xFF 再左移 23 位还原 FP32 尺度 2.0](./diagrams/08-engram-e8m0-signext.drawio '图 3：昇腾 E8M0 无符号字节符号扩展故障与位域掩码修复')
+```python
+# a14_bits.py
+from math import isnan
+from struct import pack, unpack
 
-在 Triton-Ascend 中，若无符号字节值 $\ge 128$（最高位 `MSB = 1`），直接执行 `.to(tl.int32)` 可能触发有符号扩展把高 24 位全填为 1。左移 23 位拼装 IEEE 754 FP32 时，会导致符号位变 1 且指数归零[^e8m0-fix]。`engram_lookup.py` 的 `_decode_e8m0()` 用 `& 0xFF` 掩掉高位扩展，并为特殊编码 0 与 255 分别映射 `0x00400000`（$2^{-127}$）与 `0x7FC00000`（`NaN`）[^e8m0-fix]：
+def fp32(bits):
+    return unpack(">f", pack(">I", bits & 0xffffffff))[0]
+
+def decode(raw):
+    e = raw & 255
+    return fp32({0: 0x00400000, 255: 0x7fc00000}.get(e, e << 23))
+
+assert fp32(-128 << 23) == -2.0
+assert decode(-128) == decode(128) == 2.
+assert decode(0) == 2.**-127 and isnan(decode(255))
+assert all(decode(e) == 2.**(e-127) for e in range(255))
+print(hex((-128 << 23) & 0xffffffff), decode(-128))
+```
+
+特殊值 0 与 255 需要单独处理。若只测试指数 127，连丢掉按位与的错误实现都能通过。对照设备代码时注意区分数值类型转换与按原位模式重新解释。
 
 ```python
 # vllm_ascend/ops/triton/engram_lookup.py:8-17（消除 Ascend 字节符号扩展并映射 E8M0 特值）
@@ -84,13 +88,13 @@ def _decode_e8m0(scale):
     return bits.to(tl.float32, bitcast=True)
 ```
 
-## 异步 Prefetch 流水与 ACLGraph 流同步
+## 异步预取与门控计算的同步时机
 
-DeepSeek-V4.1 仅在第 1 层与第 14 层挂载 Engram 注入。如图 4 与图 5 所示，后台流在第 0 层计算期间预先拉取 L1 所需的 2×8 槽位向量并写回固定缓冲，再于 L2–L13 窗口内串行完成 L14 拉取[^engram-model-prep]。
+报告配置下，每个位置每层有三阶、每阶八头，查 24 个下标。具体宽度由模型配置决定。两处插入位置 L1 和 L14 的可重叠时间不同。L1 的数据在 L0 开始前后就要发起，L14 还可以借用中间多层的执行时间。[^width]
 
-![上方主计算流按 SP 前置哈希、Layer 0 全层计算、L1 门控、L2-L13 与 L14 门控推进；下方后台 Prefetch 流先取 L1 经 Evt 同步主计算流，再串行拉取 L14 并经第二个 Evt 放行](./diagrams/08-engram-prefetch-timeline.drawio '图 4：Engram 主计算流与后台 Prefetch 流异步掩盖时序')
+![准备流依次读取两份记忆，主流在 L1 和 L14 入口等待对应数据。每层的二元、三元、四元组各查八头，拼接宽度为 6144](./diagrams/08-engram-prefetch-timeline.drawio '图 4：Engram 主计算流与后台 Prefetch 流异步掩盖时序')
 
-读者可在图 5 中切换串行等待与双流异步掩盖模式，或拖动提前掩盖深度滑块，观察 L1 与 L14 处的通信等待空泡如何被 Layer 0 与 L2–L13 计算窗口吸收。
+若一段查表耗时 $p$，它与前面独立计算可重叠 $c$，则到消费点还要等 $\max(0,p-c)$。这是假设双方没有争用时的下界。图 5 假设两次搬运各用 24 微秒。把提前量从 24 调到 12 微秒，L1 与 L14 就要各等 12 微秒。相对串行的 48 微秒，等待还剩一半。此时总用时从 130 降到 106 微秒。再把提前量调到 0，核对两段等待分别出现在哪一层之前。图中的时长是教学设定，设备上还要量实际的排队和数据传输时间。
 
 <EngramPrefetchOverlapInteractive
   client:visible
@@ -99,7 +103,7 @@ DeepSeek-V4.1 仅在第 1 层与第 14 层挂载 Engram 注入。如图 4 与图
 
 到达 L1 与 L14 门控算子时，昇腾依据硬件能力位执行两路融合分发[^engram-layer]。A5 走无旋转 `fused_engram_gate`（`ENGRAM_UNROTATED_GATE`）；携带旋转矩阵的 A3 检查点先做逆旋转矩阵乘，再走两步分块归约的 `fused_engram_gate_a3`（`GATE_BLOCK_SIZE = 1024`），从而守住 A3 片上 **UB（Unified Buffer，片上统一缓冲）** 容量上限[^engram-gate]。
 
-进入静态图部署时，并行拓扑与图模式共同决定了流同步原语的落点。图 6 展示昇腾在单卡图内、多卡 `FULL` 图外置与分段编译退回三条路径上的同步机制[^engram-model-prep]。
+### 图捕获范围与跨流事件
 
 ![对照路径 A 单卡图内直接捕获 Aux Stream、路径 B 含 DP/TP 或 HIXL 的 FULL 图通过 ExternalEvent 跨图边界同步与退休重置、路径 C PIECEWISE 分段图退回主流同步](./diagrams/09-engram-aclgraph-sync.drawio '图 6：Engram 在三类图捕获与并行拓扑下的跨流同步分流')
 
@@ -107,7 +111,19 @@ DeepSeek-V4.1 仅在第 1 层与第 14 层挂载 Engram 注入。如图 4 与图
 - **路径 B（含 DP/TP 或 HIXL + `FULL` 图）**：跨卡通信或外部读取流放到图外 `_engram_prepare_stream`，主图在 L1/L14 消费前插入 `ExternalEvent` 等待与重置，若异常退出则由 `retire_engram_lookups(reset_events=True)` 清理事件防挂死[^engram-model-prep]。
 - **路径 C（`PIECEWISE` 分段图或关闭重叠）**：前向入口清空 `engram_pending`，在主计算流同步执行查表并直接进入门控，避免 TorchDynamo 追踪流控原语报错[^engram-model-prep]。
 
-## 双端对照、兼容边界与源码导航
+## 准备流与掩码缓冲区的验证
+
+在模拟运行环境中，打开重叠且图模式为 `FULL` 或 `NONE` 时，准备函数应看到辅助流。关闭重叠或进入 `PIECEWISE` 时应看到主流。两条路径都要验证 `mask_output_buffer` 就是预分配的对象。若只比较掩码数值，捕获后换地址的问题可能被漏掉。
+
+在 vllm-ascend 仓库根目录执行，本文未实测。
+
+```bash
+pytest tests/ut/models/test_engram_multistream.py::test_preparation_stream_and_buffer_reuse
+```
+
+最后一次实验固定主机表内容，只改变主流和辅助流的先后顺序。若地址和尺度都正确，只有第二次重放失败，就把两轮的事件对象、等待者与掩码地址带到[最后一章](../15-ascend-deepseek-v41-and-external-event/)。
+
+## GPU 与 NPU 的 Engram 实现对照
 
 下表从存储对齐、NUMA 共享、解码修复、Prefetch 流水与图同步五个维度汇总双端实现差异；核心源码结构收在下方折叠块中。
 
@@ -145,7 +161,9 @@ vllm-ascend/
 >
 > `vllm_ascend/models/deepseek_v41/engram/`、`ops/triton/engram_*.py` 与 `csrc/engram_hixl/native.cpp` 均在仓内开源并经实读核验；底层的 `aclrtHostRegisterV2`、`aclrtHostGetDevicePointer` 与 `memfabric_hybrid` 属闭源运行时库。受无真机卡环境限制，上述主机大表带宽与异步掩盖效率均**未实测**。
 
-前文已经把量化重排、注意力后端、MoE 融合、投机解码、mHC 穿层与 Engram 主机流水逐一拆清。最后一章[15 昇腾 DeepSeek-V4.1 与异步分桶](../15-ascend-deepseek-v41-and-external-event/)将把整网拼装起来，解析昇腾放弃 GPU DBO 双微批的深层原因，以及 `ExternalEvent` 按图桶预热和 DP `Dummy Batch` 越界防护机制。
+[第 15 章](../15-ascend-deepseek-v41-and-external-event/)接着检查模型能否通过微批配置校验，以及不同形状的静态图如何各自等待 Engram 结果。
+
+[^width]: `vllm_ascend/models/deepseek_v41/engram/layer.py:29` 按最大阶数、头数和头宽计算输入维度。报告参数见[模型卷的 Engram 配置](../../deepseek/08-engram/)。
 
 [^engram-uva]: `vllm_ascend/models/deepseek_v41/engram/npu.py:156-213, 296-384`（Apache-2.0），`HostUvaBuffer` 64 KB 对齐、`CHUNK_ROWS = 1 << 22` 分块指针、`register_buffer(..., persistent=False)` 与 `SharedUvaBuffer`。
 
@@ -161,11 +179,7 @@ vllm-ascend/
 
 [^engram-rdma]: `vllm_ascend/models/deepseek_v41/engram/shared_rdma.py:27-140` 与 `csrc/engram_hixl/native.cpp:34-148`（Apache-2.0），跨机 HIXL 远端读取服务端池。
 
-[^engram-state]: `vllm_ascend/models/deepseek_v41/engram/model_state.py:102-116, 257-345`（Apache-2.0），`EngramModelState` 前置钩子与 `_gather_lookback_kernel` 收集窗口。
-
 [^engram-model-prep]: `vllm_ascend/models/deepseek_v41/model.py:1755-1866`（Apache-2.0），`prepare_engram_inputs` 派发 `_engram_prepare_stream`、三路同步分流与 `retire_engram_lookups`。
-
-[^engram-sp-wait]: `vllm_ascend/models/deepseek_v41/model.py:1908-1986`（Apache-2.0），等待 `engram_pending` 就绪事件后再执行 `sp_shard(lookup)`。
 
 [^e8m0-fix]: `vllm_ascend/ops/triton/engram_lookup.py:9-17`（Apache-2.0），`_decode_e8m0` 按 `& 0xFF` 掩码消除符号扩展并处理 0 与 255 特值。
 

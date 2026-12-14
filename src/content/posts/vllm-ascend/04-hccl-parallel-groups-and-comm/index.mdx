@@ -1,6 +1,6 @@
 ---
 title: '04 HCCL 通信域、量化归约与并行流'
-description: 'vLLM 默认通信组与 BF16 归约在昇腾多卡下面临缓冲错位与互联带宽差异。本文对照上游分布式拓扑源码，拆解 A3 双芯 HCCS、专属 HCCL 域、HCCL_BUFFSIZE 旁路、量化归约与 SP/CP 通信流。'
+description: '从四卡同时达到峰值的反例推出 INT8 归约上限，再沿 HCCL 通信组、通道尺度、分片交换和跨流等待检查一次前向。'
 series: { id: vllm-ascend, order: 5 }
 pubDate: 2026-10-12
 draft: false
@@ -14,17 +14,11 @@ toc: true
   <code>vllm-ascend@b776261</code>
 </div>
 
-在[10 运行拓扑与集合通信](../../vllm/10-runtime-topology-and-collectives/)与[11 上下文并行 PCP/DCP](../../vllm/11-context-parallel-pcp-and-dcp/)中，上游 `vLLM` 通过五维重塑切分出 `TP`、`PP`、`DP`、`EP` 与 `CP` 群组，并依赖 `CustomAllreduce` 与 `NCCL` 对称内存压缩张量并行延迟。将其部署到昇腾集群时，**HCCL（Huawei Collective Communication Library，华为集合通信库）** 的缓冲机制会带来新约束。多代芯片互联带宽差异与长上下文流隔离同样影响通信设计。
+四张卡通过 AllReduce 汇总局部结果。若各卡独立将最大值量化到 127，并直接用有符号八位整数求和，四个同位置的 127 相加会得到 508，超出表示范围。设计量化归约时，需要同时确定参与通信的设备、量化尺度和累加精度。
 
-首先，上游默认群组缺少按组名分配 `hccl_buffer_size` 与去重复用的接口。同时，**MC2（Matrix Computation and Communication，通算融合）** 算子直接按 `HCCL_BUFFSIZE` 划分对称通信窗，叠加进程组缓冲配置会造成地址错位[^mc2-bypass]。其次，带宽受限的 Atlas A2 在大载荷 `BF16` `AllReduce` 阶段延迟突出，而双向带宽达 $784\text{ GB/s}$ 的 Atlas A3 双芯超节点启用量化归约反而因编解码固定开销净亏损[^qar-code]。
+## HCCL 通信组与集合通信范围
 
-本文沿启动期建域、缓冲旁路、量化归约到序列与上下文并行通信流的主线展开。有关四路 MoE 分发路由、`TokenDispatcherWithMC2`、`MegaMoE` 内联共享专家与动态 EPLB 的详细通信机制，收归[10 昇腾 MegaMoE 与 MC2 通算融合](../10-ascend-megamoe-and-mc2/)与[11 昇腾动态 EPLB 负载均衡](../11-ascend-dynamic-eplb/)继续拆解。
-
-## 启动期：专属 HCCL 域、A3 拓扑与缓冲旁路
-
-### 通信类体系与 `HcclPgRegistry` 去重
-
-在代码架构层面，`vllm_ascend` 通过 Worker 补丁将上游 `GroupCoordinator` 替换为 `GroupCoordinatorPatch`，并挂载 `HcclPgRegistry` 引用计数池对同构 HCCL 通信域去重[^patch-dist][^pg-reg]。如图 1 所示，设备侧 `NPUCommunicator` 取代 `CudaCommunicator`，依据代际挂载 `QuantizedAllReduce`（INT8）或 `Mxfp8AllReduce`（MXFP8），而权重更新等非 HCCL 进程组场景则由 `PyHcclCommunicator` 直接经 `ctypes` 调用 `libhccl.so` 原语[^npu-comm][^pyhccl]。
+集合通信库 HCCL（Huawei Collective Communication Library）按指定的通信组执行操作。张量并行组可能需要汇总部分和，流水段之间则可能只传递一份激活。[全局 Rank 与通信组映射](../../vllm/10-runtime-topology-and-collectives/)决定每个进程参与的归约范围。用整机卡数估算局部归约的量化范围，会高估参与者数量并损失精度。
 
 ```mermaid caption="图 1：vLLM 与 vLLM-Ascend 通信框架核心类关系对照"
 classDiagram
@@ -75,12 +69,6 @@ classDiagram
   NPUCommunicator ..> PyHcclCommunicator : 非 HCCL 组权重传输
 ```
 
-去重由 `HcclPgRegistry`（`vllm_ascend/patch/worker/_hccl_pg_registry.py:65-159`）与 `_resolve_reuse_domain` 协同保证[^patch-dist][^pg-reg]。只要后端为 `hccl`、成员列表相同、规范化 `hccl_config` 一致且属于同一 `reuse_domain`，`acquire` 就只递增 `refcount` 而跳过重复建组[^pg-reg]。
-
-其中 `reuse_domain` 将 `mc2` 与 `eplb` 各自隔离，其余域同归 `shared`；若 `pg_options` 含未知非默认字段则立即失效关闭以防误复用[^patch-dist][^pg-reg]。
-
-图 2 串联起从 `NPUWorker` 调用 `init_ascend_model_parallel` 到完成五维切分、注册去重域与初始化量化归约器的启动期完整调用时序[^parallel-state][^patch-dist]。
-
 ```mermaid caption="图 2：启动期通信组切分、缓冲分流与通信器构建调用时序"
 sequenceDiagram
   autonumber
@@ -100,7 +88,7 @@ sequenceDiagram
   WK->>PH: 为权重更新独立通道广播 hcclUniqueId 并初始化流原语
 ```
 
-### A3 双芯 HCCS 拓扑与五维网格专属域
+图 2 中建组、申请缓冲和创建通信器分别有成本。即便两个组的大小相同，只要成员或执行顺序不同，就不能仅凭大小认定它们可以共用同一通信上下文。
 
 在物理互联层，昇腾三代主力芯片形成三种组网底座[^hw-profile][^large-ep][^cpu-bind]。Atlas A2 单机 8 卡通过 **HCCS（Huawei Cache Coherence System，华为高速片间互联）** 全互联。跨机参数面走 200G 或 400G **RoCE（RDMA over Converged Ethernet，融合以太网无损转发）**。Atlas A5 集群进一步引入 **Unified Bus（灵衢统一总线）** 统一编址。
 
@@ -110,49 +98,9 @@ Atlas A3（910C）则在 `HardwareProfile` 中标记为 `DUAL_CHIP_CARD` 双芯�
 
 ![上方展示 Atlas A3 八卡双芯十六 Die 的 D2D 映射与 HCCS 高速总线；下方展示五维逻辑网格在 16 卡 DP=4 TP=4 下切分出标准 TP、细粒度 DP 轴 TP、KVPP、MC2 与 dynamic_eplb 隔离域](./diagrams/04-a3-topology-and-5d-groups.drawio '图 3：Atlas A3 双芯 16 卡 D2D HCCS 拓扑与五维网格专属通信域切分')
 
-| 通信域句柄        | `group_name` 标识      | 切分维度与成员范围                 | 复用域与核心用途                              |
-| :---------------- | :--------------------- | :--------------------------------- | :-------------------------------------------- |
-| MC2 通算组        | `"mc2"`                | 每个 `PP` 阶段内 `DP × PCP × TP`   | 专供 `MC2` 与 `MegaMoE` 通算融合算子使用      |
-| 动态 EPLB 组      | `"dynamic_eplb"`       | 同 `"mc2"`，仅开启动态 EPLB 时创建 | `"eplb"` 独立复用域，隔离后台权重迁移流量     |
-| KV 层并行组       | `"kvpp"`               | 每个 `DP × PP` 内 `PCP × TP`       | `MLA` 潜变量层并行广播，免除多卡整组冗余      |
-| 非对称 PD 组      | `"p_tp_{num}"`         | 仅 PD 生产者且 `pd_head_ratio > 1` | 非对称 `TP` 下对齐 `Prefill` 与 `Decode` 头组 |
-| 五类细粒度模块 TP | `"otp"` / `"mlptp"` 等 | 每个 `PP` 阶段内沿 `DP` 维切片     | 独立切分 `o_proj`、`MLP`、`LM Head` 等        |
-| 无通信占位组      | 无（不进 HCCL）        | 单卡逻辑占位（`world_size = 1`）   | 免除 `hcclCommInitRootInfoConfig` 握手开销    |
+### Rank 分组与设备互连拓扑
 
-以下源码切片展示五维网格切分 `_MC2` 与细粒度模块 `TP` 组沿 `DP` 轴构造的核心逻辑[^parallel-state]：
-
-```python
-# vllm_ascend/distributed/parallel_state.py:80-86,184-228 (5D 网格切分 _MC2 与细粒度 TP 组)
-all_ranks = torch.arange(world_size).reshape(
-    -1, global_dp_size, global_pp_size, global_pcp_size, global_tp_size
-)
-group_ranks = (
-    all_ranks.transpose(1, 2).reshape(-1, global_dp_size * global_pcp_size * global_tp_size).unbind(0)
-)
-_MC2 = init_model_parallel_group([x.tolist() for x in group_ranks], get_world_group().local_rank, backend, group_name="mc2")
-
-def _create_or_get_group(group_size: int, group_name: str) -> GroupCoordinator:
-    if group_size not in _group_cache:
-        rank_grid = torch.arange(world_size).reshape(global_pp_size, global_dp_size, global_tp_size)
-        group_ranks = [
-            rank_grid[pp_idx][c * group_size : (c + 1) * group_size, tp_idx].tolist()
-            for pp_idx in range(global_pp_size)
-            for c in range(global_dp_size // group_size)
-            for tp_idx in range(global_tp_size)
-        ]
-        _group_cache[group_size] = init_model_parallel_group(group_ranks, get_world_group().local_rank, backend, group_name=group_name)
-    return _group_cache[group_size]
-```
-
-### `HCCL_BUFFSIZE` 旁路与算子展开模式
-
-初始化上述通信组时，`GroupCoordinatorPatch` 调用 `create_hccl_pg_options` 构造底层进程组选项（`vllm_ascend/utils.py:1294-1341`）[^hccl-opts]。其中 `get_hccl_config_for_pg_options` 按组名分流缓冲配额：默认域分配 $200\text{ MB}$，`dp` 域按 $\max(\lceil(dp + 1) \times 4 / 1\text{ MiB}\rceil, 50)$ 至少分配 $50\text{ MB}$。同时，`dynamic_eplb` 域固定 $100\text{ MB}$，`sleep_lifecycle_anchor` 仅需 $1\text{ MB}$[^hccl-opts]。
-
-> [!IMPORTANT] 为何 `"mc2"` 组必须旁路 `hccl_buffer_size`
->
-> 当组名包含 `"mc2"` 时，`get_hccl_config_for_pg_options` 显式返回 `None`（`vllm_ascend/utils.py:1315-1316`）。底层 `MC2` 算子直接读取环境变量 `HCCL_BUFFSIZE` 划分对称通信窗偏移，若 `pg_options` 再次注入缓冲大小会引发通信窗内存对齐错位[^mc2-bypass][^csrc-tiling]。
-
-在算子调度层，`HCCL_OP_EXPANSION_MODE` 控制集合算子落点。设为 `AIV` 时算子绕开 AI CPU 调度，直接展开到 AI Vector Core 驱动 HCCS 或 RoCE 链路；在 A5 融合投影算子中设为 `CCU_SCHED` 则切入 `ccu` 模式（图 4）[^opt-doc][^dev-op]。
+在图 3 选定一张卡，分别列出同机设备和同一逻辑组的设备。跨机器的边可能改变带宽瓶颈。再用图 4 找这个组申请哪一份缓冲。若要从显存预算中扣除通信开销，先去掉重复引用的同一份物理缓冲。
 
 ```mermaid caption="图 4：create_hccl_pg_options 按组名分流缓冲、mc2 旁路与 HCCL_OP_EXPANSION_MODE 调度路由"
 flowchart TB
@@ -169,23 +117,37 @@ flowchart TB
   EXP -- "CCU_SCHED" --> CCU["A5 融合投影切入 ccu 模式"]
 ```
 
-## 量化归约：`INT8` 与 `MXFP8` 双路径拆解
+## 量化归约的全局尺度计算
+
+令卡 $i$ 上一个通道的浮点值为 $x_i$。若每卡独立使用尺度 $s_i$，收到整数和 $\sum_i q_i$ 时已经无法恢复 $\sum_i s_i q_i$。例如两卡都发整数 1，尺度分别是 2 和 100。整数和是 2，真实和却是 102。各卡可以预先协商统一尺度，或随数据传输各自的尺度，在接收端恢复数值后再归约。
 
 在 `NPUCommunicator` 中，针对大载荷 `BF16` 张量并行归约（默认 `min_numel = 16,777,216`，即 $[8192, 2048]$ 对应 $32\text{ MiB}$ 载荷），`vllm-ascend` 提供了 `INT8` 与 `MXFP8` 两条量化归约路径[^ascend-cfg][^qar-code][^mxfp8-code]。开启 `FlashComm1` 序列并行后系统会自动关闭量化归约，因为序列并行已将 `TP AllReduce` 替换为 `AllGather` 与 `ReduceScatter`[^ascend-cfg]。
-
-### `INT8` 整数安全缩放与 A3 拒用边界
 
 当输入满足二维以上、末维不小于 $64$、元素数达标 `min_numel` 的 `BF16` 张量，且设备为 A2 或显式配 `quant_dtype="int8"` 的 A5（`world_size <= 8`）时，调用进入 `QuantizedAllReduce`（`vllm_ascend/distributed/device_communicators/quantized_all_reduce.py:83-197`）[^qar-code]。
 
 路径先将输入展平为 `[rows, hidden]`，调用 `torch.linalg.vector_norm(flat, dim=0, ord=float("inf"))` 单算子求取每通道绝对极值。这避免了额外分配临时绝对值张量，经 `FP32 MAX` 归约后按 `max_q = 127 // world_size` 计算缩放因子[^qar-code]。
 
-这里有一项关键整数溢出防护：以 4 卡为例，若允许单卡量化到 $32$，当 4 张卡同时持有极值时定点求和达到 $128$ 而在 `HCCL` 中发生 `int8` 回绕溢出。采用整除下界后最大和值锁定在 $124$ 以内，省去代价高昂的截断算子[^qar-code][^qar-test]：
+对 $p$ 卡的有符号对称量化，要求即使所有卡同时取正峰值也满足 $pQ\le127$。令 $Q=\lfloor127/p\rfloor$。四卡时只能取 31。按最近整数舍入且不裁剪，单卡舍入误差至多半个尺度，和的误差至多 $ps/2$。
 
-$$q_{\max} = \left\lfloor \frac{127}{\text{world\_size}} \right\rfloor = 31 \quad \Longrightarrow \quad 4 \times 31 = 124 \le 127$$
+```python
+# a04_reduce.py
+def quant_sum(xs):
+    limit = 127//len(xs)
+    scale = max(map(abs, xs))/limit or 1.
+    q = [round(x/scale) for x in xs]
+    assert abs(sum(q)) <= 127
+    result = sum(q)*scale
+    assert abs(result-sum(xs)) <= len(xs)*scale/2 + 1e-9
+    return sum(q), result
 
-完成 `npu_quantize` 与减半的 `16 MiB` `int8` `AllReduce` 后，算子调用 `npu_anti_quant` 以异地输出返回新张量，免除就地回写的额外显存读写拷贝[^qar-code]。组规模大于 $8$（如 `EP = 16`）自动回退普通 `BF16`，而构造期遇到 Atlas A3 或 310P 直接抛 `RuntimeError`[^qar-code]。拒绝 A3 是因为它的 `BF16` HCCS 带宽约为 A2 的 $2.6$ 倍，但极值同步与编解码固定开销不变。上游实测在 $5\text{–}320\text{ MiB}$ 全区间均是负收益；而 A2 在 4 卡 `910B3` 上的盈亏平衡点约 $20\text{–}24\text{ MiB}$，$32\text{ MiB}$ 起耗时可降 $29\%$ 至 $37\%$[^qar-code]。
+assert quant_sum([32]*4) == (124, 128.)
+assert quant_sum([0]*4) == (0, 0.)
+print(quant_sum([32, -16, 0.1, 1]))
+```
 
-### A5 `MXFP8` 四步打包交换与对齐门禁
+零通道单独处理是为了避开除零。再把第四个数增大一千倍，前三个小数可能全部舍入成零。满足整数范围只保证加法安全，能否接受精度损失还要逐层比较输出。
+
+### MXFP8 归约中的尺度交换
 
 Atlas A5 具备原生 **MXFP8（Microscaling FP8，微缩放 8 位浮点）** 算子，省略 `quant_dtype` 时默认启用 `Mxfp8AllReduce`（`vllm_ascend/distributed/device_communicators/mxfp8_all_reduce.py:32-154`）[^ascend-cfg][^mxfp8-code]。它不依赖专用量化归约原语，而是在现有进程组上执行四步流水：
 
@@ -197,6 +159,9 @@ Atlas A5 具备原生 **MXFP8（Microscaling FP8，微缩放 8 位浮点）** �
 由于反量化算子要求缩放因子成对排布（$32 \times 2 = 64$），且行切分必须整除卡数，运行前会校验 `hidden % 64 == 0`、`rows % world_size == 0` 与 `world_size in {2, 4, 8}`[^mxfp8-code]。图 5 对比两条路径的张量字节带与行分片交换结构，下方给出对应源码切片。
 
 ![上方展示 A2/A5 INT8 路径把 32 MiB BF16 压缩为 16 MiB INT8 字节带并限制 max_q=31；下方展示 A5 MXFP8 将 E4M3FN 与 E8M0 uint8 拼接后按 2048 行切片执行 AllToAll 与 AllGather](./diagrams/04-quantized-ar-int8-mxfp8.drawio '图 5：贯穿样本下 INT8 与 MXFP8 量化 AllReduce 张量字节带与分片交换布局')
+
+<details>
+<summary>对照量化、交换与按行重建</summary>
 
 ```python
 # vllm_ascend/distributed/device_communicators/quantized_all_reduce.py:181-197 (INT8 整数安全缩放归约)
@@ -222,11 +187,11 @@ dist.all_gather_into_tensor(output.view(rows, hidden), partial, group=self.group
 return output
 ```
 
-## 序列并行（SP）与上下文并行（CP）通信流
+</details>
 
-### 序列并行 `MM + ReduceScatter` 通算融合
+## 序列并行中的 ReduceScatter 与 AllGather
 
-开启 `FlashComm1` 序列并行后，激活沿 `token` 维以 `sp_all_gather` 与 `sp_reduce_scatter`（按 `(-T) % tp_size` 对齐第 0 维）交换[^sp-ops]。针对行并行投影紧跟 `ReduceScatter` 的延迟热点，昇腾在 FX 图编译层与算子层同时落地了通算融合（图 6）[^mmrs-pass][^mmrs-op]：
+AllReduce 让每张卡获得完整结果。若下一层沿序列维切分，ReduceScatter 可以在求和后仅为各卡保留所需的局部行，待需要完整序列时再执行 AllGather。此时针对 AllReduce 的量化优化可能不再适用。
 
 - **FX 图编译改写**：`MatmulReduceScatterFusionPass` 匹配无偏置 `unquantized_gemm` 与 Zero Padding 拼接，把填充前移到输入窄激活并换为 `npu_mm_reduce_scatter_base`（`TP` 属 `{2, 4, 8}` 且归约维在 `[256, 65535)`）[^mmrs-pass]。
 - **算子层动态门禁**：`SequenceParallelMMReduceScatterOp` 按步校验纯 Prefill 批、`BF16` 与 `ACL_FORMAT_FRACTAL_ND` 权重后触发融合，未命中则无缝回退普通矩阵乘加 `sp_reduce_scatter`[^mmrs-op]。
@@ -243,6 +208,9 @@ flowchart LR
   end
 ```
 
+<details>
+<summary>查阅矩阵乘与分片归约的匹配条件</summary>
+
 ```python
 # vllm_ascend/ops/mmrs.py:173-185 (SequenceParallelMMReduceScatterOp 窄输入填充与融合发射)
 logger.info_once("Layer MMRS fused path active")
@@ -254,12 +222,7 @@ return DeviceOperator.npu_mm_reduce_scatter_base(
 )
 ```
 
-### 上下文并行（CP）异步流与 MoE 通信边界
-
-在长上下文场景下，昇腾拆分出两条异步流重叠通信延迟（图 7）。**PCP（Prefill Context Parallelism，Prefill 上下文并行）** 与 **DCP（Decode Context Parallelism，解码上下文并行）** 各自隔离调度[^cp-common][^mla-cp][^utils-streams]：
-
-- **PCP Prefill 通信流**：通过 `get_pcp_group()` 在 `cp_chunkedprefill_comm_stream` 异步 `AllGather` 切分后的上下文 KV；当开启 `KVPP` 时复用 `PCP × TP` 域广播目标层[^utils-streams]。
-- **DCP 解码流与 LSE 归并**：通过 `get_dcp_group()` 在 `cp_decode_comm_stream` 收集本地注意力分片输出与 `softmax_lse`，再在 A2/A3 上调用分块 Triton 算子 `fused_dcp_lse_combine` 归并结果；PD 传输则以 `get_cp_group` 对齐头组[^mla-cp][^kv-cp-utils]。
+</details>
 
 ```mermaid caption="图 7：PCP/DCP 上下文并行异步通信流与稀疏索引聚合时序"
 sequenceDiagram
@@ -279,9 +242,9 @@ sequenceDiagram
   end
 ```
 
-至于 MoE 层的四路路由选择与 `TokenDispatcherWithMC2` 调度，将在[10 昇腾 MegaMoE 与 MC2 通算融合](../10-ascend-megamoe-and-mc2/)继续展开。同时，`MegaMoE` 内联共享专家流的防死锁契约与 `dynamic_eplb` 独立通信域异步权重迁移，也分别收归[10 昇腾 MegaMoE 与 MC2 通算融合](../10-ascend-megamoe-and-mc2/)和[11 昇腾动态 EPLB 负载均衡](../11-ascend-dynamic-eplb/)。
+在图 7 标出通信流最后一次写入和计算流第一次读取。去掉中间的等待，即使所有卡的调用顺序完全一致也可能读到旧值。先用同步版本核对局部和与行顺序，再打开异步查事件依赖。
 
-## 附录：双端对照、源码导航与验证边界
+## GPU 与 NPU 的集合通信实现对照
 
 图 8 汇总了 `vLLM`（GPU）与 `vLLM-Ascend`（NPU）在通信底座四个执行阶段的核心分叉。
 
@@ -307,9 +270,9 @@ flowchart TB
 | 序列并行算子融合 | `sequence_parallel.py` 原语与 `SymmMem` 融合             | `MatmulReduceScatterFusionPass` 前移 `Zero Padding` + `npu_mm_rs_base`    |
 | 上下文并行隔离   | 通用 `get_dcp_group()` / `get_pcp_group()` 同步收集      | `cp_chunkedprefill_comm_stream` / `cp_decode_comm_stream` + Triton LSE    |
 
-### 源码目录树与改码影响面
+### 通信模块与变更依赖
 
-下列折叠目录树与改码影响面表供定位双端通信底座核心入口时速查：
+下表按功能列出两端通信模块的源码入口。
 
 <details>
 <summary>展开仓库目录树与核心模块路径</summary>
@@ -351,7 +314,7 @@ vllm_ascend/
 | 修改 `INT8` / `MXFP8` 归约门禁  | `device_communicators/cuda_communicator.py` | `quantized_all_reduce.py`、`mxfp8_all_reduce.py`、`ascend_config.py` | `max_q = 127 // ws`、`hidden % 64` 与 SP 互斥              |
 | 扩展 `MM+RS` 融合或 `CP` 异步流 | `models/common/ops/sequence_parallel.py`    | `ops/mmrs.py`、`mm_reduce_scatter_fusion_pass.py`、`mla_cp.py`       | `ACL_FORMAT_FRACTAL_ND` 权重格式与 `fused_dcp_lse_combine` |
 
-### 互斥约束、开闭源边界与上游单测
+### 通信配置限制与上游测试
 
 > [!NOTE] 运行互斥、死锁防线与开闭源边界
 >
@@ -379,50 +342,20 @@ pytest tests/ut/patch/worker/patch_common/test_patch_distributed.py \
 
 [^ascend-cfg]: `vllm_ascend/ascend_config.py:414-469,804-823,873-877,910-918`（Apache-2.0），`QuantizedAllReduceConfig` 默认值与 `TP` 前置校验及 SP 互斥。
 
-[^opt-doc]: `docs/source/developer_guide/performance_and_debug/optimization_and_tuning.md:126-140`（Apache-2.0），`HCCL_OP_EXPANSION_MODE="AIV"`、`HCCL_INTRA_ROCE_ENABLE` 与 `HCCL_BUFFSIZE`。
-
-[^patch-dist]: `vllm_ascend/patch/worker/patch_distributed.py:40-258`（Apache-2.0），`GroupCoordinatorPatch` 替换上游 `GroupCoordinator`、`create_hccl_pg_options` 注入与 `_resolve_reuse_domain`。
-
-[^pg-reg]: `vllm_ascend/patch/worker/_hccl_pg_registry.py:40-159`（Apache-2.0），`HcclPgRegistry` 与 `make_hccl_pg_key` 按 `reuse_domain` 去重。
-
-[^pyhccl]: `vllm_ascend/distributed/device_communicators/pyhccl.py:37-185`（Apache-2.0），`PyHcclCommunicator` 为非 HCCL / `StatelessProcessGroup` 广播 `hcclUniqueId` 并直接发射流操作。
-
 [^hw-profile]: `vllm_ascend/device/hardware_profile.py:418-568`（Apache-2.0），A2/A3/310P/A5 硬件能力位、`DUAL_CHIP_CARD` 与 `moe_comm_policy` 分流。
 
 [^large-ep]: `docs/source/user_guide/feature_guide/large_scale_ep.md:12-55`（Apache-2.0），A2 机内 HCCS 跨机 RoCE 与 A3 机内跨机全 HCCS、`npu-smi info -t spod-info` 及 `hccn_tool -hccs_ping`。
 
 [^cpu-bind]: `vllm_ascend/cpu_binding.py:736-744`（Apache-2.0），A3 双芯卡按 `card_id = npu // 2`、`chip_id = npu % 2` 查询物理拓扑。
 
-[^hccl-opts]: `vllm_ascend/utils.py:73-77,1294-1341`（Apache-2.0），`create_hccl_pg_options` 与 `get_hccl_config_for_pg_options` 按组名分配缓冲大小。
-
-[^mc2-bypass]: `vllm_ascend/utils.py:1312-1316`（Apache-2.0），组名含 `"mc2"` 时返回 `None` 以避免覆盖 `HCCL_BUFFSIZE` 通信窗划分。
-
-[^csrc-tiling]: `csrc/mc2/dispatch_ffn_combine/op_host/dispatch_ffn_combine_tiling.cpp:66-70`（Apache-2.0），读取 `HCCL_BUFFSIZE` 切分对称通信窗。
-
-[^dev-op]: `vllm_ascend/device/device_op.py:1309-1339`（Apache-2.0），`DeviceOperator.npu_mm_reduce_scatter_base` 读取 `HCCL_OP_EXPANSION_MODE` 切换 `ccu` 模式。
-
 [^pyhccl-wrap]: `vllm_ascend/distributed/device_communicators/pyhccl_wrapper.py:113-250`（Apache-2.0），`HCCLLibrary` 基于 `ctypes.CDLL` 导出 `libhccl.so` 核心符号。
-
-[^npu-comm]: `vllm_ascend/distributed/device_communicators/npu_communicator.py:30-103`（Apache-2.0），`NPUCommunicator` 挂载量化归约分发。
 
 [^mmrs-op]: `vllm_ascend/ops/mmrs.py:23-185`（Apache-2.0），`SequenceParallelMMReduceScatterOp` 门禁检查与 `ACL_FORMAT_FRACTAL_ND` 权重融合调用。
 
-[^cp-common]: `vllm_ascend/attention/context_parallel/common_cp.py:109-180`（Apache-2.0），`DCPImplMixin` 持有 `get_dcp_group()` / `get_pcp_group()` 集合通信方法。
-
 [^qar-code]: `vllm_ascend/distributed/device_communicators/quantized_all_reduce.py:16-61,77-197`（Apache-2.0），`QuantizedAllReduce` A2/A5 启用边界、A3 2.6 倍带宽净亏损拒用依据与 `max_q = 127 // world_size` 实现。
-
-[^qar-test]: `tests/ut/distributed/device_communicators/test_quantized_all_reduce.py:18-34,141-199`（Apache-2.0），验证 `ws=4` 下 `32 × 4 = 128` INT8 回绕与 `clamp` 算子性能陷阱。
 
 [^mxfp8-code]: `vllm_ascend/distributed/device_communicators/mxfp8_all_reduce.py:23-154`（Apache-2.0），`Mxfp8AllReduce` 四步归约与 `hidden % 64` 对齐门禁。
 
-[^sp-ops]: `vllm_ascend/models/common/ops/sequence_parallel.py:25-102`（Apache-2.0），`sp_shard`、`sp_all_gather` 与 `sp_reduce_scatter` 原语。
-
 [^mmrs-pass]: `vllm_ascend/compilation/passes/mm_reduce_scatter_fusion_pass.py:24-190`（Apache-2.0），`MatmulReduceScatterFusionPass` 前移 `Zero Padding` 并替换为 `npu_mm_reduce_scatter_base`。
-
-[^mla-cp]: `vllm_ascend/attention/context_parallel/mla_cp.py:37-120`（Apache-2.0），`cp_decode_comm_stream` 与 `fused_dcp_lse_combine`。
-
-[^utils-streams]: `vllm_ascend/utils.py:69-72,720-740`（Apache-2.0），`cp_chunkedprefill_comm_stream` 与 `cp_decode_comm_stream`。
-
-[^kv-cp-utils]: `vllm_ascend/distributed/kv_transfer/utils/utils.py:116-128`（Apache-2.0），`get_cp_group` 计算与注意力头组对齐的传输子域。
 
 [^fgtp-doc]: `docs/source/user_guide/feature_guide/Fine_grained_TP.md:1-112`（Apache-2.0），细粒度 `TP` 五个旋钮的 `TP=1`/`PCP=1` 前置条件与组合切分规则。

@@ -1,3 +1,4 @@
+import './draft-positions.css';
 import { useRef, useState } from 'react';
 import { type Step } from '@/interactive/kit';
 import {
@@ -55,7 +56,8 @@ export function buildSpeculativeEngineSteps(): Step<SpeculativeEngineStepState>[
         cut: 2,
         formulaTex: '$\\frac{1-0.70^4}{1-0.70}=2.53,\\;\\text{rejected}=1$',
       },
-      caption: 'K=3 样本接受 d1 与 d2、在 pos 12 拒绝 d3 并重采样补出修正 token，游标前进 3 位。',
+      caption:
+        'K=3 样本接受 d1 与 d2。用位置 12 的分数校验位置 13 的 d3，改采 t13*，游标前进 3 位。',
     },
     {
       label: '高接受率全收',
@@ -272,7 +274,7 @@ function SpeculativeStage({
 
           let tone: AnyTone;
           let hatched = false;
-          const topText = `pos ${10 + c}`;
+          const topText = `分数 ${10 + c}`;
           let midText: string;
           let subText: string;
 
@@ -317,7 +319,7 @@ function SpeculativeStage({
                 label={
                   isBonusSlot
                     ? '模拟全部接受并采样 Bonus token'
-                    : `模拟在 d${c + 1}（pos ${10 + c}）处触发拒绝`
+                    : `模拟在 d${c + 1}（位置 ${11 + c}，用位置 ${10 + c} 打分）处触发拒绝`
                 }
                 active={isCutFocus}
                 onActivate={() => onSelectCut(c)}
@@ -436,10 +438,11 @@ export function SpeculativeEngineInteractive({
   const numSampled = acceptedDrafts + 1;
   const numRejected = k + 1 - numSampled;
 
-  const caption =
+  const outcome =
     acceptedDrafts === k
-      ? `当 $\\alpha=${alpha.toFixed(2)}$、$K=${k}$ 时，全部 ${k} 个候选通过校验并激活末位 Bonus 槽位，单步提交 ${numSampled} 个 token（$\\text{num\\_rejected}=0$），期望产出 $\\frac{1-\\alpha^{${k + 1}}}{1-\\alpha}=${expected.toFixed(2)}$。`
-      : `当 $\\alpha=${alpha.toFixed(2)}$、$K=${k}$ 时，前缀接受 ${acceptedDrafts} 个候选并在 $\\text{pos}\\,${10 + acceptedDrafts}$ 拒绝 $d_{${acceptedDrafts + 1}}$，重采样补出 $t_{${11 + acceptedDrafts}}^*$ 后将游标回退 ${numRejected} 步至 ${10 + numSampled}，单步期望产出 ${expected.toFixed(2)} token。`;
+      ? `全部 ${k} 个候选通过，额外采样一个 Bonus token。`
+      : `用位置 ${10 + acceptedDrafts} 的分数校验位置 ${11 + acceptedDrafts} 的 d${acceptedDrafts + 1}，拒绝后改采 t${11 + acceptedDrafts}*。下一轮覆盖位置 ${11 + acceptedDrafts} 的旧 KV。`;
+  const caption = `${activeCut === null ? '按期望取整演示' : '指定断点演示'}。${outcome}这次提交 ${numSampled} 个 token，游标回退 ${numRejected} 位至 ${10 + numSampled}。理论期望为 ${expected.toFixed(2)} 个。`;
 
   return (
     <InteractiveFigure
@@ -503,23 +506,55 @@ export function SpeculativeEngineInteractive({
             />
           </div>
           <div className="wisp-tl-bar__right">
-            <span className="wisp-tl-bar__hint">点击校验槽位可手动模拟拒绝与回退位置</span>
+            <span className="wisp-tl-bar__hint">点击候选模拟拒绝，点击全收查看奖励位置</span>
           </div>
         </div>
       }
     >
-      <SpeculativeStage
-        alpha={alpha}
-        k={k}
-        beat={effBeat}
-        acceptedDrafts={acceptedDrafts}
-        onSelectCut={(cut) => {
-          setTourPlaying(false);
-          if (cut === manualCut) seq.restart();
-          else setManualCut(cut);
-        }}
-        onHoverCut={setHoveredCut}
-      />
+      <div className="draft-positions-chart">
+        <SpeculativeStage
+          alpha={alpha}
+          k={k}
+          beat={effBeat}
+          acceptedDrafts={acceptedDrafts}
+          onSelectCut={(cut) => {
+            setTourPlaying(false);
+            if (cut === manualCut) seq.restart();
+            else setManualCut(cut);
+          }}
+          onHoverCut={setHoveredCut}
+        />
+      </div>
+      <div className="draft-positions-rows">
+        <strong>选择首个被拒绝的候选</strong>
+        {Array.from({ length: k + 1 }, (_, i) => (
+          <button
+            type="button"
+            key={i}
+            aria-pressed={acceptedDrafts === i}
+            onClick={() => {
+              setTourPlaying(false);
+              setHoveredCut(null);
+              setManualCut(i);
+            }}
+          >
+            <span>{i === k ? '全收' : `d${i + 1}`}</span>
+            <span>{i === k ? '采样 Bonus' : `位置 ${10 + i} 给 ${11 + i} 打分`}</span>
+            <span>
+              {i < acceptedDrafts
+                ? '接受'
+                : i > acceptedDrafts
+                  ? '跳过'
+                  : i === k
+                    ? '追加'
+                    : `改采 t${11 + i}*`}
+            </span>
+          </button>
+        ))}
+        <span>
+          提交 {numSampled} 个 · 回退 {numRejected} 位 · 游标 {10 + numSampled}
+        </span>
+      </div>
     </InteractiveFigure>
   );
 }

@@ -1,6 +1,6 @@
 ---
 title: '21 mHC 四流残差与算子延迟融合'
-description: 'mHC 在相邻子层之间传递四路残差。把上一层的更新和下一层的聚合合并起来，可以减少中间张量的读写。首层、Engram 注入层和跨卡归约各有不同的处理方式。'
+description: 'mHC 融合算子需要区分局部增量与全量残差。首层、记忆注入层和普通层的输入差异限制了跨层融合及归约顺序。'
 series: { id: vllm, order: 22 }
 pubDate: 2026-10-27
 draft: false
@@ -13,26 +13,44 @@ toc: true
   <code>vllm@99b0b0b0</code>
 </div>
 
-DeepSeek-V4.1 将每层隐藏状态扩宽为 $4$ 条残差流（`hc_mult = 4`，`hidden_size = 5120`，BF16 张量形状 `[T, 4, 5120]`），通过 **mHC（Manifold Hyper-Connections，流形超连接）** 稳定深层梯度传递。如果每个算子都把四路残差写回显存，下一个算子又要把它们读出来。Attention 和 MoE 子层之间因此多了几次显存访问。
+两张卡分别计算出 2 和 3 的局部专家增量，并各自持有完整残差 10。若在归约前加上残差，求和结果为 $(2+10)+(3+10)=25$。先归约局部增量再加残差，结果为 $2+3+10=15$。差额来自重复累加的全量残差。
 
-[第 07 章](../../deepseek/07-mhc/)介绍了 mHC 和 Sinkhorn 投影的数学原理。这里按单个 token 估算显存读写量，再看 NVIDIA GPU 上的算子融合、权重重排和跨卡归约。CUDA 流调度与 `DBO` 互斥规则见[23 DeepSeek-V4.1 前向计算与 DBO 调度](../23-deepseek-v41-and-dbo-overlap/)，昇腾侧成对自定义算子见[13 昇腾 mHC 四流残差融合][asc-mhc]。
+## mHC 中的分片增量与全量残差
 
-## mHC 残差更新与下一层聚合的融合
+设 $X$ 为各卡相同的四流状态，$y_i$ 为卡 $i$ 的部分结果。[四流残差](../../deepseek/07-mhc/)用 $B$ 混合旧流、$C$ 写入增量，应当计算 $BX+C\sum_i y_i$。若把整个表达式拿去按卡求和，$p$ 张卡会多加 $(p-1)BX$。延迟归约允许把等待放到下一边界，不能改变哪一项参加归约。
 
-### 融合前后的显存读写量
+```python
+# v21_boundary.py
+from math import sqrt
+x, post, read = [10, 20, 30, 40], [1, 2, 1, 0], [.5, .5, 0, 0]
+parts = [2, 3]
+def update(total):
+    return [v+c*total for v, c in zip(x, post)]
 
-取 $T = 1$、隐藏维度 $d = 5120$，按读写的元素个数估算两个子层之间的访存量。如果按朴素顺序拆为四个独立算子，Post 更新需读 `5d` 写 `4d`，混合系数投影重读 `4d`。接着 Pre 聚合读 `4d` 写 `1d`，最后 `RMSNorm` 读 `1d` 写 `1d`，单边界 **HBM（High Bandwidth Memory，高带宽显存）** 读写量合计为 `20d`[^vllm-mhc-layer]。
+right = update(sum(parts))
+wrong = list(map(sum, zip(*(update(y) for y in parts))))
+assert [a-b for a,b in zip(wrong, right)] == x
+assert sum(a*b for a,b in zip(read, right)) == 22.5
+def norm(z):
+    r = sqrt(sum(v*v for v in z)/len(z))
+    return [v/r for v in z]
+assert norm([2., 3.]) != [1., 1.]
+print(right, wrong)
+```
 
-为减少重复读取，`vLLM` 在通用层定义了延迟融合原语 `MHCPreDelayedOp` 与 `MHCFusedPostPreOp`（`vllm/model_executor/layers/mhc.py:313, 790`），并在 DeepSeek-V4.1 中由 `mhc_shifted_post_pre`（`vllm/models/deepseek_v41/nvidia/ops/mhc.py:553-870`）统一分派[^vllm-mhc-layer][^vllm-dsv41-mhc]。上一层提前算出当前层要用的折叠系数 `pre_mix`，再传给下一次融合计算：
+这里令 $B$ 为单位阵。还可以把两卡结果改成正负相反，正确路径只剩一次残差。最后一个断言提示另一个边界，按整行统计量归一化通常不能拆成各分片独立归一化。
 
-- **片上单次合并读写**：本边界只需读入子层输出 `y_l`（`1d`）与旧四流 `X_l`（`4d`），在片上更新出新四流 `X_{l+1}`，立即用随身携带的 `pre_mix` 完成折叠与 `RMSNorm`，同时投影算出下一边界的混合系数与新 `pre_mix`。
-- **访存直接折半**：只需把新四流 `X_{l+1}`（`4d`）与下一子层输入 `h`（`1d`）写回 HBM，读 `5d` 加写 `5d` 总计 `10d`（图 1）。
+## 跨层残差读写融合与权重依赖
+
+四流更新写出后立刻又被下一次读取。若读权重已就绪，计算一个分块时就可以同时写回新四流、累加下一次输入和投影。下图统计大张量读写，不含小系数。令 $d$ 是单流宽度，读出一次旧四流和一次增量为 $5d$，写回一次新四流和一次聚合结果也为 $5d$。
 
 ![上方展示朴素 4 算子边界往返 HBM 达 20d，左下展示 vLLM GPU 通过 mhc_shifted_post_pre 时移融合降至 10d，右下对照 vLLM-Ascend 成对自定义算子](./diagrams/12-mhc-delayed-10d-fusion.drawio '图 1：融合前后的显存读写量对比')
 
-### 首层广播、Engram 注入与 SM100 权重重排
+### 首层与末层的特殊处理
 
-时移融合在整网中存在两个特例边界以及一项针对 SM100 的权重重排优化[^vllm-dsv41-model][^vllm-mhc-boundary]：
+首层的四条流来自同一份嵌入 $x$。将四片线性投影 $W_i$ 先相加再乘 $x$，与四次各自投影后求和等价。只要四流中有一条已写入不同的值，这个恒等式就失效了。
+
+另一个例外是记忆注入。若在旧状态写回后、下一层聚合前插入 Engram，提前聚合就会漏掉记忆增量。查源码时要把上一层的收尾和当前层的开头一起读。[^vllm-dsv41-model][^vllm-mhc-boundary]
 
 1. **第 0 层广播折叠**：入口 `hc_expand` 将嵌入复制为 $4$ 流。加载后 `finalize_mhc_broadcast_weights()`（`nvidia/model.py:1778-1792`）沿流维求和投影权重为 `hc_attn_fn_broadcast`，使首层仅读 `1d` 嵌入。
 2. **Engram 注入层显式拆开**：在 L1 与 L14 前，前驱 MoE 不延迟归约。`DeepseekV4DecoderLayer.forward`（`nvidia/model.py:680-735`）把边界拆为 `boundary_all_reduce` + `mhc_post_tilelang` → `self.engram` → `mhc_pre`。
@@ -41,6 +59,9 @@ DeepSeek-V4.1 将每层隐藏状态扩宽为 $4$ 条残差流（`hc_mult = 4`，
 图 2 展示了第 0 层广播求和与 SM100 `prepare_boundary_weight()` 的位宽拆分和片段布局。重排后每个 Warp 每步从 L2 直拉 $512\text{ B}$ 进入张量核心，免去 **SMEM（Shared Memory，共享内存）** 暂存。这也让双 CTA 得以常驻单 **SM（Streaming Multiprocessor，流式多处理器）** 运行[^vllm-mhc-boundary]。
 
 ![上方展示第 0 层启动折叠 finalize_mhc_broadcast_weights 将 4 流投影权求和消去重复读；下方展示 SM100 prepare_boundary_weight 先舍入 TF32 再拆成双 BF16 高低分片并重排为 512 B MMA 片段](./diagrams/08-mhc-weight-repack.drawio '图 2：首层广播与 SM100 权重重排')
+
+<details>
+<summary>核对记忆注入边界与权重重排</summary>
 
 下面的代码摘自 `nvidia/model.py` 与 `ops/mhc_boundary.py`，展示了 Engram 层显式拆开边界与双 BF16 精确拆分的真实实现[^vllm-dsv41-model][^vllm-mhc-boundary]：
 
@@ -68,9 +89,9 @@ hi = rounded.to(torch.bfloat16)
 lo = (rounded - hi.float()).to(torch.bfloat16)
 ```
 
-## GPU 后端选择与跨卡归约
+</details>
 
-### 不同 GPU 架构下的批大小阈值
+## AllReduce 与残差混合的算子融合
 
 在 `mhc_shifted_post_pre` 中，`vLLM` 依据 GPU 架构能力与批行数 `M` 在多套后端间动态分流[^vllm-dsv41-mhc][^vllm-lamport-mhc]：
 
@@ -98,7 +119,7 @@ flowchart TB
     LAMP -->|"M >= 64"| BT["BT 两跳单播：按 t % tp 归约后再多播"]
 ```
 
-### Lamport 邮箱与两种归约协议
+选择融合实现时，需要核对输入增量是否已经归约、当前批次的有效行数，以及本次执行能否独占跨卡邮箱。若调用者已经完成归约，再执行带归约的融合路径，示例中的增量 5 就会被重复累加为 10。
 
 `AllReduceMHC`（`all_reduce_mhc.py:28-128, 1224-1255`）把跨卡 **TP（Tensor Parallelism，张量并行）** 归约与 mHC Post 混合、折叠及 `RMSNorm` 融为一体。它必须满足两项约束：不能在每次图重放前加全局栅栏清零，且需兼顾小批量延迟与中大批量 **NVLink（NVIDIA 高速卡间互连）** 带宽[^vllm-lamport-mhc]。
 
@@ -112,6 +133,8 @@ flowchart TB
 图 4 直观对比了 $5$-CTA 集群下的三代哨兵轮转与 `LL` 单跳多播 vs `BT` 两跳主节点归约结构。
 
 ![上方展示 5-CTA 集群映射与三代 Lamport 邮箱 -0.0 哨兵轮询；中段展示 T < 64 走 One-Shot LL 单跳多播；下方展示 T >= 64 走 Two-Shot BT 两跳单播归约及 SM80 点对点回退](./diagrams/08-mhc-allreduce-ll-vs-bt.drawio '图 4：Lamport 邮箱与 LL、BT 两种归约协议')
+
+把测试做成一组相邻边界。分别给归约阈值前一行和后一行同样的有效数据，再加入只有一个分片非零、所有分片抵消和重复执行三种输入。第一次正确而再次执行才错时，查邮箱的代次和复用时机。结果每次都差一份旧状态时，回到开头的等式检查归约范围。
 
 ## 源码索引与并行限制
 
@@ -160,10 +183,6 @@ pytest tests/kernels/mhc/test_mhc_kernels.py \
 ```
 
 L1 与 L14 需要单独处理，因为这两层要把从主机内存查到的 Engram 特征加到残差中。查表和异步传输过程见[22 Engram 查表与异步 Prefetch](../22-engram-host-offload-and-prefetch/)。
-
-[asc-mhc]: ../../vllm-ascend/13-ascend-mhc-residual-fusion/
-
-[^vllm-mhc-layer]: `vllm/model_executor/layers/mhc.py:313-390, 790-845`（Apache-2.0），定义通用 `CustomOp` 原语 `MHCPreDelayedOp` 与 `MHCFusedPostPreOp`。
 
 [^vllm-dsv41-model]: `vllm/models/deepseek_v41/nvidia/model.py:587-590, 643, 680-738, 1778-1792`（Apache-2.0），实现 `hc_expand`、`finalize_mhc_broadcast_weights` 与 Engram 层显式边界拆分。
 

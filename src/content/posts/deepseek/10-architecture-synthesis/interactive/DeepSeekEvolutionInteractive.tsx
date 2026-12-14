@@ -1,3 +1,4 @@
+import './evolution.css';
 import { useState } from 'react';
 import { type Step } from '@/interactive/kit';
 import {
@@ -105,7 +106,7 @@ const GEN_SPECS: readonly GenSpec[] = [
     stages: [
       { title: '1. 注意力与缓存', detail: '61 层 FP8 MLA（656 B 主 KV + 132 B 索引 K）' },
       { title: '2. 稀疏筛选策略', detail: '64×128 FP8 ReLU Lightning Indexer 选 Top-2048' },
-      { title: '3. FFN 与解码栈', detail: '非对称稀疏 MQA（Value 只聚合左 512 维）' },
+      { title: '3. 值向量聚合', detail: '非对称稀疏 MQA（Value 只聚合左 512 维）' },
     ],
   },
   {
@@ -146,7 +147,7 @@ const GEN_SPECS: readonly GenSpec[] = [
     formula128k:
       '\\text{KV}=2.5\\times(288+68)=890\\;\\text{B/tok},\\; \\frac{512}{131072}=0.39\\%',
     stages: [
-      { title: '1. 注意力与缓存', detail: '40 层 CED（2.5 份共享槽，单级 288 B NVFP4）' },
+      { title: '1. 注意力与缓存', detail: '4 层写入，平均每个位置 2.5 槽，每槽 356 B' },
       { title: '2. 稀疏筛选策略', detail: 'L20 建 16,384 HSI 池，4 Reindex + 30 Reuse' },
       { title: '3. FFN 与解码栈', detail: '196B 主机卸载 Engram + 3 层 SWA DSpark' },
     ],
@@ -191,7 +192,8 @@ export default function DeepSeekEvolutionInteractive({
 
   const statusText = `${spec.name} · ${spec.kvLabel}/tok · 理论 ${flopsVal.toFixed(1)} GFLOPs · 活跃 ${sparseLabel}`;
 
-  const caption = `${spec.name}（${is128k ? '128K' : '32K'} 序列）：单 token 全局 KV 为 ${spec.kvLabel}（较 V3 基准 70,272 B 占比 ${((spec.kvPerTok / 70272) * 100).toFixed(1)}%），活跃稀疏读取比为 ${sparseLabel}；表中 GFLOPs 为按层数、头数与 Top-k 维度的理论乘加估算（非真机实测吞吐）。`;
+  const scope = spec.id === 'v4' ? '以四倍压缩后的候选数为分母' : '以原始序列长度为分母';
+  const caption = `${spec.name} 每个位置新增全局 KV ${spec.kvLabel}，约为 V3 的 ${((spec.kvPerTok / 70272) * 100).toFixed(1)}%。图中读取比例${scope}，不计局部窗口。计算量为理论估算。`;
 
   return (
     <InteractiveFigure
@@ -225,18 +227,41 @@ export default function DeepSeekEvolutionInteractive({
               options={SEQ_OPTIONS}
             />
           </div>
-          <div className="wisp-play-bar">
+          <div className="ds-evolution-wide">
             <span className="wisp-play-status">{statusText}</span>
           </div>
         </>
       }
     >
-      <EvolutionSvgStage
-        gen={activeGen}
-        seqLen={seqLen}
-        onSelectGen={setGen}
-        onHoverGen={setHoveredGen}
-      />
+      <div className="ds-evolution-wide">
+        <EvolutionSvgStage
+          gen={activeGen}
+          seqLen={seqLen}
+          onSelectGen={setGen}
+          onHoverGen={setHoveredGen}
+        />
+      </div>
+      <div className="ds-evolution-narrow">
+        <strong>
+          {spec.short} · {is128k ? '128K' : '32K'}
+        </strong>
+        <p>
+          全局 KV {spec.kvLabel} / token
+          <br />
+          V3 基准 70,272 B，当前占 {((spec.kvPerTok / 70272) * 100).toFixed(1)}%
+          <br />
+          读取比例 {sparseLabel}
+          <br />
+          计算量约 {flopsVal.toFixed(1)} GFLOPs
+        </p>
+        {spec.stages.map(({ title, detail }) => (
+          <div key={title}>
+            <strong>{title}</strong>
+            <br />
+            {detail}
+          </div>
+        ))}
+      </div>
     </InteractiveFigure>
   );
 }

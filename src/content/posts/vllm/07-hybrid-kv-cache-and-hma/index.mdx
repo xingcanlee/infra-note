@@ -1,6 +1,6 @@
 ---
 title: '07 混合注意力 KV 缓存与多组协调（HMA）'
-description: '混合模型中，全注意力、滑动窗口和 Mamba 层保留的历史不同。vLLM 按缓存规格分组，分别检查各组的命中条件，再确定本轮可以跳过的前缀长度。'
+description: '不同注意力层可恢复的位置未必连续。混合缓存协调器需要寻找公共恢复位置，并独立维护各组的缓存保留范围。'
 series: { id: vllm, order: 8 }
 pubDate: 2026-10-28
 draft: false
@@ -15,19 +15,11 @@ import HybridSwaPoolInteractive from './interactive/HybridSwaPoolInteractive';
   <code>vllm@99b0b0b0</code>
 </div>
 
-[第 05 章](../05-block-pool-and-prefix-caching/)里，请求 B 复用了请求 A 的完整前缀块。混合注意力模型中，部分层读取全部历史，其他层只读取最近一段。两种层保留的数据不一样，第二条请求该从哪里接着算？
+三组缓存分别最多可复用 512、384 和 256 个位置。如果滑动窗口组缺少从位置 256 恢复时所需的历史，三者的最小值仍不是可用的恢复位置。协调器需要检查各组可恢复位置的交集。
 
-## 不同注意力层的共同计算起点
+## 混合缓存组的公共恢复位置
 
-假设输入长于 512 个位置。全注意力层保留了前 512 个位置的 KV，滑动窗口层却只保留了从位置 256 继续计算所需的那段历史。如果直接跳到 512，滑动窗口层就会缺少计算所需的 KV。此时可以从 256 开始，后面 256 个位置即使在全注意力层有缓存，也得跟着重算。
-
-**SWA（Sliding Window Attention，滑动窗口注意力）** 只看最近一段。计算起点往前移，窗口也随之移动，原来保留的块未必覆盖新窗口。Mamba 层还要求该位置有可用的状态检查点。
-
-vLLM 把缓存要求相同的层分在一起，每组用自己的页表，各组从同一个物理块池分配空间。这套管理方式叫 **HMA（Hybrid Memory Allocator，混合内存分配器）**。分组时先解决每块占多少字节，接到请求时再找所有组都能用的起点。
-
-## 起点回退后的滑动窗口复查
-
-`HybridKVCacheCoordinator.find_longest_cache_hit()` 要找一个所有组都能接着算的位置。只有全注意力和一种其他组时，先查全注意力，再按另一组的结果缩短即可。如果模型还有 Mamba 层，调整起点后可能需要重新检查滑动窗口[^hybrid-coord]。
+全注意力保存了前 512 行。忽略块对齐，它也能从更早的位置继续。滑动窗口注意力（SWA）若宽度为 5，从 384 接着算只需 380 到 383 四行。从 256 开始却要 252 到 255，两个范围完全不重合。循环状态层例如 Mamba 还要求在切口处有对应的状态快照。
 
 假设各组允许的起点都是 128 的倍数。下表中，Mamba 把起点从 384 改到 256，滑动窗口也随之移动，因此需要再检查一次。
 
@@ -38,46 +30,43 @@ vLLM 把缓存要求相同的层分在一起，每组用自己的页表，各组
 | Mamba        | 384            | 这里没有保存状态，最近的可用检查点是 256          |
 | 再查滑动窗口 | 256            | 窗口也往前移了。如果这段历史还在，才能从 256 开始 |
 
-全注意力组已经保存了从开头到 512 的全部历史，缩短到 256 仍然可用。滑动窗口只保存一段历史，能从 384 开始，不能保证也能从 256 开始。调度器会反复检查，直到所有组都能从同一位置继续。
+若位置 252 至 255 的四行已经释放，表中最后一步的窗口条件就不再成立。假设所有组都能从头重算，并且都能从检查点 128 恢复。下面的程序按组列出可用位置，计算它们的交集。
 
-## 滑动窗口的块回收与在途保护
+```python
+# v07_meet.py
+groups = [{0, 128, 256, 384, 512}, {0, 128, 384}, {0, 128, 256}]
+def start(groups, n):
+    trace = [n]
+    while True:
+        old = n
+        for group in groups:
+            n = max(t for t in group if t <= n)
+            if n != trace[-1]:
+                trace.append(n)
+        if old == n:
+            return n, trace
 
-滑动窗口层只读最近一段历史，较早的块可以先还给块池。全注意力层随后就能申请这些块。归还前还要检查上一步计算是否完成。即使调度器已经安排了下一步，GPU 仍可能在读取旧块。
+assert min(map(max, groups)) == 256
+assert start(groups, 512) == (128, [512, 384, 256, 128])
+for mask in range(16):
+    groups[1] = {0} | {128*(j+1) for j in range(4) if mask >> j & 1}
+    assert start(groups, 512)[0] == max(set.intersection(*groups))
+print("16 windows checked")
+```
+
+每次退到某一组允许的最大候选，跳过的点对这一组都不合法，因此不可能漏掉更大的共同解。候选有限，且每次有变化都严格减小，最终整轮不动的点就属于所有集合。测试用集合交集充当独立答案，真实实现不必枚举整个上下文。
+
+## 在途计算对可复用前缀的限制
 
 这次只看全注意力层和滑动窗口层。每块装 4 个位置，窗口内需要读前 3 个位置。假设前面还有 3 个位置没算完。停在第 2 步，选中块 5，再切换“立即归还”和“等计算完成”。到第 3 步对比全注意力层分配到的块号。若旧的计算还在读块 5，过早把它交出去就可能覆盖数据。
 
 <HybridSwaPoolInteractive client:visible title="图 1：滑动窗口旧块的回收时机与覆盖风险" />
 
-图 1 里的“立即归还”用来演示提前覆盖的风险。以第 2 步为例，已经安排了 11 个位置。只看窗口，可以跳过前 8 个位置，归还两块。再给还没算完的 3 个位置留出空间，就只能跳过前 5 个位置。第二块还有数据要读，得先留着。
+窗口前移只能说明后续批次不再需要旧块。上一批仍在执行时，回收边界必须考虑最早的在途查询。图 1 中立即归还与延迟归还可能产生不同的物理块号，验证重点是同一地址上的读取和覆写是否重叠。
 
-## 不同缓存布局下的块池共享
+## HMA 的物理页对齐与共享块池
 
-如果一组的块占 1 MiB，另一组的块占 2 MiB，前一组刚归还的块就不够后一组用。vLLM 在启动时先把物理块的字节数对齐。`get_kv_cache_groups()` 根据布局选择分组方式[^kv-planning-hybrid]。
-
-- **按层优先等页对齐（`LBHNC`）**：先调 `unify_kv_cache_spec_page_size()` 对齐单层页大小；非 MLA 与 Mamba 层按需补齐 `page_size_padded`，再按 `1.5x` 启发式规则切组。
-- **按块优先紧凑打包（`BLHNC`）**：当布局为按块优先且层规格混合时，`_get_packed_kv_cache_groups()` 通过 `_approximate_gcd()` 寻找重复层模式。它以最宽组字节数 `anchor_bytes` 为边界，把多种规格打包进同一物理块，免去等页切分的空填充（图 2 上区）。
-
-以 `LBHNC` 的 `1.5x` 分组规则为例。10 层 Full 配 12 层 SWA 时，若按 10 层切分，剩余 2 层 SWA 要补 8 层填充。若把组大小放宽到 12，只需给 Full 补 2 层。
-
-```python
-# vllm/v1/core/kv_cache_planning.py:378-395, 497-508（等页对齐填充与 1.5x 切组启发式）
-if max_page_size % layer_page_size == 0:
-    ratio = max_page_size // layer_page_size
-    new_spec = replace(layer_spec, block_size=layer_spec.block_size * ratio)
-elif isinstance(layer_spec, AttentionSpec) and not isinstance(layer_spec, MLAAttentionSpec):
-    new_spec = replace(layer_spec, page_size_padded=max_page_size)
-else:
-    raise NotImplementedError(...)  # 稀疏 MLA 按整行索引，不可任意填充页大小
-
-# _get_kv_cache_groups_uniform_page_size 切组启发式（排除窗口化 Draft 桶）
-min_num_layers = min(len(layers) for layers in sizing_buckets)
-group_size = min_num_layers
-max_num_layers = max(len(layers) for layers in sizing_buckets)
-if max_num_layers < min_num_layers * 1.5:
-    group_size = max_num_layers
-```
-
-图 2 上半部分以 Gemma-3-27B（$52$ 层 SWA 与 $10$ 层 Full）为例，对比 `LBHNC` 切出 $7$ 组（末尾 $2$ 层 SWA 配 $8$ 层填充）与 `BLHNC` 紧凑打包。下半部分标出 SWA 仍可能复用的块。
+混合内存分配器（HMA）要让一次分配有确定的字节成本。若甲层一行占 4 单位，乙层一行占 1 单位，相同 16 单位可以存甲层 4 行或乙层 16 行。共同起点需要同时落在两者的边界上，所以按最小公倍数 16 对齐。前缀摘要想两边都能用，可以每 4 行算一次。
 
 ![上区对比 Gemma-3-27B 在 LBHNC 下切为 7 组并末尾补 8 填充层与 BLHNC 按块内交错单元紧凑打包的物理排布；下区标出 256 token 对齐边界与 SWA 滑窗位置，解释为何前段 B0/B1 与 B4 不写哈希表而直回队头](./diagrams/06-hma-grouping-and-swa-mask.drawio '图 2：混合模型的缓存分组与滑动窗口前缀筛选')
 
@@ -106,7 +95,41 @@ if max_num_layers < min_num_layers * 1.5:
 - **`CircularBufferManager` 禁用前缀缓存与槽位映射**：滚动覆盖的环形状态缓冲区声明 `prefix_cacheable = False` 与 `uses_slot_mapping = False`（`L1552-1676`），单请求周期固定占 $1$ 块。
 - **`HiSparse*Manager` 与 `HiSparseCoordinator`**：面向超长上下文的分级稀疏卸载（`vllm/v1/hisparse/coordinator.py:50-99`），GPU 块充当主机写回缓存；回写后调用第 05 章的 `unpin_blocks()` 提前摘除引用并同步驻留。
 
-## 多组缓存命中长度的迭代计算
+<details>
+<summary>对照分组规则和物理页尺寸</summary>
+
+如果一组的块占 1 MiB，另一组的块占 2 MiB，前一组刚归还的块就不够后一组用。vLLM 在启动时先把物理块的字节数对齐。`get_kv_cache_groups()` 根据布局选择分组方式[^kv-planning-hybrid]。
+
+- **按层优先等页对齐（`LBHNC`）**：先调 `unify_kv_cache_spec_page_size()` 对齐单层页大小；非 MLA 与 Mamba 层按需补齐 `page_size_padded`，再按 `1.5x` 启发式规则切组。
+- **按块优先紧凑打包（`BLHNC`）**：当布局为按块优先且层规格混合时，`_get_packed_kv_cache_groups()` 通过 `_approximate_gcd()` 寻找重复层模式。它以最宽组字节数 `anchor_bytes` 为边界，把多种规格打包进同一物理块，免去等页切分的空填充（图 2 上区）。
+
+以 `LBHNC` 的 `1.5x` 分组规则为例。10 层 Full 配 12 层 SWA 时，若按 10 层切分，剩余 2 层 SWA 要补 8 层填充。若把组大小放宽到 12，只需给 Full 补 2 层。
+
+```python
+# vllm/v1/core/kv_cache_planning.py:378-395, 497-508（等页对齐填充与 1.5x 切组启发式）
+if max_page_size % layer_page_size == 0:
+    ratio = max_page_size // layer_page_size
+    new_spec = replace(layer_spec, block_size=layer_spec.block_size * ratio)
+elif isinstance(layer_spec, AttentionSpec) and not isinstance(layer_spec, MLAAttentionSpec):
+    new_spec = replace(layer_spec, page_size_padded=max_page_size)
+else:
+    raise NotImplementedError(...)  # 稀疏 MLA 按整行索引，不可任意填充页大小
+
+# _get_kv_cache_groups_uniform_page_size 切组启发式（排除窗口化 Draft 桶）
+min_num_layers = min(len(layers) for layers in sizing_buckets)
+group_size = min_num_layers
+max_num_layers = max(len(layers) for layers in sizing_buckets)
+if max_num_layers < min_num_layers * 1.5:
+    group_size = max_num_layers
+```
+
+图 2 上半部分以 Gemma-3-27B（$52$ 层 SWA 与 $10$ 层 Full）为例，对比 `LBHNC` 切出 $7$ 组（末尾 $2$ 层 SWA 配 $8$ 层填充）与 `BLHNC` 紧凑打包。下半部分标出 SWA 仍可能复用的块。
+
+</details>
+
+## 公共命中边界与全注意力缓存保留范围
+
+假设位置 256 所需的窗口仍然完整。对长度 640 的请求，全注意力能跳过 512，但公共起点是 256。还要算 384 行，其中 256 行本来在全注意力组可以复用。因此协调器需要区分本次实际跳过的长度和全注意力组中可保留的前缀长度。[^boundary]
 
 前面试了 512、384 和 256。对照下面的代码，`curr_hit_length` 是当前尝试的起点。只要还有一组要求往前退，下一轮就从更短的前缀开始。全注意力组已经找到的块可以直接截短，无需再查一次。
 
@@ -152,7 +175,12 @@ while True:
 
 `get_computed_blocks()` 把这段差额加回公共命中长度，得到 `shared_prefix_boundary = 256 + 256 = 512`。这个值标记的是希望下次还能复用到哪里。**本次从位置 256 开始算，位置 512 是要保留的边界。**[^boundary]
 
-## 滑动窗口的前缀索引筛选
+### 滑动窗口的前缀索引筛选策略
+
+若长序列里所有窗口都登记哈希，很多很早的块可能永远不会再次被查到。可以保留有机会在共同边界使用的窗口，让其余块更早被覆盖。还有些模型明确允许有界重放，恢复条件由模型定义，不能把这种近似套给任意窗口模型。
+
+<details>
+<summary>滑动窗口的索引筛选与块归还顺序</summary>
 
 看图 2 下半部分。假设每 256 个位置才能选一个起点，滑动窗口长 128，每块装 64 个位置。从 256 开始计算时，需要前 127 个位置。它们都在最后两块里。前两块即使存进索引，这里也用不上。
 
@@ -182,6 +210,8 @@ if retention_interval is not None:
 
 滑窗释放前段无哈希块时，`BlockPool.free_blocks()` 见其 `block_hash` 为空，直接通过 `prepend_n()` 退回**队头**优先被新请求覆写，不再去队尾冲刷全注意力前缀缓存。对于超短滑窗模型（如 DeepSeek-V4.1），`Params` 还提供 `bounded_replay = True` 关闭该组哈希缓存，在命中后仅重算最后 `sliding_window` 个 token。
 
+</details>
+
 ## 混合模型的缓存配置对比
 
 下面用三个模型对照各组的块长，以及它们能从哪些位置开始复用。
@@ -193,6 +223,8 @@ if retention_interval is not None:
 | **DeepSeek V4 / V4.1** | Full/MLA + SWA + 环形尾 | 合并共享同一表组 + SWA + `CircularBuffer`       | `CircularBuffer` 恒占 1 块关闭前缀缓存；V4.1 走 `bounded_replay` |
 
 调度器将本轮要处理的请求、计算量和块表增量写入 `SchedulerOutput`。[第 08 章](../08-worker-and-model-runner-v2/)介绍 Worker 如何根据这些信息准备模型输入。若需核对昇腾混排共享池与 SWA 实现或算法背景，可跳转[昇腾第 03 章](../../vllm-ascend/03-npu-worker-runner-and-kv-layout/)与[《DeepSeek 模型架构演进》第 02 篇](../../deepseek/02-swa-and-nsa/)。
+
+将窗口的可恢复位置从 `{0,128,384}` 扩展为 `{0,128,256,384}`，最大值保持不变，公共恢复位置却向后移动了 128 个 token。将两种输入同时纳入回归测试，可以发现仅比较各组最大命中长度的错误实现。
 
 ## 源码索引与验证入口
 

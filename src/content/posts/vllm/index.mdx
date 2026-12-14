@@ -1,6 +1,6 @@
 ---
 title: 'vLLM 引擎核心架构与 GPU 实现'
-description: '从一条推理请求的处理过程出发，介绍 vLLM V1 的进程分工、连续批处理、KV Cache 管理和 GPU 执行，再分析多卡通信、注意力、MoE 与采样。'
+description: '一个可在 CPU 上运行的分页引擎展示多请求调度、前缀复用和缓存回收。相同的请求状态在 vLLM 中由前端、引擎和执行器分别维护。'
 series: { id: vllm, order: 1 }
 pubDate: 2026-10-30
 draft: false
@@ -8,68 +8,214 @@ tags: [vLLM, Architecture, PagedAttention, Scheduler, MoE]
 toc: true
 ---
 
-在线推理服务中，有时显存还有余量，GPU 却在两轮解码之间空等。加大批量之前，先看请求停在哪一步。前端可能还在分词，调度器可能正在等可用的 KV 块，Worker 也可能在等其他 GPU 完成通信。
+请求 B 包含 12 个输入 token，请求 C 在相同前缀后多一个 token。即使两者使用相同模型、采样方式和输出长度，C 也可能先返回首个 token。请求的执行顺序还取决于前缀命中范围、本轮计算预算和可用缓存块。
 
-这三种等待对应不同的排查入口。本系列以 `vLLM` V1 源码为准，分别介绍请求调度、显存管理和 GPU 执行。涉及多卡时，还要检查各进程发起集合通信的顺序，以及外部 KV 传输和静态图执行的条件[^vllm-repo]。
+下文用逐步数值对照验证调度的正确性。调度器可以任意改变两条请求的交错顺序，但每次采样前的完整词表分数，必须与单独从头运行这条请求时一致。这里固定权重和确定性计算，不涉及随机采样或会随批次改变的近似算子。
 
-## vLLM V1 的进程分工与数据流
+## 前向计算、采样与请求状态更新
 
-图 1 中，推理请求从前端进入 `EngineCore`。调度器为这一轮选出请求并分配 KV 块，Worker 执行模型，采样结果再沿反方向返回前端。
+假设提示词有四个 token，允许输出两个。模型前向处理位置 0 到 3，给位置 4 打分。采样器选出一个词，追加到序列。此时已经知道五个词，缓存里只有四行。下一轮，位置 4 的词才作为输入写入缓存。为位置 5 采样后，请求结束，最后一个词从未写进缓存。
 
-```mermaid caption="图 1：vLLM V1 的进程分工与请求路径"
+| 时刻                   | 已知 token 数 | 已计算并写入的位置数 | 剩余输出名额 |
+| ---------------------- | ------------- | -------------------- | ------------ |
+| 收到请求               | 4             | 0                    | 2            |
+| 首次前向结束           | 4             | 4                    | 2            |
+| 第一次采样后           | 5             | 4                    | 1            |
+| 第二次前向结束         | 5             | 5                    | 1            |
+| 第二次采样后，尚未释放 | 6             | 5                    | 0            |
+
+因此每条请求至少要分开记录 `tokens`、`done` 和 `left`。前两者相减，得到还有几个输入位置可以计算。只有追上末尾才能采样。把这个差值截到本轮剩余预算，长输入就可以跨轮处理。真实 vLLM 还要处理推测位置和在途批次，这里先同步执行。
+
+```mermaid caption="图 1：单副本服务中，请求提交一次，引擎逐轮调度 Worker"
 flowchart TB
-    subgraph FE["前端服务层（API Server / AsyncLLM）"]
-        direction LR
-        F1["InputProcessor 分词与校验"] --> F2["ZMQ IPC 客户端"]
-        F2 --> F3["OutputProcessor 与流式 Parser"]
-    end
-    subgraph EC["调度与分布式层（EngineCoreProc）"]
-        direction LR
-        E1["Scheduler 与<br/>BlockPool 分页"] --> E2["DPCoordinator 波次共识"]
-        E2 --> E3["NIXL / Offloading / UMBP 传输与池"]
-        E3 --> E4["shm_broadcast 与异步 FSM"]
-    end
-    subgraph WK["GPU 执行层（Executor / GPUModelRunner V2）"]
-        direction LR
-        W1["常驻批、StagedWrite 与 PCP/DCP"] --> W2["MLA 与<br/>DSA/CSA/CED 注意力"]
-        W2 --> W3["MoE / DeepEP / 动态 EPLB"]
-        W3 --> W4["mHC / Engram / DBO / 投机<br/>与采样"]
-    end
-    FE -->|"EngineCoreRequest"| EC
-    EC -->|"SchedulerOutput"| WK
-    WK -->|"ModelRunnerOutput / AsyncOutput"| EC
-    EC -->|"EngineCoreOutputs"| FE
+  F["前端<br/>分词并接收输出"]
+  E["引擎<br/>分配配额与缓存块"]
+  W["Worker<br/>前向计算与采样"]
+  F -->|提交请求| E
+  E -->|本轮计划| W
+  W -->|采样结果| E
+  E -->|增量输出| F
 ```
 
-前端进程负责 HTTP 请求、分词和流式工具调用解析。它与调度进程各自持有 Python **GIL（Global Interpreter Lock，全局解释器锁）**。调度器按 `token_budget` 分配计算预算并更新块表。在本机多进程部署中，执行器通过共享内存环形队列把指令发给各个 Worker。
+图 1 是 vLLM 单副本在线服务的三种职责[^vllm-repo]。下面把它们缩在同一个 Python 进程。`Request` 代表前端已经编码好的输入，`serve` 安排执行，`Pool.scores` 把本次请求的缓存交给模型。在多进程实现中，三个对象对应的状态需要通过进程间消息传递。
 
-Worker 根据调度结果准备模型输入。注意力层要按块表读取历史 KV，MoE 层要把 token 发给相应的专家。两者都可能涉及跨卡通信，具体取决于并行配置。
+## 前缀完全命中时的末尾 token 重算
 
-## KV Cache 阅读路线
+请求 A 结束后，块池保留了三个完整块，每块覆盖 4 个 token，共覆盖位置 0 至 11。缓存中只有历史向量，没有位置 11 的词表分数。请求 B 需要用这些分数选择首个输出，因此至少需要重新计算最后一个输入位置。
 
-模型采样得到一个 token 后，要到下一轮前向计算才会写入它的 KV。[基础篇](../foundations/04-kv-cache-and-gqa/)介绍这两步的区别。第 03 到 07 章从一条请求的页表开始，逐步引入前缀复用、并发调度和混合注意力。
+设请求长 $L$，可复用的连续前缀长 $H$，块长 $b$。普通文本生成、只复用整块、需要重算最后一行时，
 
-| 观察目标                       | 对应示例                                                                                       |
-| :----------------------------- | :--------------------------------------------------------------------------------------------- |
-| 区分填满尾块和申请新块         | [03 分页分配与页表映射](./03-paged-attention-and-block-kv-cache/)                              |
-| 从逻辑位置换算物理槽号         | [04 页表寻址与物理槽号计算](./04-kv-cache-memory-vmm-and-block-tables/#页表寻址与物理槽号计算) |
-| 确认整块复用的边界             | [05 前缀匹配与整块复用](./05-block-pool-and-prefix-caching/)                                   |
-| 跟踪请求结束后的块回收与再利用 | [05 物理块的释放与复用](./05-block-pool-and-prefix-caching/#物理块的释放与复用)                |
-| 对照本轮计算量与新增块数       | [06 并发请求的预算分配](./06-kv-cache-manager-and-scheduler-protocol/)                         |
-| 找出不同层都能继续计算的位置   | [07 全注意力与滑动窗口的共同计算起点](./07-hybrid-kv-cache-and-hma/)                           |
+$$
+C=b\left\lfloor\frac{\min(H,L-1)}{b}\right\rfloor .
+$$
 
-查显存容量和物理布局时，回到 [04 的显存规划](./04-kv-cache-memory-vmm-and-block-tables/#哈希块调度块与算子块)。想知道另一台机器上的 KV 能否用上，接着读 [13 节点间传输](./13-pd-disaggregation-and-nixl/)和 [14 多级缓存](./14-kv-offloading-and-external-pools/)。想算出命中之后还剩多少计算，见 [15 的 MLA 例子](./15-attention-backends-and-mla/)。
+B 最多跳过 11 个位置，按整块向下取整后只能复用 8 个，还需计算 4 个。C 的最后一个输入位于位置 12，可以复用 A 的全部三个块，只需计算 1 个。输入多一个 token，计算量反而减少了三个位置。
 
-## 章节目录与相关系列
+```mermaid caption="图 2：共享前缀长度相同时的整块复用与写入起点"
+flowchart TB
+  A["A 已释放<br/>页 0、1、2 仍有内容"]
+  A --> B["B 复用页 0、1<br/>从位置 8 开始"]
+  A --> C["C 复用页 0、1、2<br/>从位置 12 开始"]
+  B --> D["新页 3<br/>写位置 8 至 11"]
+  C --> E["新页 4<br/>写位置 12、13"]
+```
 
-第 01–09 章介绍单个引擎的运行过程，第 10–14 章讨论多卡执行和跨节点缓存。第 15–20 章分别介绍注意力、MoE、投机解码和输出处理。最后三章以 DeepSeek-V4.1 为例，结合 mHC、Engram 和 DBO 分析一次前向计算。
+B 和 C 在写入前同时查询缓存。C 已引用页 2，B 即使要写入相同内容，也不能直接将页 2 作为可写尾块。分配器为 B 分配新页 3。相同内容因此可以对应多个物理页号。
 
-第 03–07 章沿用[《硬件、算子与分布式基础》第 04 章](../foundations/04-kv-cache-and-gqa/)中的 KV Cache 模型。对照昇腾上的缓存布局时，可参考[《vLLM-Ascend 插件底座与昇腾实现》第 03 章](../vllm-ascend/03-npu-worker-runner-and-kv-layout/)。
+## 带分页缓存的最小推理引擎
 
-- 华为昇腾 NPU 插件适配与算子对照见[《vLLM-Ascend 插件底座与昇腾实现》](../vllm-ascend/)，静态图录制机制见[《推理执行图：CUDA Graph 与 ACL Graph》](../execgraph/)。
-- 硬件 Roofline 与集合通信基础见[《硬件、算子与分布式基础》](../foundations/)，模型算法推导见[《DeepSeek 模型架构演进》](../deepseek/)，部署与排障见[《部署配置与故障排查手册》](../ops/)。
+在同一目录保存[模型册导览里的 model.py](../deepseek/)和下面的 `engine.py`。只需要 Python 3.10 以上版本。先运行 `python model.py` 确认输出 `12 3`，再运行 `python engine.py`。
 
-下表列出各章涉及的组件和适用场景。
+<details>
+<summary>engine.py · 页表、前缀索引、引用计数、轮转调度和逐次分数检查</summary>
+
+```python
+from dataclasses import dataclass, field
+from model import E, PROMPT, absorbed, check, pick, reference
+
+B = 4
+
+class Rows:
+    def __init__(self, size):
+        self.data = [None] * size
+
+    def write(self, slot, pair):
+        self.data[slot] = pair
+
+    def read(self, slot):
+        return self.data[slot]
+
+@dataclass
+class Request:
+    name: str
+    tokens: list
+    left: int
+    done: int = 0
+    table: list = field(default_factory=list)
+    outputs: list = field(default_factory=list)
+
+class Pool:
+    def __init__(self, count, layout=Rows):
+        self.refs = [0] * count
+        self.index = {}
+        self.data = layout(count * B)
+
+    def attach(self, r):
+        # 只在入队时调用一次。保留最后一个输入计算分数。
+        for end in range(B, len(r.tokens), B):
+            p = self.index.get(tuple(r.tokens[:end]))
+            if p is None:
+                break
+            self.refs[p] += 1
+            r.table.append(p)
+            r.done = end
+
+    def allocate(self):
+        try:
+            p = self.refs.index(0)
+        except ValueError:
+            raise MemoryError("no free page") from None
+        self.index = {k: v for k, v in self.index.items() if v != p}
+        self.refs[p] = 1
+        return p
+
+    def advance(self, r):
+        i = r.done
+        if i % B == 0:
+            r.table.append(self.allocate())
+        p = r.table[-1]
+        assert self.refs[p] == 1
+        self.data.write(p * B + i % B, E[r.tokens[i]])
+        r.done += 1
+        if r.done % B == 0:
+            self.index[tuple(r.tokens[:r.done])] = p
+
+    def scores(self, r):
+        history = [self.data.read(r.table[j // B] * B + j % B)
+                   for j in range(r.done)]
+        return absorbed(r.tokens[r.done - 1], history)
+
+    def release(self, r):
+        for p in r.table:
+            self.refs[p] -= 1
+            assert self.refs[p] >= 0
+        r.table.clear()
+
+def serve(pool, jobs, budget):
+    assert budget > 0
+    active = list(jobs)
+    for r in active:
+        assert r.tokens and r.left > 0 and r.done == 0
+        pool.attach(r)
+    log = []
+    while active:
+        room = budget
+        for r in active.copy():
+            start = r.done
+            n = min(room, len(r.tokens) - start)
+            for _ in range(n):
+                pool.advance(r)
+            room -= n
+            log.append((r.name, start, r.done, tuple(r.table)))
+            if r.done == len(r.tokens):
+                scores = pool.scores(r)
+                check(scores, reference(r.tokens))
+                word = pick(scores)
+                r.tokens.append(word)
+                r.outputs.append(word)
+                r.left -= 1
+                if r.left == 0:
+                    pool.release(r)
+                    active.remove(r)
+            if room == 0:
+                break
+        active = active[1:] + active[:1]
+    return log
+
+def demo(layout=Rows):
+    pool = Pool(8, layout)
+    serve(pool, [Request("A", list(PROMPT), 1)], 3)
+    b = Request("B", list(PROMPT), 2)
+    c = Request("C", [*PROMPT, 4], 2)
+    log = serve(pool, [b, c], 3)
+    assert not any(pool.refs)
+    return log, b.outputs, c.outputs
+
+if __name__ == "__main__":
+    print(*demo(), sep="\n")
+```
+
+</details>
+
+先看输出的两行词表 ID，B 是 `[3, 0]`，C 是 `[1, 1]`。再读第一行的记录。每项里第二、三个数是本次处理的左闭右开区间，最后一项是该请求当时的页表。为方便阅读，下面把调用放回各轮。
+
+| 轮次，预算为 3 | 写入的位置       | 本轮提交的输出     | 为什么停在这里         |
+| -------------- | ---------------- | ------------------ | ---------------------- |
+| 1              | B 写 8、9、10    | 无                 | 预算用尽，B 还缺一行   |
+| 2              | C 写 12，B 写 11 | C 提交 1，B 提交 3 | 每条请求本轮只访问一次 |
+| 3              | B 写 12，C 写 13 | B 提交 0，C 提交 1 | 都用完两个输出名额     |
+
+本例中，C 在第二轮优先执行，只需再处理一个位置就能生成首个 token。此时 B 受计算预算限制，第一轮结束后块池仍有空页。第二轮剩余一个 token 的预算没有使用，因为示例调度器只在下一轮处理刚采样的 token。
+
+### 调度顺序与输出一致性验证
+
+把 `demo` 中第二次 `serve` 的预算改成 1。C 会提前退出，页 2 可以重新分配给 B。核对 B 最后一次记录，页表从 `(0, 1, 3, 5)` 变成 `(0, 1, 3, 2)`。输出不变。读取历史时若按物理页号排序，第二条记录里的逻辑顺序就会被打乱。
+
+再把初始池改为 5 页，恢复预算 3。B 要写位置 12 时，页 0、1 仍然共享，C 持有 2 和 4，B 持有 3。`allocate` 必须报 `MemoryError`。这个教学程序没有抢占和失败清理，失败后要重建池。[真实调度器](./02-continuous-batching-and-scheduler/)需要决定抢占哪些请求，[缓存管理器](./06-kv-cache-manager-and-scheduler-protocol/)还要判断一次申请能否完整满足。
+
+### 示例引擎与 vLLM V1 的模块对应关系
+
+在 `vllm@99b0b0b0` 的 `vllm/v1/core/kv_cache_manager.py`，从 280–319 行的 `get_computed_blocks` 查命中上限，沿 393 行的 `allocate_slots` 检查容量预留，再到 658 行的 `free` 对照释放。这里用完整 token 元组做索引、线性扫描找空页，且只存一层的历史。真实实现用链式哈希、块池和多个缓存组。
+
+### 本地服务的请求验证
+
+若已有与本册对应的 Linux 推理环境和本地聊天模型，可以先去[第 05 章](./05-block-pool-and-prefix-caching/)运行一对重复请求。第一轮只查服务是否收到请求，第二轮再查前缀命中。保持模型、模板和输入完全相同，每次只生成一个词。若第二次仍没有命中，先记录分词后的输入长度、缓存块长和是否返回命中明细。
+
+在源码工作树里，打开 `tests/v1/core/test_prefix_caching.py` 的 `test_prefill`。在 `get_computed_blocks` 返回前记下允许命中的上限与实际命中长度，再对照调度计划中的新位置数。最后改变块边界前的一个词，预测应该在哪一块停止命中。没有设备时，先对 `Pool.attach` 做同样的实验。两边选中的物理页号可以不同。
+
+## vLLM 源码阅读路径
+
+一次请求的主要执行环节包括 [请求入口](./01-vllm-v1-architecture/)、[本轮配额](./02-continuous-batching-and-scheduler/)、[页表寻址](./04-kv-cache-memory-vmm-and-block-tables/)、[块的释放和命中](./05-block-pool-and-prefix-caching/)与[输入行组装](./08-worker-and-model-runner-v2/)。将实验中的 `Rows` 换成[设备册里的 Tiles](../vllm-ascend/)。这一替换只改变物理地址映射，`serve` 的请求调度逻辑保持不变。
 
 | 章节                                                                                 | 核心机制                              | 适用场景                        |
 | :----------------------------------------------------------------------------------- | :------------------------------------ | :------------------------------ |
@@ -97,7 +243,6 @@ Worker 根据调度结果准备模型输入。注意力层要按块表读取历�
 | [22 Engram 查表与异步 Prefetch](./22-engram-host-offload-and-prefetch/)              | 跨块哈希、主机大页与后台查表          | 减少 GPU 查表时的等待           |
 | [23 DeepSeek-V4.1 前向计算与 DBO 调度](./23-deepseek-v41-and-dbo-overlap/)           | 前向计算、双微批调度与配置限制        | 检查 DBO 与其他优化能否同时使用 |
 
-> [!TIP] 阅读建议
-> 建议从[01 vLLM V1 总体架构与请求生命周期](./01-vllm-v1-architecture/)按顺序阅读。对照算法原理时，可跳转[《DeepSeek 模型架构演进》](../deepseek/)；核查华为昇腾硬件实现时，直接阅读[《vLLM-Ascend 插件底座与昇腾实现》](../vllm-ascend/)对应章节。
+跨节点实验先读[并行与分离](../foundations/08-parallelism-and-disaggregation/)。已经有可运行的服务时，可以直接做[重复请求的命中实验](./05-block-pool-and-prefix-caching/)，再按[部署手册](../ops/)核对实际启动参数。
 
 [^vllm-repo]: 上游 vLLM 仓库 `vllm-project/vllm`，本系列主要对照提交 `99b0b0b0`（Apache-2.0 协议）及 [vLLM 官方文档](https://docs.vllm.ai/)。
