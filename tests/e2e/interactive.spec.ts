@@ -86,3 +86,45 @@ test('changing the first input invalidates the cached prefix', async ({ page }) 
   await figure.getByText('位置 0', { exact: true }).first().click();
   await expect(block).toHaveAccessibleName(/重新计算/);
 });
+
+test('a full tail triggers a new page on the next write and reset restores the initial slot', async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  const figure = await visit(page, chapter, 'PagedAttention 逻辑块、页表与一维物理槽位映射交互图');
+  const next = figure.getByRole('button', { name: '下一步' });
+  const step = figure.locator('.kv-stepper');
+  const slots = [28, 29, 30, 31, 4, 5, 6, 7, 12];
+  for (const [position, slot] of slots.entries()) {
+    if (position > 0) await next.click();
+    await expect(step).toContainText(`${position + 1} / 9`);
+    await expect(step).toContainText(`位置 ${position} · 槽号 ${slot}`);
+    if (position === 4) await expect(figure).toContainText('页表变成 [7, 1]');
+    if (position === 7) await expect(figure).toContainText('页表仍为 [7, 1]');
+  }
+  await expect(figure).toContainText('页表变成 [7, 1, 3]');
+  await figure.getByRole('button', { name: '恢复默认', exact: true }).click();
+  await expect(step).toContainText('位置 0 · 槽号 28');
+});
+
+test('in-flight protection holds P5 until the old window is clear', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  const figure = await visit(
+    page,
+    '07-hybrid-kv-cache-and-hma',
+    'Full 组与 SWA 组共享 16 块的 BlockPool，演示分配、回收与异步保护',
+  );
+  const time = figure.getByRole('combobox');
+  await expect(figure).toContainText('Prefill 分配完成');
+  await time.selectOption({ label: 't=1' });
+  await expect(figure).toContainText('首次检查回收');
+  await expect(figure).toContainText('P4 已入队');
+  await time.selectOption({ label: 't=3' });
+  await expect(figure).toContainText('Full 组已取得 P5');
+  await figure.getByText('等计算完成', { exact: true }).click();
+  await expect(figure).toContainText('暂时保留');
+  await figure.getByText('立即归还', { exact: true }).click();
+  await time.selectOption({ label: 't=4' });
+  await expect(figure).toContainText('安全边界为 8');
+  await expect(figure).not.toContainText('存在覆盖风险');
+});

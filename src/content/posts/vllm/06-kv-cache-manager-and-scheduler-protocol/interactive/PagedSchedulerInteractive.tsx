@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import './scheduler-step.css';
 import { KvStepper, useKvPlayback } from '../../interactive/KvPlayback';
 import { type Step } from '@/interactive/kit';
 import {
@@ -9,6 +10,7 @@ import {
   SvgLegend,
   SvgStage,
   SvgTex,
+  Tex,
   VisualBar,
   assertMaxHues,
   toneFillVar,
@@ -41,13 +43,14 @@ interface SimBlock {
 
 interface BatchSlot {
   owner: string;
-  tag: string;
+  position: number | null;
   tone: AnyTone;
   hatched?: boolean;
 }
 
 interface SimStep {
   label: string;
+  title: string;
   used: number;
   free: number;
   formulaTex: string;
@@ -65,30 +68,30 @@ export interface PagedSchedulerState {
 }
 
 type BlockPatch = [tag: string, sub: string, tone: AnyTone, hatched?: boolean];
-type SlotRun = [owner: string, prefix: string, count: number, tone: AnyTone, hatched?: boolean];
+type SlotRun = [owner: string, start: number, count: number, tone: AnyTone, hatched?: boolean];
 
 function makeBlocks(patches: Record<number, BlockPatch>): SimBlock[] {
   return Array.from({ length: 16 }, (_, id) => {
     const p = patches[id];
     if (p) return { id, tag: p[0], sub: p[1], tone: p[2], hatched: p[3] };
-    if (id === 0) return { id: 0, tag: 'null', sub: 'r=0', tone: 'neutral', hatched: true };
+    if (id === 0) return { id: 0, tag: 'null', sub: '保留', tone: 'neutral', hatched: true };
     return { id, tag: 'free', sub: '-', tone: 'neutral', dashed: true };
   });
 }
 
 function makeBatch(runs: SlotRun[]): BatchSlot[] {
   const out: BatchSlot[] = [];
-  for (const [owner, prefix, count, tone, hatched] of runs) {
+  for (const [owner, start, count, tone, hatched] of runs) {
     for (let i = 0; i < count && out.length < 16; i++) {
       out.push({
         owner,
-        tag: prefix === 'Dec' || prefix === '-1' ? prefix : `${prefix}${i}`,
+        position: owner === 'PAD' ? -1 : start + i,
         tone,
         hatched,
       });
     }
   }
-  while (out.length < 16) out.push({ owner: '-', tag: 'idle', tone: 'neutral' });
+  while (out.length < 16) out.push({ owner: '-', position: null, tone: 'neutral' });
   return out;
 }
 
@@ -155,7 +158,13 @@ export function getScenarioSteps(scenario: ScenarioKey): SimStep[] {
       blocks: [],
     };
   }
-  function record(reqs: SchedulerReq[], text: string, evicted: number[] = [], pad = false) {
+  function record(
+    reqs: SchedulerReq[],
+    title: string,
+    text: string,
+    evicted: number[] = [],
+    pad = false,
+  ) {
     const patches: Record<number, BlockPatch> = {};
     const runs: SlotRun[] = [];
     const refs = new Map<number, number>();
@@ -172,8 +181,8 @@ export function getScenarioSteps(scenario: ScenarioKey): SimStep[] {
       if (req.status !== 'running') continue;
       used += req.sched;
       const decoding = req.phase.startsWith('Decode');
-      runs.push([req.id, decoding ? 'Dec' : 'P', req.sched, decoding ? 'done' : 'active']);
       const { length, pages } = active.get(req.id)!;
+      runs.push([req.id, length - req.sched, req.sched, decoding ? 'done' : 'active']);
       pages.forEach((p, i) => {
         const start = i * PAGE_SIZE;
         const shared = scenario !== 'normal' && p === 1;
@@ -184,8 +193,7 @@ export function getScenarioSteps(scenario: ScenarioKey): SimStep[] {
       });
     }
     if (pad) {
-      patches[0] = ['SAFE', 'slot=-1', 'error', true];
-      runs.push(['PAD', '-1', BUDGET - used, 'error', true]);
+      runs.push(['PAD', -1, BUDGET - used, 'error', true]);
     }
     const label = 'S' + steps.length;
     const terms = reqs
@@ -196,6 +204,7 @@ export function getScenarioSteps(scenario: ScenarioKey): SimStep[] {
       (terms ? terms + '=' + used + ',\\quad ' : '') + '|\\text{free}|=' + pool.length;
     steps.push({
       label,
+      title,
       reqs,
       used,
       free: pool.length,
@@ -208,36 +217,41 @@ export function getScenarioSteps(scenario: ScenarioKey): SimStep[] {
 
   if (!preempt) {
     const hit = scenario === 'prefix';
-    record([wait('A')], '请求 A 包含 9 个输入。除保留块外，15 个物理块都空着。');
+    record([wait('A')], 'A 等待调度', '请求 A 包含 9 个输入。除保留块外，15 个物理块都空着。');
     record(
       [run('A', 9)],
+      'A 写入 KV',
       hit
-        ? 'A 写入 9 个位置，前两块已满。后面的请求只和 A 共享第一块，图中用 0x9a 标出它的哈希。'
-        : 'A 写入 9 个位置。前两块写满，第三块只用了一格。',
+        ? 'A 写入 9 个 token，前两块已满。后面的请求只和 A 共享第一块，图中用 0x9a 标出它的哈希。'
+        : 'A 写入 9 个 token。前两块写满，第三块只用了一格。',
     );
     record(
       [run('A'), run('B', hit ? 2 : 6, hit)],
+      hit ? 'B 命中前缀' : 'B 加入批次',
       hit
         ? 'B 的前 4 个输入和 A 相同，只算后 2 个。共享块现在有两条请求在用。'
-        : 'A 算 1 个，B 算 6 个。B 的 6 个位置需要两块。',
+        : 'A 算 1 个，B 算 6 个。B 的 6 个 token 需要两块。',
     );
     record(
       [run('A'), run('B'), run('C', 14, hit)],
+      hit ? 'C 命中前缀' : 'C 加入批次',
       hit
         ? 'C 的 20 个输入里有 4 个可以复用。A、B 各算 1 个，C 本轮算 14 个，还剩 2 个。'
-        : 'A、B 各算 1 个，剩下的 14 个位置都给 C。C 还有 6 个输入要算。',
+        : 'A、B 各算 1 个，剩下的 14 个 token 都给 C。C 还有 6 个输入要算。',
     );
     record(
       [run('A'), run('B'), run('C', hit ? 2 : 6)],
+      hit ? '填满尾块' : 'C 申请新块',
       hit
-        ? 'C 把位置 18、19 写进 $B_8$ 剩下的两格。A、B 也各填一格。这轮算了 4 个 token，没有申请新块。'
-        : 'C 先填满原来那块的两格，再把剩下 4 个位置写进新块。',
+        ? 'C 把位置 18、19 写进 $P_8$ 剩下的两格。A、B 也各填一格。这轮算了 4 个 token，没有申请新块。'
+        : 'C 先填满原来那块的两格，再把剩下 4 个 token 写进新块。',
     );
     release('A');
     record(
       [run('B'), run('C')],
+      'A 归还块',
       hit
-        ? 'A 归还了两个私有块。B 和 C 各申请一块，分别写位置 8 和 20。共享块 $B_1$ 还有两条请求在用。'
+        ? 'A 归还了两个私有块。B 和 C 各申请一块，分别写位置 8 和 20。共享块 $P_1$ 还有两条请求在用。'
         : 'A 归还 3 块。B 和 C 各拿一块，分别写位置 8 和 20。空闲块从 5 个变成 6 个。',
     );
   } else {
@@ -247,28 +261,37 @@ export function getScenarioSteps(scenario: ScenarioKey): SimStep[] {
     append('B', 1, [1]);
     record(
       [run('A'), run('B'), wait('C')],
+      'C 等待调度',
       'A、B 正在生成。D、E 在后台占了 7 块，池里只剩 4 块。新请求 C 包含 20 个输入。',
     );
     record(
       [run('A'), run('B'), run('C', 14)],
+      'C 用完空闲块',
       '请求 C 先处理 14 个输入，分配剩下的 4 块。若要求一次预留全部输入所需的空间，C 就需要排队。',
     );
     const evicted = release('C');
     record(
       [run('A'), run('B'), wait('C', true)],
-      'C 还要算 6 个位置，尾块却只剩两格。没有空闲块，调度器暂停 C，归还它的 4 块。',
+      'C 被抢占',
+      'C 还要算 6 个 token，尾块却只剩两格。没有空闲块，调度器暂停 C，归还它的 4 块。',
       evicted,
     );
     const continuing = [run('A'), run('B'), wait('C')];
     release('D');
-    record(continuing, '请求 A、B 各分配 1 块。本轮结束时，D 释放 4 块，空闲块数增至 6。');
+    record(
+      continuing,
+      'D 归还块',
+      '请求 A、B 各分配 1 块。本轮结束时，D 释放 4 块，空闲块数增至 6。',
+    );
     record(
       [run('A'), run('B'), run('C', 14)],
+      'C 重新计算',
       'C 重新开始。这里假设 C 不读前缀缓存，所以从位置 0 重新算 14 个输入。',
     );
     record(
       [run('A'), run('B'), run('C', 6)],
-      'C 写完最后 6 个位置。多出的 8 个格子只用来对齐批次，槽号为 −1，不写 KV。',
+      'C 完成 Prefill',
+      'C 写完最后 6 个 token。多出的 8 个格子只用来对齐批次，槽号为 −1，不写 KV。',
       [],
       true,
     );
@@ -325,7 +348,7 @@ export function buildPagedSchedulerSteps(): Step<PagedSchedulerState>[] {
 }
 
 export default function PagedSchedulerInteractive({
-  title = '图 2：各请求的计算预算和物理块分配',
+  title = '图 3：Token 计算预算与物理块分配',
 }: {
   title?: string;
 }) {
@@ -360,7 +383,7 @@ export default function PagedSchedulerInteractive({
   }
   const operation =
     hoveredBlkId !== null
-      ? 'B' +
+      ? 'P' +
         hoveredBlkId +
         ' · ' +
         (owners.length
@@ -374,7 +397,7 @@ export default function PagedSchedulerInteractive({
         (activeReq ?? req).id +
         ' · ' +
         ((activeReq ?? req).sched
-          ? '计算 ' + (activeReq ?? req).sched + ' 个位置'
+          ? '计算 ' + (activeReq ?? req).sched + ' 个 token'
           : (activeReq ?? req).phase);
   const highlightBlocks = useMemo(() => {
     const set = new Set<number>();
@@ -411,16 +434,19 @@ export default function PagedSchedulerInteractive({
       controls={
         <>
           <div className="wisp-tl-bar">
-            <div className="wisp-tl-bar__left">
+            <div className="wisp-tl-bar__left kv-schedule-step">
               <Segmented
-                ariaLabel="选择调度步进"
+                ariaLabel="调度步骤"
                 value={String(stepIdx)}
                 onChange={(val) => {
                   const i = Number(val);
                   const first = frames.findIndex((f) => f.stepIdx === i);
                   player.preview(first, first + steps[i].reqs.length - 1);
                 }}
-                options={steps.map((st, idx) => ({ id: String(idx), label: st.label }))}
+                options={steps.map((st, idx) => ({
+                  id: String(idx),
+                  label: `${st.label}\u2003${st.title}`,
+                }))}
               />
             </div>
             <span className="wisp-tl-bar__hint">选择请求或物理块查看映射</span>
@@ -434,7 +460,7 @@ export default function PagedSchedulerInteractive({
         <div className="kv-compact__heading">
           <b>本轮计算</b>
           <span>
-            用掉 {sim.used} / {BUDGET} 个位置
+            用掉 {sim.used} / {BUDGET} 个 token
           </span>
         </div>
         <div className="kv-compact__grid" data-cols="8">
@@ -459,7 +485,11 @@ export default function PagedSchedulerInteractive({
           >
             <b>{req.id}</b>
             <span className="kv-compact__blocks">
-              {req.blocks.map((p) => 'B' + p).join('  ') || '还没分配'}
+              {req.blocks.length ? (
+                <Tex tex={req.blocks.map((p) => `P_{${p}}`).join('\\;')} />
+              ) : (
+                '还没分配'
+              )}
             </span>
             <span>{req.sched ? '算 ' + req.sched + ' 个' : req.phase}</span>
           </button>
@@ -491,7 +521,9 @@ export default function PagedSchedulerInteractive({
                 data-kind={block.dashed ? 'empty' : block.tone}
                 data-selected={highlightBlocks.has(block.id) || undefined}
               >
-                <b>B{block.id}</b>
+                <b>
+                  <Tex tex={`P_{${block.id}}`} />
+                </b>
                 <span>{name}</span>
               </button>
             );
@@ -570,11 +602,12 @@ function SchedulerSvg({
       <SvgLegend
         x={16}
         y={8}
-        itemGap={176}
+        itemGap={144}
         items={[
           { label: '处理输入 / 新分配', tone: 'active' },
           { label: '生成 / 前缀命中', tone: 'done' },
-          { label: '抢占驱逐 / B0 哨兵', tone: 'error', hatched: true },
+          { label: '抢占驱逐 / 填充槽位', tone: 'error', hatched: true },
+          { label: 'P0 保留', tone: 'neutral', hatched: true },
         ]}
       />
       <text x={684} y={18} textAnchor="end" className="wisp-svg-mono" fill="var(--wisp-muted)">
@@ -674,9 +707,15 @@ function SchedulerSvg({
 
       {/* Center Column: 4x4 Physical KV Pool */}
       <g className="wisp-svg-fade" opacity={1}>
-        <text x={224} y={42} className="wisp-svg-title">
-          4×4 物理 KV 池
-        </text>
+        <SvgTex
+          x={224}
+          y={38}
+          width={128}
+          height={20}
+          anchor="start"
+          size={12}
+          text={'$4 \\times 4$ 物理 KV 池'}
+        />
         <SvgTex
           x={466}
           y={39}
@@ -695,15 +734,12 @@ function SchedulerSvg({
           const by = 54 + row * 56;
           const isHi =
             highlightBlocks.has(blk.id) || (hoveredBlkId === null && focusBlocks.has(blk.id));
-          const isBeatPulse =
-            isHi ||
-            (blk.tone === 'error' && blk.tag === 'EVICT') ||
-            (blk.id === 0 && blk.tag === 'SAFE');
+          const isBeatPulse = isHi || (blk.tone === 'error' && blk.tag === 'EVICT');
 
           return (
             <InteractiveCell
               key={blk.id}
-              label={`物理块 B${blk.id} ${blk.tag}`}
+              label={`物理块 P${blk.id} ${blk.tag}`}
               active={isHi}
               onActivate={() => onSelectBlock(blk.id)}
               onHover={(h) => onHoverBlk(h ? blk.id : null)}
@@ -739,7 +775,7 @@ function SchedulerSvg({
                   y={by + 13}
                   width={26}
                   height={16}
-                  tex={`B_{${blk.id}}`}
+                  tex={`P_{${blk.id}}`}
                   tone={blk.tone}
                   size={11}
                 />
@@ -826,9 +862,21 @@ function SchedulerSvg({
               >
                 {slot.owner}
               </text>
-              <text x={sx + 22} y={sy + 37} textAnchor="middle" className="wisp-svg-note">
-                {slot.tag}
-              </text>
+              <SvgTex
+                x={sx + 22}
+                y={sy + 34}
+                width={42}
+                height={18}
+                size={11.5}
+                tone={slot.tone}
+                text={
+                  slot.position === null
+                    ? '空闲'
+                    : slot.position < 0
+                      ? '$-1$'
+                      : `$t_{${slot.position}}$`
+                }
+              />
             </g>
           );
         })}

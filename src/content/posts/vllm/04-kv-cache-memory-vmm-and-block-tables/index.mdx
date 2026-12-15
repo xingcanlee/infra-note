@@ -1,10 +1,10 @@
 ---
-title: '04 KV Cache 页表、槽位与显存规划'
-description: 'PagedAttention 允许一条请求使用不连续的物理块。vLLM 如何规划缓存池、更新页表，又怎样把请求中的 token 位置换算为各层 KV 的显存地址？'
+title: '04 KV Cache 架构与显存规划'
+description: '从 SchedulerOutput 中的块号追踪到 GPU 显存中的各层 KV 张量，分析 vLLM V1 启动时的容量规划、CUDA VMM 分段提交与张量步幅。'
 series: { id: vllm, order: 5 }
 pubDate: 2026-10-26
 draft: false
-tags: [vLLM, KV Cache, CUDA VMM, BlockTables]
+tags: [vLLM, KV Cache, CUDA VMM, KVCacheSpec]
 toc: true
 ---
 
@@ -13,138 +13,83 @@ toc: true
   <code>vllm@99b0b0b0</code>
 </div>
 
-[第 03 章的 PagedAttention](../03-paged-attention-and-block-kv-cache/) 让一条请求的 KV Cache 可以分散在多个物理块中。已有的块写满时，引擎只需为请求追加一个空闲块，已经写好的键和值都可以留在原处。代价是相邻两个 token 的 KV 可能相隔很远。注意力算子读到一个块的末尾，怎样才能找到下一个位置？
+[PagedAttention](../03-paged-attention-and-block-kv-cache/) 让请求按需取得物理块。vLLM 通常在第一条请求到达前就为各层分好显存，运行时只需决定每个请求能用哪些块。**调度器分配的每一个块号，在执行该请求的所有 Worker 上都必须对应有效的存储空间。**
 
-vLLM 把请求中的顺序和显存中的排布分开管理。请求的**页表**按逻辑顺序记录物理块号。模型各层的**张量布局**规定每个块放在哪里、块内的数据怎样排列。前者随请求增长而更新，后者在创建缓存池时就已确定。
+## KV Cache 子系统架构
 
-这也解释了为什么显存规划会影响寻址。假如各层的缓存依次排在一段显存里，第一层占多少空间，就决定了第二层从哪里开始。即使页表完全相同，改变缓存池的容量也可能改变同一份 KV 相对池首的字节偏移。
+每轮执行时，`EngineCore.step()` 调用 `Scheduler.schedule()` 取得调度计划，再交给 `Executor` 执行。模型输出返回后，`EngineCore` 调用 `Scheduler.update_from_output()` 更新请求进度。调度侧的 `KVCacheManager` 管理块号，Worker 根据 `SchedulerOutput` 中的块号定位本卡的 K/V。[^cycle][^groups]
 
-## 逻辑位置到物理槽号的映射
+![Scheduler 返回请求 B 的调度计划，EngineCore 将计划交给 Executor。Worker 将块号 7、1、5 写入设备块表，第三个逻辑块对应 GPU 上各层的物理块 P5。](./diagrams/04-kv-cache-architecture.drawio '图 1：CPU 侧的块管理与 GPU 显存中的 KV 张量')
 
-一条请求的第一个 token 位于逻辑位置 0。把序列按固定长度分段，每一段就是一个**逻辑块**。缓存池也按块分配空间，每个可分配的单元称为**物理块**。逻辑块号取决于 token 在请求中的顺序，物理块号取决于引擎分配了哪块空间。
+图 1 取单个缓存组，每块容纳 4 个 token，分配块和算子块等长。请求 B 首次调度时已命中前 8 个 token，本轮计算位置 8 到 10。`BlockTables` 把 `block_ids` 中这一组的块号写入 B 的常驻行。查第 3 列可知，三个新 token 的 K/V 都要写到 $P_5$。[^cycle][^device]
 
-两者通过页表（也称块表，`block_table`）联系起来。先看单卡上所有层都用全注意力、共用一张页表的情况。共用页表的这些层构成一个**缓存组**。每条请求占一行，列号从 0 开始。列号 $k$ 对应逻辑块 $k$，这一列存放它的物理块号。各层按同一个块号访问各自的缓存，保存各自算出的键和值。
+**CPU 上只有一份块记录，GPU 上每层都有自己的 K/V。** 图中 `BlockPool` 记录 $P_5$ 当前有一个引用。两层共用块号 5，各自在本层视图中定位数据，实际地址取决于[张量布局与步幅](#同一物理块在两种布局中的位置)。因此，启动时要算出多分配一个块号需要多少显存，就得累加组内各层的存储开销。[^groups][^worker-views]
 
-**物理槽号**把物理块号和块内偏移合成一个整数，单位是一个 token 的存储位置。设每块容纳 $B_s$ 个位置，请求在页表中的行号为 $r$。对逻辑位置 $t$ 做一次带余除法，商 $k$ 决定查哪一列，余数 $o$ 决定在块内前进多少格。
+请求结束后，引用计数归零的块可以回到空闲队列，Worker 仍保留显存。后续请求能否[复用原有 KV](../05-block-pool-and-prefix-caching/) 取决于前缀索引和块内容是否仍然有效。[第 06 章](../06-kv-cache-manager-and-scheduler-protocol/#设备块表与物理槽位映射)展开设备块表和写入槽号的计算，[第 07 章](../07-hybrid-kv-cache-and-hma/#分组管理器与共享池分配)再讨论多个缓存组如何共用一个块池。[^groups]
 
-$$
-k=\lfloor t/B_s\rfloor,\qquad o=t\bmod B_s
-$$
+## 存储规格与物理块显存计算
 
-查表得到物理块号 $b$ 后，先跳过它前面的 $b$ 个块，再加上块内偏移 $o$。
+在每层的存储规格中，`KVCacheSpec` 用 `block_size` 表示一个分配块容纳的 token 数 $B_s$，用 `page_size_bytes` 表示这一层为该块保留的字节数。共用一套块号的层构成一个缓存组。[^planning]
 
-$$
-b=\mathrm{block\_table}[r,k],\qquad
-\mathrm{slot}=bB_s+o
-$$
+这里容易混淆两个计量单位。[混合缓存设计文档](https://github.com/vllm-project/vllm/blob/99b0b0b0f34adf48122e54396448950d72efb0fe/docs/design/hybrid_kv_cache_manager.md#definitions)在讨论分组时，把一个块号覆盖的多层空间合起来称为一页。源码的 `KVCacheSpec.page_size_bytes` 则只描述单层。下文把一层的存储量称为**单层页大小**，把整个池多一个块号的成本称为**每块字节数**。[^page-unit]
 
-沿用第 03 章的请求 A。每块放 4 个位置，A 已写完位置 0 到 6，页表为 `[7, 1]`。物理块 P7 已满，P1 还剩最后一格。假设按需分配，不预留后续位置。
+对注意力层，先看 `unpadded_page_size_bytes`。它把每页的头槽数、每个头存储的状态数和每份状态的字节数相乘。若 K/V 的维度不同，每份状态要把两个维度相加后再乘元素大小。实现也允许直接给定 `state_content_bytes`，以及用 `page_size_padded` 将整页补齐。后续规划使用补齐后的大小。[^spec]
 
-| 处理的位置 $t$ | 逻辑块 $k$ | 块内偏移 $o$ | 本次写入使用的页表 | 物理块 | 物理槽号        |
-| -------------- | ---------- | ------------ | ------------------ | ------ | --------------- |
-| 7              | 1          | 3            | `[7, 1]`           | P1     | $1\times4+3=7$  |
-| 8              | 2          | 0            | `[7, 1, 3]`        | P3     | $3\times4+0=12$ |
-
-位置 7 用完了 P1。写入位置 8 前，引擎为 A 分配 P3，把块号 3 追加到表尾。若直接把槽号 7 加一，就会写到 P2 的第一格。P2 甚至可能属于另一条请求。
-
-图 1 展示了追加 P3 后的页表。沿着图中高亮的位置 5 回查一次，看看更新表尾是否影响旧数据。
-
-![请求 A 的页表第 2 行记录块号 7、1、3。位置 5 查到 P1，块内偏移为 1，落在槽号 5。](./diagrams/04-request-to-slot-mapping.drawio '图 1：页表寻址与读写时的特殊标记')
-
-位置 5 仍然落在 P1 的第二格。它的逻辑位置和物理槽号恰好相等，因为这一列的逻辑块号和物理块号都是 1。位置 8 跨过块边界后，两种编号就分开了。
-
-这次前向如果只计算位置 8，运行器给写入算子准备的**槽位映射**（`slot_mapping`）只需一项 `[12]`。而位置 8 的查询要访问从位置 0 开始的历史，读取端仍需整行页表 `[7, 1, 3]`。页表按请求和逻辑块索引，槽位映射按本轮输入 token 的排列顺序索引。两者的长度可以相差很大。[^mapping]
-
-## 哈希块、分配块与算子块的粒度
-
-寻址公式中的 $B_s$ 表示一项页表覆盖多少个位置。在 vLLM 中，判断前缀能否复用和执行注意力计算也会用到“块”。这两个环节各有约束。多个缓存组希望共用一套前缀哈希，注意力算子则可能只支持特定的块长。让页表同时迁就两者会限制可用的分配粒度。
-
-| 粒度           | 谁使用它                                       | 它决定什么                                   |
-| -------------- | ---------------------------------------------- | -------------------------------------------- |
-| 分配块长 $B_s$ | 缓存管理器，`KVCacheGroup.block_size`          | 一次分配覆盖多少个位置，页表何时需要新增一项 |
-| 哈希块长 $B_h$ | 前缀缓存，`KVCacheConfig.hash_block_size`      | 每隔多少个 token 生成一份前缀摘要            |
-| 算子块长 $B_k$ | 注意力后端，`AttentionGroup.kernel_block_size` | 算子页表中的一项覆盖多少个位置               |
-
-请求 A 的小例子只用到了分配块长。为了看清另外两种粒度，图 2 改用两个分配块长分别为 16 和 64 的缓存组。假设两组都支持前缀缓存，按默认规则每 16 个 token 计算一次哈希。图中只画出块长为 64 的那一组，它的注意力算子按 32 个位置访问一块。
-
-![64 个位置产生四个链式哈希。缓存组用第四个摘要查询 P5，算子把 P5 看成块 10 和 11。](./diagrams/04-three-block-sizes.drawio '图 2：前缀哈希、整块分配与算子页表的对应关系')
-
-**从哈希看分配。** 两条请求的前 48 个 token 相同时，短块组已经凑齐三个完整块，长块组还差 16 个位置。计算每一段的哈希时都会带入前一段的摘要。当前 64 个 token 全部匹配时，第四份摘要 $h_3$ 已经覆盖整个前缀。长块组可以直接用它查询对应的整块，无需从头再算一次哈希。假设查到了 P5。
-
-**从分配看算子。** P5 覆盖槽号 320 到 383。若底层布局允许把每块等分为两块，算子页表就把 5 展开为 `[10, 11]`。取 P5 内偏移为 37 的位置，它在第二个子块内的偏移为 5。
+以 Full Attention 为例。每个头为每个 token 存一对 K/V，两者维度均为 $d$，本卡每层有 $H_{\mathrm{KV}}$ 个 KV 头，每个元素占 $e$ 字节，不考虑填充。单层页大小为
 
 $$
-5\times64+37=11\times32+5=357
+P=B_s\times H_{\mathrm{KV}}\times 2d\times e
 $$
 
-换了块的编号方式，数据仍在原处。要让这个等式在显存里也成立，张量视图必须以正确的步幅跨过每个子块。后面比较两种布局时会看到这项限制。
+启用 Tensor Parallelism（TP）时，公式要代入本卡实际存储的 KV 头数。若 KV 头在多个并行进程间复制，直接用模型总头数除以并行度会低估页大小。若每个存储状态覆盖多个输入 token，也要先换算状态数，不能直接套用上式。[^spec]
 
-<details>
-<summary>源码中的单组、多组与显式配置</summary>
+取块长 16、本卡 32 层、每层 8 个 KV 头、头维度 128、元素大小 2 字节，可以把单层和整个缓存组的成本分开核对。
 
-在不使用上下文并行的情况下，`resolve_kv_cache_block_sizes()` 对单组返回相同的调度对齐粒度和哈希块长。启用前缀缓存或 KV 传输时，单组不接受与该块长不同的 `prefix_match_unit`。
+| 计算对象             | 算式                                    | 结果   |
+| -------------------- | --------------------------------------- | ------ |
+| 单层一页             | $16\times8\times2\times128\times2$ 字节 | 64 KiB |
+| 全部 32 层的一个块号 | $32\times64$ KiB                        | 2 MiB  |
 
-多组时，调度器用各组有效块长的最小公倍数做对齐。需要细粒度哈希时，默认取可缓存组块长的最大公约数。显式指定的 `prefix_match_unit` 必须整除参与计算的各组块长。若前缀缓存和 KV 传输均关闭，或存在不支持前缀缓存的 Mamba 组，函数会提前返回调度对齐粒度。每组寻址仍用自己的 $B_s$。[^sizes]
+### 层配置的收集与合并
 
-`AttentionGroup.map_to_kernel_block_table()` 把分配块号展开到预分配的算子页表中。图 2 采用连续拆分，倍数为 $B_s/B_k$。实现还允许指定 `kernel_block_stride`，核对其他后端时应同时检查这个字段和子块偏移。
+规划器需要知道每张卡上有哪些层，以及每层的一页要存多少数据。下面沿普通 Full Attention 层追踪配置的来源。每个 Worker 返回一份以层名为键的字典。[^layer-input]
 
-</details>
-
-## KV 缓存显存预算与请求并发上限
-
-算子把 P5 拆成两个子块，并没有给缓存池增加空间。要计算显存能容纳多少个物理块，得回到分配粒度，算清一个块号在所有相关层中占用的字节数。
-
-以普通的全注意力层为例，每个位置都要保存各个 KV 头的键和值。假设两者的维度均为 $d$，本卡每层有 $H$ 个 KV 头，每个元素占 $e$ 字节，不考虑额外填充。一个物理块在这一层占用的空间称为一页，大小为
-
-$$
-P=B_s\times H\times 2d\times e
-$$
-
-若一个缓存组有 $L$ 层且各层规格相同，分配一个块号就要为这 $L$ 层各留一页。可用预算为 $M$ 字节时，缓存池的物理块数上限为
-
-$$
-N_{\mathrm{blocks}}=\left\lfloor\frac{M}{LP}\right\rfloor
-$$
-
-沿用短块组的块长 16，假设本卡有 32 层相同的全注意力层。每层在本卡有 8 个 KV 头，每头 128 维，每个元素占 2 字节。vLLM 的块池会保留 P0 表示空块，分给请求时要扣除这一块。
-
-| 计算对象             | 算式                                    | 结果            |
-| -------------------- | --------------------------------------- | --------------- |
-| 单层一页             | $16\times8\times2\times128\times2$ 字节 | 64 KiB          |
-| 全部 32 层的一个块号 | $32\times64$ KiB                        | 2 MiB           |
-| 6 GiB 缓存预算       | $6144/2$                                | 3072 块         |
-| 扣除占位块 P0        | $3072-1$                                | 3071 个可分配块 |
-
-长度为 512 的请求正好用满 32 块。再写一个位置就会多占一个整块，哪怕新块只用了一格。若请求之间不共享缓存，也没有其他预留，能同时保留的请求数就从 $\lfloor3071/32\rfloor=95$ 降到 $\lfloor3071/33\rfloor=93$。这是缓存容量给出的上界。每轮能安排多少计算，还受[第 02 章的调度预算](../02-continuous-batching-and-scheduler/)等条件约束。
-
-### 启动时如何得到可用预算
-
-算例直接给出了 6 GiB，实际启动时还要给模型权重、临时激活和图捕获留出空间。图 3 展示常规启动路径。留意规划器需要的两类输入，模型各层报告缓存规格，Worker 提供可用于缓存的显存预算。可扩展缓存还会在热身后核定最终块数。[^planning]
-
-```mermaid caption="图 3：启动时的 KV Cache 容量估算"
-sequenceDiagram
-    autonumber
-    participant EC as EngineCore
-    participant P as kv_cache_planning
-    participant W as Executor / Worker
-
-    EC->>W: get_kv_cache_layer_configs()
-    W-->>EC: 各层的缓存规格
-    EC->>W: determine_available_memory()
-    W-->>EC: 各 Worker 的可用预算
-    EC->>P: get_kv_cache_configs()
-    P-->>EC: 各 Worker 的块数与分配方案
-    EC->>W: initialize_from_config() 与 compile_or_warm_up_model()
-    W-->>EC: 完成初始化并返回热身结果
+```text
+Executor.get_kv_cache_layer_configs()
+└─ Worker.get_kv_cache_layer_configs()          # 通过 collective_rpc 分发
+   └─ GPUModelRunner.get_kv_cache_layer_configs()
+      └─ attn_utils.get_kv_cache_layer_configs()  # 遍历本卡的注意力层
+         ├─ Attention.get_kv_cache_config()       # 模型给出层规格
+         └─ customize_layer_config()              # 按后端要求调整
 ```
 
-除了块数，缓存管理器还需要知道哪些层共用一张页表，Worker 则需要知道每层的数据该放在哪里。图 4 中的 `KVCacheGroup` 和 `KVCacheTensor` 分别描述这两部分信息。
+在这条路径上，模型决定 KV 头数、头维度和存储类型。下面是后端调整前的配置。
 
-```mermaid caption="图 4：缓存组与张量如何描述同一份缓存"
+```python
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# vllm/model_executor/layers/attention/attention.py:742-750
+spec = AttentionSpec(
+    block_size=block_size,
+    num_kv_heads=self.num_kv_heads,
+    head_size=self.head_size,
+    head_size_v=self.head_size_v,
+    dtype=self.kv_cache_torch_dtype,
+    kv_quant_mode=quant_mode,
+)
+return FullAttentionManager.layer_config(spec)
+```
+
+这里 `FullAttentionManager.layer_config(spec)` 返回 `KVCacheLayerConfig`，其中 `spec` 描述一页要存什么，`manager_config` 决定这页由哪类管理器分配和保留。此时引擎尚未创建运行时管理器。仅凭两个层的页大小相等，也不能判定它们可以共用一张页表。例如，Sliding Window Attention（SWA）可以提前归还窗口外的页，Full Attention 仍要保留它们。这个差别随配置一起进入[第 07 章的分组过程](../07-hybrid-kv-cache-and-hma/)。
+
+层名在这里还有去重作用。若一层声明 `kv_sharing_target_layer_name`，收集器跳过这层的独立申请，绑定阶段再让它引用目标层的缓存。若同一层名由多张卡上报，`get_global_kv_cache_groups()` 会检查这些配置是否一致。前者避免为同一份数据重复分配，后者防止各卡按不同的规格解释同一层。[^layer-input]
+
+图 2 中的 `KVCacheGroup` 描述哪些层共用块号，`KVCacheTensor` 描述这些层在缓冲区中的位置。
+
+```mermaid caption="图 2：缓存组与张量对同一份缓存的描述"
 classDiagram
     direction TB
     class KVCacheSpec {
-        <<abstract>>
         +int block_size
         +int page_size_bytes
     }
@@ -153,6 +98,7 @@ classDiagram
     class MambaSpec
     class KVCacheGroup {
         +dict kv_cache_specs
+        +ManagerConfig manager_config
         +int block_size
     }
     class KVCacheTensor {
@@ -166,7 +112,6 @@ classDiagram
         +int num_blocks
         +list~KVCacheGroup~ kv_cache_groups
         +list~KVCacheTensor~ kv_cache_tensors
-        +int hash_block_size
     }
 
     KVCacheSpec <|-- AttentionSpec
@@ -177,52 +122,181 @@ classDiagram
     KVCacheConfig *-- KVCacheTensor : 缓冲区中的位置与步幅
 ```
 
-把请求 A 的 P3 代入图 4。`KVCacheGroup` 决定哪些层一起使用块号 3。每层的 `KVCacheSpec` 给出这一页有多大。`KVCacheTensor` 记录起始偏移、层步幅和块步幅，决定各层的 P3 在缓冲区中的位置。`KVCacheConfig` 把两部分和块数一起交给执行端。[^spec]
+这两种描述服务于不同的查询。给定一个有独立缓存的层名，在 `KVCacheGroup.kv_cache_specs` 里能查出该层每页占多少字节，在 `KVCacheTensor.layers` 里能查出它位于哪份张量的第几层。前者决定一块要装什么，后者给出定位它所需的起始偏移和步幅。`KVCacheConfig` 把两类记录与总块数一起交给执行端。[^spec]
 
-若各层保存的状态不同，就要按各自的规格计算页大小。例如多头潜在注意力（MLA）保存压缩后的状态，不能直接套用等宽键和值的公式。多个组怎样对齐页大小并共用块池，见[第 07 章的混合缓存分组](../07-hybrid-kv-cache-and-hma/)。
+## 启动期显存预算与容量规划
+
+图 1 中，调度器能把同一套块号交给所有 Worker，前提是每张卡都能容纳这些块。启动时，`EngineCore._initialize_kv_caches()` 先确定各卡共同支持的布局和全局分组，再根据各卡的显存预算计算共同块数。[^planning]
+
+```mermaid caption="图 3：启动时的容量规划与调度器初始化" layout="original"
+flowchart TB
+  A["各 Worker 上报层规格<br/>引擎确定布局与全局分组"]
+  A --> D["各 Worker 测量可用显存<br/>引擎计算共同块数"]
+  D --> E["调度配置<br/>分组与共同块数"]
+  D --> F["各卡配置<br/>本卡各层的偏移与步幅"]
+  F --> G["分配缓冲区并绑定层视图<br/>执行 warmup<br/>按需捕获 CUDA Graph"]
+  G -->|固定容量| I["EngineCore 创建 Scheduler<br/>按最终块数创建 BlockPool"]
+  G -->|可扩展缓存| H["更新最终块数<br/>各卡按需提交显存"]
+  H --> I
+  E --> I
+```
+
+**布局要在测量显存之前确定。** 部分 Worker 在测量期间就会捕获计算图，需要先按选定的布局创建最小缓存。[^planning]
+
+**调度配置可以提前生成，块池要等 Worker 就绪后再创建。** 对于可扩展缓存，首次规划的块数只是预留上限。warmup 后，`finalize_extensible_kv_cache()` 将最终块数写回调度配置和各卡配置，`Executor.extend_kv_cache()` 再通知各卡提交显存。[^scheduler-config][^groups][^worker-views]
+
+### 单组容量与可分配块数
+
+若一个缓存组有 $L$ 层且各层规格相同，分配一个块号就要为这 $L$ 层各留一页。可用预算为 $M$ 字节时，缓存池的物理块数上限为
+
+$$
+N_{\mathrm{blocks}}=\left\lfloor\frac{M}{LP}\right\rfloor
+$$
+
+沿用 32 层的算例。若模型加载后可给 KV Cache 留出 6 GiB，可分配的块数还要扣掉块池留作占位的 P0。
+
+| 计算对象       | 算式     | 结果            |
+| -------------- | -------- | --------------- |
+| 6 GiB 缓存预算 | $6144/2$ | 3072 块         |
+| 扣除占位块 P0  | $3072-1$ | 3071 个可分配块 |
+
+长度为 512 的请求正好用满 32 块。再写入一个 token 就会多占一个整块，哪怕新块只用了一格。若请求之间不共享缓存，也没有其他预留，能同时保留的请求数就从 $\lfloor3071/32\rfloor=95$ 降到 $\lfloor3071/33\rfloor=93$。这是缓存容量给出的上界。每轮能安排多少计算，还受[第 02 章的调度预算](../02-continuous-batching-and-scheduler/)等条件约束。
+
+### 可用显存的测量与最终块数
+
+容量公式中的 $M$ 只包含能用来存放 KV 的显存。模型加载后，前向计算的临时张量和 CUDA Graph 还要占用一部分空间。常规路径在分配前估算这笔开销，可扩展缓存则允许 Worker 在 warmup 后根据实测结果收紧块数上限。[^planning]
+
+[显存利用率文档](https://github.com/vllm-project/vllm/blob/99b0b0b0f34adf48122e54396448950d72efb0fe/docs/configuration/optimization.md#gpu-memory-utilization)区分了可扩展缓存与估算路径。对照 `gpu_worker.py` 中 `Worker.determine_available_memory()` 的实现，还要单独看显式指定预算的分支。[^budget]
+
+| 容量来源                         | 预算的含义                                                                                                     | 核对位置                         |
+| -------------------------------- | -------------------------------------------------------------------------------------------------------------- | -------------------------------- |
+| 常规估算                         | 从实例目标显存减去非 KV 占用和 CUDA Graph 捕获所需的预计显存。非 KV 占用包含已消耗的显存与运行中的临时峰值余量 | `determine_available_memory()`   |
+| 显式给定 `kv_cache_memory_bytes` | 直接以给定字节数为基础，必要时扣留多模态进程间通信空间。仍执行 `profile_run()` 编译相应形状                    | 固定预算的提前返回分支           |
+| 启用可扩展缓存                   | 首次规划预留地址空间。warmup 后，各 Worker 上报能容纳的块数，EngineCore 取各卡都能支持的值                     | `finalize_extensible_kv_cache()` |
+
+因此，看到 `profile_run()` 并不能断定引擎按本次峰值自动决定了 KV 容量。反过来，看到初始化阶段的 `num_blocks` 也不能断定所有块已由物理显存支撑。两者都要结合所走的分支判断。
+
+### 多个 Worker 的共同块数
+
+`get_kv_cache_configs()` 先把全局分组投影到各 Worker 实际承载的层上。设第 $r$ 个 Worker 可用的 KV 预算为 $M_r$，其布局中每块需要 $C_r$ 字节。对都有缓存层、没有强制覆盖块数的普通路径，共同上限为
+
+$$
+N=\min_r\left\lfloor\frac{M_r}{C_r}\right\rfloor .
+$$
+
+这里取最小值的是块数。即使两卡预算相同，流水线中承担更多缓存层的一卡也可能先用尽显存。对于原本能放下更多块的 Worker，规划器会用共同块数重新构建配置。按层优先排列时，减小块数也会缩短相邻两层之间的距离，只改 `num_blocks` 会让后续层的视图仍指向旧位置。[^ranks]
+
+把 32 层拆给两个流水线阶段，每层一页仍为 64 KiB。假设第一阶段有 20 层、第二阶段有 12 层，两边各有 6 GiB 的 KV 预算。先忽略对齐填充，按每个阶段的本地层数分别核算。
+
+| 阶段     | 每增加一个块号的成本  | 本地块数上限                       | 统一为 4915 块后的占用 |
+| -------- | --------------------- | ---------------------------------- | ---------------------- |
+| 第一阶段 | $20\times64=1280$ KiB | $\lfloor 6291456/1280\rfloor=4915$ | 6143.75 MiB            |
+| 第二阶段 | $12\times64=768$ KiB  | $6291456/768=8192$                 | 3686.25 MiB            |
+
+两边的块号从 0 开始，扣掉 P0 后共同可用的是 4914 个。若把第二阶段多出的块号 4915 交给请求，第一阶段在同一列就找不到对应的物理空间。第二阶段剩余的 2457.75 MiB 因而不能单独换成更多请求。反过来，只给第二阶段增加显存也不会提高共同块数。调整流水线分层时，除了看每个阶段的计算时间，还可以用这张表判断是哪一个阶段限制了缓存容量。
+
+在 `get_kv_cache_configs()` 中，`kv_cache_configs` 最初保存各 Worker 独立规划的结果。取最小块数之后，循环只跳过已经符合共同容量的配置。
+
+```python
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# vllm/v1/core/kv_cache_planning.py:1598-1610
+min_num_blocks = min(
+    kv_cache_config.num_blocks for kv_cache_config in kv_cache_configs
+)
+for i, kv_cache_config in enumerate(kv_cache_configs):
+    if kv_cache_config.num_blocks == min_num_blocks:
+        continue
+    # Re-plan with exactly the smallest rank's block count, so strides and
+    # offsets stay consistent with the shrunken allocation.
+    kv_cache_configs[i] = builder.get_kv_cache_config_from_groups(
+        vllm_config,
+        kv_cache_config.kv_cache_groups,
+        min_num_blocks,
+    )
+```
+
+代入上表，第一阶段满足 `continue` 的条件。第二阶段把自己原来的 `kv_cache_groups` 和共同上限 4915 交回构建器。这里复用的是层分组，重新生成的是对应容量下的张量配置。若误把第一阶段的整份配置拷过去，第二阶段就会按 20 层而非本地的 12 层解释缓冲区。
+
+### 调度器配置与各卡的张量配置
+
+**调度器需要共用的块号范围，Worker 需要本卡的内存布局。** 以上面的两个流水线阶段为例，同一块号在第一张卡上覆盖 20 层，在第二张卡上只覆盖 12 层。因此两张卡可以共用块数，却要分别计算每层的字节偏移。[^worker-views]
+
+在上面的双卡算例中，`Executor` 通过一次 RPC 把整份配置列表发给两个 Worker。[^scheduler-config][^worker-views]
+
+```text
+Executor.initialize_from_config(kv_cache_configs)
+└─ WorkerWrapperBase.initialize_from_config()  # RPC，按 global_rank 取本卡配置
+   └─ Worker.initialize_from_config()          # 分配本卡缓冲区，绑定各层视图
+```
+
+调度侧只保留一份配置。`generate_scheduler_kv_cache_config()` 检查各卡的 `num_blocks` 一致后，深拷贝第一份配置。HiSparse 会把部分 KV 放在主机内存里，因此还要检查主机块数 `hisparse_host_num_blocks`。[^scheduler-config]
+
+**两次计算块数的区别在于层地址能否改变。** 首次规划时还没有绑定视图，规划器可以按共同块数重新计算 stride（步幅）。warmup 后，CUDA Graph 可能已经记录了层地址，再改 stride 会使后续层的起点发生变化。可扩展缓存因此保留原来的偏移和步幅，取各卡实测块数与预留上限中的最小值。[^planning]
 
 <details>
-<summary>显存不足时，最大上下文长度会自动缩短吗？</summary>
+<summary>最大上下文长度的自动拟合条件</summary>
 
-`get_kv_cache_configs()` 在容量检查前先扣除块池保留的空块。只有 `original_max_model_len == -1` 时才调用 `_auto_fit_max_model_len()` 自动拟合长度。显式指定的上下文长度仍需通过容量检查。若启用可扩展缓存，自动拟合路径还会按热身后核定的容量重新计算。[^planning]
+`get_kv_cache_configs()` 在容量检查前先扣除块池保留的空块。只有 `original_max_model_len == -1` 时才调用 `_auto_fit_max_model_len()` 自动拟合长度。显式指定的上下文长度仍需通过容量检查。若启用可扩展缓存，自动拟合路径还会按 warmup 后确定的块数重新计算。[^planning]
 
 </details>
 
-## 请求分页与虚拟内存映射的职责边界
+## 显存池分配与 CUDA VMM
 
 规划器算出了缓存池的大小，Worker 还要为它取得可访问的显存。这里有两种容易混淆的映射。
 
-**请求分页**由 vLLM 管理。假设 Worker 一次申请了一段连续缓冲区，把其中的块编号为 P0、P1、P2……请求 A 仍然可以依次使用 P7、P1 和 P3。追加 P3 时，只要这个块已经有显存可用，更新请求页表就够了。
+**请求分页**由 vLLM 管理。即使 Worker 一次申请了一段连续缓冲区，把其中的块依次编号为 P0、P1、P2，相邻的逻辑块也可以占用其中不相邻的物理块。
 
-**CUDA 虚拟内存管理**（Virtual Memory Management，VMM）控制一段设备虚拟地址由哪些物理显存支撑。热身前还不确定最终能留多少显存给缓存池时，Worker 可以先预留地址范围，只给其中一部分映射物理显存。热身后再扩充映射，已有张量视图和 CUDA Graph 记录的指针可以继续使用。
+**CUDA Virtual Memory Management（VMM）** 控制一段设备虚拟地址由哪些物理显存支撑。warmup 前还不确定最终能留多少显存给缓存池时，Worker 可以先预留地址范围，只给其中一部分映射物理显存。warmup 后再扩充映射，已有张量视图和 CUDA Graph 记录的指针可以继续使用。
 
-因此，页表中的“物理块号”只在 vLLM 的缓存池内有意义。P3 不能直接当作驱动管理的物理页号。图 5 的两个分支都能提供请求分页所需的缓冲区。[^allocate]
+页表中的物理块号只在 vLLM 的缓存池内有意义，不能直接当作驱动管理的物理页号。常规路径用 `torch.zeros()` 申请整段缓冲区，可扩展路径改用 `ExtensibleKVCache.allocate()`。两种分配方式都支持请求分页。[^allocate]
 
-```mermaid caption="图 5：Worker 分配显存与绑定注意力层的顺序"
-sequenceDiagram
-    participant W as GPU ModelRunner
-    participant AU as attn_utils
-    participant U as worker/utils
-    participant M as 缓冲区与注意力层
+Worker 拿到本卡配置后，要把一段字节缓冲区变成各层可直接使用的张量。普通注意力路径分两步完成这件事。第一步按配置创建视图，第二步按层名把视图交给模型。[^worker-views][^allocate]
 
-    W->>AU: init_kv_cache()
-    AU->>U: allocate_kv_cache()
-    alt 使用可扩展缓存
-        U->>M: ExtensibleKVCache.allocate() 提交最小容量
-    else 常规缓冲区
-        U->>M: torch.zeros() 申请整段空间
-    end
-    U->>M: create_kv_cache_views() 创建各层视图
-    U-->>AU: 返回按层名索引的视图
-    AU->>M: bind_kv_caches() 把视图交给注意力层
+```text
+Worker.initialize_from_config()
+└─ GPUModelRunner.initialize_kv_cache()
+   └─ init_kv_cache()
+      ├─ allocate_kv_cache()              # 分配缓冲区，建立每层的视图
+      └─ bind_kv_caches()                 # 先让共享层引用目标层的视图
+         ├─ map_kv_caches_to_kernel_blocks()  # 按算子块长调整视图
+         └─ bind_kv_cache_to_layers()     # 交给对应的注意力层
 ```
 
-常规路径申请一个 `int8` 张量作为底层缓冲区，每个元素正好占一个字节，便于计算偏移。键和值实际使用什么精度，由各层的缓存规格决定。两条路径在创建张量视图时汇合，从这一步起，算子都可以按层、块和块内位置访问数据。
+先看分配这一步。下面的 `tensor` 是规划记录，`buf` 是底层缓冲区，`views` 才是按层得到的张量。
+
+```python
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# vllm/v1/worker/utils.py:633-642
+    views = create_kv_cache_views(
+        buf,
+        spec,
+        kv_cache_config.num_blocks_of(tensor),
+        layout,
+        tensor,
+        kernel_block_size=layer_kernel_block_size(group_id, kernel_block_sizes),
+    )
+    kv_caches.update(zip(tensor.layers, views))
+return kv_caches
+```
+
+`zip(tensor.layers, views)` 把层名和视图一一对应起来。绑定完成后，每一层都能通过固定的视图访问自己的 K/V。运行时请求加入或退出，只需更新请求的块表，层视图可以继续复用。
+
+常规路径申请一个 `int8` 张量作为底层缓冲区，每个元素正好占一个字节，便于计算偏移。K/V 实际使用什么精度，由各层的缓存规格决定。两条路径在创建张量视图时汇合，从这一步起，算子都可以按层、块和块内位置访问数据。
+
+`ExtensibleKVCache` 用 `capacity_blocks` 记录预留上限，用 `num_committed_blocks` 记录已经映射了物理显存的块数。`allocate()` 返回覆盖整个预留区的视图，起初只为 `min_committed_blocks` 个块提交显存。按层优先时，每层先映射一页就够了。按块优先时，有些视图从块 0 的中间开始并跨过块尾，至少要映射两个块。warmup 后，Worker 再将映射扩展到引擎确定的最终块数。[^vmm]
+
+### 按段扩展与地址稳定性
+
+设两个层各有 8 页，每页 8 字节，按层优先紧凑排列。两层预留区分别从偏移 0 和 64 开始。若只提交前三块，两个层都必须能访问 P0、P1、P2。图 4 按字节区间说明 `_segments()` 的职责，实际物理映射还受驱动分配粒度约束。
+
+![第 0 层提交范围从 0 到 8 扩大到 0 到 24，第 1 层从 64 到 72 扩大到 64 到 88。两段的起点保持不变。](./diagrams/04-vmm-commit.drawio '图 4：按层优先布局的分段提交')
+
+若把 48 字节全部映射到缓冲区开头，第 0 层将有六页可用，第 1 层连 P0 都访问不到。按段提交则让每层同时获得所需的三页，并保持第 1 层起点不动。这样，warmup 期间 CUDA Graph 记录的层地址在扩容后仍然有效。
 
 <details>
-<summary>可扩展缓存怎样增长，什么时候会丢失内容？</summary>
-
-`ExtensibleKVCache` 为容量上限预留虚拟地址。`allocate()` 先提交最小容量，按层优先布局通常为一个块。按块优先时，部分视图从块 0 内部起步并跨过块尾，因此最少需要两个块。热身后，`finalize_extensible_kv_cache()` 取各执行进程上报块数的最小值，并限制在原定容量内。`extend_kv_cache()` 再按核定结果提交显存。[^vmm]
+<summary>可扩展缓存的增长与重映射风险</summary>
 
 普通增长会保留原有内容。如果传输组件要求每段只由一次驱动分配支撑，`commit(defragment=True)` 在该段跨越多个分配时会释放物理显存再重新映射。实际触发重映射后，原内容会丢失。缩小已提交范围时也要注意这一点。
 
@@ -232,7 +306,7 @@ Worker 休眠时可以保留虚拟地址并释放可扩展缓存的物理显存�
 
 ## KV 张量布局与字节偏移计算
 
-回到请求 A。位置 8 的槽号是 12，即 P3 的第 0 格。要在编号为 1 的层写入这份 KV，除了每格占多少字节，还得知道在这层的 P3 之前，缓冲区里排了哪些层、哪些块。
+选定层号 $\ell$、物理块号 $b$ 和块内偏移 $o$。以第 1 层 P3 的第 0 格为例，下面比较同一格在两种缓存布局中距池首的字节数。
 
 **步幅**（stride）描述一个索引增加 1 时，存储位置要前进多少。vLLM 创建视图时先按字节计算步幅。设张量在缓存池中的起始偏移为 $a$，层步幅为 $s_L$，块步幅为 $s_B$。层号为 $\ell$、块号为 $b$ 时，这一页相对池首的起始字节偏移为
 
@@ -242,172 +316,147 @@ $$
 
 页内还要按头、块内位置和内容分量继续寻址。布局名中的 `L`、`B`、`H`、`N`、`C` 依次代表层、块、头、块内状态和每个状态的内容。对这里的普通注意力，一个块内状态对应一个 token。比较 `LBHNC` 和 `BLHNC` 时，只有层和块的排列顺序发生了变化。[^layout]
 
-### 同一槽号在两种布局中的位置
+先取第一个头的第一个分量，令 $s_N$ 为块内相邻位置的字节间距。目标元素相对池首的字节偏移为
 
-沿用 A 的块长 4。为便于逐字节检查，假设缓存池有 8 个块、2 层，每层每个位置只存 2 字节，省去头和内容分量，起始偏移为 0。层和块都从 0 编号。每层的一页占 $4\times2=8$ 字节。
+$$
+\mathrm{offset}(\ell,b,o)=a+\ell s_L+b s_B+o s_N.
+$$
+
+`create_kv_cache_views()` 把同一块显存解释为各层的张量。下面按数据变换顺序列出普通注意力层的视图构造过程。[^layout]
+
+```text
+原始字节缓冲区 raw + KVCacheTensor 的偏移与步幅
+  → compute_layout_strides()      # 算出五个逻辑轴的字节步幅
+  → torch.as_strided()            # 从指定偏移建立五维视图
+  → view_5d[layer_idx]            # 固定层号，取出本层的四维视图
+  → cache_logical.view(dtype)     # 指定 dtype 时按目标类型解释字节
+```
+
+步幅从物理布局最内侧的轴向外累乘。层步幅和块步幅由规划器指定，跨页时还要计入填充。**各层视图共享原始缓冲区，创建视图时无需复制 K/V。**
+
+核对日志时要先换算单位。规划器以字节记录偏移，PyTorch 的 `stride()` 以当前类型的元素为单位。若 BF16 视图的块步幅是 4，乘以 `element_size()` 就得到 $4\times2=8$ 字节。
+
+### 同一物理块在两种布局中的位置
+
+沿用图 4 的两层布局，块长取 4。为便于逐字节检查，假设缓存池有 8 个块、2 层，每层只为一个 token 存 2 字节，省去头和内容分量，起始偏移为 0。层和块都从 0 编号。每层的一页占 $4\times2=8$ 字节。
+
+图 5 把同一条缓冲区按地址从小到大展开，每格是一页。两行中标出的都是第 1 层的 P3。
+
+![按层优先时目标页从第 88 字节开始，按块优先时从第 56 字节开始。](./diagrams/04-kv-tensor-layout.drawio '图 5：同一物理块在两种张量布局中的字节偏移')
 
 - **按层优先（`LBHNC`）**。先存完第 0 层的 8 页，再存第 1 层。到达第 1 层的 P3，要越过第 0 层的全部 8 页，再跳过本层的 3 页。
 - **按块优先（`BLHNC`）**。先存 P0 的两层，再存 P1 的两层，依此类推。到达第 1 层的 P3，要越过前 3 个块的 6 页，再跳过 P3 的第 0 层。
 
-| 布局    | 层步幅 | 块步幅 | 位置 8 在第 1 层的字节偏移 |
-| ------- | ------ | ------ | -------------------------- |
-| `LBHNC` | 64 B   | 8 B    | $1\times64+3\times8=88$ B  |
-| `BLHNC` | 8 B    | 16 B   | $1\times8+3\times16=56$ B  |
+| 布局    | 层步幅 | 块步幅 | 第 1 层 P3 首格的字节偏移 |
+| ------- | ------ | ------ | ------------------------- |
+| `LBHNC` | 64 B   | 8 B    | $1\times64+3\times8=88$ B |
+| `BLHNC` | 8 B    | 16 B   | $1\times8+3\times16=56$ B |
 
 这就是开头提到的容量与寻址的关系。如果重新规划缓存池，把块数从 8 增加到 16，按层优先时，第 1 层的起点从 64 B 移到 128 B，目标偏移随之变成 152 B。按块优先时，每块仍占 16 B，目标偏移仍为 56 B。这里比较的是两份不同容量的布局方案。VMM 在同一份预留空间内追加物理映射时，既有步幅保持不变。
 
 <details>
-<summary>用 Python 从逻辑位置算到字节偏移</summary>
 
-把位置 8 换成 9，页表无需更新。两种布局都应在原偏移上前进 2 字节。最后再反查偏移 56，观察读写双方使用不同布局时会读到哪里。
+<summary>用 Python 检查两种布局的字节偏移</summary>
+
+把 P3 内的偏移从 0 改成 1，两种布局都应前进 2 字节。再反查偏移 56，观察读写双方使用不同布局时会读到哪里。
 
 ```python
 # v04_stride.py
 from itertools import product
 
-table = [7, 1, 3]
-block_size = 4
+def addr(layer, block, row, layers_first, blocks=8):
+    layer_stride, block_stride = (blocks * 8, 8) if layers_first else (8, 16)
+    return layer * layer_stride + block * block_stride + row * 2
 
-def locate(t):
-    k, row = divmod(t, block_size)
-    return table[k] * block_size + row
-
-def addr(layer, slot, layers_first, blocks=8):
-    block, row = divmod(slot, block_size)
-    page = layer * blocks + block if layers_first else block * 2 + layer
-    return (page * block_size + row) * 2
-
-assert [locate(t) for t in (5, 7, 8, 9)] == [5, 7, 12, 13]
 for order in (True, False):
-    offsets = [addr(l, s, order) for l, s in product(range(2), range(32))]
+    offsets = [addr(l, b, o, order) for l, b, o in product(range(2), range(8), range(4))]
     assert sorted(offsets) == list(range(0, 128, 2))
 
-def offsets_at(t, blocks=8):
-    return tuple(addr(1, locate(t), order, blocks) for order in (True, False))
+def offsets_at(row, blocks=8):
+    return tuple(addr(1, 3, row, order, blocks) for order in (True, False))
 
-assert offsets_at(8) == (88, 56)
-assert offsets_at(9) == (90, 58)
-assert offsets_at(8, 16) == (152, 56)
-assert addr(0, 7 * block_size, True) == addr(1, locate(8), False)
-print(*offsets_at(8))
+assert offsets_at(0) == (88, 56)
+assert offsets_at(1) == (90, 58)
+assert offsets_at(0, 16) == (152, 56)
+assert addr(0, 7, 0, True) == addr(1, 3, 0, False)
+print(*offsets_at(0))
 ```
 
 两种布局都没有地址重叠。若按层优先写入，按块优先读取，偏移 56 仍在合法范围内，读到的却是第 0 层 P7 的第一格。仅检查越界无法发现这类错误。换成昇腾的 `PA_NZ` 布局时，同样需要[分别核对槽号与物理排布](../../vllm-ascend/03-npu-worker-runner-and-kv-layout/#kv-张量的布局步幅与元素偏移)。
 
 </details>
 
-### 分配块可以直接拆成算子块的条件
+### Attention backend 与 KV Connector 的布局约束
 
-图 6 上半部分把块数缩到 4，便于画出两层的全部页面。沿着同一层从 B0 移到 B1，观察中间有没有夹着另一层。下半部分分别展示多个缓存组共用块池，以及驱动如何为预留地址提供物理显存。
+图 5 中，同一层的 $P_3$ 在两种布局下分别从 88 B 和 56 B 开始。若传输组件按第一种布局写入、[Attention backend](../15-attention-backends-and-mla/#注意力后端的选择与算子分派) 按第二种布局读取，即使块号相同，访问的也是不同的字节。启动时，`resolve_kv_cache_layout()` 汇总各 Worker 支持的布局，再结合模型规格筛选候选布局。[^backend-layout]
 
-![按层优先时同层相邻页面紧挨，按块优先时中间隔着另一层。下方展示全注意力和滑动窗口组共享块池，以及可扩展缓冲区的物理映射。](./diagrams/04-single-buffer-hybrid-layout.drawio '图 6：共享缓冲区的张量布局与按需映射')
+例如，在已知模型配置且未使用 MLA 时，`NixlConnector` 会建议使用 `LBHNC`。如果没有显式指定布局，而这个建议不在候选集中，vLLM 会告警并采用首个候选布局。若用户通过 `VLLM_KV_CACHE_LAYOUT` 显式指定了不兼容的布局，vLLM 会直接报错。[^backend-layout]
 
-现在可以解释图 2 为什么能把 P5 拆成两个算子块。在按层优先、同层页面连续的布局中，块步幅等于一页的字节数。把步幅减半，算子依次走过这一页的前半页、后半页，再进入同层下一页。
+布局确定后，Worker 才能按正确的步幅定位传输的源块和目标块。两端如何约定传输计划、从哪里加载 KV，见[第 06 章的 KV Connector](../06-kv-cache-manager-and-scheduler-protocol/#kv-connector-的外部缓存接入协议)。
 
-在图 6 的双层按块优先布局中，块步幅等于两页。把它减半会直接跨到另一层，跳过本页的后半段。因此 `create_kv_cache_views()` 在需要拆分且 `block_stride != page_size` 时会抛出 `ValueError`。页表的编号换算和张量视图的步幅必须同时成立。[^layout]
+### 分配块与算子块的兼容条件
 
-## 设备块表的增量更新
+规划张量视图时，分配块长 $B_s$ 和注意力后端支持的算子块长 $B_k$ 可能不同。要把一个分配块原地拆成多个等长子块，$B_s$ 必须是 $B_k$ 的整数倍。除此之外，还得检查相邻子块的步幅和页填充。
 
-启动时，Worker 已经把缓存视图绑定到各层。推理时，算子可以据此找到任意一页，但它还不知道请求 A 刚分到了 P3。调度器怎样把这个变化告诉 GPU，又能避免每轮都复制所有请求的完整页表？
+先看图 5 的按层优先布局。同一层的相邻页紧挨着，块步幅等于单层页大小。把步幅减半，算子依次走过前半页、后半页，再进入同层下一页。按块优先时，块步幅为两页，减半后会直接跨到另一层。`create_kv_cache_views()` 在需要拆分且 `block_stride != page_size` 时会抛出 `ValueError`。即使两者相等，包含填充的块步幅仍要能被子块数量整除，才能给每个子块分配相同字节数。[^layout]
 
-### 常驻页表与当前批次
+图 6 换用一个支持连续拆分的组。分配块长为 64，算子块长为 32，P5 覆盖槽号 320 到 383。前半页对应算子块 10，后半页对应算子块 11。P5 内偏移 37 对应第二个子块内的偏移 5。
 
-GPU 上的 `BlockTables` 为每个缓存组维护常驻页表。请求 A 在常驻表里有自己的状态行，即图 1 的 `req_index = 2`。连续批处理中，其他请求可能先结束，A 在当前批次中的行号也可能改变。运行器通过 `idx_mapping` 从批次行找到常驻行，避免每次调整批次顺序都搬动整条历史。[^update]
+![P5 的前后两半分别对应算子块 10 和 11，槽号 357 在两种编号下指向同一格。](./diagrams/04-kernel-block-split.drawio '图 6：分配块拆成两个算子块后槽号保持不变')
 
-对仍在运行的 A，调度器只需在块表增量里发送新增的 `[3]`。运行器通过 `append_block_ids()` 暂存这次追加，再用 `apply_staged_writes()` 提交。常驻行由 `[7, 1]` 变成 `[7, 1, 3]`，有效块数从 2 增至 3。下一轮写位置 9 时，A 仍用 P3，槽号从 12 变为 13，页表可以保持原样。
+$$
+5\times64+37=11\times32+5=357
+$$
 
-运行器从更新后的常驻页表生成两份输入。以只有 A、只计算位置 8、无填充的批次为例，下面只列出有效部分。
+这里每个分配块对应两个连续的算子块。一般地，令 $r=B_s/B_k$，在连续拆分条件下，把分配块内偏移 $o$ 再做一次带余除法就得到
 
-| 操作                      | 依据                                         | 交给算子的结果         |
-| ------------------------- | -------------------------------------------- | ---------------------- |
-| `gather_block_tables()`   | 按当前批次顺序收集请求的页表行               | 读历史用的 `[7, 1, 3]` |
-| `compute_slot_mappings()` | 对每个输入位置查常驻页表，计算块号和块内偏移 | 写入新 KV 用的 `[12]`  |
+$$
+b_k=rb+\lfloor o/B_k\rfloor,\qquad o_k=o\bmod B_k.
+$$
 
-这两个操作都从常驻状态取数。把 A 排在批次第 0 行时，`idx_mapping[0] = 2`，仍要查常驻表第 2 行。多个请求怎样拼成一批、怎样确定每个 token 属于哪条请求，见[第 08 章的批次输入组装](../08-worker-and-model-runner-v2/)。[^mapping]
+将两项代回 $b_kB_k+o_k$，结果仍是 $bB_s+o$。因此拆分只改变算子解释页的方式，块池仍按 P5 整体分配和释放。即使上半页已无读者，只要下半页仍被引用，池里就不会多出半个可分配块。其他后端还要检查 `kernel_block_stride` 和子块偏移。[^sizes]
 
-<details>
-<summary>对照 Triton 源码查找位置 8 的写入槽号</summary>
-
-下面截取 `_compute_slot_mappings_kernel` 的查表部分。前文公式中的 $r$ 对应 `req_state_idx`。对 A 来说，核函数从常驻表第 2 行、列号 2 读到块号 3。两个索引恰好相等，前者来自请求状态，后者由位置 8 除以块长 4 得到。
-
-```python
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# vllm/v1/worker/gpu/block_table.py:420-432
-# 省略前面的请求行查找、位置加载和上下文并行分支，以下代码已取消外层缩进。
-block_indices = tl.where(mapping_enabled, local_positions // kv_block_size, 0)
-block_offsets = local_positions % kv_block_size
-block_numbers = tl.load(
-    block_table_ptr + req_state_idx * block_table_stride + block_indices,
-    mask=is_local & is_real_req,
-    other=0,
-)
-slot_ids = block_numbers * kv_block_size + block_offsets
-if CP_SIZE != 1:
-    slot_ids = tl.where(is_local, slot_ids, PAD_ID)
-
-slot_ids = tl.where(mapping_enabled & is_real_req, slot_ids, PAD_ID)
-tl.store(slot_mapping_ptr + offset, slot_ids, mask=offset < end_idx)
-```
-
-这里的 `block_table_stride` 是从页表一行移到下一行的跨度。它决定去哪里取块号。张量布局中的 `block_stride` 则决定拿到块号后去哪里取 KV。
-
-</details>
+至此，缓存池的容量和每一页的位置都已确定。请求到达后，哪些块能立即分配，哪些仍受引用保护，取决于[第 05 章的块池管理](../05-block-pool-and-prefix-caching/)。
 
 <details>
-<summary>读页表时的 0 和写槽位时的 −1</summary>
-
-图 1 右侧的两个特殊值分别保护读、写两条路径。`BlockPool` 保留 P0 作为占位块。[导览里的教学分配器](../)允许把 0 分给普通请求，移用算例时要注意这个差别。
-
-- **读取。** `_gather_block_tables_kernel` 将填充请求的页表行清零。启用滑窗掩码时，还会把本轮所有查询都用不到的前导整块标为 0。这里改的是供前向使用的页表副本。
-- **写入。** `_compute_slot_mappings_kernel` 将虚拟请求和实际输入以外的填充槽号设为 `PAD_SLOT_ID = -1`。即使缓冲区上轮曾存放有效槽号，写入算子也会跳过这些行。[^padding]
-
-常驻行交给一条更短的新请求时，运行器从行首覆盖并重设有效块数。检查行复用时，可以先给 A 追加 P3，再让新请求只占一块，确认收集操作只把新请求的有效部分当作历史。多缓存组提交增量时还会通过 `FusedStagedWriter` 合并写入。[^update]
-
-</details>
-
-### 注意力算子如何使用槽号
-
-以 FlashAttention 后端为例，`do_kv_cache_update()` 把键、值和槽位映射交给 `reshape_and_cache_flash`。写入核函数按算子块长对槽号做带余除法，再用张量步幅定位目标行。这里把槽号拆开，是因为每个层视图都知道自己的起始地址和步幅，运行器只需为同组各层提供一份槽位映射。[^flash]
-
-回到没有拆分子块的请求 A。运行器查表，把位置 8 换算为槽号 12。算子从 12 还原出块号 3 和块内偏移 0。按前面的双层算例，编号为 1 的层在按层优先时写到偏移 88 B，在按块优先时写到偏移 56 B。随后读取历史时，注意力算子按页表找到 P7、P1 和 P3，按请求的逻辑顺序使用其中的 KV。
-
-现在让请求 B 带着和 A 相同的前 8 个 token 到达。A 的页表告诉我们这段历史存放在 P7 和 P1，却没有记录它们对应哪段输入，也没有说明 A 结束后这两块能否立刻改写。[第 05 章的前缀缓存与物理块回收](../05-block-pool-and-prefix-caching/)用前缀哈希查找可复用的内容，再用引用计数跟踪哪些请求还在使用它们。
-
-## 源码索引与验证入口
-
-| 要核对的问题                   | vLLM 源码位置                                                                         | 关键入口                                        |
-| ------------------------------ | ------------------------------------------------------------------------------------- | ----------------------------------------------- |
-| 启动时谁决定缓存容量           | `vllm/v1/engine/core.py:289-414`                                                      | `_initialize_kv_caches`                         |
-| 单组和多组的块长如何确定       | `vllm/v1/core/kv_cache_utils.py:791-889`                                              | `resolve_kv_cache_block_sizes`                  |
-| 分配块怎样拆成算子块           | `vllm/v1/worker/utils.py:373-388`                                                     | `map_to_kernel_block_table`                     |
-| 缓冲区如何分配和扩展           | `vllm/v1/worker/utils.py:596-678`、`vllm/v1/worker/extensible_kv_cache.py:77-221`     | `allocate_kv_cache`、`commit`                   |
-| 每层视图如何确定步幅           | `vllm/v1/kv_cache_interface.py:358-423`                                               | `create_kv_cache_views`                         |
-| 常驻页表如何产生本批的读写索引 | `vllm/v1/worker/gpu/block_table.py:138-432`                                           | `gather_block_tables`、`compute_slot_mappings`  |
-| 写入端如何从槽号找到目标行     | `vllm/v1/attention/backends/flash_attn.py:1524-1558`、`csrc/cache_kernels.cu:337-365` | `do_kv_cache_update`、`reshape_and_cache_flash` |
+<summary>上游测试与验证入口</summary>
 
 上面的 Python 算例只检查索引和偏移。以下测试需在 vLLM 仓库及相应运行环境中执行，本文未实测。
 
 ```bash
-pytest tests/v1/worker/test_gpu_block_table.py tests/v1/worker/test_extensible_kv_cache.py tests/v1/core/test_kv_cache_config_builder.py
+pytest tests/v1/worker/test_extensible_kv_cache.py tests/v1/core/test_kv_cache_config_builder.py
 ```
 
-[^mapping]: vLLM，`vllm/v1/worker/gpu/model_runner.py:1703-1721` 和 `vllm/v1/worker/gpu/block_table.py:388-432`。常规槽号公式对应 `CP_SIZE == 1` 且启用槽位映射的真实请求。上下文并行还需要判断位置归属并换算本地位置。
+</details>
 
-[^sizes]: vLLM，`vllm/v1/core/kv_cache_utils.py:791-889, 1133-1165` 和 `vllm/v1/worker/utils.py:373-388`。分别给出调度与哈希粒度、链式哈希的粒度转换和算子页表展开。
+[^cycle]: vLLM，`vllm/v1/engine/core.py:166-180, 204-214, 701-731`、`vllm/v1/core/sched/scheduler.py:1758-1790, 2334-2350` 和 `vllm/v1/core/sched/output.py:40-51, 241-256`。初始化入口、调度输出、新请求的分组块号与本轮 token 数。
 
-[^planning]: vLLM，`vllm/v1/engine/core.py:289-414`、`vllm/v1/core/kv_cache_planning.py:1476-1576, 1795-1837` 和 `vllm/v1/core/block_pool.py:148-165`。包括初始化、空块预留、最大长度拟合和热身后的容量核定。
+[^groups]: `vllm/v1/core/sched/scheduler.py:367-390`、`vllm/v1/core/kv_cache_manager.py:164-194`、`vllm/v1/core/kv_cache_coordinator.py:112-139` 及 `vllm/v1/core/block_pool.py:38-47, 110-165, 798-839`、`vllm/v1/core/kv_cache_utils.py:160-176`。组管理器与共享块池、空闲队列及前缀索引。
 
-[^spec]: vLLM，`vllm/v1/kv_cache_interface.py:495-550, 628-646, 682-695, 838-860`。单层字节数、分组、张量偏移与缓存配置。
+[^device]: `vllm/v1/worker/gpu/model_runner.py:1357-1388, 1701-1721` 和 `vllm/v1/worker/gpu/block_table.py:82-108, 386-432`。常规 GPU 路径的块表维护、批次块表与写入槽号。
+
+[^sizes]: vLLM，`vllm/v1/core/kv_cache_utils.py:791-889` 和 `vllm/v1/worker/utils.py:373-388`。分配粒度与算子子块的编号关系。
+
+[^planning]: vLLM，`vllm/v1/engine/core.py:289-414`、`vllm/v1/core/kv_cache_planning.py:1476-1576, 1795-1837` 和 `vllm/v1/core/block_pool.py:148-165`。包括初始化、空块预留、最大长度拟合和 warmup 后的最终块数。
+
+[^spec]: vLLM，`vllm/v1/kv_cache_interface.py:188-245, 456-514, 550-587, 628-647, 682-695, 838-860`。单层字节数、分组、张量偏移与缓存配置。
 
 [^allocate]: vLLM，`vllm/v1/worker/gpu/attn_utils.py:397-450` 和 `vllm/v1/worker/utils.py:596-678`。常规分配、可替换的分配函数与注意力层绑定。
 
 [^vmm]: vLLM，`vllm/v1/worker/extensible_kv_cache.py:77-221, 725-745`、`vllm/v1/worker/gpu_worker.py:361-381` 和 `vllm/v1/engine/core.py:400-414`。虚拟地址预留、提交、重映射和显存回收条件。
 
-[^layout]: vLLM，`vllm/v1/kv_cache_layout.py:23-26` 和 `vllm/v1/kv_cache_interface.py:358-423, 628-646`。布局轴顺序、视图步幅与子块拆分约束。
+[^backend-layout]: vLLM，`vllm/v1/attention/backends/utils.py:312-430`、`vllm/distributed/kv_transfer/kv_connector/utils.py:99-112` 和 `vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py:172-190`。布局候选集、显式配置与 NIXL 的布局偏好。
 
-[^update]: vLLM，`vllm/v1/worker/gpu/model_runner.py:1357-1388, 1888` 和 `vllm/v1/worker/gpu/block_table.py:90-171`。新增请求、运行中请求的块号更新与增量提交。
+[^layout]: vLLM，`vllm/v1/kv_cache_layout.py:23-26` 和 `vllm/v1/kv_cache_interface.py:317-423, 628-647`。布局轴顺序、视图步幅与子块拆分约束。
 
-[^padding]: vLLM，`vllm/v1/worker/gpu/block_table.py:306-348, 375-432` 和 `vllm/v1/attention/backends/utils.py:55`。读页表的掩码与填充槽号。
+[^page-unit]: `docs/design/hybrid_kv_cache_manager.md:23-41` 与 `vllm/v1/kv_cache_interface.py:470-514`。分组页、单层页与填充字节的计量范围。
 
-[^flash]: vLLM，`vllm/v1/attention/backends/flash_attn.py:1509-1558` 和 `csrc/cache_kernels.cu:337-365`。写入端跳过负槽号，并按块步幅和块内步幅定位键和值。
+[^budget]: `docs/configuration/optimization.md:24-63`、`vllm/v1/worker/gpu_worker.py:740-803, 833-847, 1289-1307`、`vllm/v1/engine/core.py:374-411`。显式预算、估算和 warmup 后确定块数。
+
+[^ranks]: `vllm/v1/core/kv_cache_planning.py:538-560, 670-712, 1514-1522, 1577-1610, 1795-1837`。每块字节数、按进程投影、共同块数与重新规划。
+
+[^scheduler-config]: `vllm/config/attention.py:21-29, 171-174`、`vllm/v1/engine/core.py:166-213, 358-414, 448`、`vllm/v1/core/kv_cache_utils.py:1079-1093` 与 `vllm/v1/core/kv_cache_planning.py:1795-1837`。创建调度侧配置、下发各卡配置及确定共同块数。
+
+[^layer-input]: `vllm/v1/executor/abstract.py:197-198`、`vllm/v1/worker/gpu_worker.py:938-939`、`vllm/v1/worker/gpu/model_runner.py:676-690`、`vllm/v1/worker/gpu/attn_utils.py:137-167`、`vllm/model_executor/layers/attention/attention.py:658-750`、`vllm/v1/kv_cache_interface.py:657-678` 与 `vllm/v1/core/kv_cache_planning.py:1657-1676`。层配置、策略与规格、共享目标和全局合并。
+
+[^worker-views]: `vllm/v1/executor/abstract.py:131-133`、`vllm/v1/worker/worker_base.py:385-389`、`vllm/v1/worker/gpu_worker.py:954-1023`、`vllm/v1/worker/gpu/model_runner.py:863-883`、`vllm/v1/worker/gpu/attn_utils.py:397-450` 及 `vllm/v1/worker/utils.py:612-642, 949-959`。各卡取配置、建立视图和绑定注意力层。

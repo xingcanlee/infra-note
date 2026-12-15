@@ -28,9 +28,9 @@ flowchart TB
   H --> D["逐步解码<br/>可读压缩 KV"]
 ```
 
-## 普通注意力如何读取一份混合批次
+## 普通注意力的批次读写与分页寻址
 
-先固定使用 FlashAttention 后端的普通因果自注意力，不做上下文分片。沿用[第 08 章的混合批次](../08-worker-and-model-runner-v2/#注意力需要哪些批次元数据)。R0 和 R1 各算一个位置，R2 算三个位置。即使五行查询在内存里紧挨着，R1 也不能读 R0 的历史。
+先固定使用 FlashAttention 后端的普通因果自注意力，不做上下文分片。沿用[第 08 章的混合批次](../08-worker-and-model-runner-v2/#批次的注意力元数据)。R0 和 R1 各算一个位置，R2 算三个位置。即使五行查询在内存里紧挨着，R1 也不能读 R0 的历史。
 
 | 时刻       | 对象与职责                                                       | R1 的例子                                 |
 | ---------- | ---------------------------------------------------------------- | ----------------------------------------- |
@@ -40,6 +40,72 @@ flowchart TB
 | 计算注意力 | `FlashAttentionImpl.forward` 使用查询边界、序列长度和块表        | R1 可见长度为 3，只读它自己的位置 0～2    |
 
 这里的两格小块仅用于复算索引，实际块长必须满足选中的后端要求。写入只需一个槽号，读取要沿块表找三行历史。若把 R1 放到批次首行，查询边界发生变化，已有历史不应变化。若 R1 的块被重新分配，即便查询边界没动，写槽和读表也要一起更新。[^dense-path]
+
+### Triton 后端的分页读取与掩码
+
+把普通因果自注意力换到 Triton 后端，可以沿着同一层的两次操作核对[第 03 章的分页原理](../03-paged-attention-and-block-kv-cache/)。第一步把新键值写入本层的缓存，第二步按查询位置取回可见的键值。下面采用普通浮点 KV、独立写入和指针加载路径，省去量化、跨层共享和分段并行的特化分支。
+
+**写入与读取的先后关系。** `Attention.forward()` 检查后端是否在前向中合并了缓存更新、本层是否共享其他层的缓存，以及本轮是否提供了键和值。满足独立更新条件时，下面的直接调用分支会先执行 `unified_kv_cache_update()`。自定义算子分支也传递同一个依赖。[^paged-update]
+
+```python
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# vllm/model_executor/layers/attention/attention.py:594-610
+if (
+    not self.attn_backend.forward_includes_kv_cache_update
+    and self.kv_sharing_target_layer_name is None
+    and key is not None
+    and value is not None
+):
+    kv_cache_dummy_dep = unified_kv_cache_update(
+        key, value, self.layer_name
+    )
+unified_attention_with_output(
+    query,
+    key,
+    value,
+    output,
+    self.layer_name,
+    kv_cache_dummy_dep=kv_cache_dummy_dep,
+)
+```
+
+`get_attention_context(layer_name)` 按层名取出该层绑定的缓存视图和本轮的 `slot_mapping`。`TritonAttentionImpl.do_kv_cache_update()` 把两者交给 `triton_reshape_and_cache_flash()`。写入内核用槽号除以块长，商决定物理块，余数决定块内位置。更新函数返回的 `kv_cache_dummy_dep` 是空张量。下一次调用接收它，编译器就能看见两次操作之间的数据依赖，保持先写后读的顺序。[^paged-update]
+
+**读端的两套坐标。** `unified_attention_with_output()` 调用后端的 `forward()`。后端把查询、各层的键值缓存、本批序列长度和块表传给 `unified_attention()`。下面从同一轮循环中摘出块号查找和值向量寻址，省略两段之间的张量描述符等分支。[^paged-read]
+
+```python
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# vllm/v1/attention/ops/triton_unified_attention.py:551-556
+seq_offset = j * TILE_SIZE + offs_t
+tile_mask = seq_offset < max_seq_prefix_len
+
+physical_block_idx = tl.load(
+    block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
+).to(tl.int64)
+
+# vllm/v1/attention/ops/triton_unified_attention.py:598-603
+v_offset = (
+    physical_block_idx[:, None] * stride_v_cache_0
+    + kv_head_idx * stride_v_cache_2
+    + offs_d[None, :] * stride_v_cache_3
+    + (seq_offset % BLOCK_SIZE)[:, None] * stride_v_cache_1
+)
+```
+
+`TILE_SIZE` 决定一次处理多少个位置，`BLOCK_SIZE` 决定多少个位置共用一个表项。两者在代码中分别参与乘法和整除。设块长为 16，首两列为 `[7, 1]`。逻辑位置 15 和 16 分别从 P7 的末格和 P1 的首格取值。物理地址可以向前跳，因果掩码仍按逻辑位置递增的顺序判断。当前 Triton 后端要求块长为 16 的倍数。[^paged-read]
+
+`tile_mask` 约束加载范围，`compute_kv_seq_mask()` 结合查询的绝对位置和序列长度决定哪些分数可以进入归一化。例如位置 16 的键已经写完，位置 15 的查询仍需屏蔽它。内核在调用 `softmax_step()` 前把不可见位置的分数设为 $-\infty$。只把读出的值向量清零仍会给无效位置留下分母权重。[^paged-reduce]
+
+| 分块归并中的数学量           | Triton 循环中的实现                              |
+| ---------------------------- | ------------------------------------------------ |
+| 已处理位置的最大分数         | `M`，与本片最大值比较后更新                      |
+| 缩放到新最大值的历史权重     | `alpha`，同时缩放旧分母和旧累加向量              |
+| 当前计算片的指数权重         | `P`，按更新后的最大值平移分数再取指数            |
+| 全部已处理位置的分母与加权和 | `L` 和 `acc`，分别累加本片权重和、权重与值的乘积 |
+
+在普通二维路径上，循环结束时才计算 `acc / L`。启用分段并行时，各段先写出局部统计量和向量，`reduce_segments` 再按共同的最大值合并。两条路径都要求每个有效位置对全局分母的贡献只计一次。[^paged-reduce]
 
 ## 注意力后端的选择与算子分派
 
@@ -187,7 +253,7 @@ print(live, round(live/pairs(n), 4))
 if is_quantized_kv_cache(self.kv_cache_dtype):
     o, lse = flash_mla_with_kvcache_fp8(
         q=q,
-        k_cache=kv_c_and_k_pe_cache.unsqueeze(-2),
+        k_cache=kv_c_and_k_pe_cache.unsqueeze(-2),  # Add head dim of 1
         block_table=attn_metadata.decode.block_table,
         cache_seqlens=attn_metadata.decode.seq_lens,
         head_dim_v=self.kv_lora_rank,
@@ -200,12 +266,15 @@ if is_quantized_kv_cache(self.kv_cache_dtype):
     )
 else:
     o, lse = flash_mla_with_kvcache(
-        q=q, k_cache=kv_c_and_k_pe_cache.unsqueeze(-2),
+        q=q,
+        k_cache=kv_c_and_k_pe_cache.unsqueeze(-2),  # Add head dim of 1
         block_table=attn_metadata.decode.block_table,
         cache_seqlens=attn_metadata.decode.seq_lens,
         head_dim_v=self.kv_lora_rank,
         tile_scheduler_metadata=scheduler_metadata,
-        softmax_scale=self.scale, causal=True, is_fp8_kvcache=False,
+        softmax_scale=self.scale,
+        causal=True,
+        is_fp8_kvcache=False,
     )
 ```
 
@@ -317,6 +386,12 @@ pytest tests/v1/worker/test_gpu_block_table.py
 前缀命中减少了要算的查询行，MLA 减少了每个历史位置的存储量。若查询仍要遍历所有历史，长度增长依然会推高读取成本。[第 16 章](../16-sparse-attention-dsa-csa-ced/)让索引器先选择主注意力需要精读的位置。昇腾对应实现见[昇腾 MLA 与滑窗注意力][asc-attn]。
 
 [^dense-path]: vLLM，`vllm/v1/worker/gpu/attn_utils.py:540-551, 567-587` 和 `vllm/v1/attention/backends/flash_attn.py:510-514, 909-976, 1383-1387, 1524-1554`。表中分别列出读写接口，省略图捕获和共享 KV 分支。
+
+[^paged-update]: `vllm/model_executor/layers/attention/attention.py:586-630, 755-820, 840-865`、`vllm/v1/attention/backends/triton_attn.py:338-348, 818-863` 及 `vllm/v1/attention/ops/triton_reshape_and_cache_flash.py:62-69, 144-154`。槽号、按层写入和读写依赖。
+
+[^paged-read]: `vllm/v1/attention/backends/triton_attn.py:338-348, 700-730` 和 `vllm/v1/attention/ops/triton_unified_attention.py:499-513, 549-621`。算子块长、读表和页内偏移。
+
+[^paged-reduce]: `vllm/v1/attention/ops/triton_attention_helpers.py:350-456, 496-518` 和 `vllm/v1/attention/ops/triton_unified_attention.py:644-692, 709-728, 781-788, 823-926, 1512-1530`。逻辑位置掩码、在线归并与跨段归并。
 
 [asc-attn]: ../../vllm-ascend/08-ascend-mla-and-swa-attention/#普通注意力如何读取混合批次
 

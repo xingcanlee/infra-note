@@ -7,6 +7,7 @@ import {
   SvgLegend,
   SvgStage,
   SvgTex,
+  Tex,
   VisualBar,
   assertMaxHues,
   toneFillVar,
@@ -54,15 +55,15 @@ function getHashEntries(stepIndex: number, beat: number): HashEntryView[] {
 
   return [
     {
-      key: 'H0',
-      texKey: 'H_0',
+      key: 'h0',
+      texKey: 'h_0',
       targetBid: 1,
       state: h0State,
-      desc: '$A[0..3] \\to B_1$',
+      desc: '$A[0..3] \\to P_1$',
     },
     {
-      key: 'H1',
-      texKey: 'H_1',
+      key: 'h1',
+      texKey: 'h_1',
       targetBid: 2,
       state: h1State,
       desc:
@@ -70,11 +71,11 @@ function getHashEntries(stepIndex: number, beat: number): HashEntryView[] {
           ? '索引已移除'
           : h1State === 'empty'
             ? '等待写入'
-            : '$A[4..7] \\to B_2$',
+            : '$A[4..7] \\to P_2$',
     },
     {
-      key: "H2'",
-      texKey: "H_2'",
+      key: "h2'",
+      texKey: "h_2'",
       targetBid: 3,
       state: h2State,
       desc:
@@ -82,7 +83,7 @@ function getHashEntries(stepIndex: number, beat: number): HashEntryView[] {
           ? '未写入'
           : h2State === 'evicted'
             ? '索引已移除'
-            : '$B[8..11] \\to B_3$',
+            : '$B[8..11] \\to P_3$',
     },
   ];
 }
@@ -96,7 +97,7 @@ function normalizeTone(tone: AnyTone, stepIndex: number, inFreeQueue: boolean): 
 function qNode(bid: number, value: string, tone: AnyTone, dashed = false): QueueNodeSlot {
   return {
     id: `q-${bid}`,
-    label: `B${bid}`,
+    label: `P${bid}`,
     value,
     sublabel: '',
     tone,
@@ -215,7 +216,7 @@ function buildBeatQueue(
         qNode(4, 'None', 'neutral', true),
         qNode(5, 'None', 'neutral', true),
         qNode(6, 'None', 'neutral', true),
-        qNode(2, 'H1', 'done'),
+        qNode(2, 'h1', 'done'),
       ];
     }
     return finalQueue;
@@ -227,8 +228,8 @@ function buildBeatQueue(
         qNode(4, 'None', 'neutral', true),
         qNode(5, 'None', 'neutral', true),
         qNode(6, 'None', 'neutral', true),
-        qNode(2, 'H1', 'done'),
-        qNode(1, 'H0', 'done'),
+        qNode(2, 'h1', 'done'),
+        qNode(1, 'h0', 'done'),
       ];
     }
     if (beat === 1) {
@@ -237,8 +238,8 @@ function buildBeatQueue(
         qNode(4, 'None', 'neutral', true),
         qNode(5, 'None', 'neutral', true),
         qNode(6, 'None', 'neutral', true),
-        qNode(2, 'H1', 'done', true),
-        qNode(1, 'H0', 'done', true),
+        qNode(2, 'h1', 'done', true),
+        qNode(1, 'h0', 'done', true),
       ];
     }
     return finalQueue;
@@ -260,7 +261,7 @@ function buildBeatQueue(
         qNode(4, 'None', 'neutral', true),
         qNode(5, 'None', 'neutral', true),
         qNode(6, 'None', 'neutral', true),
-        qNode(3, "H2'", 'done'),
+        qNode(3, "h2'", 'done'),
       ];
     }
     if (beat === 1) {
@@ -268,18 +269,18 @@ function buildBeatQueue(
         qNode(4, 'None', 'neutral', true),
         qNode(5, 'None', 'neutral', true),
         qNode(6, 'None', 'neutral', true),
-        qNode(3, "H2'", 'done'),
-        qNode(2, 'H1', 'done'),
+        qNode(3, "h2'", 'done'),
+        qNode(2, 'h1', 'done'),
       ];
     }
     return finalQueue;
   }
   if (stepIndex === 5) {
     if (beat === 0) {
-      return [qNode(3, "H2'", 'done'), qNode(2, 'H1', 'done'), qNode(1, 'H0', 'done')];
+      return [qNode(3, "h2'", 'done'), qNode(2, 'h1', 'done'), qNode(1, 'h0', 'done')];
     }
     if (beat === 1) {
-      return [qNode(2, 'H1', 'done'), qNode(1, 'H0', 'done')];
+      return [qNode(2, 'h1', 'done'), qNode(1, 'h0', 'done')];
     }
     return finalQueue;
   }
@@ -365,12 +366,12 @@ function LruSvgCanvas({
       const bid = Number(qn.id.replace('q-', ''));
       const tone = normalizeTone(qn.tone, stepIndex, true);
       const sub =
-        qn.value === 'H0'
-          ? '$H_0$'
-          : qn.value === 'H1'
-            ? '$H_1$'
-            : qn.value === "H2'"
-              ? "$H_2'$"
+        qn.value === 'h0'
+          ? '$h_0$'
+          : qn.value === 'h1'
+            ? '$h_1$'
+            : qn.value === "h2'"
+              ? "$h_2'$"
               : qn.value === 'prepend'
                 ? 'head'
                 : 'None';
@@ -379,7 +380,7 @@ function LruSvgCanvas({
         bid,
         x: queueStartX + idx * stepX,
         w: nodeW,
-        texLabel: `B_${bid}`,
+        texLabel: `P_${bid}`,
         sub,
         tone,
         dashed: qn.dashed,
@@ -389,16 +390,16 @@ function LruSvgCanvas({
   ];
 
   const poolSubText = (bid: number, inFree: boolean): string => {
-    if (bid === 1) return '$H_0$';
+    if (bid === 1) return '$h_0$';
     if (bid === 2) {
       if (stepIndex === 0 && beat === 0) return '空闲';
-      return stepIndex === 5 && beat >= 2 ? '驱逐' : '$H_1$';
+      return stepIndex === 5 && beat >= 2 ? '驱逐' : '$h_1$';
     }
     if (bid === 3) {
       if (stepIndex === 0) return beat >= 2 ? '$A[8..9]$' : '空闲';
-      if (stepIndex === 3) return beat >= 2 ? "$H_2'$" : beat === 1 ? '写入中' : '空闲';
-      if (stepIndex === 4) return "$H_2'$";
-      if (stepIndex === 5) return beat >= 1 ? '驱逐' : "$H_2'$";
+      if (stepIndex === 3) return beat >= 2 ? "$h_2'$" : beat === 1 ? '写入中' : '空闲';
+      if (stepIndex === 4) return "$h_2'$";
+      if (stepIndex === 5) return beat >= 1 ? '驱逐' : "$h_2'$";
       return '无哈希';
     }
     if (stepIndex === 5 && inFree === false && bid >= 4) return 'C 占用';
@@ -420,15 +421,16 @@ function LruSvgCanvas({
       <SvgLegend
         x={16}
         y={8}
-        itemGap={172}
+        itemGap={144}
         items={[
           { label: '新分配 / 待复用块', tone: 'active' },
           { label: '已缓存 / 前缀命中', tone: 'done' },
-          { label: '驱逐作废 / B0 哨兵', tone: 'error', hatched: true },
+          { label: '驱逐作废', tone: 'error', hatched: true },
+          { label: 'P0 保留', tone: 'neutral', hatched: true },
         ]}
       />
 
-      {/* Zone 1 Left: 6-block physical pool + B0 sentinel */}
+      {/* Zone 1 Left: 6-block physical pool + P0 sentinel */}
       <text x={16} y={42} className="wisp-svg-title">
         物理 KV 池
       </text>
@@ -440,18 +442,26 @@ function LruSvgCanvas({
           width={56}
           height={68}
           rx={3}
-          fill={hatch('error')}
-          stroke={toneStrokeVar('error')}
+          fill={hatch('neutral')}
+          stroke={toneStrokeVar('neutral')}
           strokeWidth={1.15}
           strokeDasharray="3 3"
         />
-        <SvgTex x={blockX(0) + 28} y={69} width={40} height={18} tex="B_0" tone="error" size={12} />
+        <SvgTex
+          x={blockX(0) + 28}
+          y={69}
+          width={40}
+          height={18}
+          tex="P_0"
+          tone="neutral"
+          size={12}
+        />
         <text
           x={blockX(0) + 28}
           y={92}
           textAnchor="middle"
           className="wisp-svg-mono"
-          fill={toneStrokeVar('error')}
+          fill={toneStrokeVar('neutral')}
         >
           null
         </text>
@@ -474,7 +484,7 @@ function LruSvgCanvas({
         return (
           <InteractiveCell
             key={blk.id}
-            label={`物理块 B${bid} ${blk.value}`}
+            label={`物理块 P${bid} ${blk.value}`}
             active={isSel}
             onActivate={() => onSelectBlock(bid)}
             onHover={(h) => onHoverBlock(h ? bid : null)}
@@ -510,7 +520,7 @@ function LruSvgCanvas({
                 y={69}
                 width={40}
                 height={18}
-                tex={`B_${bid}`}
+                tex={`P_${bid}`}
                 tone={tone}
                 size={12}
               />
@@ -696,7 +706,7 @@ function LruSvgCanvas({
       )}
       {stepIndex === 5 && beat >= 1 && (
         <FlowPath
-          d={`M 74 190 H ${blockX(beat === 1 ? 3 : 2) + 28} V 122`}
+          d={`M ${blockX(beat === 1 ? 3 : 2) + 28} 168 V 122`}
           tone="error"
           flow
           speed="fast"
@@ -840,7 +850,7 @@ function LruSvgCanvas({
             opacity={nd.dashed ? 0.56 : 1}
           >
             <InteractiveCell
-              label={`空闲链表节点 B${bid}`}
+              label={`空闲链表节点 P${bid}`}
               active={isSel}
               onActivate={() => onSelectBlock(bid)}
               onHover={(h) => onHoverBlock(h ? bid : null)}
@@ -878,7 +888,7 @@ function LruSvgCanvas({
 }
 
 export function PrefixCacheLruInteractive({
-  title = '图 6：6 块物理池的前缀命中摘除、逆序释放与队头驱逐推演',
+  title = '图 3：块的归还、命中与重新分配',
 }: PrefixCacheLruInteractiveProps) {
   assertMaxHues(['active', 'done', 'error']);
 
@@ -896,16 +906,16 @@ export function PrefixCacheLruInteractive({
   const inspectBlock =
     hoveredBlock ?? selectedBlock ?? pulse.pool[0] ?? pulse.queue[0] ?? FOCUS_BY_STEP[stepIndex];
   const operation = [
-    ['B1 写满，登记 H0', 'B2 写满，登记 H1', 'B3 写入 2 个位置', 'A 写入完成'],
-    ['B3 未写满，插入队头', 'B2 保留索引，加入队尾', 'B1 保留索引，加入队尾', 'A 释放完成'],
-    ['匹配前缀 H0、H1', '定位队列中的 B1、B2', '取出 B1、B2，增加引用', 'B 复用 8 个位置'],
-    ['队头 B3 可分配', 'B3 写入位置 8 到 11', '登记新块的索引', 'B 写入完成'],
-    ['B3 加入队尾', 'B2 加入队尾', 'B1 加入队尾', 'B 释放完成'],
+    ['P1 写满，登记 h0', 'P2 写满，登记 h1', 'P3 写入 2 个 token', 'A 写入完成'],
+    ['P3 未写满，插入队头', 'P2 保留索引，加入队尾', 'P1 保留索引，加入队尾', 'A 释放完成'],
+    ['匹配前缀 h0、h1', '定位队列中的 P1、P2', '取出 P1、P2，增加引用', 'B 复用 8 个 token'],
+    ['队头 P3 可分配', 'P3 写入位置 8 到 11', '登记新块的索引', 'B 写入完成'],
+    ['P3 加入队尾', 'P2 加入队尾', 'P1 加入队尾', 'B 释放完成'],
     [
-      'C 分配 B4、B5、B6',
-      'C 复用 B3 的空间，删除旧索引',
-      'C 复用 B2 的空间，删除 H1',
-      '仅剩 B1 可供前缀复用',
+      'C 分配 P4、P5、P6',
+      'C 复用 P3 的空间，删除旧索引',
+      'C 复用 P2 的空间，删除 h1',
+      '仅剩 P1 可供前缀复用',
     ],
   ][stepIndex][beat];
   const queue = buildBeatQueue(stepIndex, beat, currentStep.state.freeQueue);
@@ -919,7 +929,7 @@ export function PrefixCacheLruInteractive({
   const qIdx = queueBids.indexOf(inspectBlock);
   const ref = pool[inspectBlock - 1]?.value.replace('ref=', '');
   const location = qIdx === -1 ? '不在空闲队列里' : `排在空闲队列第 ${qIdx + 1} 位`;
-  const dynamicCaption = `${beat < 3 ? STEP_SHORT_LABELS[stepIndex] + '。' : currentStep.caption} $B_${inspectBlock}$ 的引用计数是 ${ref}，${location}。`;
+  const dynamicCaption = `${beat < 3 ? STEP_SHORT_LABELS[stepIndex] + '。' : currentStep.caption} $P_${inspectBlock}$ 的引用计数是 ${ref}，${location}。`;
 
   return (
     <InteractiveFigure
@@ -927,7 +937,7 @@ export function PrefixCacheLruInteractive({
       label="请求用完的块怎样回到空闲队列，下一条请求还能复用哪些块"
       figureRef={player.figureRef}
       demo={player.demo}
-      onReset={player.frame === player.last ? undefined : player.reset}
+      onReset={player.reset}
       controls={
         <>
           <div className="wisp-tl-bar">
@@ -956,7 +966,9 @@ export function PrefixCacheLruInteractive({
       <div className="kv-compact">
         <div className="kv-compact__heading">
           <b>物理块</b>
-          <span>选择块号查看队列位置</span>
+          <span>
+            <Tex tex="P_0" /> 是保留空块，不入队
+          </span>
         </div>
         <div className="kv-compact__grid" data-cols="3">
           {pool.map((block, i) => {
@@ -971,19 +983,32 @@ export function PrefixCacheLruInteractive({
                 className="kv-compact__cell"
                 aria-pressed={id === inspectBlock}
                 onClick={() => selectBlock(id)}
-                data-kind={indexed ? 'done' : inQueue ? 'empty' : 'active'}
+                data-kind={
+                  hash?.state === 'evicted'
+                    ? 'error'
+                    : indexed
+                      ? 'done'
+                      : inQueue
+                        ? 'empty'
+                        : 'active'
+                }
               >
                 <b>
-                  B{id} · 引用 {block.value.replace('ref=', '')}
+                  <Tex tex={`P_${id}`} /> · 引用 {block.value.replace('ref=', '')}
                 </b>
                 <span>
-                  {indexed
-                    ? hash.key + (hash.state === 'hit' ? ' 命中' : ' 可用')
-                    : hash?.state === 'evicted'
-                      ? '索引已删'
-                      : inQueue
-                        ? '空闲'
-                        : '使用中'}
+                  {indexed ? (
+                    <>
+                      <Tex tex={hash.texKey} />
+                      {hash.state === 'hit' ? ' 命中' : ' 可用'}
+                    </>
+                  ) : hash?.state === 'evicted' ? (
+                    '旧索引已删，C 已接手'
+                  ) : inQueue ? (
+                    '空闲'
+                  ) : (
+                    '使用中'
+                  )}
                 </span>
               </button>
             );
@@ -1001,7 +1026,7 @@ export function PrefixCacheLruInteractive({
               data-current={pulse.queue.includes(id) || undefined}
               data-selected={id === inspectBlock || undefined}
             >
-              B{id}
+              <Tex tex={`P_${id}`} />
             </span>
           ))}
         </div>

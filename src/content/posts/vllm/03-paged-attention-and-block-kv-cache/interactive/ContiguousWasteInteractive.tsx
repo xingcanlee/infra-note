@@ -37,7 +37,7 @@ export function buildContiguousWasteSteps(target = 5): Step<ContiguousWasteStepS
     {
       label: 'A 写入 2 格，B 写入 3 格',
       state: { stage: 'prefill', reqALen: 2, reqBLen: 3, writes: [0, 1, 18, 19, 20] },
-      caption: '读完提示词后，A 和 B 只写入了 5 个位置。按最大长度分配后，两条请求共占用 22 格。',
+      caption: '读完提示词后，A 和 B 只写入了 5 个 token。按最大长度分配后，两条请求共占用 22 格。',
     },
   ];
   for (let round = 1; round <= decodeRounds(target); round++) {
@@ -186,7 +186,7 @@ function StageContent({
     },
     {
       kind: 'external',
-      title: '3. 分散的空闲槽位',
+      title: '3. 查看两段空闲区',
       count: externalCount,
       tone: 'error',
       desc: '中间空 4 格，末尾另有 2 格',
@@ -530,14 +530,10 @@ export function ContiguousWasteInteractive({
       label="连续分配、逐轮写入与空闲区检查"
       figureRef={player.figureRef}
       demo={player.demo}
-      onReset={
-        player.frame === player.last && reqALen === 5
-          ? undefined
-          : () => {
-              setReqALen(5);
-              player.reset();
-            }
-      }
+      onReset={() => {
+        setReqALen(5);
+        player.reset();
+      }}
       headerExtra={
         <Slider
           label="A 最终长度"

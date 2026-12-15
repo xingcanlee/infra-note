@@ -9,6 +9,7 @@ import {
   SvgLegend,
   SvgStage,
   SvgTex,
+  Tex,
   VisualBar,
   assertMaxHues,
   toneFillVar,
@@ -17,47 +18,47 @@ import {
   type AnyTone,
 } from '@/interactive/kit';
 
-export type StepPhase = 'prefill' | 'decode1' | 'decode2';
-
 const BLOCK_SIZE = 4;
-const TOTAL_TOKENS = 9;
 const NUM_PHYS_BLOCKS = 8;
 const LOGICAL_BLOCKS_A = [7, 1, 3] as const;
 
-export interface PagedMappingStepState {
-  phase: StepPhase;
-  formulaTex: string;
+interface PagedMappingStepState {
+  position: number;
+  logical: number;
+  page: number;
+  offset: number;
+  slot: number;
 }
 
 export function buildPagedMappingSteps(): Step<PagedMappingStepState>[] {
-  assertMaxHues(['active', 'done', 'highlight']);
-  return [
-    {
-      label: '写入 7 个',
-      state: {
-        phase: 'prefill',
-        formulaTex: '$k=\\lfloor 6/4 \\rfloor=1,\\; p=\\text{bt}[1]=1,\\; o=2,\\; \\text{slot}=6$',
-      },
-      caption: '7 个位置分两块存。P7 存前 4 个，P1 存后 3 个。',
-    },
-    {
-      label: '填满 P1',
-      state: {
-        phase: 'decode1',
-        formulaTex: '$k=\\lfloor 7/4 \\rfloor=1,\\; p=\\text{bt}[1]=1,\\; o=3,\\; \\text{slot}=7$',
-      },
-      caption: 'P1 还剩最后一格，可以直接写位置 7。',
-    },
-    {
-      label: '申请 P3',
-      state: {
-        phase: 'decode2',
-        formulaTex: '$k=\\lfloor 8/4 \\rfloor=2,\\; p=\\text{bt}[2]=3,\\; o=0,\\; \\text{slot}=12$',
-      },
-      caption: 'P1 已满。位置 8 写进 P3 的第一格，槽号是 12。',
-    },
+  // Show each write separately. The two prompt chunks contain four and three positions.
+  const captions = [
+    '首批写入位置 0 到 3。$L_0$ 指向 $P_7$，所以第一笔 KV 写入槽号 28。',
+    '位置 1 和位置 0 在同一页。块号不变，块内偏移从 0 变成 1。',
+    '位置 2 写入 $P_7$ 的第三格。这一页还剩一格。',
+    '位置 3 填满 $P_7$。页表里仍然只有一个块号。',
+    '第二批从位置 4 进入 $L_1$，页表变成 [7, 1]。槽号从 31 跳到 4，前 4 个 token 的 KV 不用搬。',
+    '位置 5 写入 $P_1$ 的第二格。记住槽号 5，稍后可以回查。',
+    '7 个输入全部写完。$P_7$ 存前 4 个，$P_1$ 存后 3 个，还剩一格。',
+    '位置 7 填满了 $P_1$。页表仍为 [7, 1]，没有申请新块。',
+    '位置 8 写进 $P_3$ 的第一格，槽号是 12。页表变成 [7, 1, 3]。',
   ];
+  return captions.map((caption, position) => {
+    const logical = Math.floor(position / BLOCK_SIZE);
+    const page = LOGICAL_BLOCKS_A[logical];
+    const offset = position % BLOCK_SIZE;
+    const slot = page * BLOCK_SIZE + offset;
+    const label =
+      offset === 0
+        ? `取得 P${page}`
+        : offset === BLOCK_SIZE - 1
+          ? `填满 P${page}`
+          : `写入 P${page}`;
+    return { label, caption, state: { position, logical, page, offset, slot } };
+  });
 }
+
+const mappingSteps = buildPagedMappingSteps();
 
 interface PhysBlockSpec {
   id: number;
@@ -71,57 +72,40 @@ interface PhysBlockSpec {
 }
 
 function buildPhysicalPool(filledCount: number): PhysBlockSpec[] {
-  const hasL1 = filledCount >= 5;
-  const hasL2 = filledCount >= 9;
-
   return Array.from({ length: NUM_PHYS_BLOCKS }, (_, p) => {
-    if (p === 7) {
+    const logical = LOGICAL_BLOCKS_A.findIndex((page) => page === p);
+    const tokenBase = logical * BLOCK_SIZE;
+    if (logical >= 0 && tokenBase < filledCount) {
+      const usedSlots = Math.min(BLOCK_SIZE, filledCount - tokenBase);
       return {
-        id: 7,
-        tag: 'P7 · L0',
-        usedSlots: Math.min(BLOCK_SIZE, filledCount),
-        isTailBlock: !hasL1,
+        id: p,
+        tag: `$P_${p}$ · $L_${logical}$`,
+        usedSlots,
+        isTailBlock: usedSlots < BLOCK_SIZE,
         tone: 'active',
-        tokenBase: 0,
+        tokenBase,
       };
     }
-    if (p === 1) {
-      if (hasL1) {
-        return {
-          id: 1,
-          tag: 'P1 · L1',
-          usedSlots: Math.min(BLOCK_SIZE, filledCount - BLOCK_SIZE),
-          isTailBlock: !hasL2,
-          tone: 'active',
-          tokenBase: 4,
-        };
-      }
-      return { id: 1, tag: 'P1', usedSlots: 0, isTailBlock: false, tone: 'neutral', dashed: true };
-    }
-    if (p === 3) {
-      if (hasL2) {
-        return {
-          id: 3,
-          tag: 'P3 · L2',
-          usedSlots: 1,
-          isTailBlock: true,
-          tone: 'active',
-          tokenBase: 8,
-        };
-      }
-      return { id: 3, tag: 'P3', usedSlots: 0, isTailBlock: false, tone: 'neutral', dashed: true };
-    }
+    if (p === 0)
+      return { id: 0, tag: '$P_0$ · 保留', usedSlots: 0, isTailBlock: false, tone: 'neutral' };
     if (p === 2) {
       return {
         id: 2,
-        tag: 'P2 · 其他请求',
+        tag: '$P_2$ · 其他请求',
         usedSlots: BLOCK_SIZE,
         isTailBlock: false,
         tone: 'neutral',
         isOtherReq: true,
       };
     }
-    return { id: p, tag: `P${p}`, usedSlots: 0, isTailBlock: false, tone: 'neutral', dashed: true };
+    return {
+      id: p,
+      tag: `$P_${p}$`,
+      usedSlots: 0,
+      isTailBlock: false,
+      tone: 'neutral',
+      dashed: true,
+    };
   });
 }
 
@@ -165,15 +149,12 @@ function StageContent({
 }) {
   const { hatch } = useSvgDefs();
 
-  const k = Math.floor(effPos / BLOCK_SIZE);
-  const o = effPos % BLOCK_SIZE;
-  const physBlk = LOGICAL_BLOCKS_A[k] ?? 7;
-  const slotId = physBlk * BLOCK_SIZE + o;
+  const { logical: j, offset: o, page: physBlk, slot: slotId } = mappingSteps[effPos].state;
   const pool = buildPhysicalPool(filledCount);
 
   const selTokCenterX = tokX(effPos) + 20;
   const formulaEntryX = Math.max(384, Math.min(620, selTokCenterX));
-  const rowCenterY = 140 + k * 26;
+  const rowCenterY = 140 + j * 26;
 
   const blockX = (p: number) => 17 + p * 84;
   const slotX = (p: number, s: number) => blockX(p) + 2 + s * 18.5;
@@ -199,7 +180,7 @@ function StageContent({
       <SvgLegend
         x={16}
         y={8}
-        itemGap={92}
+        itemGap={84}
         items={[
           { label: '有效槽位', tone: 'active' },
           { label: '命中寻址', tone: 'done' },
@@ -209,7 +190,7 @@ function StageContent({
       />
       <g>
         <rect
-          x={384}
+          x={352}
           y={8}
           width={11}
           height={11}
@@ -218,15 +199,15 @@ function StageContent({
           stroke={toneStrokeVar('neutral')}
           strokeWidth={1.1}
         />
-        <text x={400} y={17.5} className="wisp-svg-note">
-          其他请求
+        <text x={368} y={17.5} className="wisp-svg-note">
+          其他请求 / P0 保留
         </text>
       </g>
 
       <text x={684} y={20} textAnchor="end" className="wisp-svg-mono" fill="var(--wisp-muted)">
         {isPinned
           ? `查看位置 ${effPos} · 显存 32 槽`
-          : `当前序列：${filledCount} tokens · 显存 32 槽`}
+          : `已写入 ${filledCount} 个 token · 显存 32 槽`}
       </text>
 
       {/* Zone 1: Logical Token Sequence L0, L1, L2 (4 slots per logical block) */}
@@ -266,7 +247,7 @@ function StageContent({
 
       {Array.from({ length: 12 }, (_, idx) => {
         const cx = tokX(idx);
-        const isValidPos = idx < TOTAL_TOKENS;
+        const isValidPos = idx < mappingSteps.length;
         if (!isValidPos) {
           return (
             <g key={idx} className="wisp-svg-fade" opacity={filledCount >= 9 ? 0.65 : 0.22}>
@@ -357,10 +338,10 @@ function StageContent({
       <line x1={232} y1={102} x2={232} y2={206} stroke="var(--wisp-border)" strokeWidth={0.9} />
 
       <text x={56} y={118} textAnchor="middle" className="wisp-svg-mono" fill="var(--wisp-muted)">
-        逻辑块 k
+        逻辑块号
       </text>
       <text x={164} y={118} textAnchor="middle" className="wisp-svg-mono" fill="var(--wisp-muted)">
-        物理块 p (物理槽)
+        物理块与槽号范围
       </text>
       <text x={272} y={118} textAnchor="middle" className="wisp-svg-mono" fill="var(--wisp-muted)">
         已用槽位
@@ -368,7 +349,7 @@ function StageContent({
 
       {LOGICAL_BLOCKS_A.map((pb, idx) => {
         const allocated = filledCount >= idx * BLOCK_SIZE + 1;
-        const isHitRow = k === idx;
+        const isHitRow = j === idx;
         const rowY = 127 + idx * 26;
         const entryUsed = Math.max(0, Math.min(BLOCK_SIZE, filledCount - idx * BLOCK_SIZE));
 
@@ -396,24 +377,28 @@ function StageContent({
                 strokeWidth={0.8}
               />
             )}
-            <text
+            <SvgTex
               x={56}
-              y={rowY + 17}
-              textAnchor="middle"
-              className="wisp-svg-mono"
-              fill={isHitRow ? toneStrokeVar('done') : 'var(--wisp-fg)'}
-            >
-              L{idx}
-            </text>
-            <text
+              y={rowY + 13}
+              width={54}
+              height={20}
+              size={12}
+              tone={isHitRow ? 'done' : undefined}
+              tex={`L_${idx}`}
+            />
+            <SvgTex
               x={164}
-              y={rowY + 17}
-              textAnchor="middle"
-              className="wisp-svg-mono"
-              fill={isHitRow ? toneStrokeVar('done') : 'var(--wisp-fg)'}
-            >
-              {allocated ? `P${pb} (槽 ${pb * 4}..${pb * 4 + 3})` : '未分配'}
-            </text>
+              y={rowY + 13}
+              width={130}
+              height={20}
+              size={11}
+              tone={isHitRow ? 'done' : undefined}
+              text={
+                allocated
+                  ? `$P_${pb}$（槽 ${pb * BLOCK_SIZE} 到 ${(pb + 1) * BLOCK_SIZE - 1}）`
+                  : '未分配'
+              }
+            />
             <text
               x={272}
               y={rowY + 17}
@@ -446,7 +431,7 @@ function StageContent({
         strokeWidth={1.2}
       />
       <text x={358} y={120} className="wisp-svg-mono" fill="var(--wisp-muted)">
-        页表映射寻址（逻辑位置 t = {effPos}）
+        页表映射寻址（逻辑位置 {effPos}）
       </text>
       <SvgTex
         x={358}
@@ -454,7 +439,7 @@ function StageContent({
         width={316}
         height={22}
         anchor="start"
-        tex={`\\text{块号与偏移：}\\; k=\\lfloor ${effPos}/4\\rfloor=${k},\\quad o=${effPos}\\bmod 4=${o}`}
+        tex={`\\text{块号与偏移：}\\; j=\\lfloor ${effPos}/4\\rfloor=${j},\\quad o=${effPos}\\bmod 4=${o}`}
         tone="active"
         size={11.5}
       />
@@ -464,7 +449,7 @@ function StageContent({
         width={316}
         height={22}
         anchor="start"
-        tex={`\\text{查页表得：}\\; p=\\text{block\\_table}[${k}]=P_{${physBlk}}`}
+        tex={`\\text{查页表得：}\\; b=\\text{block\\_table}[${j}]=${physBlk}`}
         tone="done"
         size={11.5}
       />
@@ -528,7 +513,7 @@ function StageContent({
               const isTailSlack = blk.isTailBlock && !isFilled;
               const tokTxt =
                 !blk.isOtherReq && isFilled && blk.tokenBase !== undefined
-                  ? `t${blk.tokenBase + s}`
+                  ? `t_${blk.tokenBase + s}`
                   : '';
 
               return (
@@ -542,7 +527,7 @@ function StageContent({
                     fill={
                       isHitSlot
                         ? toneFillVar('done')
-                        : blk.isOtherReq
+                        : blk.isOtherReq || blk.id === 0
                           ? hatch('neutral')
                           : isFilled
                             ? toneFillVar(blk.tone)
@@ -563,16 +548,15 @@ function StageContent({
                     strokeDasharray={isTailSlack ? '3 2' : undefined}
                   />
                   {tokTxt && (
-                    <text
+                    <SvgTex
                       x={sx + 8.5}
-                      y={by + 21}
-                      textAnchor="middle"
-                      fontSize={9.5}
-                      className="wisp-svg-mono"
-                      fill={isHitSlot ? toneStrokeVar('done') : toneStrokeVar(blk.tone)}
-                    >
-                      {tokTxt}
-                    </text>
+                      y={by + 17}
+                      width={17}
+                      height={16}
+                      size={10}
+                      tone={isHitSlot ? 'done' : blk.tone}
+                      tex={tokTxt}
+                    />
                   )}
                   <text
                     x={sx + 8.5}
@@ -588,16 +572,15 @@ function StageContent({
               );
             })}
 
-            <text
+            <SvgTex
               x={bx + 39}
-              y={by + 66}
-              textAnchor="middle"
-              fontSize={9.5}
-              className="wisp-svg-mono"
-              fill={isSpotBlk ? toneStrokeVar('done') : toneStrokeVar(blk.tone)}
-            >
-              {blk.tag}
-            </text>
+              y={by + 62}
+              width={78}
+              height={18}
+              size={10.5}
+              tone={isSpotBlk ? 'done' : blk.tone}
+              text={blk.tag}
+            />
           </g>
         );
       })}
@@ -619,7 +602,7 @@ function StageContent({
         labelWidth={106}
         maxWidth={140}
         ratio={slackRatio}
-        label="末块余量 (<=3槽)"
+        label="末块余量（最多 3 槽）"
         valueText={`${slackSlots}/${claimedSlots} (${Math.round(slackRatio * 100)}%)`}
         tone="highlight"
         hatched={slackSlots > 0}
@@ -629,7 +612,7 @@ function StageContent({
 }
 
 export function PagedMappingInteractive({
-  title = '图 2：PagedAttention 逻辑块、页表与物理槽位映射交互推演',
+  title = '图 2：从逻辑位置到物理槽号',
 }: {
   title?: string;
 }) {
@@ -637,28 +620,25 @@ export function PagedMappingInteractive({
 
   const [manualPos, setManualPos] = useState<number | null>(null);
   const [hoveredPos, setHoveredPos] = useState<number | null>(null);
-  const player = useKvPlayback(TOTAL_TOKENS, 6, 1350, () => {
+  const player = useKvPlayback(mappingSteps.length, 0, 1350, () => {
     setManualPos(null);
     setHoveredPos(null);
   });
   // Reading a previous slot should leave every allocated page intact.
-  const filledCount = Math.max(7, player.frame + 1);
-  const isPinned = manualPos !== null || hoveredPos !== null;
-  const effPos = hoveredPos ?? manualPos ?? player.frame;
-  const page = LOGICAL_BLOCKS_A[Math.floor(effPos / BLOCK_SIZE)];
-  const slot = page * BLOCK_SIZE + (effPos % BLOCK_SIZE);
+  const step = mappingSteps[player.frame];
+  const filledCount = step.state.position + 1;
+  const inspectPos = player.playing ? null : (hoveredPos ?? manualPos);
+  const isPinned = inspectPos !== null && inspectPos < filledCount;
+  const effPos = isPinned ? inspectPos : step.state.position;
+  const { page, slot, offset } = mappingSteps[effPos].state;
   function selectPosition(pos: number) {
     if (pos >= filledCount) return;
     player.pause();
     setManualPos((prev) => (prev === pos ? null : pos));
   }
   const caption = isPinned
-    ? `位置 ${effPos} 在 P${page} 的第 ${(effPos % BLOCK_SIZE) + 1} 格，对应槽号 ${slot}。请求 A 已写入 ${filledCount} 个位置。`
-    : filledCount === 7
-      ? '前 7 个位置放在 P7 和 P1。P1 还空一格，下一轮可以直接写。'
-      : filledCount === 8
-        ? '位置 7 填满了 P1。页表还是 [7, 1]，这一轮没有申请新块。'
-        : '位置 8 写进了 P3 的第一格。页表变成 [7, 1, 3]，读历史时仍按这个顺序找。';
+    ? `位置 ${effPos} 在 P${page} 的第 ${offset + 1} 格，对应槽号 ${slot}。请求 A 已写入 ${filledCount} 个 token。`
+    : step.caption;
 
   return (
     <InteractiveFigure
@@ -666,10 +646,11 @@ export function PagedMappingInteractive({
       label="PagedAttention 逻辑块、页表与一维物理槽位映射交互图"
       figureRef={player.figureRef}
       demo={player.demo}
+      onReset={player.reset}
       controls={
         <>
           <KvStepper player={player}>
-            位置 {effPos} · P{page} · 槽号 {slot}
+            {isPinned ? '回查' : step.label} · 位置 {effPos} · 槽号 {slot}
           </KvStepper>
         </>
       }
@@ -677,19 +658,17 @@ export function PagedMappingInteractive({
     >
       <div className="kv-compact">
         <div className="kv-compact__heading">
-          <b>请求 A 已写入 {filledCount} 个位置</b>
-          <span>
-            页表 [{LOGICAL_BLOCKS_A.slice(0, Math.ceil(filledCount / BLOCK_SIZE)).join(', ')}]
-          </span>
+          <b>请求 A 已写入 {filledCount} 个 token</b>
+          <span>页表 [{LOGICAL_BLOCKS_A.slice(0, step.state.logical + 1).join(', ')}]</span>
         </div>
         {LOGICAL_BLOCKS_A.map((physical, logical) => {
           const allocated = logical * BLOCK_SIZE < filledCount;
           return (
             <div key={physical} className="kv-compact__pages">
               <span>
-                L{logical}
+                <Tex tex={`L_${logical}`} />
                 <br />
-                {allocated ? 'P' + physical : '未分配'}
+                {allocated ? <Tex tex={`P_${physical}`} /> : '未分配'}
               </span>
               <div className="kv-compact__grid">
                 {Array.from({ length: BLOCK_SIZE }, (_, offset) => {
@@ -719,8 +698,9 @@ export function PagedMappingInteractive({
           );
         })}
         <div className="kv-compact__status">
-          位置 {effPos} 在 P{page}，块内偏移为 {effPos % BLOCK_SIZE}，所以槽号是 {page} ×{' '}
-          {BLOCK_SIZE} + {effPos % BLOCK_SIZE} = {slot}。
+          位置 {effPos} 在 <Tex tex={`P_${page}`} />
+          ，块内偏移为 {offset}，槽号为{' '}
+          <Tex tex={`${page} \\times ${BLOCK_SIZE} + ${offset} = ${slot}`} />。
         </div>
       </div>
       <StageContent
@@ -728,7 +708,9 @@ export function PagedMappingInteractive({
         filledCount={filledCount}
         isPinned={isPinned}
         onSelectPos={selectPosition}
-        onHoverPos={(pos) => setHoveredPos(pos !== null && pos < filledCount ? pos : null)}
+        onHoverPos={(pos) =>
+          setHoveredPos(!player.playing && pos !== null && pos < filledCount ? pos : null)
+        }
       />
     </InteractiveFigure>
   );

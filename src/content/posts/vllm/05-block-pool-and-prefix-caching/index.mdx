@@ -1,6 +1,6 @@
 ---
-title: '05 前缀缓存与物理块回收'
-description: '页表记录 KV 放在哪里，前缀索引帮助新请求找到可以复用的历史。结合整块命中、引用计数与空闲队列，解释一块显存如何同时处于空闲和可命中状态。'
+title: '05 KV Cache 块池管理与前缀复用'
+description: 'vLLM 的块池同时维护请求引用、空闲队列和前缀索引。结合源码分析 APC 的命中边界、链式哈希、整块登记、重复副本与延迟驱逐。'
 series: { id: vllm, order: 6 }
 pubDate: 2026-10-27
 draft: false
@@ -16,34 +16,166 @@ import { PrefixCacheLruInteractive } from './interactive/prefix-cache-lru';
   <code>vllm@99b0b0b0</code>
 </div>
 
-同一个系统提示词可能出现在许多条请求的开头。逐条执行 Prefill 时，模型反复为这些相同的位置计算键和值。只要计算条件相同，因果注意力就保证后来的文本不会改变前面已经算出的 KV。**自动前缀缓存**（Automatic Prefix Caching，APC）让新请求直接沿用这段历史，从尚未处理的位置开始计算。
+推理引擎有两种理由保留一块 KV。一种是仍有请求依赖它，覆写会使后续计算出错。另一种是当前已经无人使用，但后来的请求可能带着相同前缀到达，复用它可以省去一段 Prefill 计算。前一种要求保护内容，后一种允许引擎随时收回空间。
 
-[第 04 章](../04-kv-cache-memory-vmm-and-block-tables/)的请求 A 已经把前 8 个位置写进 P7 和 P1。请求 B 带着同样的开头到达时，它还没有自己的页表。要找到这两块，vLLM 需要沿相反的方向查询。页表从请求找到物理块，**前缀索引**从输入内容找到仍保存对应 KV 的物理块。
+vLLM 让这两类数据共用[启动时创建的缓存池](../04-kv-cache-memory-vmm-and-block-tables/)。**引用计数决定块能否重新分配，前缀索引决定旧内容能否被找到。** 因而空闲队列里既有可以直接写的块，也有仍能命中的块。即使每一页都写过数据，分配器仍然可以从队头取得没有引用的块。
 
-找到块以后还有一个时间问题。A 结束时，引擎需要把空间归还给其他请求。假如 B 稍晚才到，P7 和 P1 还能用吗？这取决于块池在归还和重新分配之间做了什么。
+启用 Automatic Prefix Caching（APC）后，调度器每轮都要维护前缀索引。即使所有请求都未命中，CPU 也要管理块和索引。[vLLM V1 官方博客](https://blog.vllm.ai/2025/01/27/v1-alpha-release.html#3-zero-overhead-prefix-caching)把低命中率下的开销列为优化目标。[APC 设计文档](https://docs.vllm.ai/en/latest/design/prefix_caching/)给出的两个核心选择是预建块对象和嵌入式双向链表。
 
-## 前缀复用的整块边界与末尾重算
+## BlockPool 的对象结构与空闲队列
 
-先看已启用本地前缀缓存、只复用完整块的单组全注意力模型。假设 A 继续算到位置 11，P7、P1、P3 各存了 4 个位置。用字母代表 token ID，三块的内容分别是 `abcd`、`efgh` 和 `ijkl`。这里用整块边界推导。若混合模型还保存了可恢复的块内状态，允许命中的粒度可能不同，[第 07 章](../07-hybrid-kv-cache-and-hma/#块内状态命中后的私有副本)给出反例。
+`BlockPool` 启动时为每个物理块预建一个 `KVCacheBlock` 对象。分配、共享和归还都复用同一对象，各层的 K/V 留在设备上。块池从初始队列取走 P0 作为占位块，普通请求只能分配其余块。[^pool]
 
-令 B 的输入长为 $n$，从开头连续匹配且仍在缓存中的长度为 $c$。为了生成第一个输出，模型还需要最后一个输入位置的词表分数。普通 KV Cache 只保留各层的键和值，无法直接给出这份分数。因此本地查询至多跳过 $n-1$ 个位置。若每个分配块容纳 $B_s$ 个位置，还要向下取到完整块边界。[^hit-limit]
+| 块对象上的信息                       | 用途                                       |
+| ------------------------------------ | ------------------------------------------ |
+| `block_id`                           | 通过同一个编号定位各层的物理页             |
+| `block_hash`                         | 记录当前主索引键。块被重新分配前需撤销旧键 |
+| `ref_cnt`                            | 记录仍然持有该块的引用数                   |
+| `prev_free_block`、`next_free_block` | 把空闲块串成双向链表                       |
+
+### 请求块表、空闲队列与哈希索引
+
+把同一块 KV 分别放在三个操作里看。请求继续计算时，组管理器通过 `req_to_blocks` 取回已持有的块。请求扩容时，`BlockPool` 需要在空闲队列中找到可改写的块。新请求查找已有内容时，前缀索引要按输入历史找回原来的块。图 1 中，三条路径最终都指向同一批块对象。[^identity]
+
+```mermaid caption="图 1：组管理器、块池与两种块查找方式"
+classDiagram
+    direction TB
+    class BlockPool {
+        +blocks
+        +get_new_blocks()
+        +cache_full_blocks()
+        +touch()
+        +free_blocks()
+    }
+    class SingleTypeKVCacheManager {
+        +req_to_blocks
+        +num_cached_block
+    }
+    class FreeKVCacheBlockQueue {
+        +popleft_n()
+        +remove()
+        +append_n()
+    }
+    class BlockHashToBlockMap {
+        +get_one_block()
+        +insert()
+        +pop()
+    }
+    class KVCacheBlock {
+        +block_id
+        +ref_cnt
+        +block_hash
+    }
+    SingleTypeKVCacheManager --> BlockPool : 申请与归还
+    SingleTypeKVCacheManager --> KVCacheBlock : 按请求引用
+    BlockPool *-- FreeKVCacheBlockQueue : 空闲顺序
+    BlockPool *-- BlockHashToBlockMap : 前缀索引
+    BlockPool *-- KVCacheBlock : 预建块对象
+    FreeKVCacheBlockQueue --> KVCacheBlock : 前驱与后继
+    BlockHashToBlockMap --> KVCacheBlock : 按块号取回
+```
+
+对普通可分配块，引用计数大于零时，块仍在使用。最后一个引用释放后，块才回到空闲队列。P0 不参与这套计数。只看一次块池操作完成后的状态，Full Attention 的物理块有四种组合。[^queue]
+
+| 引用数 | 前缀索引 | 在空闲队列中 | 允许的操作                                       |
+| ------ | -------- | ------------ | ------------------------------------------------ |
+| 正数   | 无       | 否           | 持有者继续填充私有尾块。其他请求无法按前缀取得它 |
+| 正数   | 有       | 否           | 可以共享受保护的历史，不能把这一页当作新块覆写   |
+| 零     | 有       | 是           | 命中可重新引用，分配给无关请求则要先撤销索引     |
+| 零     | 无       | 是           | 可直接分配给新的写入                             |
+
+表中的“有索引”说明调度侧已经登记了复用关系。索引本身不记录 GPU 完成进度。能否让下一次前向直接读取，还取决于写入与读取的执行顺序。这里先看单机上的 Full Attention 组，没有外部传输或延迟释放。
+
+### 空闲链表与按键查找
+
+- 按空闲顺序分配时，`FreeKVCacheBlockQueue` 用块对象自身的前驱和后继把它们串起来。取队头就能获得下一块可以改写的空间。
+- 按前缀内容查找时，`BlockHashToBlockMap` 先从 `_cache` 取出整数块号，再用它访问 `_blocks`。构造函数收到的正是 `BlockPool.blocks`，因此查到的是队列正在使用的那个对象。[^identity]
+
+`BlockHashToBlockMap.get_one_block()` 将“从内容找编号”和“从编号取对象”分成两步。查不到键时返回 `None`，因此物理页还在显存里也可能已经无法命中。
+
+```python
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# vllm/v1/core/block_pool.py:68-69
+block_id = self._cache.get(key)
+return None if block_id is None else self._blocks[block_id]
+```
+
+分配新块时，块池总是从队头取块。前缀命中却可能落在队列中间，如果还要从头遍历，池越大，移除命中块的代价就越高。vLLM 在每个块对象上保存前驱和后继，拿到对象就能直接修改相邻节点的链接。因此**从队列移除一个已知块只需 $O(1)$ 时间**，查找长度为 $k$ 个块的前缀仍需逐块检查。
+
+`FreeKVCacheBlockQueue.remove()` 从块对象读出前驱和后继。确认两者均存在后，执行下面四次写操作。省略了指针检查和注释。
+
+```python
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# vllm/v1/core/kv_cache_utils.py:396-396
+prev_block.next_free_block = next_block
+
+# vllm/v1/core/kv_cache_utils.py:398-398
+next_block.prev_free_block = prev_block
+
+# vllm/v1/core/kv_cache_utils.py:401-402
+block.prev_free_block = block.next_free_block = None
+self.num_free_blocks -= 1
+```
+
+前两条语句把相邻节点接起来，第三条清空当前块的链接，最后更新空闲量。移出队列的操作既不修改请求块表，也不删除哈希键。
+
+## 物理块的基础分配与释放
+
+先关闭 APC，只考虑普通同步路径。请求侧的管理器负责计算需要多少块，块池只接收数量。`get_new_blocks(n)` 检查空闲量，从队头批量取出块，并把每块的引用计数从 0 改成 1。管理器把返回的对象追加到该请求的块列表中。请求已有的尾块如果装得下本轮新增的 token，就无需走分配路径。[^relations]
+
+释放沿相反方向进行。`pop_blocks_for_free()` 先从管理器移走请求的块列表和登记进度，`free()` 再把块按逆序交给 `BlockPool.free_blocks()`。块池逐个减引用，只有归零的块才能重新排队。分配粒度是物理块，因此释放请求时无须逐 token 走访缓存。[^relations]
+
+### 引用归零后的插入顺序
+
+块表按逻辑位置排列。组管理器移除请求时，把先分配的前缀块放在较后的位置归还，这样队列先交出更靠近尾部的块。源码中最容易忽略的是 `reversed()` 作用于取出的列表，原有空闲队列保持顺序。[^relations]
+
+```python
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# vllm/v1/core/single_type_kv_cache_manager.py:724-727
+req_blocks = self.req_to_blocks.pop(request_id, [])
+self.num_cached_block.pop(request_id, None)
+self._partial_hit_reqs.pop(request_id, None)
+return trim_null_head(req_blocks)
+
+# vllm/v1/core/single_type_kv_cache_manager.py:737-737
+self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
+```
+
+若两个请求共同引用一页，前一个请求结束只会让计数从 2 降到 1，块池不能把它交给新的写入。即便引用都归零，归还时也不必清空整块显存。关闭 APC 时，这些块没有索引键，都可以通过 `prepend_n()` 回到队头。打开 APC 后，公共前缀在无人引用期间仍可能被下一个请求命中，块池便有理由把它排到更靠后的位置。[^pool]
+
+## APC 的整块复用边界与链式哈希
+
+Full Attention 中的因果掩码保证后续输入不会改变前面 token 已经算出的 K/V。在模型参数和输入条件一致时，可以跳过公共前缀的前向计算。后缀查询仍然要读取这段历史，采样后的新 token 也要逐步计算。因此 APC 直接减少的是重复的 Prefill 计算，长输出请求的总耗时未必随命中率同比例下降。
+
+启用 APC 后，同一个池要支持两条相反的查找路径。请求已有页表时，GPUModelRunner 按逻辑位置找物理块。新请求还没有页表时，管理器先按输入历史找候选块，再决定能否把它们装进请求的页表。
+
+### 整块命中与末位重算
+
+先限定为单组 Full Attention、普通本地整块查询。`FullAttentionManager.find_longest_cache_hit()` 从第一块向后扫描，在第一个缺口停下。即使索引里还留有后面某块的键，跳过缺口也会使新查询读不到完整历史。若混合模型保存了可恢复的块内状态，允许的命中粒度可能不同，见[第 07 章](../07-hybrid-kv-cache-and-hma/#块内状态命中后的私有副本)。[^hit-limit]
+
+设新请求有 $n$ 个输入 token，其中从头连续匹配且仍在缓存中的有 $c$ 个。采样第一个输出 token 需要最后一个输入 token 的 logits（词表上各候选 token 的未归一化分数）。KV Cache 保存了各层的 K/V，无法直接提供 logits，因此即使整个提示词完全相同，也要重算最后一个输入 token。没有更严格的限制时，`get_computed_blocks()` 的查找上限是 $n-1$。再按分配块长 $B_s$ 向下取整，实际可跳过的 token 数为
 
 $$
 n_{\mathrm{hit}}=B_s\left\lfloor\frac{\min(c,n-1)}{B_s}\right\rfloor
 $$
 
-在图 1 保持输入内容和隔离键不变，把 B 的长度从 12 改成 13。观察第三块的颜色，再看分轮明细中从哪个位置开始计算。
+沿用[第 03 章](../03-paged-attention-and-block-kv-cache/)的页表。A 已处理 12 个 token，每块 4 个。用字母表示 token ID，P7、P1、P3 依次存放 `abcd`、`efgh` 和 `ijkl`。图 2 中先保持公共前缀和 `cache_salt`（缓存隔离盐值）不变，把 B 的输入长度从 12 改为 13，观察第三块是否命中以及本轮从哪里开始计算。
 
-<PrefixCacheInteractive client:visible title="图 1：请求 A 和 B 的前缀匹配" />
+<PrefixCacheInteractive client:visible title="图 2：整块命中与前缀摘要的变化" />
 
 | B 的输入        | 允许跳过的上限 | 可复用的块 | 还要计算的位置 |
 | --------------- | -------------- | ---------- | -------------- |
 | `abcdefghijkl`  | 11             | P7、P1     | 8 到 11        |
 | `abcdefghijklm` | 12             | P7、P1、P3 | 12             |
 
-B 多带了一个 token，反而少算了三个位置。长度为 12 时，最后一个输入和另外三个位置在同一块里。长度变成 13 时，最后一个输入单独落在下一块，前三块都可以复用。计算新位置时，注意力仍要读取已经命中的 KV。省下的是这些历史位置自身的前向计算。
+B 多输入一个 token，反而少算了三个。长度为 12 时，最后一个 token 和它前面的三个 token 共用尾块 P3，整块都要重算。长度增加到 13 后，最后一个 token 单独落在下一块，P3 就可以复用。计算后缀时，Attention 仍然要读取前缀的 K/V，省下的是前缀本身的前向计算。
 
-## 前缀哈希的历史依赖
+再勾选 **淘汰 P3**。输入长度为 9 或 12 时，即使 P3 还在，也只能跳过前 8 个 token。只有长度为 13 时，淘汰 P3 才会把命中数从 12 降到 8。
+
+### 前缀哈希的历史依赖
 
 上面的 $c$ 要从请求开头算起。比较 `abcdefgh` 和 `wxyzefgh`，第二块虽然都是 `efgh`，它们在前一层注意力中看到的历史却不同。若只用本块的 token ID 做键，后续层就可能读到另一段上下文生成的 KV。
 
@@ -53,124 +185,83 @@ $$
 h_i=H(h_{i-1},T_i,E_i)
 $$
 
-因此，改动第二块的第一个 token 会改变第二块和后续所有块的摘要。图 2 中把位置 4 的 `e` 换成 `X`，再比较两条请求末尾的 `ijkl`。
+在图 2 中取消 **淘汰 P3**，让长度保持为 13，再将 **修改输入** 设为 **位置 4**。第二块开头的 `e` 换成 `X`，第三块仍是 `ijkl`。图中用 $h_i$ 和 $h'_i$ 分别表示 A 和 B 的摘要。第二块的摘要改变后，第三块继承了不同的父摘要，所以 $h'_2\ne h_2$。
 
-![A 和 B 都以 abcd 开头。B 把第二块开头的 e 换成 X，后面的 ijkl 虽然相同，前面的历史已经不同，所以只复用 P7](./diagrams/04-chained-prefix-hash.drawio '图 2：位置 4 改变后，只有第一块能复用')
+这时只剩 P7 可直接复用。输入变化会改变后续所有摘要，驱逐中间块却可能只删掉一个映射。两者都会使 Full Attention 的连续命中在这里中止，排查时要分别核对输入与索引。
 
-虽然第三块的四个 ID 一个也没变，它继承的摘要已经不同，只剩 P7 可以直接复用。再回到图 1 选 **不改**，勾选 **换隔离键**。`cache_salt` 只在首块加入，后续所有块都会继承这个差别。适配器、多模态输入和直接传入的提示词嵌入也可能改变 $E_i$。
+### 输入身份与缓存隔离
 
-<details>
-<summary>从输入摘要到缓存组的查询键</summary>
+两个输入的 token ID 完全一致，也可能需要不同的 KV。`generate_block_hash_extra_keys()` 把会改变输入表示或复用范围的信息加入摘要。先看这些信息在哪一块进入哈希链。[^inputs]
 
-`hash_block_tokens()` 接收父摘要、本段 ID 和附加信息。下面是函数末尾的实现。计算这些字段时，运行器还不需要读取 GPU 上的 KV。
+| 输入变化           | 加入摘要的信息                   | 首先受影响的范围         |
+| ------------------ | -------------------------------- | ------------------------ |
+| 切换 LoRA 适配器   | 适配器名称与路径                 | 带该适配器的各块         |
+| 替换同一位置的图片 | 多模态特征标识与相对块起点的偏移 | 与图片占位区间相交的块   |
+| 直接传入提示词嵌入 | 对应区间的嵌入张量字节摘要       | 嵌入内容改变的块         |
+| 更换 `cache_salt`  | 请求的缓存隔离盐值               | 首块，后续通过父摘要继承 |
+
+例如，一张图片的占位符覆盖位置 6 到 9，跨越了第二块和第三块。即使两张图片展开成完全相同的占位符，换图也会改变第二块的附加键。第一块仍有机会复用，图片之后的纯文本却已经继承了不同的历史。
+
+`cache_salt` 把隔离范围提前到了第一块。回到图 2，选 **不改**，再勾选 **更换 cache_salt**。两次请求的 token ID 完全相同，首块摘要却因盐值不同而改变。每个后续块都包含父摘要，所以整条前缀都无法复用。
+
+### 哈希粒度与缓存组标识
+
+把生成相邻两份摘要的间隔记作哈希块长 $B_h$。前面的单组算例中，$B_h$ 和分配块长 $B_s$ 都是 4。假设现在每 16 个 token 生成一份摘要，某个缓存组每 64 个 token 分配一块。前 48 个 token 即便完全匹配，也还差 16 个 token 才凑齐这组的一块。到第 64 个 token，$h_3$ 已经包含前四段的历史，可以直接用它查第一块。下一块用 $h_7$。`BlockHashListWithBlockSize` 就按这种间隔选取摘要。[^hash]
+
+同一输入在不同缓存组中对应不同的状态。`make_block_hash_with_group_id()` 在摘要后拼接 4 字节组号，得到完整索引键。使用 SHA-256 时摘要长 32 字节，当前实现的 `xxhash` 和 `xxhash_cbor` 都返回 16 字节的 XXh3 摘要。[^hash]
+
+记组号为 $g$，完整键为 $k_{i,g}=h_i\mathbin{\Vert}\operatorname{BE32}(g)$，其中 $\Vert$ 表示按字节拼接。两组即使读到相同的 $h_i$，组号不同，落到的键也不同。
+
+### 摘要生成与物理块登记
+
+已知输入就能计算摘要。`Request.update_block_hashes()` 把新生成的摘要追加到 `block_hashes`。普通请求的哈希函数从已有摘要覆盖的末端继续，只处理新凑齐的完整区间。运行中的请求追加输出 token 时，不必从头重算整条链。[^register]
+
+**有了摘要，还得有对应的物理块才能登记。** 设请求已经生成 $m$ 份摘要，每份覆盖 $B_h$ 个 token，本轮允许登记到的长度为 $T$。单组整块路径中，`SingleTypeKVCacheManager.cache_blocks()` 能处理的完整分配块数为
+
+$$
+N_{\mathrm{full}}=\left\lfloor\frac{\min(T,mB_h)}{B_s}\right\rfloor.
+$$
+
+管理器把这个数与该请求上次登记到的块数 `num_cached_block` 比较。若没有增长，直接返回。若有增长，`cache_full_blocks()` 只处理新跨过的整块边界。普通路径下，提示词即使一次就算出了全部摘要，分块 Prefill 也只会逐轮登记相应范围。这里的登记进度不能当作 GPU 写入完成的通知。[第 06 章](../06-kv-cache-manager-and-scheduler-protocol/#块表更新前缀注册与写入准备)继续说明调度和执行之间的顺序。[^register]
+
+将这条规则代入 A 的连续两轮计算。取 $B_h=B_s=4$，假设已经具备前 8 个 token 的摘要，前一轮登记了一块。下面两段分别位于组管理器和块池。先比较登记进度，再按相同的起点截取块与摘要。[^register]
 
 ```python
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# vllm/v1/core/kv_cache_utils.py:721-727，省略函数签名和说明，取消外层缩进。
-if not parent_block_hash:
-    parent_block_hash = NONE_HASH
+# vllm/v1/core/single_type_kv_cache_manager.py:631-636
+num_cached_blocks = self.num_cached_block.get(request.request_id, 0)
+num_hashed_tokens = len(request.block_hashes) * self.block_pool.hash_block_size
+num_full_blocks = min(num_tokens, num_hashed_tokens) // self.block_size
 
-curr_block_token_ids_tuple = tuple(curr_block_token_ids)
-return BlockHash(
-    hash_function((parent_block_hash, curr_block_token_ids_tuple, extra_keys))
+if num_cached_blocks >= num_full_blocks:
+    return
+```
+
+若本轮只覆盖了 7 个 token，`num_full_blocks` 仍是 1，代码在第 636 行返回。第 8 个 token 也纳入计划后，结果变成 2，`cache_blocks()` 调用 `BlockPool.cache_full_blocks()`。传入的 `blocks` 是整个请求的块列表，切片只取新增加的一段。
+
+```python
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# vllm/v1/core/block_pool.py:240-246
+new_full_blocks = blocks[num_cached_blocks:num_full_blocks]
+assert block_mask is None or len(block_mask) == len(new_full_blocks)
+block_hashes = resolve_block_hashes(
+    request.block_hashes, self.hash_block_size, block_size
 )
+
+new_block_hashes = block_hashes[num_cached_blocks:]
 ```
 
-同一输入在不同缓存组中对应不同的状态。`make_block_hash_with_group_id()` 在摘要后附加 4 字节组号，形成索引键。如果哈希块长为 16、某组分配块长为 32，`BlockHashListWithBlockSize` 取第 2、4、6 个摘要作为前三个分配块的查询依据。每个摘要已经包含此前的历史。[^hash]
+对 `[P7, P1]` 而言，`blocks[1:2]` 取到 P1。循环的局部下标从 0 开始，因此摘要列表也必须从原来的第 1 项起步。若只切块列表而没有切摘要，P1 就会被登记到 P7 的键下。实际实现还要跳过占位块和掩码排除的块，最后才由 `_insert_block_hash()` 建立映射。这里的掩码会在[第 07 章的 SWA 索引](../07-hybrid-kv-cache-and-hma/#swa-的前缀索引筛选策略)里决定哪些完整页值得保留。
 
-</details>
+## 缓存命中、延迟驱逐与多副本管理
 
-## 块引用计数与缓存索引的生命周期
+对新请求，`get_computed_blocks()` 返回候选块。容量检查通过后，管理器先 `touch()` 命中块，再从队头取新块。若先取新块，队头恰好就可能是刚命中的页。对正在运行且已持有这些引用的请求，再次调度只需补齐所缺的块。每轮把旧前缀重新算作新命中，会多加引用，导致请求结束后仍有块无法归还。[^relations]
 
-前缀索引能说明 P7 存着什么，**引用计数** `ref_cnt` 则记录当前有多少引用阻止它被重新分配。以普通同步路径为例，A 是 P7 的唯一使用者，A 结束后计数从 1 变成 0。块池把 P7 放进空闲队列，但保留它的索引和内容。这时有两种可能。
+### 命中块移出队列与逆序归还
 
-| 哪个操作先发生                    | 块池如何处理 P7                                     | 旧前缀还能否命中      |
-| --------------------------------- | --------------------------------------------------- | --------------------- |
-| B 命中并通过容量检查              | `touch()` 从空闲队列摘下 P7，增加引用               | 能，B 直接读取原有 KV |
-| 无关请求需要一个新块，恰好取到 P7 | `get_new_blocks()` 删除 P7 的旧索引，交给新请求写入 | 不能再通过旧键找到 P7 |
-
-如果 A 尚未结束，B 也能共享这份只读前缀。此时 P7 已经在使用中，`touch()` 只把计数从 1 加到 2。这个区别会直接影响下一章的准入计算。[^pool]
-
-### 空闲队列为什么要支持从中间摘除
-
-图 3 用独立的小块池展示淘汰顺序。B0 是保留的空块，B1 到 B6 可分配。这里 A 有 10 个位置，前两块写满，第三块只用了一半。依次观察 A 归还和 B 命中时，B2 在空闲队列中的位置。
-
-<PrefixCacheLruInteractive client:visible title="图 3：块的归还、命中与重新分配" />
-
-A 归还时，未写满的 B3 没有索引，排在队头，优先供新写入使用。带摘要的 B2 和 B1 按请求中的逆序排在队尾。其他请求要复用 B2，通常也得先命中 B1，因此把覆盖范围更广的 B1 留到最后。B 命中后，B1 和 B2 都从空闲队列中消失，哈希表仍能找到它们。
-
-这是一种最近最少使用（LRU）策略。图 4 中的 `BlockPool` 预先创建块对象，前缀索引和空闲队列都指向这批对象。沿两条关系分别看一次，就能理解为什么归还物理块后还可以命中。[^pool]
-
-```mermaid caption="图 4：块池、空闲队列和前缀索引如何关联"
-classDiagram
-    direction TB
-    class BlockPool {
-        +int num_gpu_blocks
-        +list~KVCacheBlock~ blocks
-        +KVCacheBlock null_block
-        +FreeKVCacheBlockQueue free_block_queue
-        +BlockHashToBlockMap cached_block_hash_to_block
-        +dict _reuse_watchers
-        +list kv_event_queue
-        +get_new_blocks(num_blocks) list
-        +touch(blocks) void
-        +free_blocks(ordered_blocks, evict_first) void
-        +unpin_blocks(blocks, on_reuse) void
-        +cache_full_blocks(...) void
-        +reset_prefix_cache() bool
-    }
-    class KVCacheBlock {
-        +int block_id
-        +int ref_cnt
-        +weakref pool
-        +BlockHashWithGroupId block_hash
-        +int block_hash_num_tokens
-        +KVCacheBlock prev_free_block
-        +KVCacheBlock next_free_block
-        +bool is_null
-    }
-    class FreeKVCacheBlockQueue {
-        +int num_free_blocks
-        +KVCacheBlock fake_free_list_head
-        +KVCacheBlock fake_free_list_tail
-        +popleft_n(n) list
-        +remove(block) void
-        +prepend_n(blocks) void
-        +append_n(blocks) void
-    }
-    class BlockHashToBlockMap {
-        +dict _cache
-        +dict _dup_ids
-        +get_one_block(key) KVCacheBlock
-        +insert(key, block) void
-        +pop(key, block_id) KVCacheBlock
-    }
-    class BlockStored
-    class BlockRemoved
-    class AllBlocksCleared
-
-    BlockPool *-- KVCacheBlock : 启动预建全部对象
-    BlockPool *-- FreeKVCacheBlockQueue : 嵌入式 O(1) 链表
-    BlockPool *-- BlockHashToBlockMap : 前缀哈希字典
-    FreeKVCacheBlockQueue o-- KVCacheBlock : prev/next 原地串联
-    BlockPool ..> BlockStored : enable_kv_cache_events
-    BlockPool ..> BlockRemoved : 驱逐或覆盖发事件
-    BlockPool ..> AllBlocksCleared : reset_prefix_cache
-```
-
-已知块号时，块池可以直接找到块对象。图 5 中，B2 自己保存了前后两个空闲块的指针。命中 B2 时只需让两个邻居互相连接，摘除操作的时间开销与队列长度无关。
-
-![上方展示 B0 作为 null_block 独立于链表外，touch(B2) 时用 O(1) 指针绕过 B2 完成中段摘除；下方用双向节点链展示未满块插回队头优先覆写，以及逆序挂入队尾让根前缀最后淘汰的 LRU 分流](./diagrams/04-intrusive-free-queue.drawio '图 5：空闲块的双向链表与逆序归还')
-
-### 归还与重新分配时的索引更新
-
-默认情况下，`free_blocks()` 对每个块减一次引用，只有计数归零的块才能重新入队。调用方逆序交还请求的块。无哈希块优先放在队头，有哈希块进入队尾。显式指定 `evict_first` 时，已有其他副本的缓存块也可以优先回收。[^pool]
-
-<details>
-<summary>对照源码检查命中与归还的先后顺序</summary>
-
-`touch()` 跳过占位块，只有第一次从空闲变成在用时才需要修改链表。下面截取函数中处理命中块的循环。
+对于仍在使用的命中块，`touch()` 只增加引用。对于已经归还的命中块，它必须先将块从空闲队列移走。下面是循环的完整判断，省略注释和后续统计。[^relations]
 
 ```python
 # SPDX-License-Identifier: Apache-2.0
@@ -184,11 +275,94 @@ for block in blocks:
     block.ref_cnt += 1
 ```
 
-`get_new_blocks()` 走的是另一条路径。它从队头取块，通知通过 `unpin_blocks()` 登记的复用监听者，必要时调用 `_maybe_evict_cached_block()` 清理旧键，再把引用计数设为 1。若只改引用数，旧键仍然可能指向已经换过内容的物理页。
+若队头的旧块在命中之前已被其他请求重新分配，`get_new_blocks()` 会先处理旧索引。相反，若新请求先取得引用，后续分配就无法再从队列取走它。这也是[第 06 章准入检查](../06-kv-cache-manager-and-scheduler-protocol/#请求准入与空闲块容量检查)要区分在用命中和空闲命中的原因。
 
-</details>
+图 3 单独演示空闲队列的变化，块号只在这个小池内有效。P0 是保留的空块，P1 到 P6 可分配。这里 A 有 10 个 token，前两块写满，第三块只用了一半。依次观察 A 归还和 B 命中时，P2 在空闲队列中的位置。
 
-### 物理页复用后的失效索引测试
+<PrefixCacheLruInteractive client:visible title="图 3：块的归还、命中与重新分配" />
+
+A 归还时，未写满的 P3 没有索引，排在队头，优先供新写入使用。带摘要的 P2 和 P1 按请求中的逆序排在队尾。要复用第二块，通常必须先匹配第一块。保留较短的公共前缀，能让更多输入有机会命中。B 命中后，P1 和 P2 都从空闲队列中消失，哈希表仍能找到它们。
+
+把已命中的块移出空闲队列，等最后一次引用结束再接到队尾，就把一次命中转化为更晚的淘汰次序。这是块池实现 LRU（Least Recently Used）策略的关键。没有前缀索引的空闲块则保留在更靠近队头的位置。
+
+### 归还与重新分配时的索引更新
+
+[官方文档的释放流程](https://docs.vllm.ai/en/latest/design/prefix_caching/#free)用逆序入队说明淘汰优先级。在这个版本中，`free_blocks()` 会再分一次队。无哈希块优先插到队头，有哈希块通常接到队尾。显式传入 `evict_first=True` 时，归零的缓存块也会优先入队。入队改变的是下一次被选中的顺序，旧键还可以继续命中。[^pool]
+
+真正取出带索引的块时，`_maybe_evict_cached_block()` 调用 `_remove_cached_block_hashes()`。后者收集块上的主键及可能存在的附加键，按键和块号逐项移除映射，再清空块自身的哈希信息。指定块号很重要，同一个键还可能指向另一份可用副本。旧内容不必逐字节清零就能失去命中资格。[^eviction]
+
+### 同键副本与代表块切换
+
+一个键也可能对应多个物理块。V1 的普通块表沿逻辑顺序追加新页，后发请求在自己尾页上补齐相同的输入历史时，若强行把新页改指向旧副本，还要同步调整 GPUModelRunner 的块表和已取得的引用。索引允许保留两份副本，普通查询只取其中一个代表块。[^prefix-design][^eviction]
+
+图 4 回到图 2 的页表。A 的 P7 存放 `abcd`，P1 存放 `efgh`。这次把 B 的输入缩短为 `abcdef`，它只能复用首块 P7。B 为 `ef` 取得新块 P5，随后又在这块写入 `gh`。此时 P1 和 P5 的内容对应同一条完整前缀。固定组号为 0，令 $k$ 为第二块的索引键，假设 P1 先登记。
+
+![同一前缀先登记 P1，再登记 P5。P5 归还时代表块仍是 P1。驱逐 P1 后，代表块切换为 P5，辅助字典随之删除。](./diagrams/05-prefix-index.excalidraw '图 4：同键副本的登记与代表块切换')
+
+下面分别截取 `insert()` 和 `pop()` 中处理同键副本的部分。第二段所在的分支已经确认存在多份副本。
+
+```python
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# vllm/v1/core/block_pool.py:80-82
+block_id = self._cache.setdefault(key, block.block_id)
+if block_id != block.block_id:
+    self._dup_ids.setdefault(key, {block_id: None})[block.block_id] = None
+
+# vllm/v1/core/block_pool.py:92-96
+if dup_ids.pop(block_id, False) is False:
+    return None
+self._cache[key] = next(iter(dup_ids))
+if len(dup_ids) == 1:
+    del self._dup_ids[key]
+```
+
+插入 P5 时，`setdefault` 返回原有编号 1，因此主映射保持不动，`_dup_ids` 记录 1 和 5。驱逐 P1 时，`pop(1, False)` 删除编号 1。成功删除的值是 `None`，只有键不存在才返回默认值 `False`。随后 `next(iter(dup_ids))` 取到唯一剩下的编号 5，主映射转向 P5。此时就可以释放这份只为多副本准备的辅助字典。
+
+这里要区分请求结束与副本消失。[官方 APC 文档](https://docs.vllm.ai/en/latest/design/prefix_caching/#block-allocation)把重复块的生命周期简化到请求释放。对 `99b0b0b0` 的普通释放路径，`free_blocks()` 只减引用并组织入队。真正删除映射时，`pop(k, block_id)` 会保留另一个块号，副本只剩一个才移除辅助记录。如果先被覆写的是 P5，主表从头到尾都可以指向 P1。[^eviction]
+
+## 前缀缓存的重置与事件通知
+
+权重变化可能让所有旧 KV 同时失效。逐块驱逐只处理选中的物理块，`BlockPool.reset_prefix_cache()` 却要同时清空整张索引。它用总块数减空闲块数计算仍在使用的块数。P0 始终占一个名额，所以只有差值为 1 时才能继续。若还有普通块被持有，函数返回 `False`，原索引保持不变。[^pool]
+
+检查通过后，块池原地清空正向查找表和按块号记录的附加键，通知等待复用的监听者，再重置各块上的哈希信息。启用事件时，最后才产生 `AllBlocksCleared`。清空的对象是复用关系，物理池的容量并没有改变。[^events]
+
+如果多个副本各有独立的块池，外部路由器怎样知道把 B 送到哪里更有可能命中？启用 KV Cache Events 后，块池可以报告索引变化，订阅方据此维护一份候选前缀目录。[^events]
+
+| 块池中的变化     | 事件               | 订阅方如何更新目录         |
+| ---------------- | ------------------ | -------------------------- |
+| 为新前缀登记缓存 | `BlockStored`      | 记录该来源可能提供这段前缀 |
+| 移除缓存记录     | `BlockRemoved`     | 撤掉相应记录               |
+| 重置缓存索引     | `AllBlocksCleared` | 清空该来源的旧记录         |
+
+A 结束时，P7 可以回到空闲队列并保留摘要。仅仅释放引用不要求路由器删掉这条前缀。若另一个请求随后覆盖 P7，移除事件到达路由器之前，B 可能已经在路上。即便路由器见过 `BlockStored`，调度器仍须查当前索引并取得引用，才能使用那份 KV。
+
+## 前缀缓存的验证与性能观测
+
+同一条输入连续发送两次，第二次仍可能没有命中。先按输入长度和块长算出最多能跳过的 token 数，再检查这些块在两次请求之间是否还保留着索引。只有两项都符合预期，才适合用服务端指标判断复用实际省下了多少 Prefill 计算。
+
+### 整块命中边界验证
+
+回到图 2，先用普通 Python 检查命中边界。`common` 表示从开头连续匹配且仍可复用的长度。假设输入非空，使用单组 Full Attention、本地整块复用，没有额外的命中限制。
+
+```python
+def hit(common, length, block=4):
+    # 假定索引中的完整块仍在，且本次允许使用它们
+    return min(common, length - 1) // block * block
+
+for common, length in [(12, 12), (12, 13), (7, 12), (0, 12)]:
+    cached = hit(common, length)
+    print(length, cached, length - cached)
+
+assert hit(48, 53, 16) == 48
+```
+
+三列依次是输入长度、复用数、待计算数。前两行是 `12 8 4` 和 `13 12 1`。第三行只匹配到第 7 个 token，所以仅复用 4 个。末行模拟缓存隔离，命中数为零。把 `length - 1` 改成 `length`，第一个例子会错误地复用全部输入。
+
+再看上游 `tests/v1/core/test_prefix_caching.py` 的 `test_prefill`。块长为 16，A 输入 55 个 token，B 输入 53 个 token，前 48 个 token 组成 3 个完整块。除算术结果外，再核对两个块池行为。B 只需要一个新块，A 和 B 结束后，第三个请求仍能命中 48 个 token[^prefill-test]。
+
+<details>
+<summary>用单页池检查重新分配后是否还会命中旧键</summary>
 
 用[引擎导览的 engine.py](../) 和[模型导览的 model.py](../../deepseek/) 做一个单页实验。把两个文件和下方脚本放在同一目录。A 归还后让 B 覆盖唯一的一页，再让 C 查询 A 的前缀。教学分配器允许使用页 0。
 
@@ -208,39 +382,7 @@ print(c.done, p.refs)
 
 C 应当从位置 0 开始算。删掉教学分配器 `Pool.allocate` 中清理旧索引的操作后，C 就会误用 B 的内容。这个实验只检查查询结果，单页池装不下 C 的完整输入。
 
-## 相同前缀的多份物理副本
-
-上面的例子说明同一物理页会先后存放不同内容。反过来，同一份内容也可能同时出现在两页里。常见原因是两条请求分配尾块时，还不知道后续会生成相同的 token。
-
-图 6 换用两个都以 `ABCDEF` 开头的请求。请求 1 已经继续生成，并把 `EFGH` 写满 B1。请求 2 到来时只能确定 `ABCD` 可以复用。`EF` 还不够组成完整块，请求 2 得另取 B3 写入。[^prefix-design]
-
-![图左用组号区分不同注意力层的缓存，图右两条请求共享 B4，随后分别在 B1 与 B3 写完 EFGH，形成两份相同的前缀](./diagrams/05-prefix-index.drawio '图 6：相同的前缀摘要如何对应不同的物理块')
-
-如果请求 2 后来也写入 `GH`，B1、B3 就对应同一个完整前缀。vLLM V1 保留请求已经追加的块号。主表 `_cache` 指向其中一个块号，`_dup_ids` 记录同一键下的多份副本。移除一份时，主表仍指向剩下的副本。只剩一个块号后，就可以删除这条重复记录。[^pool]
-
-### 跨组索引与不同块长的哈希复用
-
-图 6 左边的两个缓存组需要分别查表，右边的两份副本却可以任选其一。判断依据是**组号和摘要是否都相同**。不同组可以共享计算摘要的工作，各自保管对应层的状态。[第 07 章](../07-hybrid-kv-cache-and-hma/)会进一步讨论某一组缺少历史时，整个模型该从哪里恢复。
-
-## 前缀命中边界与服务验证
-
-回到图 1，先用普通 Python 检查命中边界。`common` 表示从开头连续匹配且仍可复用的长度。假设输入非空，使用单组全注意力、本地整块复用，没有额外的命中限制。
-
-```python
-def hit(common, length, block=4):
-    # 假定索引中的完整块仍在，且本次允许使用它们
-    return min(common, length - 1) // block * block
-
-for common, length in [(12, 12), (12, 13), (7, 12), (0, 12)]:
-    cached = hit(common, length)
-    print(length, cached, length - cached)
-
-assert hit(48, 53, 16) == 48
-```
-
-三列依次是输入长度、复用数、待计算数。前两行是 `12 8 4` 和 `13 12 1`。第三行只匹配到第 7 个 token，所以仅复用 4 个。末行模拟缓存隔离，命中数为零。把 `length - 1` 改成 `length`，第一个例子会错误地复用全部输入。
-
-再看上游 `tests/v1/core/test_prefix_caching.py` 的 `test_prefill`。块长为 16，A 有 55 个输入，B 有 53 个，前 48 个位置组成 3 个完整块。除算术结果外，再核对两个块池行为。B 只需要一个新块，A 和 B 结束后，第三个请求仍能命中 48 个位置[^prefill-test]。
+</details>
 
 ### 重复请求的命中记录
 
@@ -287,39 +429,22 @@ for i in (1, 2):
 
 ### 单次请求命中数与服务命中率
 
-还可以看同一段时间里 `vllm:prefix_cache_hits` 和 `vllm:prefix_cache_queries` 各增加了多少。两者都按 token 计数。假设这段时间只有两条长度为 100 的请求，第一条命中 0 个，第二条命中 96 个。第二条复用了 96%，两条合起来只有 $96 / 200 = 48\%$。这是按测试条件算出的例子，实际延迟还要分别看首个 token 和后续生成花了多久。
+单次请求从响应里看命中数，服务整体则需要在同一实例、同一时间区间里取两个计数器的增量。`vllm:prefix_cache_hits` 和 `vllm:prefix_cache_queries` 都按 token 计数。分母为正时，本地命中率为
 
-## 前缀缓存的重置条件
+$$
+R_{\mathrm{local}}=
+\frac{\Delta\,\mathrm{prefix\_cache\_hits}}
+     {\Delta\,\mathrm{prefix\_cache\_queries}}.
+$$
 
-模型权重更新后，原来的 KV 可能已经失效。`reset_prefix_cache()` 会先检查是否还有请求持有物理块。只剩保留空块时，才清空索引。
+假设长请求查询了 100 个 token，命中 96 个，短请求查询了 4 个 token，全部未命中。若把两条请求的命中率直接平均，结果是 48%。按 token 数加权，实际命中率为 $96/104\approx92.3\%$。外部加载单独使用 `external_prefix_cache_hits` 和 `external_prefix_cache_queries` 统计，不能把外部命中数加到本地指标的分子里。[^apc-metrics]
 
-## 缓存事件如何反映前缀索引的变化
+比较延迟时，固定模型、模板、提示词和输出长度，先区分首次 Prefill 与重复请求的首个 token 延迟，再看后续生成速度。若连续两次都未命中，依次核对分词后的公共前缀能否凑成整块、`cache_salt` 和适配器是否相同、请求是否到达同一实例，以及期间是否发生驱逐。
 
-如果多个副本各有独立的块池，外部路由器怎样知道把 B 送到哪里更有可能命中？启用 KV Cache Events 后，块池可以报告索引变化，订阅方据此维护一份候选前缀目录。[^events]
+**命中率高，请求也可能需要排队。** 假设请求命中了空闲队列里的全部块，调度器一旦取得这些块的引用，队列就空了。如果最后一个 token 还需要新块，块池就无法满足这次分配。[第 06 章](../06-kv-cache-manager-and-scheduler-protocol/)分析这次申请能否完成。
 
-| 块池中的变化     | 事件               | 订阅方如何更新目录         |
-| ---------------- | ------------------ | -------------------------- |
-| 为新前缀登记缓存 | `BlockStored`      | 记录该来源可能提供这段前缀 |
-| 移除缓存记录     | `BlockRemoved`     | 撤掉相应记录               |
-| 重置缓存索引     | `AllBlocksCleared` | 清空该来源的旧记录         |
-
-A 结束时，P7 可以回到空闲队列并保留摘要。仅仅释放引用不要求路由器删掉这条前缀。若另一个请求随后覆盖 P7，移除事件到达路由器之前，B 可能已经在路上。即便路由器见过 `BlockStored`，调度器仍须查当前索引并取得引用，才能使用那份 KV。
-
-[^events]: vLLM，`vllm/distributed/kv_events.py:56-148`、`vllm/v1/core/block_pool.py:364, 556, 634, 899` 和 `vllm/v1/core/sched/scheduler.py:2735-2750`。事件描述缓存变化，不替订阅者持有块。
-
-继续考虑长度为 12 的 B。它命中 P7、P1，剩下四个位置只需再分配一块。假设此时空闲队列里恰好有两块。如果那两块正是 P7 和 P1，一旦把它们交给 B，就再也拿不出第三块了。[第 06 章](../06-kv-cache-manager-and-scheduler-protocol/)从这个准入问题开始，接着讨论部分历史需要 KV Connector 从外部取回时，调度器还要为哪些位置分配空间。
-
-## 源码索引与验证入口
-
-要追踪一个块的去向，可以按下表查找对应的函数。
-
-| 引擎子模块         | 关键源码路径                                      | 核心符号与不变量                                         |
-| :----------------- | :------------------------------------------------ | :------------------------------------------------------- |
-| 块对象与空闲链表   | `vllm/v1/core/kv_cache_utils.py:160-430`          | `KVCacheBlock`、`null_head_len`、`FreeKVCacheBlockQueue` |
-| 链式哈希与视图复用 | `vllm/v1/core/kv_cache_utils.py:88-157, 627-1205` | `NONE_HASH`、`extra_keys`、`BlockHashListWithBlockSize`  |
-| 哈希表与重复块映射 | `vllm/v1/core/block_pool.py:38-105`               | `BlockHashToBlockMap`、`gc_untrack`、`_dup_ids`          |
-| 块池生命周期管理   | `vllm/v1/core/block_pool.py:107-936`              | `get_new_blocks`、`touch`、`free_blocks`、`unpin_blocks` |
-| 分布式缓存事件     | `vllm/distributed/kv_events.py:31-148`            | `BlockStored`、`BlockRemoved`、`AllBlocksCleared`        |
+<details>
+<summary>上游测试与验证入口</summary>
 
 以下是 vLLM 仓库中的相关测试，本文**未实测**。
 
@@ -328,14 +453,30 @@ pytest tests/v1/core/test_prefix_caching.py::test_prefill tests/v1/core/test_asy
 pytest tests/v1/core/test_kv_cache_utils.py
 ```
 
-[^hit-limit]: vLLM 项目，`vllm/v1/request.py:357-382`、`vllm/v1/core/kv_cache_manager.py:310-321` 和 `single_type_kv_cache_manager.py:918-932`（Apache-2.0），匹配上限与整块查找。
+</details>
+
+[^events]: vLLM，`vllm/distributed/kv_events.py:56-148`、`vllm/v1/core/block_pool.py:364, 556, 634, 899` 和 `vllm/v1/core/sched/scheduler.py:2735-2750`。事件描述缓存变化，不替订阅者持有块。
+
+[^hit-limit]: vLLM 项目，`vllm/v1/request.py:357-382`、`vllm/v1/core/kv_cache_manager.py:310-321` 和 `vllm/v1/core/single_type_kv_cache_manager.py:918-932`（Apache-2.0），匹配上限与整块查找。
 
 [^prefill-test]: vLLM 项目，`tests/v1/core/test_prefix_caching.py:2385-2468` 和 `tests/v1/core/test_async_scheduler.py:173-207`（Apache-2.0），共用物理块与同批重复输入的测试断言。
 
 [^apc-metrics]: vLLM 项目，`vllm/engine/arg_utils.py:1403-1405`、`vllm/entrypoints/common/cli_args.py:156`、`vllm/entrypoints/openai/chat_completion/serving.py:99-116, 1119-1124`、`vllm/v1/metrics/loggers.py:675-717` 与 `vllm/v1/metrics/stats.py:313-345`（Apache-2.0），请求用量明细、按 token 统计的本地命中和独立的外部计数。
 
-[^prefix-design]: vLLM 官方设计文档，`vllm/docs/design/prefix_caching.md:1-236`（Apache-2.0），包含 Merkle 链式哈希定义、`cache_salt` 防侧信道攻击、`ABCDEF` 重复物理块产生过程与逆序 LRU 淘汰示例。
+[^prefix-design]: vLLM 官方设计文档，`docs/design/prefix_caching.md:1-236`（Apache-2.0），包含 Merkle 链式哈希定义、`cache_salt` 防侧信道攻击、`ABCDEF` 重复物理块产生过程与逆序 LRU 淘汰示例。
 
-[^hash]: vLLM，`vllm/v1/core/kv_cache_utils.py:58-67, 627-665, 697-727, 1133-1204`。组号编码、附加键、链式摘要与不同块长的哈希视图。
+[^hash]: vLLM，`vllm/v1/core/kv_cache_utils.py:58-67, 627-665, 697-727, 1133-1204` 和 `vllm/utils/hashing.py:26-82`。组号编码、附加键、链式摘要与不同块长的哈希视图。
 
-[^pool]: vLLM，`vllm/v1/core/block_pool.py:38-104, 681-749, 774-837, 861-899`、`vllm/v1/core/single_type_kv_cache_manager.py:414-416, 737`。副本索引、命中、逆序归还、覆盖与重置。
+[^pool]: vLLM，`vllm/v1/core/block_pool.py:38-104, 146-165, 681-749, 751-837, 861-899`、`vllm/v1/core/single_type_kv_cache_manager.py:414-416, 737`。副本索引、命中、逆序归还、覆盖与重置。
+
+[^queue]: vLLM，`vllm/v1/core/kv_cache_utils.py:160-474`。块上的链表指针、头尾哨兵、移出队列与批量入队。
+
+[^relations]: `docs/design/prefix_caching.md:102-153, 196-208`、`vllm/v1/core/single_type_kv_cache_manager.py:234-238, 402-430, 475-535, 709-737`、`vllm/v1/core/block_pool.py:203-278, 681-722, 774-839`。请求块表、命中保护和释放顺序。
+
+[^inputs]: `vllm/v1/core/kv_cache_utils.py:529-577, 580-665`。多模态输入区间、适配器名称与路径、`cache_salt` 及提示词嵌入。
+
+[^register]: `vllm/v1/request.py:243-248, 295-308`、`vllm/v1/core/kv_cache_utils.py:918-1001`、`vllm/v1/core/single_type_kv_cache_manager.py:607-668`。增量摘要、完整块计数和登记进度。
+
+[^eviction]: `vllm/v1/core/block_pool.py:63-97, 605-624, 641-661, 751-772, 798-839`。主键和附加键清理、重复块索引和空闲队列。
+
+[^identity]: `vllm/v1/core/kv_cache_coordinator.py:112-136`、`vllm/v1/core/single_type_kv_cache_manager.py:234-241, 402-429`、`vllm/v1/core/block_pool.py:38-69, 147-165, 774-797`。块对象、按组请求表和按内容检索的索引。

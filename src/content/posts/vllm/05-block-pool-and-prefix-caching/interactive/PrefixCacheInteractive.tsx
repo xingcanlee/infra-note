@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { InteractiveFigure, Segmented } from '@/interactive/kit';
+import { InteractiveFigure, Segmented, Tex } from '@/interactive/kit';
 import {
   blockSize,
   compareRequests,
@@ -13,10 +13,14 @@ import './prefix-cache.css';
 
 const lengths = [8, 9, 12, 13].map((n) => ({ id: String(n), label: String(n) }));
 
-export default function PrefixCacheInteractive({ title }: { title?: string }) {
+export default function PrefixCacheInteractive({
+  title = '图 2：整块命中与前缀摘要的变化',
+}: {
+  title?: string;
+}) {
   const [input, setInput] = useState(initialExample);
   const { length, change, evicted, differentSalt, budget } = input;
-  const { tokens, hit, reason, rounds } = compareRequests(input);
+  const { tokens, sameDigest, hit, evictionReducedHit, reason, rounds } = compareRequests(input);
   const player = useKvPlayback(pages.length, 2, 1850);
   const patch = (next: Partial<Example>) => {
     setInput((prev) => ({ ...prev, ...next }));
@@ -30,13 +34,15 @@ export default function PrefixCacheInteractive({ title }: { title?: string }) {
       : start < hit
         ? '命中，跳过位置 ' + start + ' 到 ' + (start + blockSize - 1)
         : differentSalt
-          ? '隔离键不同，无法共享'
+          ? 'cache_salt 不同，无法共享'
           : change !== 'none'
             ? tokens[start] === 'X'
               ? '位置 ' + start + ' 的输入不同'
               : '前面的输入不同，需重新计算'
-            : evicted && player.frame === 2
-              ? '物理块已被覆盖'
+            : evicted && player.frame === pages.length - 1
+              ? evictionReducedHit
+                ? '物理块已被覆盖'
+                : '末位必须重算，淘汰不改变命中数'
               : '包含最后一个输入，需重新计算';
   return (
     <InteractiveFigure
@@ -56,7 +62,7 @@ export default function PrefixCacheInteractive({ title }: { title?: string }) {
       caption={
         rounds.some((row) => !row.newBlocks)
           ? '展开分轮明细，找一找哪一轮只填了尾块的空位。那一轮有计算，却没有申请新块。'
-          : '算新位置时仍要读取前面各块的 KV。命中省下的是这些位置原本要做的计算。'
+          : '命中后可以跳过前缀的前向计算。处理后续 token 时，Attention 仍要读取前缀的 K/V。'
       }
     >
       <div className="kv-compare">
@@ -90,7 +96,7 @@ export default function PrefixCacheInteractive({ title }: { title?: string }) {
                 checked={differentSalt}
                 onChange={(e) => patch({ differentSalt: e.target.checked })}
               />
-              换隔离键
+              更换 cache_salt
             </label>
             <label>
               <input
@@ -117,10 +123,7 @@ export default function PrefixCacheInteractive({ title }: { title?: string }) {
                 aria-label={`检查 P${p}，${count === 0 ? '无输入' : cached ? '复用' : '重新计算'}`}
                 onClick={() => player.seek(i)}
               >
-                <span>
-                  A · P{p}
-                  {gone ? ' 已淘汰' : ''}
-                </span>
+                <span>{gone ? `P${p} 已淘汰` : `A · P${p}`}</span>
                 <div className="kv-compare__strip" data-type={gone ? 'gone' : 'source'}>
                   {prompt
                     .slice(start, start + blockSize)
@@ -144,6 +147,15 @@ export default function PrefixCacheInteractive({ title }: { title?: string }) {
                     );
                   })}
                 </div>
+                <span className="kv-compare__digest">
+                  {count === blockSize ? (
+                    <Tex tex={`h'_${i} ${sameDigest[i] ? '=' : '\\ne'} h_${i}`} />
+                  ) : count ? (
+                    '未满整块'
+                  ) : (
+                    '无摘要'
+                  )}
+                </span>
                 <b>{!count ? '空' : cached ? '复用 ' + count + ' 个' : '计算 ' + count + ' 个'}</b>
               </button>
             );

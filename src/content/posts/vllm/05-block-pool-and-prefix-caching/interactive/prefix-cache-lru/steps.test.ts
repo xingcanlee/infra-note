@@ -52,11 +52,8 @@ describe('prefix-cache-lru 6-block pool chained hash, touch, reverse free, and h
   });
 
   it('renders clean 700x320 SSR markup with discrete 6-step buttons, SvgStage, and KaTeX', () => {
-    const html = renderToStaticMarkup(
-      createElement(PrefixCacheLruInteractive, {
-        title: '图 6：6 块物理 KV 池的前缀命中摘除、逆序释放与队头驱逐推演',
-      }),
-    );
+    const html = renderToStaticMarkup(createElement(PrefixCacheLruInteractive));
+    expect(html).toContain('块的归还、命中与重新分配');
     expect(html).toContain('wisp-interactive');
     expect(html).toContain('wisp-canvas-fig');
     expect(html).toContain('wisp-svg-stage');

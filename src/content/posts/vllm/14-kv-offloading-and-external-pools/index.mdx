@@ -15,13 +15,20 @@ toc: true
 
 [第 05 章的块池](../05-block-pool-and-prefix-caching/)允许已结束请求的 KV 留在空闲页里。只要页还没被覆盖，下一条请求就能直接复用。显存紧张时，频繁出现的系统提示也可能被挤出去。把这段历史写到主机内存或共享缓存池，可以让它比显存里的副本活得更久。
 
-这和[第 13 章](../13-pd-disaggregation-and-nixl/)的实例交接有不同的完成条件。交接依赖某次远端读取，缓存池则要在原请求离开后，仍能按内容找到一份完整、可读的副本。两条路径都通过[第 06 章的 KV Connector](../06-kv-cache-manager-and-scheduler-protocol/#kv-connector-如何把外部-kv-接入调度)向调度器报告命中范围和传输结果。
+这和[第 13 章](../13-pd-disaggregation-and-nixl/)的实例交接有不同的完成条件。交接依赖某次远端读取，缓存池则要在原请求离开后，仍能按内容找到一份完整、可读的副本。两条路径都通过[第 06 章的 KV Connector](../06-kv-cache-manager-and-scheduler-protocol/#kv-connector-的外部缓存接入协议)向调度器报告命中范围和传输结果。
 
 假设设备需要恢复四个历史块，主机缓存命中前两块，外部存储只命中第四块。对于按连续前缀恢复的全注意力，第三块缺失将可复用长度限制在前两块。
 
 即使前两块连续可用，加载它们也有成本。选择回填还是重计算，需要比较恢复到同一位置的两种开销，其中回填包括查询、排队、传输、等待和必要的重放。
 
-![vLLM V1 多级 KV 卸载与外部缓存池分层架构](./diagrams/10-vllm-kv-offload-tiers.drawio '图 1：GPU、主机内存与外部 KV 缓存池')
+图 1 区分两条访问路径。原生分层卸载把主机内存当作 GPU 和二级存储之间的中转区。独立连接器可以另行对接外部缓存服务，具体的中转方式由其后端决定。[^factory]
+
+```mermaid caption="图 1：原生分层卸载与独立外部缓存的访问路径"
+flowchart TB
+  G["GPU 上的 KV 块"] <-->|"原生卸载与回填"| H["主机缓存"]
+  H <-->|"分层存储启用时"| S["二级存储"]
+  G <-->|"独立连接器"| E["外部缓存服务"]
+```
 
 ## 前缀回填与重计算的成本比较
 
@@ -44,11 +51,11 @@ print(choose([True]*3))
 
 这里假设每次查询和排队共耗时 7 个单位，传输一块用 2 个单位，重算一块用 5 个单位。连续两块时回填要 11，重算只需 10。连续三块时回填要 13，重算要 15。这个比较用来判断某个工作负载是否值得启用卸载，源码并没有按这几个教学常数选路。
 
-## 写回期间的块状态与缓存可见性
+## 主机缓存的命中与回填
 
-要让上例的“命中两块”成立，写回之前就得决定这两块由谁保留、何时可以公布。`OffloadingConnector` 把已经计算的历史移到另一层存储。它支持按组交接，且 `requires_kv_delivery` 为假。放弃尚未开始的可选写回会降低后续命中率，已经开始读取源页的任务仍须受到保护。
+`OffloadingConnector` 把 GPU 上的 KV 写到主机内存，后续请求可以按内容把它们取回。其 `requires_kv_delivery` 返回 `False`。放弃一次可选的写回只会影响后续命中率，但一旦传输开始读取 GPU 页，就必须防止另一条请求覆盖它。[^offload-bound]
 
-如图 2 所示，调度端 `OffloadingConnectorScheduler` 持有抽象 `OffloadingManager`（由 `OffloadingSpecFactory` 实例化为 `CPUOffloadingManager` 或 `TieringOffloadingManager`），Worker 端 `OffloadingConnectorWorker` 则驱动底层搬运实现 `OffloadingWorker`。
+图 2 中，调度端的 `OffloadingConnectorScheduler` 通过 `OffloadingManager` 查询存储目录、申请读写位置，Worker 端的 `OffloadingConnectorWorker` 通过 `OffloadingWorker` 搬运数据。两端用任务号关联一次读写。调度器需要知道任务覆盖哪些页，Worker 需要知道哪些操作必须先完成。
 
 ```mermaid caption="图 2：卸载连接器与各级存储管理器"
 classDiagram
@@ -106,44 +113,86 @@ classDiagram
   TieringOffloadingManager *-- SecondaryTierManager : 挂载 fs/obj/p2p/kvcr
 ```
 
-目录项能在实际传输前创建，以免相同内容被两个请求重复写入。若把“已分配目录项”直接当作“可以回读”，第二个请求可能读到只写了一半的内容。调用方需要区分不存在、正在处理和已经就绪。查询被推迟时，同时记录是否还有待轮询的操作。
+### 从前缀键到目标块
 
-有两类事件可以触发写回。
+[第 05 章](../05-block-pool-and-prefix-caching/)用块哈希查找 GPU 池中的副本。卸载层另有传输单位 `chunk`，一个完整单元可以包含 `blocks_per_chunk` 个 GPU 块。连接器按组生成卸载键，记录请求已经在 GPU 上命中的位置，再调用 `_lookup()` 查完整单元，并检查能否继续使用尾部的部分状态。[^offload-lookup]
 
-- **`OnComputeStoreHandler`（`StoreTrigger.ON_COMPUTE`）**：每当请求算出完整 chunk（可含多块 `blocks_per_chunk`），立即生成存储任务；对纯解码或长请求按前缀递增游标避免重复提交[^vllm-on-compute]。
-- **`OnHandoffStoreHandler`（`StoreTrigger.ON_HANDOFF`）**：针对 Mamba 等循环状态组在边界块即将被复用前，抢在状态被覆写前将其立即写回主存，并允许对齐后的局部尾部状态触发保存[^vllm-on-handoff]。
+以全注意力的连续前缀为例，`_maximal_prefix_lookup()` 从本地命中的末端向后扫描。每次 `manager.lookup()` 只回答一个键的状态。调度端根据一串查询结果判断这次能提交多少工作。[^offload-lookup]
 
-```mermaid caption="图 3：缓存查询、延迟写回与块复用的先后顺序"
-sequenceDiagram
-  autonumber
-  participant SCH as Scheduler
-  participant OCS as OffloadingScheduler
-  participant MGR as OffloadingManager
-  participant OCW as OffloadingWorker
-  participant GPU as GPU Stream / Triton
-  SCH->>OCS: get_num_new_matched_tokens()
-  OCS->>MGR: lookup() 查主存与二级层命中
-  MGR-->>OCS: 返回命中长度与 sync_load 判定
-  SCH->>OCS: update_state_after_alloc() 分配目标块
-  OCS->>MGR: prepare_load() 递增主存 ref_cnt 防淘汰
-  SCH->>OCS: build_connector_meta()
-  OCS->>MGR: build_store_jobs() 并记录 jobs_to_flush
-  OCS-->>OCW: 下发 OffloadingConnectorMetadata
-  OCW->>GPU: handle_preemptions() 冲刷即将复用的脏块任务
-  OCW->>GPU: start_kv_transfers() 异步/同步加载入 HBM
-  Note over GPU: 执行模型前向并写入本步新 KV
-  Note over OCW: wait_for_save() 将 store 推迟到下一轮发射
-  OCW-->>OCS: build_connector_worker_meta() 上报已完成 job_id
-  OCS->>MGR: complete_store() / complete_load() 释放引用
+| 查询结果      | 继续扫描的方式             | 本轮能否确定长度               |
+| ------------- | -------------------------- | ------------------------------ |
+| `HIT`         | 计入连续命中，继续查下一项 | 还要看后续结果                 |
+| `HIT_PENDING` | 暂计入命中，同时标记等待   | 返回 `None`，等数据就绪        |
+| `RETRY`       | 标记等待，继续触发后续查询 | 返回 `None`，稍后再查          |
+| `MISS`        | 在缺口处停止               | 前面没有未决项时返回连续命中数 |
+
+查询返回正增量后，[第 06 章的调度器](../06-kv-cache-manager-and-scheduler-protocol/#kv-connector-的外部缓存接入协议)负责分配目标块。`update_state_after_alloc()` 按组收集目标块号与起始下标，调用 `prepare_load()` 取得源端描述，再把两端描述一起放进 `TransferJob`。如果查到数据却没能分配目标块，就不能发起这次传输。[^offload-load]
+
+### 同步预算与跨步回填
+
+若命中的历史较短，连接器可以在本步前向计算开始前把它搬回。`_reserve_sync_load()` 先检查本步是否有同步预算，以及加载后是否至少还剩一个待算位置。两项都符合时，才估算新增字节数。[^offload-sync]
+
+```python
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:1012-1018
+num_bytes = num_hit_tokens * self.config.kv_bytes_per_token
+budget = self.config.sync_load_budget_bytes
+if self._current_batch_sync_load_bytes + num_bytes > budget:
+    return False
+self._current_batch_sync_load_bytes += num_bytes
+self._current_batch_sync_loads.add(req_id)
+return True
 ```
 
-图 3 中，`prepare_store_kv()` 先把 D2H 写回任务放入 `_unsubmitted_store_jobs` ，等到下一步再由 `start_kv_transfers()` 提交，给本轮采样结果回传让出带宽。若某块在异步卸载未完成前被重新分配，`_block_id_to_pending_jobs` 会将对应 `job_id` 写入 `jobs_to_flush`，强制 Worker 在 `handle_preemptions()` 阶段先等前序写入完成[^vllm-offload-worker]。
+这个预算由同一步的请求共享，默认是 0。滑窗和循环状态通常只需搬回部分历史，按每个位置的完整字节数估计可能偏大。即使预算够用，若本地和主机命中已经覆盖全部输入，调度器本步没有新位置可算，连接器仍走跨步路径。
+
+- **同步回填**。Worker 优先提交带 `sync` 标志的任务，并在 `start_kv_transfers()` 中等待这些任务。请求已在本批中运行，无须再用 `finished_recving` 唤醒。
+- **跨步回填**。对于未获同步预算的正命中，Worker 保留任务号到请求号的映射，加载完成后用 `finished_recving` 通知调度器。取消与重新调度遵循[第 13 章的跨步加载协议](../13-pd-disaggregation-and-nixl/#外部-kv-的跨步加载)。[^offload-sync]
+
+### 混合缓存组的回填上限
+
+[第 07 章](../07-hybrid-kv-cache-and-hma/#各组本地命中不一致时的回退)讨论过各组本地命中不同的情况。`OffloadingConnector` 沿用基类的 `supports_divergent_local_hybrid_hits=False`，先从各组都能接受的公共位置开始查。还要检查的是，回填结束时每个组能否从新的位置继续算。[^offload-bound]
+
+常规配置下 `get_offloading_group_ids()` 选择所有可做前缀缓存的组。启用 HiSparse 主机块池时，只有索引组参与卸载。设公共位置为 $t$，未参与卸载的可缓存组中最短的本地命中为 $u$，`_max_loadable_tokens()` 把外部增量限制在 $\max(0,u-t)$ 以内。[^offload-bound]
+
+例如 $t=256$，未参与卸载的组只能共同覆盖到 384。即使主机能提供到 512，最多也只能再取 128 个位置。若所有可缓存组都参与卸载，这个上限返回 `None`，表示没有其他组限制回填长度。这里的 `None` 和目录查询返回的未决状态含义不同。
+
+## 写回期间的块状态与缓存可见性
+
+写回要分别保护 GPU 源页和主机目标页。源页在旧数据读取完成前不能覆写，目标页在所有写入完成前不能作为可读副本。源页何时允许被另一条请求使用，由任务之间的依赖决定。目标页何时能发布，由存储管理器根据完成回执决定。
+
+- **计算完成后写回**。`OnComputeStoreHandler` 跟踪新算出的完整单元，沿请求的前缀推进，避免重复提交同一段历史。[^vllm-on-compute]
+- **状态交接时写回**。`OnHandoffStoreHandler` 处理 Mamba 等循环状态组。在旧状态块即将交给后续计算时，先安排保存需要保留的状态。[^vllm-on-handoff]
 
 ### 异步写回与源页复用条件
 
-假设物理页 7 的写回任务已登记但尚未提交，此时即便目录引用降到零，写回仍需读取原数据。分配器必须等写回任务提交并完成读取后才能复用该页。以相同页号和两个不同任务号进行测试，可以覆盖图 3 中的等待路径。
+[第 13 章的发送端](../13-pd-disaggregation-and-nixl/#接收取消与发送端延迟释放)可以把请求保留到收到 `finished_sending`。原生卸载的 `request_finished()` 返回 `(False, None)`，连接器另行保存尚未完成的任务记录。图 3 展开一条容易出错的路径。旧请求的源块号已分给新请求，Worker 尚未提交读这块数据的写回任务。[^offload-fence]
 
-### 主机缓存怎样选择保留和淘汰的页
+```mermaid caption="图 3：复用源页前等待旧写回，收到结果后发布副本"
+sequenceDiagram
+  participant S as 调度端连接器
+  participant W as Worker 端连接器
+  participant M as 存储管理器
+  S->>M: prepare_store() 预留目标
+  M-->>S: 目标存储位置
+  S->>W: 下发写回任务
+  W->>W: prepare_store_kv() 暂存任务
+  Note over S,W: 下一步有新请求复用同一源页
+  S->>S: 按块号找出未完成任务
+  S->>W: 元数据带上 jobs_to_flush
+  W->>W: 提交旧写回，等待指定任务完成
+  Note over W: 新请求此时可以覆写源页
+  W-->>S: 回报完成任务号及失败信息
+  S->>S: 收齐各 Worker 的回执
+  S->>M: complete_store(success)
+```
+
+写回通常推迟到下一步提交，给采样结果回传让出带宽。调度端在 `build_connector_meta()` 中把新分配的块号与 `_block_id_to_pending_jobs` 比较，把冲突的任务号放进 `jobs_to_flush`。Worker 在前向计算之前调用 `handle_preemptions()`，先提交推迟的写回，再等待指定任务完成。因此可以先重新分配块号，实际覆写却必须等旧读结束。[^offload-fence][^vllm-offload-worker]
+
+Worker 通过 `kv_connector_worker_meta` 报告任务完成情况。调度端扣减 `pending_count`，直到所有参与方都已报告才调用 `complete_store()`。任一方写回失败，`success=False`，本次写入的内容不能发布。回填任务则调用 `complete_load()` 结束读取，失败时还要标记 `load_failed`，避免同一请求再次从坏副本加载。[^offload-complete]
+
+### 主机缓存的保留与淘汰策略
 
 主机页也有容量上限。把只读过一次的长提示全部写回，可能会挤走频繁出现的短前缀。`store_threshold` 决定哪些数据值得写入，淘汰策略决定腾出哪一页，引用计数决定那一页现在是否允许被取走。
 
@@ -241,7 +290,7 @@ stateDiagram-v2
 | `p2p`      | `P2PSecondaryTierManager`（`p2p/manager.py`）         | ZMQ 控制协商 + NIXL RDMA 数据会话；支持向对端主动拉取                   | 设 `tolerates_off_thread_polling=True`，由 `1 ms` 线程服务 |
 | `kvcr`     | `KVCRSecondaryTierManager`（`kvcr/manager.py`）       | 对接自定义远端 KVCR 协议实现                                            | 按配置读写模式与局部性路由                                 |
 
-当外部存储写入变慢导致 `primary_tier` 大量块长期被 `ref_cnt > 0` 锁死时，如果继续疯狂级联只会堵死 CPU 主存进而拖慢首 token 延迟。为此 `backpressure.py`（`vllm/v1/kv_offload/tiering/backpressure.py:55-167`）实现了两级背压保护：
+外部存储写入变慢时，大量主机块因 `ref_cnt > 0` 长期无法淘汰。继续向二级层写入会进一步挤占主机容量。`backpressure.py` 用延迟检测器和写入策略限制新增写入。
 
 - **`EMABackpressureDetector`**：每次异步级联写回完成后，按写入字节数与耗时更新写延迟的指数移动平均（EMA），并与按存储局部性（`LOCAL` / `REMOTE`）区分的高水位线比对。
 - **`ThrottledDropPolicy` 与 `DropStorePolicy`**：前者在超过高水位后按超调比例 `(ema - high) / (high * ramp_factor)` 累加丢弃率（默认 `ramp_factor = 2.0`，在 $3\times$ 高水位时达到 $100\%$ 丢弃），在温和拥塞下仍保留部分写入率以维持二级命中；后者则在压力标记为真时直接丢弃全部新级联写请求[^vllm-bp]。
@@ -277,7 +326,7 @@ def should_store(self, detector: BackpressureDetector) -> bool:
 
 多级卸载解决的是一套管理器如何使用不同介质。另一种部署是让多个推理实例分别接入同一个存储服务。这里需要确认三个问题。谁维护前缀目录，谁把命中范围换成本地缺少的行，以及谁能确认后台任务已经读完源页？
 
-以 `LMCacheMPConnector` 的 vLLM 内置实现为例。调度端提交查询后轮询结果。若还没有答案，返回的数量是 `None`。若共享池覆盖前 12 行，而本地已有 8 行，真正要加载的只有 4 行。即使[缓存事件](../05-block-pool-and-prefix-caching/#缓存事件如何反映前缀索引的变化)曾报告过整段前缀，也要对本轮查询重新计算这个差值。[^adapters]
+以 `LMCacheMPConnector` 的 vLLM 内置实现为例。调度端提交查询后轮询结果。若还没有答案，返回的数量是 `None`。若共享池覆盖前 12 行，而本地已有 8 行，真正要加载的只有 4 行。即使[缓存事件](../05-block-pool-and-prefix-caching/#前缀缓存的重置与事件通知)曾报告过整段前缀，也要对本轮查询重新计算这个差值。[^adapters]
 
 | 接入方式                 | 缓存与查询由谁负责                       | 从哪里查完成状态                  | 混合组接口                         |
 | ------------------------ | ---------------------------------------- | --------------------------------- | ---------------------------------- |
@@ -300,11 +349,11 @@ def should_store(self, detector: BackpressureDetector) -> bool:
 | 0          | 12         | 12       | 第一条路径没有可用前缀   |
 | 8          | `None`     | `None`   | 调度器还要等待查询完成   |
 
-表中数字是从同一本地边界起算的新增 token 数。第三种情况回到[第 06 章的未决查询](../06-kv-cache-manager-and-scheduler-protocol/#kv-connector-如何把外部-kv-接入调度)，本轮还不能把这 8 行当成已确定的输入。
+表中数字是从同一本地边界起算的新增 token 数。第三种情况回到[第 06 章的未决查询](../06-kv-cache-manager-and-scheduler-protocol/#kv-connector-的外部缓存接入协议)，本轮还不能把这 8 行当成已确定的输入。
 
-### 多路保存何时可以归还源页
+### 多路保存的源页归还条件
 
-读取只需要确定一个来源，写回却可能让多个子连接器同时使用同一源页。若有三路异步保存，`_extra_async_saves` 记录额外的两路。前两条完成通知只减少待处理数量，最后一条才能代表整个请求的保存已结束。这个计数在单个 Worker 内维护。[第 13 章](../13-pd-disaggregation-and-nixl/#kvoutputaggregator-怎样收齐多个-worker-的回执)的聚合器还要在 Worker 之间收齐通知。
+读取只需要确定一个来源，写回却可能让多个子连接器同时使用同一源页。若有三路异步保存，`_extra_async_saves` 记录额外的两路。前两条完成通知只减少待处理数量，最后一条才能代表整个请求的保存已结束。这个计数在单个 Worker 内维护。[第 13 章](../13-pd-disaggregation-and-nixl/#多个-worker-的完成回执聚合)的聚合器还要在 Worker 之间收齐通知。
 
 组合还会改变可用配置。任一路要求分段图时，组合也需要分段图。混合缓存组和休眠能力要逐个检查子连接器，并且最多只能有一个子连接器提供自定义显存池。下面两段代码展示后两类约束。
 
@@ -412,3 +461,15 @@ pytest tests/v1/kv_offload/ tests/v1/kv_connector/unit/test_offloading_connector
 [^adapters]: vLLM，`vllm/distributed/kv_transfer/kv_connector/v1/` 下的 `lmcache_connector.py:68-82, 214-228, 278-298`、`lmcache_mp_connector.py:486, 703-828`、`mooncake_store/connector.py:130, 255-261, 418-426`、`umbp/connector.py:101-134, 240-244, 390-396`、`hf3fs/hf3fs_connector.py:470, 676-763`、`flexkv_connector.py:35, 161-208`。
 
 [^factory]: vLLM，`vllm/distributed/kv_transfer/kv_connector/factory.py:148-178`、`v1/multi_connector.py:152-179, 263-271, 366-384, 429-447`。
+
+[^offload-lookup]: vLLM，`vllm/distributed/kv_transfer/kv_connector/v1/offloading/` 下的 `state.py:142-174`、`scheduler.py:443-473, 723-738, 941-993`，传输单位、连续命中扫描和未决查询。
+
+[^offload-load]: vLLM，`vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:1077-1105, 1186-1222`，加载任务的源端位置、目标块号与组内范围。
+
+[^offload-sync]: vLLM，`vllm/distributed/kv_transfer/kv_connector/v1/offloading/` 下的 `state.py:237-239`、`scheduler.py:990-1018, 1441-1443` 和 `worker.py:267-284, 299-343`，同步预算与异步接收回执。
+
+[^offload-bound]: vLLM，`vllm/distributed/kv_transfer/kv_connector/v1/` 下的 `base.py:189-196`、`offloading_connector.py:58-80, 165-192` 与 `offloading/config.py:38-45`，分歧命中能力与回填上限。
+
+[^offload-fence]: vLLM，`vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py:1300-1347, 1382-1428, 1662-1675`，任务跟踪、块号复用与请求结束。
+
+[^offload-complete]: vLLM，`vllm/distributed/kv_transfer/kv_connector/v1/offloading/` 下的 `worker.py:299-364`、`scheduler.py:1546-1579`，完成计数、写回发布与回填失败后的处理。

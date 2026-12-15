@@ -22,6 +22,9 @@ it.each(['prefix', 'normal', 'preempt'] as const)(
         }
         const prior = written.get(req.id) ?? (scenario === 'prefix' && req.id !== 'A' ? 4 : 0);
         const end = prior + req.sched;
+        expect(
+          step.slots.filter((slot) => slot.owner === req.id).map((slot) => slot.position),
+        ).toEqual(Array.from({ length: req.sched }, (_, i) => prior + i));
         written.set(req.id, end);
         work += req.sched;
         expect(req.blocks).toHaveLength(Math.ceil(end / 4));
@@ -31,6 +34,10 @@ it.each(['prefix', 'normal', 'preempt'] as const)(
         expect(last.tag).toBe(
           req.id + '[' + (start === end - 1 ? String(start) : start + '..' + (end - 1)) + ']',
         );
+      }
+      for (const slot of step.slots) {
+        if (slot.owner === 'PAD') expect(slot.position).toBe(-1);
+        if (slot.owner === '-') expect(slot.position).toBeNull();
       }
       expect(step.used).toBe(work);
       const background = scenario === 'preempt' ? (index < 3 ? 7 : 3) : 0;

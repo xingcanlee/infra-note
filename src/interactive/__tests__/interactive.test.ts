@@ -72,7 +72,7 @@ import SpecDecVerifyInteractive, {
 
 import PagedSchedulerInteractive, {
   buildPagedSchedulerSteps,
-} from '@/content/posts/vllm/02-continuous-batching-and-scheduler/interactive/PagedSchedulerInteractive';
+} from '@/content/posts/vllm/06-kv-cache-manager-and-scheduler-protocol/interactive/PagedSchedulerInteractive';
 import RequestLifecycleInteractive, {
   buildRequestLifecycleSteps,
 } from '@/content/posts/vllm/01-vllm-v1-architecture/interactive/request-lifecycle';

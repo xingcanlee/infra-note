@@ -2,11 +2,16 @@ import { expect, test } from '@playwright/test';
 
 test('Mermaid 视图切换保留原图、题注、灯箱和打印', async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 });
-  await page.goto('posts/vllm/04-kv-cache-memory-vmm-and-block-tables/');
-  const figure = page.locator('.wisp-pele').first();
+  await page.goto('posts/vllm/06-kv-cache-manager-and-scheduler-protocol/');
+  const figure = page.locator('.wisp-pele').filter({
+    has: page.locator('figcaption', { hasText: '前缀查找、容量检查与块分配' }),
+  });
   const reader = figure.locator('.wisp-pele-reader');
   const svg = figure.locator('.wisp-pele-body > svg');
-  await expect(reader.locator('.wisp-seq-step')).toHaveCount(8);
+  const steps = reader.locator('.wisp-seq-step');
+  await expect(steps).toHaveCount(20);
+  await expect(steps.first()).toContainText('get_computed_blocks()');
+  await expect(steps.nth(8)).toContainText('allocate_slots()');
   await expect(reader).toBeVisible();
   await expect(svg).toBeHidden();
   const caption = figure.locator('figcaption');

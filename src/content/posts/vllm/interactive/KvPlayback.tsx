@@ -16,9 +16,11 @@ export function useKvPlayback(
   const figureRef = useRef<HTMLElement>(null);
   const [hasStarted, setHasStarted] = useState(false);
   const [rest, setRest] = useState(initial);
-  const [segment, setSegment] = useState<{ from: number; end: number } | null>(null);
+  const [segment, setSegment] = useState<{ from: number; end?: number } | null>(null);
   const last = count - 1;
-  const { from, end } = segment ?? { from: 0, end: last };
+  // A reset may also replace the sequence in this render. Follow its new length.
+  const from = Math.min(segment?.from ?? 0, last);
+  const end = Math.min(segment?.end ?? last, last);
   const seq = usePlaybackSequence({
     beats: end - from + 1,
     beatMs,
@@ -39,7 +41,7 @@ export function useKvPlayback(
     clearSelection?.();
     pause(Math.max(0, Math.min(last, to)));
   }
-  function start(startFrame: number, until = last) {
+  function start(startFrame: number, until?: number) {
     clearSelection?.();
     setHasStarted(true);
     setSegment({ from: startFrame, end: until });

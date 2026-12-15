@@ -344,7 +344,7 @@ function TransferStage({ state, exchanging }: { state: DpKvStepState; exchanging
   );
 }
 
-export function DpKvTransferInteractive({ title = '图 5：KV 传输与源块释放' }: { title?: string }) {
+export function DpKvTransferInteractive({ title = '图 4：KV 传输与源块释放' }: { title?: string }) {
   assertMaxHues(['active', 'done', 'highlight']);
   const [mode, setMode] = useState<KvTransferMode>('pull');
   const steps = buildDpKvTransferSteps(mode);

@@ -1,6 +1,6 @@
 ---
-title: '07 混合注意力 KV 缓存与多组协调（HMA）'
-description: '混合模型的全注意力、滑动窗口和循环状态层各自需要哪段历史？从共享块池、窗口回收到公共命中边界，解释 KV Connector 如何处理各组不同的恢复进度。'
+title: '07 混合注意力的 KV Cache 与多组协调（HMA）'
+description: '混合注意力模型把不同保留规则的层分组管理。沿着 HMA 的共享块池、联合查找与边界收敛，分析窗口、状态快照和外部 KV 对恢复位置的约束。'
 series: { id: vllm, order: 8 }
 pubDate: 2026-10-28
 draft: false
@@ -15,129 +15,271 @@ import HybridSwaPoolInteractive from './interactive/HybridSwaPoolInteractive';
   <code>vllm@99b0b0b0</code>
 </div>
 
-[第 06 章](../06-kv-cache-manager-and-scheduler-protocol/)中，请求 B 复用前 8 个位置后，调度器就能从位置 8 安排计算。这个判断有个前提，所有层都能从同一段历史继续。
+Full Attention 需要保留全部历史，Sliding Window Attention（SWA）只读取最近一个窗口的 K/V，Mamba 则可以从保存的状态快照继续计算。如果所有层都按最长的历史分配空间，SWA 层就得一直保留窗口外的旧页。若给每类层永久划定一片显存，一组耗尽容量时又无法利用其他组归还的空间。
 
-沿用 B 在本地命中 P7 和 P1 的情形，把模型中的一部分层换成宽度为 4 的滑动窗口注意力。计算位置 8 时，全注意力层需要位置 0 到 7 的历史，滑窗层只需要位置 5 到 7。若滑窗层已经丢掉位置 7，即使全注意力层的 P7 和 P1 都在，单靠本地缓存也无法直接从位置 8 恢复。全注意力层保存的是自己算出的键和值，不能拿来填补另一层的空缺。
+vLLM 的 Hybrid Memory Allocator（HMA）将**块的归属**和**历史的可用性**分开处理。各缓存组可以向同一个物理块池申请和归还空间，同时各自维护请求的块表。一个组归还的空间可以转给另一个组，但原来存放的 K/V 或状态不能跨组使用。
 
-混合内存分配器（Hybrid Memory Allocator，HMA）把能够共用页表、按相同规则分配和回收的层组织成缓存组。**每个组独立管理自己的历史，调度器为整条请求选择一个共同的计算起点。** 这样，滑窗层可以提前交还旧块，全注意力层仍能保留早期的 KV。
+[第 06 章的调度器](../06-kv-cache-manager-and-scheduler-protocol/)只为一条请求安排一个计算起点。各组可以保留不同长度的历史，却必须同时具备从这个位置继续前向的条件。这个约束决定了启动时哪些层能共用页表，也决定了运行时怎样合并不同组的前缀命中。
 
-## 在途计算对可复用前缀的限制
+## HMA 的物理页对齐与共享块池
 
-先看同一条请求持续生成时，滑窗层什么时候能释放一个块。设窗口宽度 $W$ 包含当前位置，下一次查询的位置是 $t$，它需要的历史区间为
+[第 04 章](../04-kv-cache-memory-vmm-and-block-tables/)用单层页大小估算缓存容量。多组共享时，要进一步区分三个对象。层的规格决定需要存多少字节，缓存组决定哪些层一起取得或归还块号，块池决定这些块号当前可以交给谁。
+
+先判断哪些层能共用一张块表。`get_kv_cache_groups()` 通过 `can_share_block_table()` 检查各层的分配规则。若规则一致，一组就够了。如果需要拆组，规划器会在布局允许时尝试 packed 布局，否则先统一各层的页大小，再按缓存策略分组。[^group-plan]
+
+**物理页等大，不代表每页容纳的 token 数相同。** 假设两类层每个 token 的 K/V 分别占 4 个和 1 个存储单元。一页有 16 个单元，前者每页存 4 个 token，后者每页存 16 个。于是同一个 token 在两组块表中可能位于不同的列。
+
+### 等页分组与 packed 布局
+
+即使各层的页大小相同，两类层的数量也可能相差很大。假设有 10 层 Full Attention 和 52 层 SWA。每组最多放 10 层，就需要 1 个 Full 组和 6 个 SWA 组。图 1 比较两种切分方式，虚线格表示预留但没有对应层的空间。
+
+![两种切法都为 SWA 预留 60 个层位。顺序切分把 8 个空位集中在最后一组，交错切分将空位分散到六组。](./diagrams/07-hma-layer-grouping.drawio '图 1：52 层 SWA 的顺序切分与交错分组')
+
+若每次顺取 10 层，最后一组只剩 2 层。源码采用 `layers[i::num_groups]`，图中的 $G_1$ 取 SWA 层序号 0、6、12 等，$G_2$ 取 1、7、13 等。这样得到四组 9 层和两组 8 层。两种切法都留出 8 个层位，交错分配能把这些空位分散到各组。源码注释还给出了流水线并行时按顺序切分可能造成的跨阶段不均衡。[^planning]
+
+<details>
+<summary>等页组宽的选择与 packed 布局的适用条件</summary>
+
+等页路径的 `_get_kv_cache_groups_uniform_page_size()` 先取参与定宽的各类层数中的最小值。如果最大值小于最小值的 1.5 倍，就改用最大值。比如 10 层 Full Attention 和 12 层 SWA 可以各占一组，按 12 层预留，只需补 2 个层位。若按 10 层预留，SWA 层就得占两组，留下 8 个层位。
+
+`_get_packed_kv_cache_groups()` 只在块轴位于最外层且存在多种单层页大小时尝试 packed 布局。它先找出重复出现的层组合，用 `_approximate_gcd()` 在可选宽度中减少填充。若所有层的页大小已经相同，单凭 `BLHNC` 布局名无法推断会走这条路径。[^planning]
+
+</details>
+
+上面算的是每组需要多宽。再看组与组怎样复用同一片显存。假设各组都按 10 层预留，每层每个 token 的 K/V 合计占 $u$ 字节，块长一致且没有额外填充。每个块号对应 $10 B_s u$ 字节。沿用[第 04 章的布局](../04-kv-cache-memory-vmm-and-block-tables/)，按层优先（`LBHNC`）时这些页分散在各层的区域，按块优先（`BLHNC`）时它们排在一起。能交给其他组复用的是整个块号。各组仍要分别记录自己的逻辑块映射。[^planning]
+
+## 多组缓存的管理与分配
+
+### 分组管理器与共享池分配
+
+层的缓存策略在规划时就已选定。例如，普通 Decoder 层的 `Attention.get_kv_cache_config()` 根据窗口配置选择 `FullAttentionManager` 或 `SlidingWindowManager`。到了运行时，协调器要把每组的策略变成独立的管理器实例，同时让它们从同一个池里取块。[^coordinator-types][^factory]
+
+启用前缀缓存且有多个缓存组时，构造路径如下。
+
+```text
+KVCacheManager.__init__()
+└─ get_kv_cache_coordinator()          # 按组数和缓存开关选择实现
+   └─ HybridKVCacheCoordinator.__init__()
+      └─ KVCacheCoordinator.__init__()
+         ├─ BlockPool(...)             # 所有组共享一个块池
+         └─ create_single_type_manager(...)  # 每组一次，传入同一块池和各自的组号
+```
+
+同一请求在每个管理器的 `req_to_blocks` 中都有自己的块列表。Full 组保留完整历史，SWA 组可以提前释放窗口外的物理块。因此，逻辑页表的列数不一定等于需要同时驻留的块数。`create_single_type_manager()` 会查询该组的 `max_admission_blocks()`，把这个差别计入准入预算。
+
+用前面的 4 格页和 16 格页各建一组。假设请求从零开始，先计算 8 个 token，不命中前缀，也没有可以提前跳过的历史。`KVCacheCoordinator.get_num_blocks_to_allocate()` 向两个组的管理器传入相同的目标长度，汇总它们各自算出的物理块需求。再算一个 token 时，两张页表的增长量就不同了。[^group-alloc]
+
+| 目标长度 | 块长 4 的组               | 块长 16 的组           | 本轮从共享池新取 |
+| -------- | ------------------------- | ---------------------- | ---------------- |
+| 8        | 两块，覆盖位置 0 到 7     | 一块，覆盖位置 0 到 15 | 三块             |
+| 9        | 追加第三块，从位置 8 开始 | 仍用原块的第 9 格      | 一块             |
+
+若第一轮空闲队列只有两块，两个管理器单独看都能满足自己的需求，合起来却少一块。协调器先汇总，`KVCacheManager` 再做一次容量判断，可以避免第一组已经取得块号，第二组才发现没有空间。通过检查后，`allocate_new_blocks()` 按组保留返回值的顺序。第二轮只有第一组增长，第二组仍保留一项空列表，Worker 才能把增量追加到正确的组。
+
+组件之间传递的是按组排列的块列表，调度器仍只给每个请求分配一个计算起点。因而，分配前还要确定各层能否在同一位置接着计算。
+
+### 各类缓存管理器的扫描方向与命中条件
+
+页表规定从哪里读取，层的计算方式决定**恢复时必须找回哪些内容**。把准备继续计算的位置记为 $t$，已经复用的是位置 0 到 $t-1$ 的计算结果。各组不必都保存这 $t$ 个 token 的全部 KV。
+
+| 状态类型                | 从 $t$ 继续所需的历史              | 本地查找方式                         |
+| ----------------------- | ---------------------------------- | ------------------------------------ |
+| Full Attention          | 从开头直到 $t$ 之前的全部历史      | 从左向右查，缺了一块就不能越过去     |
+| SWA                     | 紧邻 $t$ 之前的至多 $W-1$ 个 token | 从候选边界向前找足够多的连续块       |
+| Chunked Local Attention | 当前局部分块内已经处理的部分       | 从局部分块起点检查，前面分块可以跳过 |
+| Mamba 循环状态          | 处理完前 $t$ 个 token 后的状态快照 | 从右向左找满足对齐条件的检查点       |
+
+以位置 8 为例，宽度为 4 且包含当前位置的 SWA 只需位置 5 到 7，Full Attention 则要读位置 0 到 7。若 SWA 组对应位置 7 的块已经被覆盖，Full 组的历史即使完好，也补不出缺失层的 K/V。[^managers]
+
+Full 组命中一个连续前缀，就能截取其中更短的合法前缀。SWA 层则不同。把查询向前移动，所需的历史窗口也跟着移动。较晚的窗口完整，不足以推出较早的窗口也完整。Mamba 快照同样只对保存它的那一个边界有效。
+
+### 同一处缺页对三种注意力的影响
+
+把四个逻辑块 L0 到 L3 排在一起，每块覆盖 4 个 token。假设查询上限是 16，按 4 个 token 对齐，只有 L1 已被驱逐。下面分别让三种管理器处理这组命中记录。为便于对照，忽略额外的保留和重放策略。[^managers]
+
+| 管理器                              | 判定过程                                                | 最远恢复位置 |
+| ----------------------------------- | ------------------------------------------------------- | ------------ |
+| Full Attention                      | 从 L0 起向右查，L1 首次缺失。L2、L3 无法补齐位置 4 到 7 | 4            |
+| SWA，宽度 9                         | 从 L3 反查，L3 和 L2 连续命中，恰好覆盖位置 8 到 15     | 16           |
+| Chunked Local Attention，局部长度 8 | 位置 16 正好开始新的局部分块，旧分块无需读取            | 16           |
+
+`SlidingWindowManager.find_longest_cache_hit()` 需要连续命中的块数为 $\lceil(W-1)/B_s\rceil$。减去的 1 是当前查询自己的位置。扫描遇到缺页就清零连续计数，重新寻找更早的窗口。若一直扫到序列开头都没有凑够完整窗口，开头连续命中的短前缀仍可能有效，因为那里本来就没有那么多历史。
+
+现在把上限从 16 改成 12，保持命中记录不变。SWA 需要位置 4 到 11，向左扫描时 L2 命中、L1 缺失，最终只能采用开头的 L0，退到 4。Chunked Local Attention 则从 $\lfloor 12/8\rfloor\times8=8$ 开始，只检查 L2，仍能接受 12。两者都只读局部历史，区间的左端却分别随查询滑动和按固定边界跳变。
+
+`ChunkedLocalAttentionManager` 会在返回的块表前面放两个 P0，再追加 L2 对应的物理块号。这样，位置 8 仍然查从 0 编号的第 2 列。若为了节省表项而把 L2 挪到第 0 列，[设备端的页表寻址](../06-kv-cache-manager-and-scheduler-protocol/#设备块表与物理槽位映射)也得同时修改。这里的占位块只保留逻辑列号，不需要为已经跳过的两页分配存储。
+
+<details>
+<summary>逻辑页表长度、物理驻留块数和环形缓冲区</summary>
+
+Mamba 在启用前缀缓存时，逻辑表可以按最大长度建立索引，前面未保留的状态用占位块表示。`max_allocated_blocks_per_request()` 则按 2 个基础块加上投机块数和 Prefill 检查点块数计算物理上限。分支需要独占可变状态时，可借助[第 06 章的块复制](../06-kv-cache-manager-and-scheduler-protocol/)。
+
+`CircularBufferManager` 给每条请求分配一个环形缓冲块，禁用通用槽位映射和前缀缓存。这类暂存区不会作为可查询的前缀组参加下面的查找。HiSparse 还需额外跟踪哪些页驻留在设备上，可从 `vllm/v1/hisparse/coordinator.py:38-120` 查看请求状态。
+
+</details>
+
+## SWA 与异步执行中的块回收
+
+同一条请求持续生成时，SWA 组能逐步归还退出窗口的整块。设窗口宽度 $W$ 包含当前位置，下一次查询的位置是 $t$，它需要的历史区间为
 
 $$
 [\max(0,t-W+1),t).
 $$
 
-若设备已经执行完前 9 个位置，下一次查询位于 9。取 $W=4$，它只需要位置 6、7、8。块长为 4 时，保存位置 0 到 3 的整块可以归还。位置 4、5 虽然也在窗口外，却和 6、7 同在一块，暂时不能单独释放。
+若设备已经执行完前 9 个 token，下一次查询位于 9。取 $W=4$，它只需要位置 6、7、8。块长为 4 时，保存位置 0 到 3 的整块可以归还。位置 4、5 虽然也在窗口外，却和 6、7 同在一块，暂时不能单独释放。
 
-异步调度时，调度器可能已经把进度记到 9，设备却还有 3 个位置没有处理完。最早仍在执行的查询位于 6，它还要读位置 3。此时若按 9 来回收，就会让另一条请求覆写仍在读取的数据。[^inflight]
+异步调度下，**已调度的 token 数可能超过设备实际完成的数量**。假设调度器已安排 9 个 token，其中 3 个尚未执行完。源码把这部分称为 in-flight tokens，用 `request.num_in_flight_tokens` 记录。此时最早尚未完成的查询在位置 6，仍要读位置 3。若直接按进度 9 回收，其他请求就可能覆盖这次查询需要的 K/V。[^inflight]
 
-图 1 单独给两个组分配块号。全注意力组起初持有 1、2、3，滑窗组持有 4、5、6。切换 **立即归还** 和 **等计算完成**，先看位置 3 所在的块 4，再看进度到 11 时的块 5。
+图 2 用一个独立的 16 块池对照两种回收策略。P0 是保留空块，Full 组持有 P1、P2、P3，SWA 组持有 P4、P5、P6。归还的块都没有前缀索引，优先回到队头。两种策略下都有 3 个 token 尚未执行完。选择 **立即归还** 会忽略这部分计算，选择 **等计算完成** 则只按已经完成的进度回收。
 
-<HybridSwaPoolInteractive client:visible title="图 1：滑动窗口旧块的回收时机与覆盖风险" />
+用 **t=0** 和 **t=1** 对比同一进度下检查回收前后的页表。再选 **t=2**，切换两种策略，观察 P5 有没有回到队头。这里的步号表示快照顺序，和查询位置分开计数。
 
-推迟回收时，滑窗组在进度 9 仍保留块 4，到 11 才能归还它。未经保护的路径还会提前交还块 5，随后全注意力组就可能取到这个块。图中同一个物理块号先后属于两个组，说明虽然两组各有页表，它们仍在使用同一个空闲队列。
+<HybridSwaPoolInteractive client:visible title="图 2：SWA 旧块的回收时机与覆盖风险" />
 
-## HMA 的物理页对齐与共享块池
+设调度器累计安排了 $T$ 个 token，其中 $I$ 个尚未执行完。没有额外历史保留要求时，最早还要读取的位置为 $\max(0,T-I-(W-1))$。只有逻辑块的右端点（不含）不超过这一边界，才能归还整块。
 
-[第 04 章](../04-kv-cache-memory-vmm-and-block-tables/)用每层一页的字节数估算缓存容量。单组时，一个块号给组内每层各留一页。多组共用物理池时，滑窗组归还的空间还要能交给全注意力组使用。因此规划器需要确定每个物理块能容纳多少字节，再安排每个组如何使用这段空间。
+在 t=2，$T=11$，安全边界是 5。P4 对应位置 0 到 3，可以归还。P5 对应位置 4 到 7，还不能归还。到 t=3，错误策略已经把 P5 交给 Full 组，而位置 7 仍可能被读。到 t=4，$T=14$，边界达到 8，旧窗口才真正离开 P5。此刻告警消失只说明旧读已经结束，先前可能发生的覆盖不会自动恢复。
 
-举一个只看字节数的例子。两类层保存一个位置分别需要 4 个单位和 1 个单位。给每一页同样的 16 个单位，前者能存 4 个位置，后者能存 16 个位置。**物理空间等大，页表一项覆盖的序列长度可以不同。**
+`allocate_slots()` 在调用 `remove_skipped_blocks()` 之前，先从调度进度中扣掉尚未执行完的 token 数。SWA 管理器用 `get_num_skipped_tokens()` 再扣掉窗口所需的历史长度，结果除以块长并向下取整，就是表中累计可以跳过的整块数。[^inflight]
 
-### 等页分组与按块打包
+| 快照     | 最早可能还要执行的查询 $T-I$ | 最早仍要读取的位置 | 可以跳过的整块 | SWA 组仍须保护的旧块  |
+| -------- | ---------------------------: | -----------------: | -------------- | --------------------- |
+| t=0、t=1 |                            6 |                  3 | 0              | P4、P5                |
+| t=2      |                            8 |                  5 | 1              | P5                    |
+| t=4      |                           11 |                  8 | 2              | P4、P5 都已移出旧窗口 |
 
-即使各层的页大小相同，两类层的数量也可能相差很大。假设 10 层使用全注意力，52 层使用滑动窗口注意力（Sliding Window Attention，SWA），两类层分别归入一个候选集合。若每组最多放 10 层，滑窗层需要 6 组。图 2 上半部分比较按顺序切分和 vLLM 的交错切分。下半部分另用一组窗口参数，说明哪些块值得放进前缀索引。
+在 t=2，位置 4 已经用不到，但 P5 内的位置 5 到 7 仍在窗口中。如果把可跳过的 token 数除以块长后向上取整，或先用调度进度 11 计算窗口，两种错误都会允许提前退掉第二块。它们在设备空闲或块边界恰好对齐时可能碰巧给出正确结果。检查回收逻辑时，需要保留尚未执行完的 token，并让窗口起点落在块内。
 
-![上半部分把 52 个滑窗层交错分成四组 9 层和两组 8 层。下半部分展示从位置 256 恢复时需要的两个历史块及空闲队列归还顺序。](./diagrams/06-hma-grouping-and-swa-mask.drawio '图 2：等页分组的层数分布与滑动窗口的前缀索引')
+## 混合块长与状态复用
 
-若每次顺取 10 层，最后一组只剩 2 层。源码采用 `layers[i::num_groups]`，第 0 组滑窗层取序号 0、6、12 等，第 1 组取 1、7、13 等。这样得到四组 9 层和两组 8 层。两种切法都留出 8 个层位，交错分配能把这些空位分散到各组。源码注释还给出了流水线并行时按顺序切分可能造成的跨阶段不均衡。[^planning]
+块长不同的组需要解决两个方向相反的问题。计划一次覆盖所有组的整块时，边界必须同时落在各组的块末。生成共享摘要时，最细的摘要片段却必须能拼成任一组的完整块。
 
-<details>
-<summary>组宽怎样选择，什么时候才走紧凑打包？</summary>
+沿用 4 格页和 16 格页的两个组。最早的正公共块边界是 16，而每 4 个 token 就可以生成一个摘要。长块组取每第四个摘要时，父摘要已经包含此前的内容，因此不必再为长块单独哈希一遍输入。这里利用了[第 05 章的链式哈希](../05-block-pool-and-prefix-caching/)的历史依赖。
 
-等页路径的 `_get_kv_cache_groups_uniform_page_size()` 先取参与定宽的各类层数中的最小值。如果最大值小于最小值的 1.5 倍，就改用最大值。比如 10 层全注意力和 12 层滑窗注意力可以各占一组，按 12 层预留，只需补 2 个层位。若按 10 层预留，滑窗层就得占两组，留下 8 个层位。
+在单卡、多组、启用前缀缓存且各组均可缓存的常规路径中，调度对齐粒度取各组有效块长的最小公倍数。没有显式指定 `prefix_match_unit` 时，哈希粒度取这些块长的最大公约数。调度器仍可以计算比一个块更少的 token，比如普通 Decode 每步只算一个 token。
 
-`_get_packed_kv_cache_groups()` 只在块轴位于最外层且存在多种单层页大小时考虑紧凑打包。它尝试找出重复出现的层组合，用 `_approximate_gcd()` 在可选宽度中减少填充。若所有层的页大小已经相同，单凭 `BLHNC` 布局名无法推断会走这条路径。[^planning]
-
-</details>
-
-### 调度对齐、哈希粒度与命中边界
-
-沿用前面每页分别容纳 4 和 16 个位置的例子。若只支持整块复用，两组的块边界每 16 个位置才重合一次。相反，计算前缀摘要时可以每 4 个位置算一次，长块组直接取每第四个摘要。这就用到了[第 05 章的链式哈希](../05-block-pool-and-prefix-caching/)。
-
-在单卡、多组、启用前缀缓存且各组均可缓存的常规路径中，调度对齐粒度取各组有效块长的最小公倍数。没有显式指定 `prefix_match_unit` 时，哈希粒度取这些块长的最大公约数。调度器仍可以计算比一个块更少的 token，比如单步解码只算一个位置。
+显式设置 `prefix_match_unit` 时，参与哈希的各组块长必须能被它整除。不使用上下文并行的单组模型在需要哈希时只允许与该组块长相同的配置。多组在前缀缓存和 KV 传输都关闭时，或有不支持前缀缓存的 Mamba 组时，会退回调度对齐粒度。[^align]
 
 若 Mamba 组能在块内保存可恢复的状态，且其他可缓存组支持相应的细粒度查找或本身就按该粒度分块，命中边界可以细到哈希粒度。`partial_hash_hits_enabled()` 和 `_cache_hit_alignment_tokens` 决定能否采用这条路径。[^align]
 
 ### 块内状态命中后的私有副本
 
-为什么能在物理块中间恢复？全注意力要保留每个可见位置的 KV，Mamba 则要找到对应时刻的递归状态。只要恰好保存了那个状态，物理块后面还有空位也不妨碍从这里继续。
+Full Attention 要保留每个可见位置的 KV，Mamba 则要恢复处理完前缀时的递归状态。块内命中要求对应的快照确实存在。把摘要间隔缩短只能增加查找边界，无法从一份较晚的状态反推出较早的状态。
 
-上游测试 `test_hybrid_mamba_align_partial_hash_hit` 采用哈希粒度 2、全注意力块长 2、Mamba 块长 4。第一条请求计算前 6 个位置后释放。第二条请求与它共享这段历史，共有 8 个输入。[^partial]
+恢复后，状态还会随新增输入被改写。若在共享快照上直接更新，后来的请求即使查到相同的键，读到的也已经是另一条序列的状态。管理器因此要把命中的状态复制到请求私有的目标块。计算准入容量时，这种命中还可能多需要一个物理块。[^private]
 
-| 边界           | 全注意力组     | Mamba 组                                |
-| -------------- | -------------- | --------------------------------------- |
-| 已算 4 个位置  | 两个完整块     | 一个完整块                              |
-| 已算 6 个位置  | 三个完整块     | 第二块中保存了第 6 个位置之后的状态     |
-| 新请求继续到 8 | 再补一个完整块 | 从边界 6 的状态复制到私有块，再更新到 8 |
+上游测试 `test_hybrid_mamba_align_partial_hash_hit` 采用哈希粒度 2、Full 组块长 2、Mamba 块长 4。第一条请求计算前 6 个 token 后释放。第二条请求与它共享这段历史，输入长度为 8 个 token。[^partial]
 
-若只检查两种块长的共同整块边界，就只能跳过 4 个位置。这里能跳过 6 个，但更新共享状态会破坏后续请求的恢复点。[第 06 章的写时复制](../06-kv-cache-manager-and-scheduler-protocol/#调度结束后的块清零与写时复制)因此要同时保留源块和目标块，直到复制完成。仅把哈希粒度改小，无法凭空补出未保存的状态。
+| 边界            | Full 组        | Mamba 组                                |
+| --------------- | -------------- | --------------------------------------- |
+| 已算 4 个 token | 两个完整块     | 一个完整块                              |
+| 已算 6 个 token | 三个完整块     | 第二块中保存了第 6 个 token 之后的状态  |
+| 新请求继续到 8  | 再补一个完整块 | 从边界 6 的状态复制到私有块，再更新到 8 |
 
-[^partial]: vLLM，`tests/v1/core/prefix_cache/test_partial_prefix_cache_hits.py:375-447`、`vllm/v1/core/kv_cache_utils.py:752-782`、`vllm/v1/core/single_type_kv_cache_manager.py:592-605`。表中结果取自测试构造和断言，未实测。
-
-## 各类缓存管理器的扫描方向与命中条件
-
-页表规定从哪里读取，层的计算方式决定**恢复时必须找回哪些内容**。把准备继续计算的位置记为 $t$，已经复用的是位置 0 到 $t-1$ 的计算结果。各组不必都保存这 $t$ 个位置的全部 KV。
-
-| 状态类型       | 从 $t$ 继续要具备什么            | 本地查找方式                         |
-| -------------- | -------------------------------- | ------------------------------------ |
-| 全注意力       | 从开头直到 $t$ 之前的全部历史    | 从左向右查，缺了一块就不能越过去     |
-| 普通滑动窗口   | 紧邻 $t$ 之前的至多 $W-1$ 个位置 | 从候选边界向前找足够多的连续块       |
-| 分块局部注意力 | 当前局部分块内已经处理的部分     | 从局部分块起点检查，前面分块可以跳过 |
-| Mamba 循环状态 | 处理完前 $t$ 个位置后的状态快照  | 从右向左找满足对齐条件的检查点       |
-
-对全注意力，前 512 个位置都在，就能在更早的合法块边界恢复。对滑窗层，能从 512 恢复只说明 512 之前的一小段历史还在。改从 256 恢复时，所需的窗口会整个移到更早的位置。Mamba 的状态快照同样只对它所对应的边界有效。[^managers]
-
-<details>
-<summary>逻辑页表长度、物理驻留块数和环形暂存区</summary>
-
-Mamba 在启用前缀缓存时，逻辑表可以按最大长度建立索引，前面未保留的状态用占位块表示。`max_allocated_blocks_per_request()` 则按 2 个基础块加上投机块数和预填充检查点块数计算物理上限。分支需要独占可变状态时，可借助[第 06 章的块复制](../06-kv-cache-manager-and-scheduler-protocol/)。
-
-`CircularBufferManager` 给每条请求分配一个环形暂存块，禁用通用槽位映射和前缀缓存。这类暂存区不会作为可查询的前缀组参加下面的查找。分级稀疏缓存还需额外跟踪哪些页驻留在设备上，可从 `vllm/v1/hisparse/coordinator.py:38-120` 查看请求状态。
-
-</details>
+若只检查两种块长的共同整块边界，就只能跳过 4 个 token。这里能跳过 6 个。源码中的 `take_kv_cache_block_copies()` 返回待执行的复制记录，测试同时检查了源块仍对应边界 6、目标块已经取代请求块表中的旧条目。复制完成之前，[第 06 章的调度器](../06-kv-cache-manager-and-scheduler-protocol/)需要同时保护源块和目标块。[^partial]
 
 ## 混合缓存组的公共恢复位置
 
-如果每组都能从自己最长命中之前的任一边界恢复，取这些最大值中的最小值就够了。滑窗和状态快照打破了这个前提。协调器要找的是**所有组都能接受的最靠后的位置**。
+[HMA 设计文档](https://github.com/vllm-project/vllm/blob/99b0b0b0f34adf48122e54396448950d72efb0fe/docs/design/hybrid_kv_cache_manager.md#prefix-caching)把公共命中描述为各组可恢复前缀的交集。文档主要讨论 Full Attention 与另一种注意力组合的情况。当前源码中需要分清**缓存组数**与**联合查找组数**。[^lookup-policy]
 
-设请求有 640 个输入，保留最后一个位置计算词表分数，本地首次查询最多考虑 639 个位置。为展示多组协调，假设每隔 128 个位置允许恢复一次，各组缓存经过独立淘汰后还支持以下起点。0 表示从头计算。
+### 缓存组与联合查找
 
-| 缓存组   | 可恢复位置            | 最远起点 |
-| -------- | --------------------- | -------: |
-| 全注意力 | 0、128、256、384、512 |      512 |
-| 滑动窗口 | 0、128、384           |      384 |
-| Mamba    | 0、128、256           |      256 |
+构造组管理器时，协调器按 `kv_cache_groups` 的顺序保留每个实例。查找时使用另一份列表 `attention_groups`。它由 `verify_and_split_kv_cache_groups()` 调用 `prefix_lookup_groups()` 生成，再把 Full Attention 排在前面。源代码里的字典键决定了哪些组可以一起查。[^lookup-policy]
 
-取三个最大值的最小值得到 256，但滑窗组恰好不能从 256 恢复。若它的窗口宽度是 5，位置 384 依赖的是 380 到 383，位置 256 需要的是 252 到 255。前一段还在，后一段可能早已被别的请求覆盖。
+```python
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# vllm/v1/kv_cache_interface.py:816-825
+lookups: dict[tuple, PrefixLookupGroup] = {}
+for i, g in enumerate(groups):
+    if not g.prefix_cacheable:
+        continue
+    key = (g.manager_config, g.block_size, g.dcp_sharded)
+    lookup = lookups.setdefault(
+        key, PrefixLookupGroup(g.manager_config, g.block_size, [])
+    )
+    lookup.group_ids.append(i)
+return list(lookups.values())
+```
 
-### 为什么要反复检查候选起点
+这里 `i` 是原始物理组号。即使两个组的策略、块长和分片属性相同，`lookup.group_ids` 里仍保留两个编号。查找时协调器可用同一套规则扫描一次候选边界，`BlockPool.get_cached_block()` 则要把摘要分别拼上这两个组号。只要有一个键缺失，本次联合查找就失败。返回时，协调器按 `group_id` 把结果写回 `hit_blocks_by_group`，因此查找顺序的变化不会交换 Worker 的两张页表。
 
-`HybridKVCacheCoordinator.find_longest_cache_hit()` 先让全注意力组确定连续前缀的上界。其他管理器依次在当前上界以内寻找自己能接受的最远位置。下面假设滑窗组先于 Mamba 组接受检查。[^boundary]
+回看图 1。若六个 SWA 组的配置、块长和分片属性一致，且它们都参与缓存，七张组页表只需按两类规则查找。Full 组先给出最长连续前缀，SWA 组在这个上限内给出可用窗口。SWA 组缩短命中长度后，Full 组一定能截到相同的合法边界，所以可以提前结束。源码里的 `is_simple_hybrid` 检查的是联合查找列表恰有两项且第一项是 Full 组。[^lookup-policy]
 
-| 轮次   | 全注意力        | 滑动窗口        | Mamba           | 这一轮结束时          |
+### 多种恢复条件的交集
+
+一般情况下，设 $S_g$ 为第 $g$ 组能恢复的位置集合，$T$ 为本次查询上限。所求边界满足
+
+$$
+t^*=\max\left\{t\le T\mid t\in\bigcap_g S_g\right\}.
+$$
+
+若每个集合都包含其最大值之前的所有合法边界，取各组最大值的最小值就足够。SWA 和状态快照打破了这个前提。
+
+假设请求有 640 个输入 token。为计算首个输出所需的 logits，最后一个输入 token 必须重算，因此本地查找的上限是 639 个 token。若每 128 个 token 才允许恢复一次，各组经过独立淘汰后可能只剩下表中的恢复点。0 表示从头计算。
+
+| 缓存组         | 可恢复位置            | 最远起点 |
+| -------------- | --------------------- | -------: |
+| Full Attention | 0、128、256、384、512 |      512 |
+| SWA            | 0、128、384           |      384 |
+| Mamba          | 0、128、256           |      256 |
+
+取三个最大值的最小值得到 256，但 SWA 组恰好不能从 256 恢复。若它的窗口宽度是 5，位置 384 依赖的是 380 到 383，位置 256 需要的是 252 到 255。前一段还在，后一段可能早已被别的请求覆盖。
+
+### 候选起点的迭代收敛
+
+`HybridKVCacheCoordinator.find_longest_cache_hit()` 先让 Full 组确定连续前缀的上界。其他管理器依次在当前上界以内寻找自己能接受的最远位置。下面假设 SWA 组先于 Mamba 组接受检查。[^boundary]
+
+| 轮次   | Full Attention  | SWA             | Mamba           | 这一轮结束时          |
 | ------ | --------------- | --------------- | --------------- | --------------------- |
 | 第一轮 | 从 639 退到 512 | 从 512 退到 384 | 从 384 退到 256 | 256，还得重新检查窗口 |
 | 第二轮 | 之前已覆盖 256  | 从 256 退到 128 | 接受 128        | 128                   |
 | 第三轮 | 之前已覆盖 128  | 接受 128        | 接受 128        | 所有组都接受 128      |
 
-每次退到某组能接受的最远位置，刚跳过的那些边界对该组都不可用。候选只会变小，直到一整轮都不再变化，也就是到达不动点。全注意力已经查过的连续前缀可以截短使用。只有全注意力和另一种查找策略的简单组合还可以在第一轮缩短后直接结束。
+图 3 展开普通混合查找的收敛路径。第一轮到达 256 时，SWA 组上一次接受的是 384。只有再检查一次 SWA 组，才能发现新的候选位置已经缺少一段历史。
+
+```mermaid caption="图 3：混合组候选恢复位置的迭代收敛"
+flowchart TB
+    A["取最大允许长度"] --> B["逐组缩短候选长度"]
+    B --> C{"这一轮候选变小？"}
+    C -->|"否"| E["得到公共恢复位置"]
+    C -->|"是"| D{"仅 Full 组和另一组？"}
+    D -->|"是"| E
+    D -->|"否"| R["沿用 Full 组的查找结果"]
+    R --> B
+    E --> F["计算额外重算量"]
+```
+
+直接对照 `HybridKVCacheCoordinator.find_longest_cache_hit()`。调用各组的 `find_longest_cache_hit()` 时，传入的 `max_length` 是本轮不断变化的 `curr_hit_length`。第 775 到 779 行属于逐组循环。等本轮各组处理完，协调器才检查退出条件。
+
+```python
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# vllm/v1/core/kv_cache_coordinator.py:775-779
+curr_hit_length = _new_hit_length
+for group_id, blocks in zip(group_ids, hit_blocks):
+    hit_blocks_by_group[group_id] = blocks
+
+longest_hit_length = max(longest_hit_length, curr_hit_length)
+
+# vllm/v1/core/kv_cache_coordinator.py:781-785
+if curr_hit_length >= hit_length:
+    break
+hit_length = curr_hit_length
+if is_simple_hybrid:
+    break
+```
+
+第一轮最后一组把 `curr_hit_length` 改为 256，`longest_hit_length` 仍保留 Full 组给出的 512。第 781 行比较的是 256 与本轮开始时的 639，条件不成立，所以下一轮的上限改为 256。三个联合查找组不满足 `is_simple_hybrid`，管理器还会再查。若误用 512 作为下一轮上限，SWA 组会再次找到 384，反复经过同样的候选。
+
+对当前上限，管理器返回不超过它的最晚可用位置。一旦某组把候选从 384 缩到 256，被跳过的那些位置在该组都不成立，因而也不可能是交集中的解。重复这一步不会丢掉更优解。候选长度是非负整数，每一轮要么严格减小，要么所有组都接受，查找最终会停止。[^lookup-policy]
+
+实现中，Full 组只需真正查一次。后续轮次会跳过已取得的 Full 组块列表，结束时再把不需要额外保留的列表截到共同边界。其他组仍需复查，因为同一个窗口或快照未必适用于更早的起点。
 
 <details>
 <summary>用集合交集核对 16 种窗口保留结果</summary>
 
-把前表写成集合，用交集中的最大值作为独立答案。再单独给滑窗组补上 256，三个最大值都不变，实际的公共起点却从 128 变成了 256。
+把前表写成集合，用交集中的最大值作为独立答案。再单独给 SWA 组补上 256，三个最大值都不变，实际的公共起点却从 128 变成了 256。
 
 ```python
 # v07_meet.py
@@ -167,61 +309,83 @@ print("16 windows checked")
 
 </details>
 
-## 公共命中边界与全注意力缓存保留范围
+### 公共命中边界与状态保留
 
-回到没有补上 256 的原例。整条请求从 128 开始计算，剩余 $640-128=512$ 个输入。全注意力组本来一直命中到 512，其中 $512-128=384$ 个位置由于其他组缺少状态，还得再算一次。
+原例中，SWA 组缺少从位置 256 恢复所需的部分历史，各组只能从位置 128 继续计算。对这条长度为 640 的请求，模型还要处理 $640-128=512$ 个输入 token。Full 组本来已经命中前 512 个 token，为了与其他组从同一起点恢复，它要重算其中的 $512-128=384$ 个 token。
+
+对应源码保留了两个不同的长度。返回值第二项决定调度起点，第三项描述从该起点到最长命中之间还有多远。
+
+```python
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# vllm/v1/core/kv_cache_coordinator.py:804-808
+num_uncached_common_prefix_tokens = longest_hit_length - hit_length
+cache_hit_blocks = tuple(
+    blocks if blocks is not None else [] for blocks in hit_blocks_by_group
+)
+return cache_hit_blocks, hit_length, num_uncached_common_prefix_tokens
+```
 
 协调器将这个差额记入 `num_uncached_common_prefix_tokens`。当差额非零时，`get_computed_blocks()` 将差额加回公共命中长度，得到 `shared_prefix_boundary`。本例的值为 $128+384=512$。稀疏保留策略可以据此在重新算到 512 时保留分叉处的状态，让未来请求更有机会从这里恢复。它不会把这次请求的起点从 128 提前改成 512。没有差额时，该字段返回 0。[^boundary]
 
-### 滑动窗口的前缀索引筛选策略
+调度器把这个位置保存在 `request.shared_prefix_boundary` 中。随后 `SingleTypeKVCacheManager.cache_blocks()` 把它加入 `reachable_boundaries`，交给 `reachable_block_mask()` 决定保留哪些状态。调度仍从 128 开始，各组的命中列表按原组序交给设备。[^handoff-hma]
 
-并非每一个写满的滑窗块都值得留在前缀索引里。看图 2 下半部分的另一组参数。假设每 256 个位置才允许恢复一次，块长为 64，窗口宽度为 128。若从位置 256 继续，必须能读到位置 129 到 255。这 127 个位置分布在逻辑块 B2 和 B3 中。
+### SWA 的前缀索引筛选策略
+
+并非每一个写满的 SWA 块都值得留在前缀索引里。图 4 另取一组参数。假设每 256 个 token 才允许恢复一次，分配块长和哈希块长均为 64，窗口宽度为 128。若从位置 256 继续，必须能读到位置 129 到 255。这 127 个 token 分布在逻辑块 L2 和 L3 中。
 
 | 逻辑块 | 位置范围   | 能否用于从 256 恢复   |
 | ------ | ---------- | --------------------- |
-| B0、B1 | 0 到 127   | 完全在窗口外          |
-| B2     | 128 到 191 | 需要其中的 129 到 191 |
-| B3     | 192 到 255 | 整块都要读            |
+| L0、L1 | 0 到 127   | 完全在窗口外          |
+| L2     | 128 到 191 | 需要其中的 129 到 191 |
+| L3     | 192 到 255 | 整块都要读            |
 
-在每个完整对齐段都保留窗口尾部、没有额外分叉边界的假设下，`reachable_block_mask()` 每 4 块只标记最后 2 块。图里的 B0 是逻辑块 0，和物理池保留的空块 P0 含义不同。没有登记哈希的块在最后一个引用释放时会优先回到空闲队列头部。这就把窗口查找规则和[第 05 章的淘汰顺序](../05-block-pool-and-prefix-caching/)联系起来了。[^retention]
+![逻辑块 L2、L3 覆盖恢复位置 256 所需的历史。释放最后一个引用后，对应的带索引物理块进入队尾。](./diagrams/07-window-mask.excalidraw '图 4：从 SWA 索引掩码到物理块归还顺序')
+
+在每个完整对齐段都保留窗口尾部、没有额外分叉边界的假设下，`reachable_block_mask()` 每 4 块只标记最后 2 块。图中只画第一个完整对齐段，假设 L0 到 L3 依次映射到 P4 到 P7，释放时引用均归零。按逻辑块逆序归还时，块池先后遇到 P7、P6、P5、P4。P7 和 P6 有索引，按此顺序接到队尾。P5 和 P4 没有索引，整批插入队头，下一次优先分配 P5。这就把窗口查找规则和[第 05 章的淘汰顺序](../05-block-pool-and-prefix-caching/)联系起来了。[^retention]
 
 <details>
-<summary>保留间隔和有界重放怎样改变结果</summary>
+<summary>保留间隔和有界重放的影响</summary>
 
 `retention_interval` 未设置时，管理器按对齐粒度保留窗口尾部。正值指定保留间隔，0 关闭这种周期性保留。末段和指定的重放边界还可能额外保留窗口，不能把图中的掩码套到所有配置。
 
-模型若明确支持 `bounded_replay`，滑窗组可以不参与常规前缀哈希查找。调度器把计算起点向前回退一段，重建缺失的窗口。若连接器已经恢复相应窗口，便可跳过这段重放。这个选择取决于模型能否通过有限长度的重算恢复状态。[^retention]
+模型若明确支持 `bounded_replay`，SWA 组可以不参与常规前缀哈希查找。调度器把计算起点向前回退一段，重建缺失的窗口。若 KV Connector 已经恢复相应窗口，便可跳过这段重放。这个选择取决于模型能否通过有限长度的重算恢复状态。[^retention]
 
 </details>
 
-## 混合模型的缓存配置对比
+## 混合缓存的配置与扩展限制
 
-| 模型中的缓存组合               | 判断是否可恢复时要检查的内容                               |
-| ------------------------------ | ---------------------------------------------------------- |
-| 全注意力与普通滑窗             | 连续前缀是否完整，候选边界之前的窗口是否仍在               |
-| 全注意力与 Mamba               | 同一边界是否存在状态快照，是否允许子块查找                 |
-| 全注意力、可重放滑窗与环形暂存 | 哪些组参与前缀查找，缺失窗口能否重建，暂存块怎样重新初始化 |
+检查混合配置时，先判断哪些组参与前缀查询，再判断哪些历史允许重算。一个组不参与哈希查询，可能是因为它只保存暂存数据，也可能是因为模型允许从更早的边界重放。前者要重新初始化，后者需要把重放量计入计算预算。
 
-### KV Connector 如何处理各组命中长度不同的情况
+| 模型中的缓存组合                                          | 判断是否可恢复时要检查的内容                               |
+| --------------------------------------------------------- | ---------------------------------------------------------- |
+| Full Attention 与 SWA                                     | 连续前缀是否完整，候选边界之前的窗口是否仍在               |
+| Full Attention 与 Mamba                                   | 同一边界是否存在状态快照，是否允许子块查找                 |
+| Full Attention、启用 `bounded_replay` 的 SWA 与环形缓冲区 | 哪些组参与前缀查找，缺失窗口能否重建，暂存块怎样重新初始化 |
 
-[第 06 章](../06-kv-cache-manager-and-scheduler-protocol/)里，连接器接到一个本地命中长度，再向外部查询剩余前缀。混合模型传给它的这个长度也需要条件。假设全注意力本地命中到 512，Mamba 只有 256 处的状态。若连接器能在加载后续 KV 的同时提供缺失的 Mamba 状态，调度器就有机会保留更长的本地命中。
+### 各组本地命中不一致时的回退
 
-这条优化需要连接器声明 `supports_divergent_local_hybrid_hits`。在适用的全注意力和 Mamba 混合路径中，`get_computed_blocks_for_connector()` 可以先返回全注意力的本地长度，并用 `hit_diverged` 标记各组分歧。若没有额外外部命中，调度器会重新调用 `get_computed_blocks()`，退回各组都能接受的边界。若其他组命中反而更深，管理器也会先走普通协调路径，防止把已经缺失的全注意力页算作本地命中。[^connector]
+普通查找先求各组都能恢复的公共起点，再问外部还能加载多少个 token。若 Full 组的前缀更长，外部缓存有可能补齐其他组缺少的状态。**只有缺口能够补齐，更长的本地命中才有用。**
 
-请求结束时，支持 HMA 的连接器通过 `request_finished_all_groups()` 接收按组组织的块号。是否能释放仍取决于在途传输。仅凭一张全注意力页表，既无法说明所有组都已恢复，也无法列出所有需要保活的物理块。[^connector]
+当 KV Connector 声明支持 `supports_divergent_local_hybrid_hits` 时，调度器调用 `get_computed_blocks_for_connector()`。逐组查找还要求使用 `HybridKVCacheCoordinator`，且模型同时有 Mamba 层和 Full 组。下表假设已启用本地前缀查找。[^connector]
 
-现在可以回答开头的问题。若位置 7 所在的滑窗块缺失，本地整块路径必须退到更早的共同起点。确定这个起点后，调度器才能把本轮计算量、各组的块表增量和可能的传输任务写入 `SchedulerOutput`。[第 08 章](../08-worker-and-model-runner-v2/)接着看 Worker 如何把不同进度的请求拼成一批，并为每组生成正确的读写索引。
+| 本地查找结果                  | 交给外部查询的起点                           | 原因                                  |
+| ----------------------------- | -------------------------------------------- | ------------------------------------- |
+| 不满足逐组查找条件            | 按图 3 求公共起点                            | 沿用普通查找                          |
+| 任一组比 Full 组命中得更长    | 按图 3 重新求公共起点                        | Full 组缺少历史，其他组的状态无法替代 |
+| 各组命中长度相同              | 各组共同的命中长度                           | 无需补齐组间差异                      |
+| Full 组命中最长，至少一组更短 | 暂用 Full 组的长度，标记 `hit_diverged=True` | 需要确认外部能否补齐其他组            |
 
-## 源码索引与验证入口
+外部查询前，调度器会把本地命中长度向下对齐到整块。最后一行还要区分两种返回值。**`None` 表示尚无结果，请求继续等待。** 若确认外部增量为 0，调度器就用 `get_computed_blocks()` 重新求公共起点，本轮不再查询外部。[^connector]
 
-| 查询目标                   | vLLM 源码入口                                                                              |
-| -------------------------- | ------------------------------------------------------------------------------------------ |
-| 分组、层数填充与布局选择   | `vllm/v1/core/kv_cache_planning.py:487-535, 897-915, 1108-1126`                            |
-| 各组可恢复的起点与索引掩码 | `vllm/v1/core/single_type_kv_cache_manager.py:874-1308, 1964-2036`                         |
-| 公共命中长度和额外保留边界 | `vllm/v1/core/kv_cache_coordinator.py:704-808`、`vllm/v1/core/kv_cache_manager.py:316-342` |
-| 外部查找与分组交接         | `vllm/v1/core/sched/scheduler.py:671-675, 1221-1231, 3577-3589`                            |
+[第 13 章](../13-pd-disaggregation-and-nixl/)介绍跨实例交接，[第 14 章](../14-kv-offloading-and-external-pools/#混合缓存组的回填上限)说明只有部分组参与卸载时的回填限制。
 
-以下上游测试分别覆盖混合前缀、窗口尾部和连接器遇到分组命中分歧的情况，本文未实测。
+无论最终选用哪个公共位置，`SchedulerOutput` 都只为每条请求记录一个本轮计算量。Worker 依据它生成同一批逻辑位置，再按组查表，逐层使用各自的写入槽号。[第 08 章](../08-worker-and-model-runner-v2/)继续分析这两步如何衔接。[^handoff-hma]
+
+<details>
+<summary>上游测试与验证入口</summary>
+
+以下上游测试分别覆盖混合前缀、窗口尾部和 KV Connector 遇到分组命中分歧的情况，本文未实测。
 
 ```bash
 pytest tests/v1/core/test_prefix_caching.py::test_prefill_hybrid_model
@@ -229,16 +393,34 @@ pytest tests/v1/core/test_prefix_caching.py::test_hybrid_cache_blocks_swa_tail_w
 pytest tests/v1/core/test_scheduler.py::test_hybrid_per_group_hit_divergence_with_connector
 ```
 
-[^inflight]: vLLM，`vllm/v1/core/kv_cache_manager.py:567-596` 和 `vllm/v1/core/single_type_kv_cache_manager.py:1310-1344`。计算回收边界时扣除在途位置，示例假设没有额外保留的历史。
+</details>
 
-[^planning]: vLLM，`vllm/v1/core/kv_cache_planning.py:487-550, 862-1018, 1108-1126`。等页切组、层交错分配及按块打包条件。
+[^partial]: vLLM，`tests/v1/core/prefix_cache/test_partial_prefix_cache_hits.py:375-447`、`vllm/v1/core/kv_cache_utils.py:752-782`、`vllm/v1/core/single_type_kv_cache_manager.py:592-605`。表中结果取自测试构造和断言，未实测。
+
+[^inflight]: vLLM，`vllm/v1/core/kv_cache_manager.py:567-596` 和 `vllm/v1/core/single_type_kv_cache_manager.py:1310-1344`。计算回收边界时扣除未完成的 token 数，示例假设没有额外保留的历史。
+
+[^planning]: vLLM，`vllm/v1/core/kv_cache_planning.py:470-560, 862-1018, 1108-1126`。等页切组、层交错分配及 packed 布局的适用条件。
 
 [^align]: vLLM，`vllm/v1/core/kv_cache_utils.py:752-919` 和 `vllm/v1/core/kv_cache_coordinator.py:641-663`。调度、哈希与查找对齐粒度。
 
-[^managers]: vLLM，`vllm/v1/core/single_type_kv_cache_manager.py:874-1016, 1150-1235, 1552-1579, 1679-1780, 1850-2036`。四类查找策略、环形缓冲与 Mamba 状态容量。
+[^managers]: vLLM，`vllm/v1/core/single_type_kv_cache_manager.py:874-1016, 1150-1235, 1552-1579, 1679-1801, 1850-2036`。四类查找策略、环形缓冲与 Mamba 状态容量。
 
-[^boundary]: vLLM，`vllm/v1/core/kv_cache_coordinator.py:666-808`、`vllm/v1/core/kv_cache_manager.py:280-342`。查找顺序、收敛、全注意力截短和稀疏保留边界。
+[^boundary]: vLLM，`vllm/v1/core/kv_cache_coordinator.py:666-808`、`vllm/v1/core/kv_cache_manager.py:280-342`。查找顺序、收敛、Full Attention 截短和稀疏保留边界。
 
 [^retention]: vLLM，`vllm/v1/core/single_type_kv_cache_manager.py:1070-1090, 1238-1308`、`vllm/v1/core/block_pool.py:798-837` 和 `vllm/v1/core/sched/scheduler.py:3655-3673`。窗口掩码、归还优先级和重放。
 
-[^connector]: vLLM，`vllm/v1/core/kv_cache_manager.py:344-391`、`vllm/v1/core/sched/scheduler.py:671-675, 1221-1231, 3577-3589` 和 `vllm/distributed/kv_transfer/kv_connector/v1/base.py:102-131, 190-198`。分组命中差异、外部加载回退及按组释放。
+[^connector]: vLLM，`vllm/v1/core/kv_cache_manager.py:344-391`、`vllm/v1/core/sched/scheduler.py:671-679, 1152-1231, 3577-3589` 和 `vllm/distributed/kv_transfer/kv_connector/v1/base.py:102-131, 190-198`。分组命中差异、外部加载回退及按组释放。
+
+[^group-plan]: `vllm/v1/core/kv_cache_planning.py:1065-1126`。单一块表、packed 布局、统一页大小及不支持时的回退。
+
+[^coordinator-types]: `vllm/v1/core/kv_cache_coordinator.py:112-139, 850-904`。协调器选择、共享物理池和逐组管理器构造。
+
+[^lookup-policy]: `docs/design/hybrid_kv_cache_manager.md:3-4, 161-169, 196-207, 219-231` 对照 `vllm/v1/kv_cache_interface.py:812-825`、`vllm/v1/core/block_pool.py:175-201` 与 `vllm/v1/core/kv_cache_coordinator.py:665-695, 704-808`。联合查找的分组键、单轮快捷路径和多轮收敛。
+
+[^private]: `vllm/v1/core/single_type_kv_cache_manager.py:365-377`。局部命中所需的私有目标块计入分配量。
+
+[^group-alloc]: `vllm/v1/core/kv_cache_coordinator.py:191-225, 280-313`、`vllm/v1/core/kv_cache_manager.py:99-106, 581-636`、`vllm/v1/worker/gpu/block_table.py:138-157`。按组汇总需求、保留空组和分组页表追加。示例忽略预留和额外水位。
+
+[^factory]: `vllm/model_executor/layers/attention/attention.py:665-750`、`vllm/v1/kv_cache_interface.py:657-695`、`vllm/v1/core/kv_cache_coordinator.py:112-136` 和 `vllm/v1/core/single_type_kv_cache_manager.py:73-75, 3353-3386`。配置中携带的管理策略与运行时实例化。
+
+[^handoff-hma]: `vllm/v1/core/kv_cache_manager.py:80-106, 317-342`、`vllm/v1/core/sched/scheduler.py:1144-1149, 1239-1242, 1617-1624, 1687-1695`、`vllm/v1/core/single_type_kv_cache_manager.py:641-668`、`vllm/v1/worker/gpu/block_table.py:138-157` 和 `vllm/v1/worker/gpu/attn_utils.py:453-461`。命中长度、分叉边界、按组传递块号与分层槽位。
